@@ -3,7 +3,7 @@
 Status: PENDING HARDWARE VALIDATION — the identified target accepted APK installation, but launch failed; ADB then lost the USB device.
 
 - Date: 2026-12-06
-- Commit: not committed
+- Commit: `fab24a3846f3108656e68d8909bf70c239f59905` (`feat(android): add P0 hardware lab prototype`)
 - Device model and Android version: ADB reports manufacturer `ONYX`, model/device `Go103`, Android 12 / API 32.
 - BOOX firmware/build: `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`; incremental `9661`.
 - Display (ADB): physical size `1860×2480`, density `300 dpi`.
