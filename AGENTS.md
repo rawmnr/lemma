@@ -33,3 +33,17 @@ Only implement the smallest standalone Android hardware qualification prototype 
 5. Stop at phase boundaries unless the maintainer explicitly authorizes the next phase.
 
 A future roadmap item is not authorization to implement it now.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues for `rawmnr/lemma`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Triage uses the five default Matt Pocock skill labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
