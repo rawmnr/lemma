@@ -13,6 +13,7 @@ import android.widget.FrameLayout
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import kotlin.math.min
 
 internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
@@ -38,14 +39,35 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
         settings.javaScriptEnabled = true // Only the bundled fixture and this class's geometry script.
         settings.allowFileAccess = false
         settings.allowContentAccess = false
-        settings.blockNetworkLoads = true
         settings.textZoom = 100
         webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
-                assetLoader.shouldInterceptRequest(request.url)
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                request.url.host != ASSET_HOST
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): android.webkit.WebResourceResponse {
+                val url = request.url
+                val response = if (url.scheme == "https" && url.host == ASSET_HOST && url.path?.startsWith("/assets/") == true) {
+                    assetLoader.shouldInterceptRequest(url)
+                } else null
+                if (request.isForMainFrame) view.post {
+                    status(if (response == null) "Bundled page asset not found: ${url.path}" else "Bundled page asset served.")
+                }
+                return response ?: forbidden()
+            }
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (url == assetUrl) status("Loading bundled page…")
+            }
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame) status("Bundled page load failed: ${error.description} (${error.errorCode}).")
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
+                if (request.isForMainFrame) status("Bundled page HTTP error: ${response.statusCode}.")
+            }
             override fun onPageFinished(view: WebView, finished: String) {
-                if (finished == assetUrl) { loaded = true; measurePage() }
+                if (finished == assetUrl) {
+                    loaded = true
+                    status("Page loaded; reader ${width}×${height}, WebView ${view.width}×${view.height}.")
+                    measurePage()
+                }
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 dispose()
@@ -59,6 +81,9 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
     init {
         setBackgroundColor(Color.WHITE)
         addView(paper, LayoutParams(0, 0, Gravity.CENTER))
+        addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) layoutPaper(r - l, b - t)
+        }
         paper.addView(web, LayoutParams(-1, -1))
         paper.addView(ink, LayoutParams(-1, -1))
         paper.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
@@ -66,14 +91,25 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
         }
     }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        // 520x740 CSS pixels; use a single scale for both axes, never reflow content.
+    private fun layoutPaper(w: Int, h: Int) {
         val unit = min(w / 26, h / 37)
-        paper.layoutParams = LayoutParams(unit * 26, unit * 37, Gravity.CENTER)
+        if (unit <= 0) return
+        val width = unit * 26
+        val height = unit * 37
+        val params = paper.layoutParams as LayoutParams
+        if (params.width != width || params.height != height) {
+            params.width = width
+            params.height = height
+            paper.layoutParams = params
+        }
     }
 
     private fun measurePage() {
-        if (disposed || !loaded || web.width <= 0 || web.height <= 0) return
+        if (disposed || !loaded) return
+        if (web.width <= 0 || web.height <= 0) {
+            status("Page ready; waiting for WebView layout: reader ${width}×${height}, paper ${paper.width}×${paper.height}, WebView ${web.width}×${web.height}.")
+            return
+        }
         ink.geometry = null
         blocks = emptyList()
         val pass = ++generation
@@ -117,6 +153,9 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
     }
 
     companion object {
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private fun forbidden() = android.webkit.WebResourceResponse(
+            "text/plain", "UTF-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
         private const val GEOMETRY = """
             (() => {
                 const paper = document.querySelector('main');

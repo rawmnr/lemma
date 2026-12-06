@@ -17,6 +17,16 @@ dependencyResolutionManagement {
                 filter { includeGroup("com.onyx.android.sdk") }
             }
         }
+        if (providers.gradleProperty("onyxSdk").orNull == "true") {
+            exclusiveContent {
+                forRepository { maven("https://repo.boox.com/repository/proxy-public/") }
+                filter {
+                    includeGroup("pub.devrel")
+                    includeGroup("com.tencent")
+                    includeGroup("com.jakewharton.hugo.fix")
+                }
+            }
+        }
     }
 }
 

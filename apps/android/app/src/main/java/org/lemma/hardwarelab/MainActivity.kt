@@ -154,8 +154,10 @@ class MainActivity : Activity() {
                 val ink = pen ?: return@setItems
                 val next = if (selected == 0) Backend.Mode.ANDROID else Backend.Mode.ONYX
                 if (next == Backend.Mode.ONYX && !layoutReady) backendNeedsAttach = true
-                runCatching { backend.select(next, ink, layoutReady) }
-                    .onFailure { log.event("Backend selection rejected: $it"); showMessage(it.message ?: "Unable to select backend") }
+                runCatching {
+                    backend.select(next, ink, layoutReady)
+                    if (screen == "reader" && layoutReady) backend.resume()
+                }.onFailure { log.event("Backend selection rejected: $it"); showMessage(it.message ?: "Unable to select backend") }
                 renderBottom()
             }.show()
     }

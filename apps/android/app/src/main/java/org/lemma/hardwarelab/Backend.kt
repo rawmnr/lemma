@@ -6,9 +6,10 @@ internal class Backend(private val log: LabLog) {
     enum class Mode { ANDROID, ONYX }
     var mode = Mode.ANDROID
         private set
-    var onyxStatus = "Not requested in this build."
+    var onyxStatus = if (OnyxInk.available) LabApplication.sdkStatus else "ONYX SDK not included in baseline APK."
         private set
     private var attached = false
+    private var target: InkView? = null
 
     fun select(next: Mode, ink: InkView, layoutReady: Boolean) {
         if (next == Mode.ONYX && !OnyxInk.available) throw IllegalStateException("This baseline APK contains no ONYX SDK. Build the isolated +onyx variant.")
@@ -34,22 +35,38 @@ internal class Backend(private val log: LabLog) {
     private fun attach(ink: InkView) {
         if (!OnyxInk.available || attached) return
         attached = true
-        onyxStatus = "TouchHelper open requested; physical stylus callback not yet established."
+        target = ink
+        onyxStatus = "TouchHelper open requested; awaiting the first physical stylus callback."
         runCatching { OnyxInk.attach(ink, log) {
-            onyxStatus = "TouchHelper open; enabled and accepting callback events (not proof of visible panel ink)."
-        } }.onFailure { e ->
-            runCatching { OnyxInk.close() }
-            attached = false
-            ink.nativeCandidate = false
-            mode = Mode.ANDROID
-            onyxStatus = "Initialization failed: $e"
-            log.event("ONYX initialization failed; explicitly fell back to Android baseline: $e")
-            ink.refreshInk()
-        }
+            onyxStatus = "TouchHelper initialized; callback not yet verified."
+        } }.onFailure { fallback("Initialization", it) }
     }
 
-    fun resume() { if (mode == Mode.ONYX) runCatching { OnyxInk.enabled(true) }.onSuccess { log.event("ONYX raw drawing enabled") }.onFailure { log.event("ONYX enable failed: $it") } }
-    fun pause() { if (mode == Mode.ONYX) runCatching { OnyxInk.enabled(false) }.onSuccess { log.event("ONYX raw drawing disabled") }.onFailure { log.event("ONYX disable failed: $it") } }
+    private fun fallback(phase: String, error: Throwable) {
+        runCatching { OnyxInk.close() }
+        attached = false
+        target?.let { ink -> ink.nativeCandidate = false; ink.refreshInk() }
+        target = null
+        mode = Mode.ANDROID
+        onyxStatus = "$phase failed; Android baseline active: ${error.javaClass.simpleName}: ${error.message}"
+        log.event("ONYX $phase failed; explicitly fell back to Android baseline: $error")
+    }
+
+    fun resume() {
+        if (mode != Mode.ONYX) return
+        runCatching { OnyxInk.enabled(true) }.onSuccess {
+            onyxStatus = "ONYX raw drawing enabled; waiting for callbacks."
+            log.event("ONYX raw drawing enabled")
+        }.onFailure { fallback("Enable", it) }
+    }
+
+    fun pause() {
+        if (mode != Mode.ONYX) return
+        runCatching { OnyxInk.enabled(false) }.onSuccess {
+            onyxStatus = "ONYX raw drawing disabled."
+            log.event("ONYX raw drawing disabled")
+        }.onFailure { fallback("Disable", it) }
+    }
 
     private fun detach() {
         if (attached && OnyxInk.available) {
@@ -57,8 +74,11 @@ internal class Backend(private val log: LabLog) {
                 .onFailure { log.event("ONYX close failed: $it") }
             attached = false
         }
+        target?.nativeCandidate = false
+        target = null
         mode = Mode.ANDROID
     }
+
 
     fun close() = detach()
 }

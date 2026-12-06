@@ -1,6 +1,6 @@
 # P0 — BOOX Go 10.3 technical reconnaissance
 
-Status: research, all claims tagged. Scope: five primary repositories, Onyx SDK artifacts, GO 10.3 vendor specs, pen/EPD API surface, reader architectures, physical test plan. No publishing, no device commands, no firmware changes were performed. All remote inspection performed on 2026-12-06 via the public GitHub REST API, raw file fetches, the official Onyx Maven repository, and downloaded AAR byte inspection. No device was available; nothing below is device-validated.
+Status: Remote reconnaissance was performed on 2026-12-06. Subsequent local qualification used the attached original Go103; identity/firmware, stock Android reader/pen, app restart, and optional ONYX SDK initialization are recorded in `docs/p0-result-template.md`. No firmware changes or privileged operations. ONYX raw callbacks and visible panel latency remain unverified in LEMMA.
 
 **Evidence tags**
 
@@ -13,12 +13,12 @@ Status: research, all claims tagged. Scope: five primary repositories, Onyx SDK 
 ## 1. TL;DR
 
 - The official demo repository is active and is the authoritative API reference, but its README pins are stale (README says `pen 1.2.1 / device 1.1.11`; the actual build pins `pen 1.5.4.4 / device 1.3.5.3`), and the demo only builds with `compileSdk 30`, `minSdk 24`, `abiFilters arm64-v8a + armeabi-v7a`.
-- **Onyx SDK artifacts ship with no license file or notice; the license question is an open, unanswered GitHub issue (#120) since 2024-07.** The demo repository's Apache-2.0 covers demo code, not the SDK binaries. Treat SDK redistribution as legally unvetted until Onyx answers.
+- Pinned ONYX pen/device POMs declare BSD-3-Clause, but their AARs contain no notice files. This is not a blanket redistribution clearance: transitive artifacts have missing/conflicting license metadata; see §5.
 - The SDK is published only on `repo.boox.com` (never Maven Central). **[O]** It serves byte-identical artifacts over HTTP and HTTPS (verified by SHA-256), so the insecure-protocol flag is avoidable.
-- **Issue #129 (GO 10.3: TouchHelper init OK, raw drawing callbacks never fire) is open with zero comments and zero replies since 2025-03-06.** The same report on Stack Overflow has zero answers. Prior art [#74] shows the identical symptom on Max Lumi 2 was a **firmware bug** fixed by a later OTA — so firmware-version dependence is a live hypothesis for GO 10.3, not a fact.
+- Issue #129 remains an unanswered raw-callback report. A separate probe later reports working callbacks on the same Go103 firmware, using additional process startup initialization; it does not demonstrate that LEMMA's TouchHelper path works.
 - GO 10.3 vendor specs [O]: 10.3" Carta 1200, 2480×1860 @ **300 ppi**, Regal; dual touch (capacitive + EMR stylus); Snapdragon 680, 4 GB LPDDR4X, 64 GB UFS2.2, Android 12, no front light, USB-C OTG, ~365–375 g.
 - Exact `TouchHelper` / `RawInputCallback` / `EpdController` signatures were extracted **[O]** from the downloaded AAR class files (pen 1.2.1, 1.5.4.4, 1.5.9; device 1.3.5.3) — see §6–7.
-- Recommendation: build the pen adapter with three levels — baseline Android `MotionEvent` (always available), `TouchHelper` raw drawing (target), `EpdController` screen-handwriting API (fallback) — and run the #129 matrix (§10, T03) across SDK pins 1.2.1 → 1.5.4.4 → 1.5.9 and across firmware OTAs.
+- Recommendation: retain Android MotionEvent as the dependable fallback and test the opt-in TouchHelper 1.5.4.4/device 1.3.5.3 path with the probe's documented startup sequence. The optional LEMMA build now compiles and SDK initialization succeeds on the target; physical callback/live-preview testing is still required.
 
 ---
 
@@ -40,7 +40,10 @@ All metadata fetched from the GitHub API on 2026-12-06. "Pinned revision" = `HEA
 - Report: `TouchHelper.create(surfaceView, rawInputCallback) → openRawDrawing() → setRawDrawingEnabled(true)` works on BOOX Note 2 with the same code; on GO 10.3 no stylus input ever reaches `getRawInputCallback()` despite successful initialization; no error logged. Author asks: changed raw input? new SDK required? security restriction on ViewUpdateHelper/EpdController?
 - Same report on Stack Overflow (q/79488985, 2025-07; score 1): **zero answers.**
 - Prior art [#74] (closed 2022-02-13): identical symptom (init fine, callbacks dead) on one Max Lumi 2 unit but not another; Onyx engineer identified a firmware bug ("your Max Lumi 2 version is October 27th… upgrade the firmware (after November 17th)"); user confirmed the Nov-18-2021 OTA fixed it.
-- **Implication [I]: #129 may be firmware-version dependent, exactly like #74. Neither confirmed nor refuted for GO 10.3 — a physical test across firmware builds is required.** The boolean first argument of `onBeginRawDrawing`/`onEndRawDrawing` is documented as pen-state; `TouchHelper` init "succeeds" in #129 — the observable init-state API (`isRawDrawingCreated()`) exists and should be logged in the repro.
+- **Implication [I]:** the original #129 report remains configuration-specific. The later exact-firmware probe supplies successful raw-stroke evidence for another app, but does not independently establish a firmware fix or validate LEMMA. LEMMA's SDK init/open succeeded on this firmware; only callbacks/live ink would resolve its own H03 question.
+**Follow-up exact-device evidence [R] — separate app, not LEMMA:** [`draw-in-boox` handoff](https://github.com/ignasiesbr/draw-in-boox/blob/4c2ec31ab74c3b4ecd74a159bdc20c81dee20d53/docs/HANDOFF.md#L614-L637) reports five committed physical strokes on original Go103, Android 12/API 32, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`. Its [pinned probe](https://github.com/ignasiesbr/draw-in-boox/commit/8d85b0f3ab3c00c2ca964f4e8ddf91288dc2c8b7) uses pen `1.5.4.4`, `FEATURE_SF_TOUCH_RENDER`, and a process-local `HiddenApiBypass` exemption followed by `ResManager.init` and `RxBaseAction.init`. The author reports hidden-API denials/empty mapped regions before that startup sequence. This is strong model/firmware-specific evidence for that app and setup, not an isolated test of which call is necessary.
+
+- **Revised implication:** #129 remains valid as a report about its app/configuration, but cannot support “TouchHelper is incompatible with Go103” generally. LEMMA has only verified SDK initialization on its target; its raw callbacks and visible live preview remain untested.
 
 ### 2.2 steffest/Boox-EinkDraw — native Kotlin Boox drawing app [O]
 
@@ -102,7 +105,7 @@ Sources: official BOOX spec sheet (PDF, "BOOX-Go-10.3-300ppi-Spec", retrieved vi
 
 Computed layout datum [O/I]: 300 ppi → narrow-side sw-dp ≈ 1860 × 160 / 300 = 992 → closest smaller bucket **~960 dp**. ABIs: arm64-v8a only realistically (device is 64-bit; demo also ships armeabi-v7a).
 
-Firmware currently installed on the target unit: **unknown [U]** — record at test time (Settings → About → System version) and treat as a test variable (§10, T03).
+- Installed target firmware/build, read through ADB: `2026-05-19_22-31_4.2-rel_0519_c76f35ce8` (incremental `9661`); model `Go103`, Android 12/API 32. See the qualification report for local measurements.
 
 ---
 
@@ -136,7 +139,7 @@ Key structural facts: `EpdController`/`EpdDeviceManager`/`UpdateMode`/`UpdateOpt
 - **#132** (2025-09-24): `libneo_pen.so`/`mmkv` lack 16 KB page-size alignment → Play Store rejection risk for Android 15+ targets; irrelevant for sideload, relevant if we ever ship to an app store.
 - **#144/#141** mean: prefer pen 1.5.4.4 or 1.5.9 with explicit `pickFirsts`, and keep minify enabled only if we accept the `-dontshrink` override reality, or shade/proguard manually.
 
-**Reproducibility for lemma P0 [O/I]:** pin `onyxsdk-pen` (candidate 1.5.4.4, fallback 1.5.9) + `onyxsdk-device` (1.3.5.3/1.3.7) by version; record SHA-256 of every resolved AAR + the final APK in the P0 result template; avoid committing binaries; keep `repo.boox.com` (https) + Central (hiddenapibypass) only.
+- **LEMMA P0 reproducibility:** pin the target-validated probe versions (`onyxsdk-pen:1.5.4.4`, `onyxsdk-device:1.3.5.3`) rather than chasing newer versions without device evidence. Resolve Onyx SDK groups from `repo.boox.com/repository/maven-public/` and its listed transitives from the HTTPS `proxy-public/`; record AAR and APK hashes, and keep the SDK variant opt-in.
 
 ---
 
@@ -145,14 +148,14 @@ Key structural facts: `EpdController`/`EpdDeviceManager`/`UpdateMode`/`UpdateOpt
 | Item | Status | Evidence |
 |---|---|---|
 | OnyxAndroidDemo code | Apache-2.0 | LICENSE in repo (created 2026-09-07) [O] |
-| Onyx SDK binaries (pen/device/base AARs) | **UNKNOWN** — no license text, no notice, no SPDX | AAR internals [O]; issue #120 open, unanswered since 2024-07-19 [O]; the only comment is a third party doubting Onyx's license practices [R] |
+| Pinned ONYX SDK POMs | BSD-3-Clause declared for pen 1.5.4.4 and device 1.3.5.3; AAR/JAR notice files absent | Vendor Maven POM metadata; inspected AAR contents [O]. Reproduce BSD notices before any binary redistribution. |
 | Boox-EinkDraw | **No license** — all rights reserved | API + contents [O] |
 | boox-eink-skills | MIT (docs) | LICENSE [O] |
 | kainote | MIT | LICENSE [O] |
 | aragonite (HWR reverse-engineering) | GPL-3.0 despite MIT badge | flagged by boox-eink-skills; copying its source imposes copyleft [R] |
 | Firmware-derived artifacts in Boox-EinkDraw (`onyxsdk-pen-native-classes.jar` from device APK, `libneo_pen.so`) | no license, distribution status unclear | repo files + author note [O/R] |
 
-**Bottom line [I]:** legal exposure is confined to the closed-source Onyx SDK and any firmware-derived classes we might add. Using the SDK inside a sideloaded app is the industry-normal reading (every Boox app does it), but we must not vendor or redistribute SDK binaries in lemma, and P0 should record the SDK version + license question in the result template. HWR via ML Kit Digital Ink avoids the GPL-3.0 aragonite path entirely (recommended by boox-eink-skills, MIT-safe).
+**Bottom line [I]:** the pinned SDK coordinates declare BSD-3-Clause, but the optional binary's complete notice obligations are not yet closed: `pennative`/ONYX-repacked dependencies lack clear notices and the Hugo annotation POM says GPL-3.0 while its linked source says Apache-2.0. Keep ONYX packaging local/experimental until those transitive terms are resolved; do not vendor firmware-derived classes or libraries from third-party repos.
 
 ---
 
@@ -265,16 +268,16 @@ Derivation note [I]: the four candidates are the four reader shapes evidenced by
 | Criterion | A. Native + Onyx raw ink | B. WebView reader + native ink | C. Thin client + host daemon | D. Baseline Android only |
 |---|---|---|---|---|
 | Ink latency | Hardware path (firmware) — target | Same as A if TouchHelper attaches to WebView, or overlay SurfaceView; else Canvas-speed | Same as A/B on the client (device must still ink locally) | Android `MotionEvent`/Canvas — slowest, ghosting |
-| Repo evidence | OnyxAndroidDemo demos [O]; works on Air4C [R]; skills U7 [R]; **GO 10.3 unproven (#129)** [U] | Official WebView demo exists [O]; BooxDraw does overlay+WebView [O] | kainote on rM1 only [O]; transport doesn't transfer; UX pattern strong [R] | Trivially documented; no Onyx evidence needed |
+| Repo evidence | Official APIs [O]; independent exact-firmware Go103 probe reports working raw strokes [R]; LEMMA has only verified initialization [O] | Official WebView demo [O]; LEMMA reader rendered on Go103 [O] | kainote on rM1 only [O]; transport doesn't transfer | Android baseline physically received and rendered stylus ink on Go103 [O] |
 | Content/pagination | Must build native rendering or hybrid | **Matches lemma doc-pipeline (HTML, stable block IDs, sanitized rendering)** | Pagination on host, device renders fixed pages — clean separation | Must build native rendering |
 | Semantic anchoring | View-space rects → need mapping to layout | Natural: annotate in view space, map to HTML block via layout geometry | Host knows layout; device returns strokes + page id [O] | View-space rects |
 | Offline / P0 scope | Single APK, local file store | Single APK, local file store | Server+client, sync protocol (more P0 work) | Single APK |
-| Vendor/legal exposure | Onyx SDK (unlicensed [U], closed) + hiddenapibypass | Same as A | Same as A on client | **None** |
+| Vendor/legal exposure | ONYX SDK + HiddenApiBypass in opt-in APK; transitive redistribution terms unresolved | Same as A | Same as A on client | None |
 | Device risk | #129, #135, firmware drift | A's risk + coordinate mapping raw↔HTML + WebView A2 behavior | Same + sync | Low device risk, high quality risk |
 | P0 effort (relative) | 1× | 1.3–1.6× (dual surface + mapping) | 2×+ (server, signing, sync) | 0.8× (but likely fails pen-first goal) |
 | P1 fit | Reader must be reworked or wrapped | **Reuses apps/web directly** | Reuses server-side path (publish/annotate/answer) | Weak |
 
-**Recommendation [I]: A as primary ink path, D as the always-on fallback inside one narrow adapter (p0-hardware.md already plans both), B for the reader surface when P1 introduces `apps/web` (WebView-based, TouchHelper attached per the official WebView demo), C as the server architecture direction (publish/answer/offline-ink queue) informed by kainote's UX but with lemma's own signing/topology.** The #129 gate: if T03 shows the raw path dead on GO 10.3 across SDK versions and the current firmware, P0's fallback target becomes EpdController screen-handwriting (still Onyx), then plain MotionEvent; record the decision per p0-hardware.md GO/CONDITIONAL/BLOCKED.
+**Recommendation [I]:** use architecture B (fixed WebView document + native vector overlay) with Android MotionEvent as the currently demonstrated input path, and keep the ONYX path selectable/experimental with explicit fallback. The SDK has same-firmware third-party success evidence and LEMMA initialization evidence, but not LEMMA callback/live-preview evidence. Do not select a production architecture or claim GO before the remaining physical gates are met.
 
 ---
 
@@ -305,9 +308,9 @@ Priority order if time-boxed: T01→T02→T03 (the #129 gate) →T04→T09→T10
 
 ## 10. Open questions / unknowns
 
-- [U] Does TouchHelper raw drawing work on the specific GO 10.3 unit, at which SDK pin(s), and at which firmware build? (#129; #74 precedent says firmware matters.)
-- [U] Onyx SDK license terms — waiting on issue #120; assume closed-source, no redistribution.
-- [U] Current firmware version on the target unit and whether an OTA is available (record; do not flash without authorization).
+- [U] Do LEMMA's `TouchHelper` raw callbacks, committed point list, and native live preview work on this exact Go103? Independent probe evidence says another app did, with the same firmware, but this app has only completed initialization.
+- [U] Do the pinned SDK's BSD obligations and all transitive binary licenses permit redistribution? POM declarations and notice gaps are documented in §5.
+- [O] Target model/build: `Go103`, Android 12/API 32, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`; no OTA performed.
 - [U] Pressure/tilt/hover support on GO 10.3's EMR layer via the SDK (T13).
 - [U] Whether GO 10.3's capacitive layer reports finger-as-stylus quirks (reported on Note Max; T02).
 - [U] WebView raw-drawing attachment quality on this model (T07).
@@ -318,8 +321,9 @@ Priority order if time-boxed: T01→T02→T03 (the #129 gate) →T04→T09→T10
 ## 11. Sources
 
 - Repos (API metadata, trees, commits, issues, raw files; all retrieved 2026-12-06): onyx-intl/OnyxAndroidDemo @ `ec512c79c0d3`; steffest/Boox-EinkDraw @ `d71d61973fdd`; mbulling83/boox-eink-skills @ `e6069fdc88ec`; geeknarrator/kainote @ `6e2de62f18dc` (+ design doc @ `cecba2d`).
+- Exact-device community probe: `ignasiesbr/draw-in-boox` handoff @ `4c2ec31ab74c3b4ecd74a159bd20c81dee20d53`; probe source @ `8d85b0f3ab3c00c2ca964f4e8ddf91288dc2c8b7`. Reported same-device firmware/callback evidence, not independently reproduced here.
 - Issues: #129 (open, no replies), #74 (closed, firmware fix), #120 (license, unanswered), #135, #141, #144, #132, #133. Stack Overflow q/79488985 (0 answers).
-- Onyx Maven: `repo.boox.com/repository/maven-public` metadata + AARs (pen 1.2.1/1.5.4.4/1.5.9, device 1.1.11/1.3.5.3/1.3.7, base 1.8.4) — downloaded to OS temp (not committed); http/https SHA-256 identical.
+- Onyx Maven: direct artifacts `onyxsdk-pen:1.5.4.4` and `onyxsdk-device:1.3.5.3`, with Gradle-resolved `onyxsdk-base:1.8.5.5`; Maven metadata/AARs for pen 1.2.1/1.5.4.4/1.5.9, device 1.1.11/1.3.5.3/1.3.7, and base 1.8.4 were inspected. Downloaded to OS temp (not committed); HTTP/HTTPS hashes matched.
 - GO 10.3 specs: official spec sheet PDF (BOOX-Go-10.3-300ppi-Spec), shop.boox.com/products/go103, eWritable review, SKT/JA page, retailer listings.
 - Community: Read with Pro SDK guide (2026-09-22); BooxDraw (MIT); BooxUltimatum; boox-eink-skills credits aragonite (GPL-3.0).
 

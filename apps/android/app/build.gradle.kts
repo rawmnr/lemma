@@ -29,16 +29,22 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     if (onyxSdk) {
-        packaging.jniLibs.excludes += "lib/*/libc++.so"
+        packaging.jniLibs.pickFirsts += "**/libc++_shared.so"
     }
 }
 
 kotlin { jvmToolchain(17) }
+if (onyxSdk) {
+    configurations.configureEach { exclude(group = "com.android.support") }
+}
 
 dependencies {
     if (onyxSdk) {
         implementation("com.onyx.android.sdk:onyxsdk-pen:1.5.4.4")
         implementation("com.onyx.android.sdk:onyxsdk-device:1.3.5.3")
+        implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
+        implementation("androidx.vectordrawable:vectordrawable:1.2.0")
+        implementation("androidx.vectordrawable:vectordrawable-animated:1.2.0")
     }
     implementation("androidx.webkit:webkit:1.16.0")
     testImplementation("junit:junit:4.13.2")

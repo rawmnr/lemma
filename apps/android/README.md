@@ -1,6 +1,6 @@
 # LEMMA Hardware Lab
 
-Standalone Android qualification prototype. It is not the production client. The baseline uses only Android SDK APIs, makes no network requests and requests no permissions. The separate `+onyx` variant is experimental: an accepted SDK license is not yet documented in the AARs (see [reconnaissance](../../docs/research/p0-boox-technical-reconnaissance.md)).
+Standalone Android qualification prototype. It is not the production client. The baseline uses Android APIs only, works locally, and requests no permissions. The opt-in `+onyx` variant includes experimental ONYX pen/device SDKs and HiddenApiBypass; pinned SDK POMs declare BSD-3-Clause, but transitive license/notice review is incomplete, so keep it local and experimental.
 
 ## Build and install
 
@@ -14,7 +14,7 @@ cd apps\android
 .\gradlew.bat testDebugUnitTest assembleDebug
 ```
 
-Verified in this workspace: `testDebugUnitTest assembleDebug` — BUILD SUCCESSFUL, 6 unit tests passed. APK SHA-256 `0258f6d318988cd1c0db9ea40f136b33a3b0eb126e3f13f642b4eadf5b157580`. Output is not committed.
+Verified in this workspace: `testDebugUnitTest assembleDebug` — BUILD SUCCESSFUL, 6 unit tests passed. Baseline APK SHA-256 `1b98360e710550349cf815221390ed132c708b80010b408326e4408a6812e5fa`. Output is not committed.
 
 The debug APK is `app/build/outputs/apk/debug/app-debug.apk`. SHA-256: `Get-FileHash .\app\build\outputs\apk\debug\app-debug.apk -Algorithm SHA256`.
 
@@ -36,21 +36,21 @@ Collect the device report from Diagnostics → Copy device report. It contains d
 - **Refresh test:** Android view invalidation versus ONYX `GC` request (only in ONYX build); neither claim about actual panel completion is implied by a method return.
 - **Diagnostics:** copyable capability snapshot and bounded event log.
 
-The WebView loads only bundled HTML/CSS and an inline geometry program for this fixed trusted fixture. Network loads, local file access, and navigation are disabled. The baseline manifest merger strips all permissions contributed by optional SDKs. Check merged APK manifest before redistribution.
+The WebView loads only bundled HTML/CSS and an inline geometry program for this fixed trusted fixture. Network loads, local file access, and navigation are disabled. The baseline APK requests no permissions. The ONYX APK requests no Android system permissions; AAPT shows only the app-scoped AndroidX dynamic-receiver permission.
 
-## Optional ONYX candidate — blocked
+## Optional ONYX candidate — experimental
 
-The SDK binaries have no included license/notice and redistribution permission is unknown. The source set under `app/src/onyx` is an unverified TouchHelper/EPD candidate; it is **not part of the baseline APK**.
+Build the variant with `.\gradlew.bat -PonyxSdk=true testDebugUnitTest assembleDebug`. It pins `onyxsdk-pen:1.5.4.4` and `onyxsdk-device:1.3.5.3` (resolved `onyxsdk-base:1.8.5.5`), plus HiddenApiBypass 4.3; the vendor Maven `proxy-public` repository supplies POM transitives. The APK is `app\build\onyx\outputs\apk\debug\app-debug.apk`, package `org.lemma.hardwarelab.onyx`. Its SHA-256 is `7257237442b3012fefb719f4403b87e0bc1db615bb4c477c76eeb129355c88ab`. `LabApplication` performs process-local HiddenApiBypass setup, `ResManager.init`, and `RxBaseAction.init` before activities load. The app reports initialization and explicitly reports fallback; it never labels Android fallback as ONYX.
 
-The tested command `.\gradlew.bat -PonyxSdk=true testDebugUnitTest assembleDebug` failed while resolving the official SDK's published transitive graph: `pub.devrel:easypermissions:0.2.1`, `com.tencent:mmkv:1.0.19`, and `com.jakewharton.hugo.fix:hugo-annotations:1.2.3` are unavailable from configured Google/Maven Central. No stubs or unverified repositories were added. Thus the ONYX path is neither compiled nor runnable from a clean checkout yet. Resolve the artifacts and licensing before building or distributing an ONYX variant; do not copy firmware-derived libraries/classes from third-party repositories.
+On the attached original Go103 (Android 12/API 32, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`), this exact optional APK compiled, installed and launched. After choosing ONYX, TouchHelper initialized/opened and `isRawDrawingInputEnabled()` verified enabled. No real stylus callback, committed stroke, or physical live-ink preview was observed in this run. A separate exact-model/exact-firmware probe reports five raw strokes with this startup sequence ([reconnaissance](../../docs/research/p0-boox-technical-reconnaissance.md)); that is corroborating external evidence, not proof for this app.
 
-Official demo source at revision `ec512c79c0d3` documents `TouchHelper` raw callbacks/lifecycle and EPD refresh. Issue #129 remains an unanswered Go 10.3 callback report. A successful SDK initializer would not prove pen callbacks or visible panel ink. Keep the standard Android baseline independently selectable and report actual backend status.
+Pinned SDK POMs declare BSD-3-Clause, while AARs have no embedded notices; some transitive license metadata is missing or conflicting. Do not redistribute the ONYX build until its full dependency/license obligations are resolved. It is not needed to build or use the baseline.
 
 ## BOOX sideload and handoff
 
 1. On the tablet, enable developer options by tapping Settings → About → Build number repeatedly; turn on USB debugging. Unlock tablet and accept the RSA prompt on the tablet.
 2. Connect USB; `adb devices -l` should show `device`, not `unauthorized`. Confirm `getprop ro.product.model` is `Go103` before installation.
-3. Build the baseline APK as above. Confirm the SHA-256. Install with serial-qualified `adb -s SERIAL install -r ...`; start from launcher.
+3. Build the baseline APK; verify its SHA-256. Install with serial-qualified `adb -s SERIAL install -r ...`; if Android reports this app package disabled, enable only it with `adb -s SERIAL shell pm enable --user 0 org.lemma.hardwarelab`. Launch using the command above. To test ONYX instead, install its separately built APK, enable only `org.lemma.hardwarelab.onyx` if disabled, and select **ONYX TouchHelper candidate** in the reader's Backend control.
 4. Copy the device report. Pen test: draw separate slow/fast lines, keep fingers on the screen, try available eraser, save, force-stop, reopen. Reader: circle equation and a margin note, use Ask, switch pages, force-stop/reopen, then inspect placement and ambiguity handling. Refresh: run page changes, clear and draw again.
 5. For H04 record stock BOOX Notes vs APK on the **same screen and date** using a high-speed phone camera. Film contact and first dark frame; estimate with uncertainty, at least 30 strokes per path; compute median/p95. Input timestamps/onDraw are app diagnostics only. Photograph ordinary partial updates and the GC control for ghosting. These external observations are essential.
 6. Run airplane-mode check on the device, then at least 10 minutes of real reading/writing; report missing ink/crashes. Airplane-mode and sustained-use results are manual observations, not guessed from build logs.
@@ -58,7 +58,7 @@ Official demo source at revision `ec512c79c0d3` documents `TouchHelper` raw call
 
 ## Status / limits
 
-- Physical device identity is read from attached hardware; results are reported in `docs/p0-result-template.md`.
-- Pen input is not a real-device pass until stylus callbacks and visible ink are observed by a person. Pointer tool type and eraser availability vary by hardware.
+- Physical Go103 identity, reader, baseline stylus, annotation flow, persistence and optional SDK initialization have been observed; detailed scope/status is in `docs/p0-result-template.md`.
+- The ONYX raw callback/live-preview path, e-ink ghosting, and visible latency are not qualified yet.
 - No e-ink latency or ghosting metric is inferred from an event timestamp or software invalidation.
 - No P1, network, authentication, user data or server dependency.
