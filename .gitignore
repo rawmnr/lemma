@@ -1,0 +1,34 @@
+# Local secrets and runtime state
+.env
+.env.*
+!.env.example
+*.local
+auth.json
+credentials.json
+data/
+.lemma/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+
+# Node
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+.idea/
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log
