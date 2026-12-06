@@ -1,0 +1,139 @@
+package org.lemma.hardwarelab
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.view.Gravity
+import android.view.View
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.webkit.WebViewAssetLoader
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.min
+
+internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
+    context: Context, private val pageId: String, private val ink: InkView, private val status: (String) -> Unit,
+) : FrameLayout(context) {
+    var blocks: List<Block> = emptyList()
+        private set
+    var marginLeft = 1f
+        private set
+    private var loaded = false
+    private var disposed = false
+    private var generation = 0
+    private val assetLoader = WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
+        .build()
+    private val assetUrl = "https://appassets.androidplatform.net/assets/$pageId.html"
+    private val paper = FrameLayout(context).apply { setBackgroundColor(Color.WHITE) }
+    private val web = WebView(context).apply {
+        setBackgroundColor(Color.WHITE)
+        overScrollMode = View.OVER_SCROLL_NEVER
+        isVerticalScrollBarEnabled = false
+        isHorizontalScrollBarEnabled = false
+        settings.javaScriptEnabled = true // Only the bundled fixture and this class's geometry script.
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.blockNetworkLoads = true
+        settings.textZoom = 100
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                assetLoader.shouldInterceptRequest(request.url)
+            override fun onPageFinished(view: WebView, finished: String) {
+                if (finished == assetUrl) { loaded = true; measurePage() }
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                dispose()
+                status("WebView renderer ended. Reopen Reader to retry.")
+                return true
+            }
+        }
+        loadUrl(assetUrl)
+    }
+
+    init {
+        setBackgroundColor(Color.WHITE)
+        addView(paper, LayoutParams(0, 0, Gravity.CENTER))
+        paper.addView(web, LayoutParams(-1, -1))
+        paper.addView(ink, LayoutParams(-1, -1))
+        paper.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (r - l != or - ol || b - t != ob - ot) measurePage()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        // 520x740 CSS pixels; use a single scale for both axes, never reflow content.
+        val unit = min(w / 26, h / 37)
+        paper.layoutParams = LayoutParams(unit * 26, unit * 37, Gravity.CENTER)
+    }
+
+    private fun measurePage() {
+        if (disposed || !loaded || web.width <= 0 || web.height <= 0) return
+        ink.geometry = null
+        blocks = emptyList()
+        val pass = ++generation
+        val viewport = Bounds(web.left.toFloat(), web.top.toFloat(), web.right.toFloat(), web.bottom.toFloat())
+        web.evaluateJavascript(GEOMETRY) { json ->
+            if (disposed || generation != pass) return@evaluateJavascript
+            try {
+                val dom = JSONObject(json)
+                require(dom.getString("id") == pageId) { "Unexpected page ID" }
+                val css = Point(dom.getInt("width").toFloat(), dom.getInt("height").toFloat())
+                fun rect(a: JSONArray) = PageGeometry.cssToView(Bounds(a.getDouble(0).toFloat(), a.getDouble(1).toFloat(),
+                    a.getDouble(2).toFloat(), a.getDouble(3).toFloat()), css, viewport)
+                val g = PageGeometry(rect(dom.getJSONArray("page")))
+                val positions = dom.getJSONArray("blocks")
+                blocks = List(positions.length()) { i ->
+                    val entry = positions.getJSONObject(i)
+                    val pixels = rect(entry.getJSONArray("box"))
+                    val a = g.normalize(Point(pixels.left, pixels.top))
+                    val b = g.normalize(Point(pixels.right, pixels.bottom))
+                    Block(entry.getString("id"), entry.getString("text"), Bounds(a.x, a.y, b.x, b.y))
+                }
+                require(blocks.isNotEmpty() && blocks.map(Block::id).toSet().size == blocks.size) { "Missing/duplicate blocks" }
+                marginLeft = g.normalize(Point(rect(dom.getJSONArray("margin")).left, g.page.top)).x
+                ink.geometry = g
+                status("$pageId ready · ${blocks.size} blocks · viewport ${web.width}×${web.height} px · CSS ${css.x}×${css.y} · DPR ${dom.getDouble("dpr")}")
+            } catch (e: Exception) {
+                blocks = emptyList()
+                ink.geometry = null
+                status("Page geometry not available (${e.javaClass.simpleName}). Reopen Reader to retry.")
+            }
+        }
+    }
+
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        ink.geometry = null
+        blocks = emptyList()
+        paper.removeView(web)
+        web.destroy()
+    }
+
+    companion object {
+        private const val GEOMETRY = """
+            (() => {
+                const paper = document.querySelector('main');
+                const width = document.documentElement.clientWidth;
+                const height = document.documentElement.clientHeight;
+                const scale = Math.min(width / paper.offsetWidth, height / paper.offsetHeight);
+                paper.style.transform = 'scale(' + scale + ')';
+                const box = el => {
+                    const r = el.getBoundingClientRect();
+                    return [r.left, r.top, r.right, r.bottom];
+                };
+                return {id: paper.dataset.page, width, height, dpr: devicePixelRatio, page: box(paper),
+                    margin: box(paper.querySelector('aside')),
+                    blocks: Array.from(paper.querySelectorAll('[data-block]'), node => ({
+                        id: node.dataset.block, text: node.getAttribute('aria-label') || node.textContent.trim(), box: box(node)
+                    }))};
+            })()
+        """
+    }
+}
