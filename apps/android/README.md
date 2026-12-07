@@ -14,8 +14,9 @@ From the repository root with JDK 17 and Android SDK 35 installed:
 bash apps/android/gradlew --no-daemon -p apps/android testDebugUnitTest assembleDebug assembleDebugAndroidTest
 bash apps/android/gradlew --no-daemon -p apps/android -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
 ```
+The installed variants are deliberately easy to distinguish: **LEMMA BASELINE** has a blue open-book icon (`org.lemma.hardwarelab`); **LEMMA ONYX** has a charcoal stylus icon (`org.lemma.hardwarelab.onyx`). Both can stay installed; their app data is separate.
 
-The first command builds the Android-only baseline. The second opts into ONYX. APKs are generated locally, not committed. CI runs both variants on pull requests and relevant pushes with JDK 17, pinned Android SDK packages, wrapper integrity verification, and read-only `contents` permission. It publishes no APKs. Both matrix jobs passed on `9d76856515f04b02d92c30b88f27992e34b107ab` (workflow run [47800648397](https://github.com/rawmnr/lemma/actions/runs/47800648397)).
+The first command builds the Android-only baseline. The second opts into ONYX. APKs are generated locally, not committed. CI runs both variants on pull requests and relevant pushes with JDK 17, pinned Android SDK packages, wrapper integrity verification, and read-only `contents` permission. It publishes no APKs. Both matrix jobs passed on `dabef3ed0f1c27002cd0e03d1e68b1a4bad82ce8` (workflow run [47889908634](https://github.com/rawmnr/lemma/actions/runs/47889908634)).
 
 On Windows, Gradle completed successfully with the checked-in wrapper and a local Android SDK. That SDK lacked an accepted `platform-tools` package; a separately installed local `adb.exe` drove device tests. The wrapper printed a non-fatal `ulimit -n` query warning under Git Bash. These host warnings did not affect Gradle task results.
 
@@ -27,12 +28,12 @@ Android `AtomicFile` recovery is part of the contract: `readFully()` recovers a 
 
 ## P0-S verification record
 
-At app-source commit `5055fb498b876cac56e440f7d4356d8765c9da84` (included in verified repository revision `9d76856515f04b02d92c30b88f27992e34b107ab`), clean baseline and ONYX builds passed `testDebugUnitTest`, `assembleDebug`, and `assembleDebugAndroidTest`. Both exact commands were rerun after final dependency-verification metadata changes. Each variant ran 41 JVM tests (11 capture-session, 13 ink-model/codec, 17 persistence), all passing. Each AndroidTest APK compiled and its five instrumentation tests passed on the attached original Go103 using synthetic Android input and file fixtures. Synthetic `MotionEvent`s are not physical EMR or ONYX input.
+App behavior and test code remain from `5055fb498b876cac56e440f7d4356d8765c9da84`; launcher identity was added at `dabef3ed0f1c27002cd0e03d1e68b1a4bad82ce8`. Both build commands passed on that revision. Each variant passed 41 JVM tests (11 capture-session, 13 ink-model/codec, 17 persistence), all passing, and compiled its AndroidTest APK. The 5/5 synthetic Go103 instrumentation runs were on the preceding APKs (`f3b7523c3deae7efc9cca1395e90d6f98dc121b7651516a8775f10fbb67418d4`, `0ac34b1f63f7752ef469f1be3c7d1b55f34230f047641764629788a9023fbfb9`) and were not repeated after the label/icon-only change. Synthetic `MotionEvent`s are not physical EMR or ONYX input.
 
 | Variant | APK | SHA-256 |
 |---|---|---|
-| Android baseline | `app/build/outputs/apk/debug/app-debug.apk` | `f3b7523c3deae7efc9cca1395e90d6f98dc121b7651516a8775f10fbb67418d4` |
-| Optional ONYX | `app/build/onyx/outputs/apk/debug/app-debug.apk` | `0ac34b1f63f7752ef469f1be3c7d1b55f34230f047641764629788a9023fbfb9` |
+| Android baseline — **LEMMA BASELINE** | `app/build/outputs/apk/debug/app-debug.apk` | `58273bd33196add5da183258b5103f189b84ce1fdcafd35ed68c51f9e69c6621` |
+| Optional ONYX — **LEMMA ONYX** | `app/build/onyx/outputs/apk/debug/app-debug.apk` | `187ef7d877023b823dee9c10ed9bd4ddad0e00d40e5711c0ee8ddf53a94e4035` |
 
 AAPT reports no requested Android system permissions for baseline. ONYX has no Android system permissions; its only declared permission is the app-scoped AndroidX dynamic-receiver permission. Synthetic integration details and separate benchmark stages are in [`docs/p0-result-template.md`](../../docs/p0-result-template.md).
 

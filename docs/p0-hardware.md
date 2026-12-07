@@ -53,7 +53,7 @@ Use [decision template](p0-result-template.md) to record results. An emulator ca
 
 Use the final APK hashes listed in the report; record device model, Android version, firmware/build and test date. Do not clear app data or change firmware/security settings.
 
-1. Install the exact final baseline and optional ONYX APKs. In ONYX mode, confirm raw input is awaiting verification, then draw a fresh stroke and check callbacks, committed vectors and restart persistence.
+1. Install the exact final APKs. **LEMMA ONYX** (charcoal stylus icon; package `org.lemma.hardwarelab.onyx`) is the raw-callback test target. **LEMMA BASELINE** (blue book icon; package `org.lemma.hardwarelab`) is the Android-input comparison. In ONYX mode, confirm raw input is awaiting verification, then draw a fresh stroke and check callbacks, committed vectors and restart persistence.
 2. Observe live ink during motion. Compare baseline and ONYX against stock BOOX Notes on the same device with external video (at least 120 fps, 30 strokes per path); record frame uncertainty, median/P95, stalls and alignment.
 3. Request GU partial and GC full refresh; inspect panel-visible refresh and ghosting. These software requests are not panel evidence.
 4. Make a fresh unambiguous annotation and an ambiguous margin annotation; verify anchoring and explicit choice. Test the native eraser and palm rejection.
