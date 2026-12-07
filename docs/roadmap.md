@@ -1,10 +1,10 @@
 # Roadmap and phase gates
 
-Only one phase is active at a time. Later items are directional, not commitments.
+Only one implementation increment is active at a time. Later items are directional, not commitments.
 
-## P0 — Software ready; physical hardware qualification pending (active)
+## P0 — Software ready; physical hardware conditional
 
-P0-S and P0-H are independent gates. `P0_SOFTWARE_READY` does not mean global P0 completion; `P0_HARDWARE_PENDING` remains active until the final APK is physically qualified.
+`P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL` are independent. The [maintainer decision](adr/0001-conditional-p1-0-transition.md) authorizes P1.0 backend and web work without marking global P0 complete.
 
 ### P0-S — Software qualification
 
@@ -16,18 +16,22 @@ P0-S and P0-H are independent gates. `P0_SOFTWARE_READY` does not mean global P0
 
 ### P0-H — Physical hardware qualification
 
-- [ ] Final-APK ONYX raw callbacks and live ink during motion.
-- [ ] Pen-to-visible-ink latency against stock BOOX Notes; visible refresh/ghosting.
-- [ ] Fresh physical annotation anchoring, native eraser and palm rejection.
-- [ ] At least ten minutes of physical reading/writing and an airplane-mode device check.
+- [x] Maintainer reported aligned live ONYX ink, anchoring, reopen persistence, palm rejection, sustained use and airplane-mode operation on the original Go103.
+- [ ] Objective latency against stock BOOX Notes, final-session callback counts, and explicit GU/GC panel observations.
+- [ ] Native eraser qualification and ONYX redistribution clearance.
 
-Exit gate: both software and physical gates pass before P0 is complete. See [protocol](p0-hardware.md) and [qualification report](p0-result-template.md).
+Remaining gates still apply to production Android. See [protocol](p0-hardware.md) and [qualification report](p0-result-template.md).
 
-## P1 — Agentic reader (not started)
+## P1.0 — Self-hosted platform foundation (`P1_0_IN_PROGRESS`)
 
-One vertical slice: publish a document to a self-hosted service, open on BOOX, annotate and submit a question, receive a contextual answer, reopen and retain the original ink and answer. Start with document-author and margin-tutor. Use a small web UI, a native pen adapter as qualified in P0, durable state, and a single configured agent/provider. Validate the actual reading experience before adding more tools.
+Ship a Docker Compose deployment with PostgreSQL migrations, local account isolation, provider administration, explicit routing and one persisted educational diagnostic run. No production Android reader or learning core.
 
-Exit gate: successful real BOOX session, reliable persistence, handling of network interruption, no destructive reflow, clear errors and reproducible deployment.
+Exit gate: fresh install, two learner accounts isolated from each other and from ordinary admin access, authorized provider execution, durable runs across restart, tested backup/restore, and an Android authentication compatibility assessment. Record mock and real-provider evidence separately.
+P1.0 provisions, disables and resets accounts but does not delete/export account-owned learning data. Track deletion and portable export as explicit account-lifecycle requirements; do not claim the full MVP lifecycle until both are delivered.
+
+## P1.1–P1.3 — Agentic reader (not started)
+
+Publish a document, read it on BOOX and desktop, annotate and ask about it, then resume with the original ink, geometry and reply intact. Follow the [MVP increment gates](mvp-spec.md#7-delivery-sequence-and-exit-gates). Production BOOX acceptance still requires its physical evidence.
 
 ## P2 — Learning core (not started)
 

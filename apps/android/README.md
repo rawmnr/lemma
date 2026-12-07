@@ -1,8 +1,8 @@
 # LEMMA Hardware Lab
 
-Standalone Android hardware-qualification prototype; not the production client. The baseline uses Android APIs only, remains offline, and requests no Android system permissions. ONYX support is an opt-in experimental build. Do not start P1 or redistribute the ONYX APK.
+Standalone Android hardware-qualification prototype; not the production client. The baseline uses Android APIs only, remains offline, and requests no Android system permissions. ONYX support is an opt-in experimental build. Do not redistribute the ONYX APK.
 
-**Current gates:** `P0_SOFTWARE_READY` — baseline and ONYX builds, JVM tests, synthetic Android instrumentation, and hosted CI pass. `P0_HARDWARE_PENDING` — final-APK physical pen, panel, and sustained-use tests remain. These statuses do not imply global P0 completion.
+**Current gates:** `P0_SOFTWARE_READY` — baseline and ONYX builds, JVM tests, synthetic Android instrumentation, and hosted CI pass. `P0_HARDWARE_CONDITIONAL` — see the [qualification report](../../docs/p0-result-template.md) for positive physical observations and outstanding evidence. The [conditional P1.0 transition](../../docs/adr/0001-conditional-p1-0-transition.md) does not approve production Android or change this lab.
 
 ## Build and verification
 
@@ -65,4 +65,4 @@ Use the exact final APK hashes in the qualification report and record model, fir
 4. Make a fresh unambiguous and ambiguous physical annotation; test native eraser and palm rejection.
 5. Read/write for at least ten minutes, then use airplane mode and verify reader, ink and reopen behavior.
 
-No P1 work, server, firmware change, additional permission or hardware workaround is included.
+No server, firmware change, additional permission or hardware workaround is included in this lab.

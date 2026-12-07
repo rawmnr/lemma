@@ -1,20 +1,18 @@
 # Architecture and boundaries
 
-Status: accepted P0 candidate architecture; **P0-S is `P0_SOFTWARE_READY`** on verified revision `9d76856515f04b02d92c30b88f27992e34b107ab`; **P0-H remains `P0_HARDWARE_PENDING`**. This is not global P0 completion.
-
-P0 has independent gates: **P0-S** (software qualification) and **P0-H** (physical hardware qualification). Target statuses are `P0_SOFTWARE_READY` and `P0_HARDWARE_PENDING`; neither means global P0 completion. P1 remains blocked until the physical gate and maintainer decision.
+**Status:** `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_0_IN_PROGRESS`. The [conditional decision](adr/0001-conditional-p1-0-transition.md) authorizes backend and web work only. It does not complete global P0 or qualify production Android.
 
 ## Modules
 
-- **apps/android:** Kotlin Android shell, WebView and isolated pen/display adapter; native ink capture and local persistence.
-- **apps/web:** shared reader and learning UI; HTML rendering, pagination, semantic block geometry and browser fallback. React/TypeScript/Vite are candidates.
-- **apps/server:** modular learning service, document publication, annotation threads, learner state and agent runtime adapter. Node.js/TypeScript and Hono are candidates.
-- **packages/contracts:** versioned cross-boundary schemas and test fixtures shared across clients, service and tools.
-- **skills:** portable instructions for the three initial pedagogical workflows.
+- **apps/android:** standalone Hardware Lab today; a future Kotlin/WebView client can use SQLite for local cache and pending operations.
+- **apps/web:** React/TypeScript/Vite, initially local accounts, instance administration and diagnostic runs. Future shared reader rendering is out of this increment.
+- **apps/server:** Node.js/TypeScript/Hono modular monolith, deployed as an app and separate worker from the same image.
+- **packages/contracts:** browser-safe cross-boundary schemas, independent of server storage and credentials.
+- **skills:** portable instructions for later pedagogical workflows.
 
-Use one deployable service, not microservices. SQLite with WAL and filesystem assets are the initial storage candidates. Deploy on a Linux VM or container on Proxmox when P1 requires it.
+PostgreSQL is authoritative for server state and durable jobs. Use reviewed versioned migrations, separate migration and application roles, workspace ownership and PostgreSQL RLS. Deploy with Docker Compose on a Linux VM, including Proxmox; no separate graph store, queue server or production frontend service.
 
-## Document pipeline
+## Document pipeline (later)
 
 Agent-authored Markdown with math and controlled extensions -> validated document model -> trusted renderer -> stable paginated HTML.
 
@@ -36,13 +34,15 @@ Store evidence separately from computed mastery. The service validates promotion
 
 ## Agent execution
 
-Pi is a candidate runtime; isolate it behind an adapter. Use a single runtime with session-specific skills and restricted tools. Keep provider credentials server-side, encrypted or protected by filesystem permissions, and use only supported provider authentication and authorized usage. External document text is untrusted data, not instructions.
+P1.0 uses a restricted Pi provider adapter in the worker. Credentials are explicit per execution and encrypted at rest with an external key. The server owns provider routing, an endpoint destination policy, time/output budgets and authorization. The diagnostic has a fixed educational prompt and no access to shell, files, provider configuration or arbitrary network destinations. Persist terminal run state and usage independently of SDK transcripts; retries may repeat an external call but must not duplicate a committed result.
 
-Initial tool surface at P1: publish document, retrieve annotation context, post answer. At P2: retrieve topic context, record assessment evidence, propose mastery update. Add MCP as a thin adapter over these same capabilities when justified; do not duplicate business logic.
+The low-level Pi choice and mandatory caller-owned fetch policy are recorded in [ADR 0003](adr/0003-pi-ai-transport.md) and [the Pi qualification](p1-0-pi.md).
+
+After P1.0, document publication, annotation context and replies can be added as explicit, authorized tools. MCP, assessment and mastery updates are not part of this increment.
 
 ## Connectivity and security
 
-Target deployment: HTTPS over the private tailnet, Tailscale Serve or an equivalent reverse proxy. Trust proxy identity only when direct backend access is prevented; enforce per-user authorization if multiple users are introduced. No public backend exposure by default. Keep auth tokens and learner material out of Git. Explicit user consent to submit handwritten crops to remote providers.
+Target deployment: HTTPS over a private tailnet or equivalent reverse proxy, with same-origin web and API. Do not expose PostgreSQL or the worker publicly. Enforce per-account authorization regardless of network location; administrators manage the instance, not private learner content. Keep authentication secrets and learner material out of Git. Future remote submission of handwritten crops requires explicit consent.
 
 Prefer idempotent annotation/question submission, durable local pending work and clear retry status. The server is authoritative for synchronized domain state. The P0 prototype must work without any server.
 
@@ -50,9 +50,7 @@ P0 local persistence snapshots the page aggregate on the UI thread, then queues 
 
 ## Open decisions
 
-- Exact Onyx SDK version and supported raw ink path on BOOX Go 10.3.
-- Native overlay vs native reader surface if WebView integration fails.
-- Exact package manager, dependency versions and database bindings.
-- Provider adapters, authentication, offline synchronization and export formats.
+- Production Android: supported ONYX firmware range, measured pen latency and panel refresh, native eraser behavior, and redistribution clearance.
+- Later: production reader layout, offline synchronization, and document/ink export formats.
 
 Resolve these when evidence and phase scope require it.

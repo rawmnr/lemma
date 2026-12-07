@@ -1,6 +1,6 @@
 # P0 — BOOX Go 10.3 hardware qualification
 
-**P0-H status: PENDING.** P0-S software qualification is a separate gate; its current result is recorded in the [qualification report](p0-result-template.md). Neither gate alone marks global P0 complete. This protocol covers physical evidence only. Earlier physical observations remain build-specific and are not evidence for a new APK unless its exact hash is recorded.
+**P0-H status: `P0_HARDWARE_CONDITIONAL`.** The [conditional decision](adr/0001-conditional-p1-0-transition.md) authorizes P1.0 backend and web work; physical qualification remains incomplete. P0-S is a separate gate recorded in the [qualification report](p0-result-template.md). Earlier physical observations remain build-specific and are not evidence for a new APK unless its exact hash is recorded.
 
 ## Goal
 

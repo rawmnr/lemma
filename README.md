@@ -6,7 +6,9 @@
 
 LEMMA is a self-hosted, e-ink-first learning environment where AI agents help you read, think, practice and build lasting knowledge. Designed around the BOOX Go 10.3 and its pen, it brings personalized learning documents, contextual handwritten questions and evidence-based skill progression into a single persistent workspace.
 
-> **Project status:** Pre-alpha — product specification and hardware qualification. No working application or supported-device claim yet.
+> **Project status:** Pre-alpha. `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_0_IN_PROGRESS`. The [conditional decision](docs/adr/0001-conditional-p1-0-transition.md) authorizes platform work, not a supported-device claim or ONYX redistribution.
+
+The current increment is the minimal server/web foundation and one bounded educational diagnostic task. The production Android reader, document generation, document library and learning engine are not implemented.
 
 ## Why LEMMA?
 
@@ -31,36 +33,35 @@ The long-term goal is a personal learning environment that grows with its user a
 | Self-hosted and portable | User-controlled storage, open formats, replaceable model providers. |
 | Small vertical slices | Prove the real experience before adding infrastructure. |
 
-## Target architecture
+## Architecture
 
 ```mermaid
 flowchart TD
-    B["BOOX Android client<br/>WebView + pen adapter"] --> A["Learning service<br/>HTTPS / REST"]
-    W["Web client"] --> A
-    X["External agents<br/>MCP / API (planned)"] --> A
-    A --> S["Learning state<br/>SQLite + document / ink files"]
-    A --> R["Agent runtime adapter<br/>Pi (candidate)"]
-    R --> P["Model providers<br/>API / supported OAuth / local"]
-    R --> K["Pedagogical skills"]
+    W["Web client"] --> A["LEMMA app: HTTPS / REST"]
+    B["BOOX client (later)"] --> A
+    A --> D[("PostgreSQL: domain and jobs")]
+    D <--> J["Worker: restricted Pi adapter"]
+    J --> P["Configured model provider"]
 ```
 
-This is the target architecture, not an implemented system. The first experiment is a small standalone Android application; the backend and runtime are not prerequisites for hardware qualification.
+PostgreSQL is the authoritative server database. SQLite remains available for future Android-local storage. The standalone Android Hardware Lab has no server dependency.
 
 ## Roadmap
 
 | Phase | Goal | Exit condition |
 | --- | --- | --- |
-| P0 — Hardware qualification | Prove pen input, low-latency ink, page rendering and semantic anchoring on the actual BOOX Go 10.3. | Measured results and a documented client architecture decision. |
-| P1 — Agentic reader | Publish, read, annotate and ask about a document. | One complete real reading session, including persisted ink and contextual answer. |
-| P2 — Learning core | Topics, learner profile, diagnostic placement, Socratic tutoring and mastery evidence. | A learning session resumes with accurate, persisted skill state. |
-| Later | Spaced review, proactive content, knowledge graph, external agent ecosystem. | Prioritized only after the core experience is useful. |
+| P0 — Hardware qualification | Qualify the standalone Hardware Lab on BOOX Go 10.3. | Software ready; physical evidence conditional and still required for production Android. |
+| P1.0 — Platform foundation | Deploy a multi-user instance and persist bounded diagnostic runs. | Demonstrate isolation, durable execution, backup/restore and approved provider execution. |
+| P1.1–P1.3 — Agentic reader | Publish, read, annotate and ask about a document. | One complete real reading session, including persisted ink and contextual answer. |
+| P2 — Learning core | Learner model, Socratic tutoring and mastery evidence. | A learning session resumes with accurate, persisted skill state. |
+| Later | Spaced review, proactive content and external agent ecosystem. | Prioritized only after the core experience is useful. |
 
 See [the roadmap](docs/roadmap.md) for phase gates and non-goals.
 
 ## Repository
 
 - [Product vision](docs/product.md)
-- [MVP specification, future features and proposed self-hosted stack](docs/mvp-spec.md) (post-P0 design proposal)
+- [MVP specification and self-hosted stack](docs/mvp-spec.md)
 - [Architecture and contracts](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)
 - [P0 hardware qualification](docs/p0-hardware.md)
@@ -71,10 +72,20 @@ See [the roadmap](docs/roadmap.md) for phase gates and non-goals.
 - [Shared contracts](packages/contracts/README.md)
 - [Pedagogical skills](skills/README.md)
 
-## Development
+Use Node.js 24.23.0 and pnpm 12.26.0 (`corepack enable`), then:
 
-The repository is being bootstrapped. Start with the [P0 hardware qualification protocol](docs/p0-hardware.md). Installation, deployment and build commands will be documented when a working prototype exists.
+```sh
+pnpm install --frozen-lockfile
+pnpm lint
+pnpm typecheck
+pnpm test
+```
 
+`pnpm dev` starts the Hono API and Vite client; `pnpm dev:worker` starts the durable worker in a second terminal. Apply PostgreSQL migrations with `pnpm db:migrate` and initialize pg-boss with `pnpm db:migrate:jobs`. See the [self-hosted deployment guide](deploy/README.md) for secret files, Compose, first-admin bootstrap, HTTPS, upgrade and tested backup/restore procedures.
+
+The Docker Compose setup uses PostgreSQL 18.6, serves the built web app from the API origin, and exposes only the app on loopback. `pnpm test:e2e` runs essential Playwright browser workflows against a running Compose stack; it uses a deterministic fake provider, not a real LLM.
+
+For the standalone Android prototype, see the [Hardware Lab build commands](apps/android/README.md#build-and-verification) and [physical qualification protocol](docs/p0-hardware.md).
 ## Inspiration
 
 - [Kainote](https://github.com/geeknarrator/kainote) — agent-delivered reading and handwritten margin questions.
