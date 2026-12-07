@@ -209,7 +209,7 @@ services:
     secrets:
       - postgres_bootstrap_password
     tmpfs:
-      - /var/lib/postgresql/data:rw,noexec,nosuid,size=1g
+      - /var/lib/postgresql:rw,noexec,nosuid,size=1g
     networks:
       - backend
     healthcheck:
