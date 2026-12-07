@@ -76,21 +76,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p secrets
+          mkdir -p deploy/secrets
           postgres_password="$(openssl rand -hex 32)"
           migrator_password="$(openssl rand -hex 32)"
           app_password="$(openssl rand -hex 32)"
           pgboss_password="$(openssl rand -hex 32)"
-          printf '%s' "$postgres_password" > secrets/postgres_bootstrap_password
-          printf '%s' "$migrator_password" > secrets/lemma_migrator_password
-          printf '%s' "$app_password" > secrets/lemma_app_password
-          printf '%s' "$pgboss_password" > secrets/lemma_pgboss_password
-          printf 'postgresql://lemma_migrator:%s@postgres:5432/lemma' "$migrator_password" > secrets/lemma_migrator_database_url
-          printf 'postgresql://lemma_app:%s@postgres:5432/lemma' "$app_password" > secrets/lemma_app_database_url
-          printf 'postgresql://lemma_pgboss:%s@postgres:5432/lemma' "$pgboss_password" > secrets/lemma_pgboss_database_url
-          openssl rand -hex 32 > secrets/better_auth_secret
-          openssl rand -base64 32 > secrets/provider_master_key
-          printf '%s' 'lemma-ci-admin-password' > secrets/first_admin_password
+          printf '%s' "$postgres_password" > deploy/secrets/postgres_bootstrap_password
+          printf '%s' "$migrator_password" > deploy/secrets/lemma_migrator_password
+          printf '%s' "$app_password" > deploy/secrets/lemma_app_password
+          printf '%s' "$pgboss_password" > deploy/secrets/lemma_pgboss_password
+          printf 'postgresql://lemma_migrator:%s@postgres:5432/lemma' "$migrator_password" > deploy/secrets/lemma_migrator_database_url
+          printf 'postgresql://lemma_app:%s@postgres:5432/lemma' "$app_password" > deploy/secrets/lemma_app_database_url
+          printf 'postgresql://lemma_pgboss:%s@postgres:5432/lemma' "$pgboss_password" > deploy/secrets/lemma_pgboss_database_url
+          openssl rand -hex 32 > deploy/secrets/better_auth_secret
+          openssl rand -base64 32 > deploy/secrets/provider_master_key
+          printf '%s' 'lemma-ci-admin-password' > deploy/secrets/first_admin_password
           cp .env.example .env
           sed -i 's|^LEMMA_BASE_URL=.*|LEMMA_BASE_URL=http://127.0.0.1:3000|' .env
           sed -i 's|^LEMMA_TRUSTED_ORIGINS=.*|LEMMA_TRUSTED_ORIGINS=http://127.0.0.1:3000|' .env
@@ -109,7 +109,7 @@ jobs:
           LEMMA_E2E_ADMIN_EMAIL: admin@lemma.test
           LEMMA_E2E_ADMIN_PASSWORD: lemma-ci-admin-password
           LEMMA_E2E_LEARNER_PASSWORD: lemma-ci-learner-password
-          LEMMA_E2E_RESTART_AFTER_RUN: '1'
+          LEMMA_E2E_RESTART_AFTER_RUN: "1"
         run: pnpm test:e2e
       - name: Verify clean-database backup and restore
         shell: bash
@@ -127,7 +127,7 @@ jobs:
           restored_accounts="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
             psql -U lemma_bootstrap -d lemma -Atc 'SELECT count(*) FROM public."user"')"
           restored_providers="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
-            psql -U lemma_bootstrap -d lemma -Atc "SELECT count(*) FROM app.provider_connections WHERE name='CI local provider'")"
+            psql -U lemma_bootstrap -d lemma -Atc "SELECT count(*) FROM app.provider_connections WHERE name LIKE 'CI local provider %'")"
           restored_secrets="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
             psql -U lemma_bootstrap -d lemma -Atc 'SELECT count(*) FROM app.encrypted_secrets')"
           restored_runs="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \

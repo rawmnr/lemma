@@ -6,11 +6,11 @@ P1.0 uses one application image for the Hono API, worker and one-shot migration 
 
 - Docker Engine/Desktop with Compose v2.
 - Node.js 24.23.0 and pnpm 12.26.0 only for source builds/local development; production runs from the pinned image.
-- Copy `.env.example` to `.env`. It contains no secret values. Create every referenced file under `secrets/`; that directory is git-ignored. Use a password manager or a cryptographically secure generator. Generate independent random passwords for PostgreSQL bootstrap, `lemma_migrator`, `lemma_app`, and `lemma_pgboss`; use hexadecimal passwords so the PostgreSQL URLs need no percent-encoding.
+- Copy `.env.example` to `.env`. It contains no secret values. Create every referenced Compose secret under `deploy/secrets/` (relative to `deploy/compose.yaml`); that directory is git-ignored. Use a password manager or a cryptographically secure generator. Generate independent random passwords for PostgreSQL bootstrap, `lemma_migrator`, `lemma_app`, and `lemma_pgboss`; use hexadecimal passwords so the PostgreSQL URLs need no percent-encoding.
 - Put each database URL in its own protected file, for example `postgresql://lemma_app:<random-hex-password>@postgres:5432/lemma`. Do not put credentials in `.env`, Compose arguments or shell history.
 - Put a high-entropy Better Auth secret (at least 32 characters) in the configured secret file.
-- Generate the provider master key as base64 of exactly 32 random bytes, e.g. `openssl rand -base64 32`, and store it in `secrets/provider_master_key`. Back it up encrypted and separately from the database. Restoring provider ciphertext without the matching key and key identifier makes credentials unrecoverable.
-- Generate a unique first-admin password of 12–128 characters in `secrets/first_admin_password`. It is mounted only into the one-shot `lemma-bootstrap` service, never the API or worker.
+- Generate the provider master key as base64 of exactly 32 random bytes, e.g. `openssl rand -base64 32`, and store it in `deploy/secrets/provider_master_key`. Back it up encrypted and separately from the database. Restoring provider ciphertext without the matching key and key identifier makes credentials unrecoverable.
+- Generate a unique first-admin password of 12–128 characters in `deploy/secrets/first_admin_password`. It is mounted only into the one-shot `lemma-bootstrap` service, never the API or worker.
 - Restrict secret files to the deployment operator. Keep backups of `BETTER_AUTH_SECRET`, provider master key and database-role credentials in a separate protected location.
 
 The `provision.sql` step reads passwords from mounted files via the provisioning container's environment. `lemma_migrator` receives database `CREATE` only to create the `app` schema; it owns and applies reviewed migrations. `lemma_app` is non-superuser, non-owner and `NO BYPASSRLS`. `lemma_pgboss` owns only the pg-boss schema. The API never receives the superuser, migrator or pg-boss-owner URL.
