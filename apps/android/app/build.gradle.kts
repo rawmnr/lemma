@@ -23,6 +23,8 @@ android {
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         if (onyxSdk) applicationIdSuffix = ".onyx"
+        manifestPlaceholders["appLabel"] = if (onyxSdk) "LEMMA ONYX" else "LEMMA BASELINE"
+        manifestPlaceholders["launcherIcon"] = if (onyxSdk) "@mipmap/ic_launcher_onyx" else "@mipmap/ic_launcher_baseline"
     }
 
     compileOptions {
