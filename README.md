@@ -60,6 +60,7 @@ See [the roadmap](docs/roadmap.md) for phase gates and non-goals.
 ## Repository
 
 - [Product vision](docs/product.md)
+- [MVP specification, future features and proposed self-hosted stack](docs/mvp-spec.md) (post-P0 design proposal)
 - [Architecture and contracts](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)
 - [P0 hardware qualification](docs/p0-hardware.md)
