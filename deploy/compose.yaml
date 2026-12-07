@@ -36,12 +36,13 @@ services:
   db-provision:
     image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env}
     entrypoint: ["/bin/sh", "-ec"]
-    command: |
-      export PGPASSWORD="$$(cat /run/secrets/postgres_bootstrap_password)"
-      export LEMMA_MIGRATOR_PASSWORD="$$(cat /run/secrets/migrator_password)"
-      export LEMMA_APP_PASSWORD="$$(cat /run/secrets/app_password)"
-      export LEMMA_PGBOSS_PASSWORD="$$(cat /run/secrets/pgboss_password)"
-      exec psql -h "$${POSTGRES_HOST}" -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -v ON_ERROR_STOP=1 -v dbname="$${POSTGRES_DB}" -f /provision.sql
+    command:
+      - |
+        export PGPASSWORD="$$(cat /run/secrets/postgres_bootstrap_password)"
+        export LEMMA_MIGRATOR_PASSWORD="$$(cat /run/secrets/migrator_password)"
+        export LEMMA_APP_PASSWORD="$$(cat /run/secrets/app_password)"
+        export LEMMA_PGBOSS_PASSWORD="$$(cat /run/secrets/pgboss_password)"
+        exec psql -h "$${POSTGRES_HOST}" -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -v ON_ERROR_STOP=1 -v dbname="$${POSTGRES_DB}" -f /provision.sql
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-lemma}
       POSTGRES_USER: ${POSTGRES_USER:-lemma_bootstrap}
