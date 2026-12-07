@@ -2,24 +2,45 @@ package org.lemma.hardwarelab
 
 import android.view.View
 
-internal class Backend(private val log: LabLog) {
+internal class Backend(private val log: LabLog, private val changed: () -> Unit) {
     enum class Mode { ANDROID, ONYX }
-    var mode = Mode.ANDROID
-        private set
-    var onyxStatus = if (OnyxInk.available) LabApplication.sdkStatus else "ONYX SDK not included in baseline APK."
-        private set
-    private var attached = false
-    private var target: InkView? = null
 
-    fun select(next: Mode, ink: InkView, layoutReady: Boolean) {
-        if (next == Mode.ONYX && !OnyxInk.available) throw IllegalStateException("This baseline APK contains no ONYX SDK. Build the isolated +onyx variant.")
-        if (next == Mode.ONYX && !layoutReady) throw IllegalStateException("ONYX requires a measured page with valid geometry.")
-        detach()
-        ink.nativeCandidate = next == Mode.ONYX
-        mode = next
-        if (next == Mode.ONYX) attach(ink)
-        else log.event("Selected Android MotionEvent baseline")
+    private val sessions: CaptureSessions<InkView> by lazy {
+        CaptureSessions(
+            open = { session ->
+                check(OnyxInk.available) {
+                    "ONYX SDK is absent from the standalone Android baseline. Build the isolated +onyx variant."
+                }
+                OnyxInk.open(sessions, session, log)
+            },
+            changed = changed,
+            event = log::event,
+        )
     }
+
+    val mode get() = if (sessions.requested == CaptureSessions.Mode.ONYX) Mode.ONYX else Mode.ANDROID
+    val effective get() = sessions.effective
+    val status get() = buildString {
+        val state = sessions.snapshot
+        append("Requested ${state.requested} · effective ${state.effective}")
+        state.activeSessionId?.let { id ->
+            append(" · session $id · ")
+            append(if (state.rawInputSessionId == id) "raw input verified" else "awaiting raw input")
+        } ?: state.failure?.let { append(" · ONYX failed: $it") }
+            ?: if (state.requested == CaptureSessions.Mode.ONYX) append(" · waiting for active page geometry") else Unit
+    }
+    val diagnostics get() = sessions.snapshot
+
+    fun request(next: Mode) {
+        log.event("Requested ${next} ink backend")
+        sessions.request(if (next == Mode.ONYX) CaptureSessions.Mode.ONYX else CaptureSessions.Mode.ANDROID)
+    }
+
+    fun updatePage(key: PageKey, ink: InkView, geometry: PageGeometry?) {
+        sessions.page(geometry?.let { CaptureSessions.Page(key, ink, it.page) })
+    }
+
+    fun running(value: Boolean) = sessions.running(value)
 
     fun refresh(view: View, full: Boolean) {
         if (OnyxInk.available) {
@@ -32,53 +53,8 @@ internal class Backend(private val log: LabLog) {
         }
     }
 
-    private fun attach(ink: InkView) {
-        if (!OnyxInk.available || attached) return
-        attached = true
-        target = ink
-        onyxStatus = "TouchHelper open requested; awaiting the first physical stylus callback."
-        runCatching { OnyxInk.attach(ink, log) {
-            onyxStatus = "TouchHelper initialized; callback not yet verified."
-        } }.onFailure { fallback("Initialization", it) }
+    fun close() {
+        sessions.running(false)
+        sessions.page(null)
     }
-
-    private fun fallback(phase: String, error: Throwable) {
-        runCatching { OnyxInk.close() }
-        attached = false
-        target?.let { ink -> ink.nativeCandidate = false; ink.refreshInk() }
-        target = null
-        mode = Mode.ANDROID
-        onyxStatus = "$phase failed; Android baseline active: ${error.javaClass.simpleName}: ${error.message}"
-        log.event("ONYX $phase failed; explicitly fell back to Android baseline: $error")
-    }
-
-    fun resume() {
-        if (mode != Mode.ONYX) return
-        runCatching { OnyxInk.enabled(true) }.onSuccess {
-            onyxStatus = "ONYX raw drawing enabled; waiting for callbacks."
-            log.event("ONYX raw drawing enabled")
-        }.onFailure { fallback("Enable", it) }
-    }
-
-    fun pause() {
-        if (mode != Mode.ONYX) return
-        runCatching { OnyxInk.enabled(false) }.onSuccess {
-            onyxStatus = "ONYX raw drawing disabled."
-            log.event("ONYX raw drawing disabled")
-        }.onFailure { fallback("Disable", it) }
-    }
-
-    private fun detach() {
-        if (attached && OnyxInk.available) {
-            runCatching { OnyxInk.close() }.onSuccess { log.event("ONYX raw drawing closed") }
-                .onFailure { log.event("ONYX close failed: $it") }
-            attached = false
-        }
-        target?.nativeCandidate = false
-        target = null
-        mode = Mode.ANDROID
-    }
-
-
-    fun close() = detach()
 }

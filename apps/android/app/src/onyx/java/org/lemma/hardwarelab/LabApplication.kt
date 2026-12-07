@@ -12,11 +12,13 @@ class LabApplication : Application() {
         super.onCreate()
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Process-local non-public Android API compatibility workaround. Empty prefix is broad;
+                // the vendor startup path publishes no narrower hidden-class list to validate.
                 check(HiddenApiBypass.addHiddenApiExemptions("")) { "Hidden API exemption failed" }
             }
             ResManager.init(this)
             RxBaseAction.init(this)
-            sdkStatus = "Hidden API + ResManager + RxBaseAction initialized."
+            sdkStatus = "Process-local HiddenApiBypass + ResManager + RxBaseAction initialized."
         }.onFailure { error ->
             sdkStatus = "Process initialization failed: ${error.javaClass.simpleName}: ${error.message}"
             Log.e("LemmaLab", sdkStatus, error)

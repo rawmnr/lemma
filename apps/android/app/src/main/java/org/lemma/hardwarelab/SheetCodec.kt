@@ -18,7 +18,8 @@ internal object SheetCodec {
             }
             strokes.put(JSONObject().put("id", stroke.id).put("tool", stroke.tool.name).put("samples", samples))
         }
-        val root = JSONObject().put("format", 1).put("page", JSONArray(key(page))).put("strokes", strokes)
+        val root = JSONObject().put("format", 2).put("page", JSONArray(key(page))).put("strokes", strokes)
+            .put("questionStrokes", JSONArray(sheet.questionStrokes.map(Stroke::id)))
         sheet.annotation?.let {
             root.put("annotation", JSONObject().put("block", it.blockId).put("strokes", JSONArray(it.strokeIds))
                 .put("bounds", box(it.bounds)).put("createdAtMs", it.createdAtMs).put("answer", it.answer))
@@ -28,7 +29,8 @@ internal object SheetCodec {
 
     fun decode(page: PageKey, json: String): Sheet {
         val root = JSONObject(json)
-        require(root.getInt("format") == 1 && root.getJSONArray("page").toString() == key(page)) {
+        val format = root.getInt("format")
+        require(format in 1..2 && root.getJSONArray("page").toString() == key(page)) {
             "Sheet belongs to another format, document, revision, layout or page"
         }
         val strokes = root.getJSONArray("strokes")
@@ -43,7 +45,7 @@ internal object SheetCodec {
         }
         val ids = ink.map(Stroke::id).toSet()
         require(ids.size == ink.size) { "Duplicate stroke ID" }
-        val annotation = root.optJSONObject("annotation")?.let {
+        val annotation = if (root.has("annotation")) root.getJSONObject("annotation").let {
             val b = it.getJSONArray("bounds")
             val referenced = it.getJSONArray("strokes")
             val strokeIds = values(referenced).map(referenced::getString)
@@ -51,7 +53,13 @@ internal object SheetCodec {
             Annotation(it.getString("block"), strokeIds,
                 Bounds(b.getDouble(0).toFloat(), b.getDouble(1).toFloat(), b.getDouble(2).toFloat(), b.getDouble(3).toFloat()),
                 it.getLong("createdAtMs"), it.getString("answer"))
-        }
-        return Sheet(ink, annotation)
+        } else null
+        val questionSelection = if (format == 2) {
+            val selected = root.getJSONArray("questionStrokes")
+            val selectedIds = values(selected).map(selected::getString)
+            require(selectedIds.toSet().size == selectedIds.size) { "Duplicate question stroke ID" }
+            selectedIds
+        } else null
+        return Sheet(ink, annotation, questionSelection)
     }
 }

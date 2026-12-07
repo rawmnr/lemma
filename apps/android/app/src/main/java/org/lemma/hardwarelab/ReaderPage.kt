@@ -17,7 +17,8 @@ import java.io.ByteArrayInputStream
 import kotlin.math.min
 
 internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
-    context: Context, private val pageId: String, private val ink: InkView, private val status: (String) -> Unit,
+    context: Context, private val pageId: String, private val ink: InkView,
+    private val onGeometry: (PageGeometry?) -> Unit, private val status: (String) -> Unit,
 ) : FrameLayout(context) {
     var blocks: List<Block> = emptyList()
         private set
@@ -87,13 +88,16 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
         paper.addView(web, LayoutParams(-1, -1))
         paper.addView(ink, LayoutParams(-1, -1))
         paper.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-            if (r - l != or - ol || b - t != ob - ot) measurePage()
+            if (l != ol || t != ot || r - l != or - ol || b - t != ob - ot) measurePage()
         }
     }
 
     private fun layoutPaper(w: Int, h: Int) {
         val unit = min(w / 26, h / 37)
-        if (unit <= 0) return
+        if (unit <= 0) {
+            suspendGeometry()
+            return
+        }
         val width = unit * 26
         val height = unit * 37
         val params = paper.layoutParams as LayoutParams
@@ -104,14 +108,25 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
         }
     }
 
+    fun suspendGeometry() {
+        generation++
+        ink.geometry = null
+        blocks = emptyList()
+        onGeometry(null)
+    }
+
+    fun refreshGeometry() {
+        if (!disposed && loaded) measurePage()
+    }
+
     private fun measurePage() {
         if (disposed || !loaded) return
         if (web.width <= 0 || web.height <= 0) {
+            suspendGeometry()
             status("Page ready; waiting for WebView layout: reader ${width}×${height}, paper ${paper.width}×${paper.height}, WebView ${web.width}×${web.height}.")
             return
         }
-        ink.geometry = null
-        blocks = emptyList()
+        suspendGeometry()
         val pass = ++generation
         val viewport = Bounds(web.left.toFloat(), web.top.toFloat(), web.right.toFloat(), web.bottom.toFloat())
         web.evaluateJavascript(GEOMETRY) { json ->
@@ -134,10 +149,11 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
                 require(blocks.isNotEmpty() && blocks.map(Block::id).toSet().size == blocks.size) { "Missing/duplicate blocks" }
                 marginLeft = g.normalize(Point(rect(dom.getJSONArray("margin")).left, g.page.top)).x
                 ink.geometry = g
+                onGeometry(g)
                 status("$pageId ready · ${blocks.size} blocks · viewport ${web.width}×${web.height} px · CSS ${css.x}×${css.y} · DPR ${dom.getDouble("dpr")}")
             } catch (e: Exception) {
                 blocks = emptyList()
-                ink.geometry = null
+                suspendGeometry()
                 status("Page geometry not available (${e.javaClass.simpleName}). Reopen Reader to retry.")
             }
         }
@@ -146,8 +162,7 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
     fun dispose() {
         if (disposed) return
         disposed = true
-        ink.geometry = null
-        blocks = emptyList()
+        suspendGeometry()
         paper.removeView(web)
         web.destroy()
     }

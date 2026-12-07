@@ -48,29 +48,81 @@ internal data class PageKey(val document: String, val revision: String, val layo
     fun fileName() = listOf(document, revision, layout, page).joinToString("_") + ".json"
 }
 internal data class Block(val id: String, val text: String, val bounds: Bounds)
-internal data class Selection(val blocks: List<Block>, val bounds: Bounds?)
+internal data class Selection(val blocks: List<Block>, val bounds: Bounds?, val strokes: List<Stroke>)
 internal data class Question(val key: PageKey, val block: Block, val ink: List<Stroke>)
 internal data class Annotation(val blockId: String, val strokeIds: List<String>, val bounds: Bounds,
                                val createdAtMs: Long, val answer: String)
-internal class Sheet(val strokes: MutableList<Stroke> = mutableListOf(), var annotation: Annotation? = null) {
+internal class Sheet(
+    val strokes: MutableList<Stroke> = mutableListOf(),
+    var annotation: Annotation? = null,
+    questionSelection: Collection<String>? = null,
+) {
     val visible = mutableListOf<Stroke>()
-    init { strokes.forEach(::applyStroke) }
-    fun append(stroke: Stroke) { strokes.add(stroke); applyStroke(stroke) }
-    fun clear() { strokes.clear(); visible.clear(); annotation = null }
-    private fun applyStroke(stroke: Stroke) {
-        if (stroke.tool == Tool.PEN) visible.add(stroke)
-        else visible.removeAll { erases(stroke, it) }
+    private val questionIds = linkedSetOf<String>()
+    val questionStrokes get() = visible.filter { it.id in questionIds }
+
+    init {
+        strokes.forEach { stroke ->
+            if (stroke.tool == Tool.PEN) visible.add(stroke)
+            else visible.removeAll { erases(stroke, it) }
+        }
+        val selected = questionSelection ?: visible.filter { it.id !in annotation?.strokeIds.orEmpty() }.map(Stroke::id)
+        val visibleIds = visible.mapTo(hashSetOf(), Stroke::id)
+        require(selected.all { it in visibleIds }) { "Question selection must reference visible pen strokes" }
+        questionIds.addAll(selected)
     }
+
+    fun append(stroke: Stroke) {
+        strokes.add(stroke)
+        if (stroke.tool == Tool.PEN) {
+            visible.add(stroke)
+            questionIds.add(stroke.id)
+        } else {
+            visible.removeAll { erases(stroke, it) }
+            questionIds.retainAll(visible.mapTo(hashSetOf(), Stroke::id))
+        }
+    }
+
+    fun consumeQuestion(ids: Collection<String>) { questionIds.removeAll(ids.toSet()) }
+    fun clear() { strokes.clear(); visible.clear(); questionIds.clear(); annotation = null }
 }
 
-internal fun select(strokes: List<Stroke>, blocks: List<Block>, marginLeft: Float): Selection {
-    val bounds = strokes.map(Stroke::bounds).reduceOrNull(Bounds::union) ?: return Selection(emptyList(), null)
+/** Groups selected pen strokes within a 3.5%-of-page normalized proximity; distinct groups require explicit Ask selection. */
+internal fun questionGroups(strokes: List<Stroke>, proximity: Float = .035f): List<List<Stroke>> {
+    val order = strokes.withIndex().associate { it.value.id to it.index }
+    val remaining = strokes.toMutableList()
+    val groups = mutableListOf<List<Stroke>>()
+    while (remaining.isNotEmpty()) {
+        val group = mutableListOf(remaining.removeAt(remaining.lastIndex))
+        var bounds = group.single().bounds
+        while (true) {
+            val index = remaining.indexOfFirst { bounds.expand(proximity).intersects(it.bounds) }
+            if (index < 0) break
+            val next = remaining.removeAt(index)
+            group += next
+            bounds = bounds.union(next.bounds)
+        }
+        groups += group.sortedBy { order[it.id] }
+    }
+    return groups
+}
+
+internal fun select(
+    sheet: Sheet,
+    blocks: List<Block>,
+    marginLeft: Float,
+    selectedStrokeIds: Set<String> = sheet.questionStrokes.mapTo(hashSetOf(), Stroke::id),
+): Selection {
+    val strokes = sheet.questionStrokes.filter { it.id in selectedStrokeIds }
+    val bounds = strokes.map(Stroke::bounds).reduceOrNull(Bounds::union)
+        ?: return Selection(emptyList(), null, emptyList())
     val blocksHit = if (bounds.left >= marginLeft) {
         // Margin notes have no horizontal intersection. Keep all nearby rows as choices.
         blocks.filter { it.bounds.top <= bounds.bottom + .035f && it.bounds.bottom >= bounds.top - .035f }
     } else blocks.filter { it.bounds.intersects(bounds) }
-    return Selection(blocksHit, bounds)
+    return Selection(blocksHit, bounds, strokes)
 }
+
 
 internal fun answer(question: Question): String = when (question.block.id) {
     "spectrum", "basis", "lesson" -> "A Fourier transform measures how much of each frequency is present, and its phase tells you how that component is shifted."

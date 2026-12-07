@@ -30,14 +30,30 @@ internal class LabLog {
         }
     }
 
-    @Synchronized fun export(metrics: android.util.DisplayMetrics, orientation: Int, backend: String, onyx: String) = buildString {
+    @Synchronized fun export(metrics: android.util.DisplayMetrics, orientation: Int,
+                             backend: CaptureSessions.Snapshot) = buildString {
         appendLine("${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
         appendLine("Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT}")
         appendLine("Build: ${Build.DISPLAY}; incremental: ${Build.VERSION.INCREMENTAL}")
         appendLine("Display: ${metrics.widthPixels} × ${metrics.heightPixels} px, ${metrics.densityDpi} dpi; " +
             if (orientation == 1) "portrait" else "landscape/other ($orientation)")
-        appendLine("Selected path: $backend")
-        appendLine("ONYX: $onyx")
+        appendLine("Requested backend: ${backend.requested}")
+        appendLine("Effective backend: ${backend.effective}")
+        appendLine("Active capture session: ${backend.activeSessionId ?: "none"}")
+        val initialized = backend.initializedSessionId?.let { "ONYX session $it (active)" }
+            ?: backend.lastInitializedSessionId?.let { "ONYX session $it (closed)" } ?: "none"
+        appendLine("Initialized backend: $initialized")
+        val raw = when {
+            backend.rawInputSessionId != null -> "verified in active session ${backend.rawInputSessionId}"
+            backend.activeSessionId != null && backend.lastRawInputSessionId != null ->
+                "not verified in active session; last verified in closed session ${backend.lastRawInputSessionId}"
+            backend.activeSessionId != null -> "not verified in active session ${backend.activeSessionId}"
+            backend.lastRawInputSessionId != null -> "last verified in closed session ${backend.lastRawInputSessionId}"
+            else -> "no raw callback committed"
+        }
+        appendLine("Verified raw input: $raw")
+        appendLine("ONYX initialization failure: ${backend.failure ?: "none"}")
+        appendLine("ONYX SDK process initialization: ${LabApplication.sdkStatus}")
         val devices = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }.filter {
             it.supportsSource(InputDevice.SOURCE_STYLUS) || it.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)
         }.toList()

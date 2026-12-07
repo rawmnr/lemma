@@ -1,7 +1,7 @@
 package org.lemma.hardwarelab
 
-import android.graphics.Rect
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -14,62 +14,138 @@ import com.onyx.android.sdk.pen.data.TouchPointList
 
 internal object OnyxInk {
     const val available = true
-    private var helper: TouchHelper? = null
-    private var target: InkView? = null
-    private var logger: LabLog? = null
     private val main = Handler(Looper.getMainLooper())
 
-    @Synchronized fun attach(view: View, log: LabLog, onOpened: () -> Unit) {
-        check(helper == null) { "TouchHelper is already open" }
-        val ink = view as InkView
-        val g = requireNotNull(ink.geometry) { "Reader page has not been measured" }
-        target = ink
-        logger = log
+    fun open(
+        sessions: CaptureSessions<InkView>,
+        session: CaptureSessions.Session<InkView>,
+        log: LabLog,
+    ): AutoCloseable {
+        val ink = session.page.target
+        val bounds = session.page.bounds
+        check(ink.geometry?.page == bounds) { "TouchHelper geometry no longer matches the measured page" }
+        val rect = Rect(
+            kotlin.math.ceil(bounds.left.toDouble()).toInt(),
+            kotlin.math.ceil(bounds.top.toDouble()).toInt(),
+            kotlin.math.floor(bounds.right.toDouble()).toInt(),
+            kotlin.math.floor(bounds.bottom.toDouble()).toInt(),
+        )
+        check(!rect.isEmpty) { "Reader drawing rectangle is empty" }
+
+        val order = Any()
+        var sequence = 0L
+        var penActiveLogged = false
+
+        fun dispatchLocked(name: String, action: () -> Unit = {}) {
+            val number = ++sequence
+            main.post {
+                sessions.accept(session) {
+                    log.event("ONYX session ${session.id} callback #$number: $name")
+                    action()
+                }
+            }
+        }
+
+        fun dispatch(name: String, action: () -> Unit = {}) {
+            synchronized(order) { dispatchLocked(name, action) }
+        }
+
+        fun snapshot(points: TouchPointList) = points.points.map { RawPoint.from(it) }
+        fun commit(points: List<RawPoint>, tool: Tool) {
+            if (ink.geometry?.page != bounds) {
+                log.event("ONYX session ${session.id} $tool capture rejected: page geometry changed")
+                return
+            }
+            if (points.isEmpty()) {
+                log.event("ONYX session ${session.id} $tool callback contained no samples")
+                return
+            }
+            if (points.any { !bounds.contains(it.point) }) {
+                log.event("ONYX session ${session.id} $tool callback rejected: coordinates outside measured page")
+                return
+            }
+            val first = points.first()
+            if (!ink.start(tool, first.point, first.time, first.pressure, raw = true)) {
+                log.event("ONYX session ${session.id} $tool point-list could not start inside measured page")
+                return
+            }
+            for (i in 1 until points.lastIndex) {
+                val point = points[i]
+                ink.add(point.point, point.time, point.pressure)
+            }
+            val last = points.last()
+            ink.finish(last.point, last.time, last.pressure)
+            sessions.verified(session)
+            log.event("ONYX session ${session.id} $tool point-list committed (${points.size} samples)")
+        }
+
+        val callback = object : RawInputCallback() {
+            override fun onBeginRawDrawing(value: Boolean, touchPoint: TouchPoint) =
+                dispatch("pen begin")
+            override fun onRawDrawingTouchPointMoveReceived(touchPoint: TouchPoint) = Unit
+            override fun onRawDrawingTouchPointListReceived(points: TouchPointList) {
+                synchronized(order) {
+                    val captured = snapshot(points)
+                    dispatchLocked("pen point-list received (${captured.size} samples)") {
+                        commit(captured, Tool.PEN)
+                    }
+                }
+            }
+            override fun onEndRawDrawing(value: Boolean, touchPoint: TouchPoint) = dispatch("pen end")
+            override fun onBeginRawErasing(value: Boolean, touchPoint: TouchPoint) =
+                dispatch("eraser begin")
+            override fun onRawErasingTouchPointMoveReceived(touchPoint: TouchPoint) = Unit
+            override fun onRawErasingTouchPointListReceived(points: TouchPointList) {
+                synchronized(order) {
+                    val captured = snapshot(points)
+                    dispatchLocked("eraser point-list received (${captured.size} samples)") {
+                        commit(captured, Tool.ERASER)
+                    }
+                }
+            }
+            override fun onEndRawErasing(value: Boolean, touchPoint: TouchPoint) = dispatch("eraser end")
+            override fun onPenActive(touchPoint: TouchPoint) {
+                synchronized(order) {
+                    if (!penActiveLogged) {
+                        penActiveLogged = true
+                        dispatchLocked("pen-active")
+                    }
+                }
+            }
+            override fun onPenUpRefresh(rect: android.graphics.RectF) = dispatch("pen-up refresh callback")
+        }
+
+        var opened: TouchHelper? = null
         try {
-            log.event("TouchHelper initialization attempted on ink view (${ink.width}×${ink.height})")
-            val rect = Rect(
-                kotlin.math.ceil(g.page.left.toDouble()).toInt(),
-                kotlin.math.ceil(g.page.top.toDouble()).toInt(),
-                kotlin.math.floor(g.page.right.toDouble()).toInt(),
-                kotlin.math.floor(g.page.bottom.toDouble()).toInt(),
-            )
-            check(!rect.isEmpty) { "Reader drawing rectangle is empty" }
-            helper = TouchHelper.create(view, TouchHelper.FEATURE_SF_TOUCH_RENDER, callback)
+            log.event("ONYX session ${session.id} TouchHelper initialization attempted on ink view (${ink.width}×${ink.height}); limit rect $rect")
+            opened = TouchHelper.create(ink, TouchHelper.FEATURE_SF_TOUCH_RENDER, callback)
                 .setStrokeWidth(2.5f)
                 .setLimitRect(rect, emptyList())
                 .openRawDrawing()
-            checkNotNull(helper).setRawDrawingRenderEnabled(true)
-            checkNotNull(helper).setStrokeColor(Color.BLACK).setStrokeWidth(2.5f)
+            val activeHelper = checkNotNull(opened)
+            activeHelper.setRawDrawingRenderEnabled(true)
+            activeHelper.setStrokeColor(Color.BLACK).setStrokeWidth(2.5f)
                 .setStrokeStyle(TouchHelper.STROKE_STYLE_FOUNTAIN)
-            log.event("TouchHelper initialization/openRawDrawing succeeded")
-            onOpened()
+            activeHelper.setRawDrawingEnabled(true)
+            check(activeHelper.isRawDrawingInputEnabled()) { "TouchHelper raw input did not enable" }
+            ink.nativeCandidate = true
+            log.event("ONYX session ${session.id} TouchHelper initialized and raw drawing enabled")
+            return AutoCloseable {
+                ink.nativeCandidate = false
+                runCatching { activeHelper.setRawDrawingEnabled(false) }
+                    .onFailure { log.event("ONYX session ${session.id} disable failed: $it") }
+                runCatching { activeHelper.closeRawDrawing() }
+                    .onFailure { log.event("ONYX session ${session.id} closeRawDrawing failed: $it") }
+                log.event("ONYX session ${session.id} TouchHelper teardown complete")
+            }
         } catch (e: Exception) {
-            helper?.let { runCatching { it.closeRawDrawing() } }
-            helper = null
-            target = null
-            logger = null
+            opened?.let { close(it) }
+            ink.nativeCandidate = false
             throw e
-        }
-    }
-
-    @Synchronized fun enabled(enabled: Boolean) {
-        val raw = checkNotNull(helper) { "TouchHelper has not been opened" }
-        raw.setRawDrawingEnabled(enabled)
-        if (enabled) raw.setStrokeColor(Color.BLACK).setStrokeWidth(2.5f)
-            .setStrokeStyle(TouchHelper.STROKE_STYLE_FOUNTAIN)
-        check(raw.isRawDrawingInputEnabled() == enabled) { "TouchHelper state did not match request" }
-    }
-
-    @Synchronized fun close() {
-        val raw = helper
-        try {
-            raw?.setRawDrawingEnabled(false)
-            raw?.closeRawDrawing()
-        } finally {
-            helper = null
-            target?.nativeCandidate = false
-            target = null
-            logger = null
+        } catch (e: LinkageError) {
+            opened?.let { close(it) }
+            ink.nativeCandidate = false
+            throw e
         }
     }
 
@@ -77,47 +153,9 @@ internal object OnyxInk {
         companion object { fun from(p: TouchPoint) = RawPoint(Point(p.x, p.y), p.timestamp, p.pressure) }
     }
 
-    private fun commit(points: List<RawPoint>, tool: Tool) {
-        val view = target ?: return
-        if (points.isEmpty()) return
-        val first = points.first()
-        if (!view.start(tool, first.point, first.time, first.pressure, raw = true)) {
-            logger?.event("TouchHelper $tool point-list outside the measured page; stroke rejected")
-            return
-        }
-        for (i in 1 until points.lastIndex) {
-            val point = points[i]
-            view.add(point.point, point.time, point.pressure)
-        }
-        val last = points.last()
-        view.finish(last.point, last.time, last.pressure)
-        logger?.event("TouchHelper $tool point-list committed (${points.size} samples)")
-    }
-
-    private fun commitLater(points: TouchPointList, tool: Tool) {
-        val captured = points.points.map(RawPoint::from)
-        main.post { commit(captured, tool) }
-    }
-
-    private val callback = object : RawInputCallback() {
-        override fun onBeginRawDrawing(value: Boolean, touchPoint: TouchPoint) {
-            logger?.event("TouchHelper pen stroke started")
-        }
-        override fun onRawDrawingTouchPointMoveReceived(touchPoint: TouchPoint) = Unit
-        override fun onRawDrawingTouchPointListReceived(points: TouchPointList) = commitLater(points, Tool.PEN)
-        override fun onEndRawDrawing(value: Boolean, touchPoint: TouchPoint) {
-            logger?.event("TouchHelper pen stroke ended; awaiting committed point list")
-        }
-        override fun onBeginRawErasing(value: Boolean, touchPoint: TouchPoint) {
-            logger?.event("TouchHelper eraser stroke started")
-        }
-        override fun onRawErasingTouchPointMoveReceived(touchPoint: TouchPoint) = Unit
-        override fun onRawErasingTouchPointListReceived(points: TouchPointList) = commitLater(points, Tool.ERASER)
-        override fun onEndRawErasing(value: Boolean, touchPoint: TouchPoint) {
-            logger?.event("TouchHelper eraser stroke ended; awaiting committed point list")
-        }
-        override fun onPenActive(touchPoint: TouchPoint) { logger?.event("TouchHelper pen-active event") }
-        override fun onPenUpRefresh(rect: android.graphics.RectF) { logger?.event("TouchHelper pen-up-refresh callback") }
+    private fun close(helper: TouchHelper) {
+        runCatching { helper.setRawDrawingEnabled(false) }
+        runCatching { helper.closeRawDrawing() }
     }
 }
 

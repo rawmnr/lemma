@@ -4,10 +4,8 @@ import android.view.View
 
 internal object OnyxInk {
     const val available = false
-    fun attach(view: View, log: LabLog, opened: () -> Unit): Unit =
+    fun open(sessions: CaptureSessions<InkView>, session: CaptureSessions.Session<InkView>, log: LabLog): AutoCloseable =
         error("ONYX SDK is absent from the standalone Android baseline")
-    fun enabled(value: Boolean) = Unit
-    fun close() = Unit
 }
 
 internal object OnyxRefresh {
