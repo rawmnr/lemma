@@ -118,7 +118,7 @@ jobs:
           docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres \
             pg_dump -U lemma_bootstrap -d lemma --format=custom --file=/tmp/lemma.dump
           docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml cp postgres:/tmp/lemma.dump ./lemma-ci.dump
-          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml --profile restore up -d postgres-restore
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml --profile restore up --wait --wait-timeout 60 -d postgres-restore
           docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml run --rm --no-deps \
             -e POSTGRES_HOST=postgres-restore db-provision
           docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml cp ./lemma-ci.dump postgres-restore:/tmp/lemma.dump
