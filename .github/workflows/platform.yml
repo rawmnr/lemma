@@ -139,3 +139,6 @@ jobs:
       - name: Show deployment status
         if: always()
         run: docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml ps
+      - name: Show PostgreSQL logs on deployment failure
+        if: failure()
+        run: docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml logs --no-color postgres
