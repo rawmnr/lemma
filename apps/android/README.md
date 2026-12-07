@@ -1,64 +1,67 @@
 # LEMMA Hardware Lab
 
-Standalone Android qualification prototype. It is not the production client. The baseline uses Android APIs only, works locally, and requests no permissions. The opt-in `+onyx` variant includes experimental ONYX pen/device SDKs and HiddenApiBypass; pinned SDK POMs declare BSD-3-Clause, but transitive license/notice review is incomplete, so keep it local and experimental.
+Standalone Android hardware-qualification prototype; not the production client. The baseline uses Android APIs only, remains offline, and requests no Android system permissions. ONYX support is an opt-in experimental build. Do not start P1 or redistribute the ONYX APK.
 
-## Build and install
+**Current gates:** `P0_SOFTWARE_READY` — baseline and ONYX builds, JVM tests, synthetic Android instrumentation, and hosted CI pass. `P0_HARDWARE_PENDING` — final-APK physical pen, panel, and sustained-use tests remain. These statuses do not imply global P0 completion.
 
-Pinned: Gradle 8.11.1, Gradle Wrapper JAR SHA-256 `2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`; Android Gradle Plugin 8.9.2, Kotlin Gradle Plugin 2.1.21, AndroidX WebKit 1.16.0, compile SDK/build tools 35, min SDK 26, JDK 17. On a networked Windows machine install JDK 17 and Android command-line tools, then run from the project root:
+## Build and verification
 
-```powershell
-$env:JAVA_HOME = "C:\Path\To\JDK17"
-$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-& "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-cd apps\android
-.\gradlew.bat testDebugUnitTest assembleDebug
+Pinned toolchain: Gradle Wrapper 8.11.1, Android Gradle Plugin 8.9.2, Kotlin plugin 2.1.21, JDK 17, compile SDK/build tools 35/35.0.0, target SDK 34, min SDK 26, AndroidX WebKit 1.16.0. The wrapper JAR SHA-256 is `2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046`; the Gradle distribution SHA-256 is pinned in `gradle-wrapper.properties`. `gradle/verification-metadata.xml` contains SHA-256 checks for resolved build, baseline, test and optional ONYX dependencies.
+
+From the repository root with JDK 17 and Android SDK 35 installed:
+
+```sh
+bash apps/android/gradlew --no-daemon -p apps/android testDebugUnitTest assembleDebug assembleDebugAndroidTest
+bash apps/android/gradlew --no-daemon -p apps/android -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
 ```
 
-Verified in this workspace: `testDebugUnitTest assembleDebug` — BUILD SUCCESSFUL, 6 unit tests passed. Baseline APK SHA-256 `1b98360e710550349cf815221390ed132c708b80010b408326e4408a6812e5fa`. Output is not committed.
+The first command builds the Android-only baseline. The second opts into ONYX. APKs are generated locally, not committed. CI runs both variants on pull requests and relevant pushes with JDK 17, pinned Android SDK packages, wrapper integrity verification, and read-only `contents` permission. It publishes no APKs. Both matrix jobs passed on `9d76856515f04b02d92c30b88f27992e34b107ab` (workflow run [47800648397](https://github.com/rawmnr/lemma/actions/runs/47800648397)).
 
-The debug APK is `app/build/outputs/apk/debug/app-debug.apk`. SHA-256: `Get-FileHash .\app\build\outputs\apk\debug\app-debug.apk -Algorithm SHA256`.
+On Windows, Gradle completed successfully with the checked-in wrapper and a local Android SDK. That SDK lacked an accepted `platform-tools` package; a separately installed local `adb.exe` drove device tests. The wrapper printed a non-fatal `ulimit -n` query warning under Git Bash. These host warnings did not affect Gradle task results.
 
-Install and launch (no root, no system changes):
+## Persistence contract
 
-```powershell
-adb devices -l                         # unlock device and allow USB debugging first
-adb -s SERIAL install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
-adb -s SERIAL shell am start -W -n org.lemma.hardwarelab/.MainActivity
-adb -s SERIAL logcat -s LemmaLab:I AndroidRuntime:E
-```
+The UI makes an immutable page snapshot before queueing work. A single process-owned sequential writer performs encoding, file I/O and sync off the main thread. Revisions are scoped to immutable `PageKey`s; queued revisions coalesce without allowing an older write to replace a newer request. Pending snapshots remain available across in-process page navigation and after a failed write; the UI exposes pending/saving/saved/failed and explicit retry states. Page reads and restoration decoding also run off-main. A saved state is reported only after explicit file-descriptor `sync()`, `AtomicFile.finishWrite()`, and verification that the base file contains the expected bytes and neither `.new` nor `.bak` remains.
 
-Collect the device report from Diagnostics → Copy device report. It contains device model/firmware, display geometry, enumerated input sources, app-side sample counts, errors and event timing; it excludes serial number. Android `onDraw` timing is not pen-to-photon timing. Copying needs no clipboard permission. Confirm the package ID with `adb devices -l`; never install onto an unverified target.
+Android `AtomicFile` recovery is part of the contract: `readFully()` recovers a stale `.bak` and removes a stale `.new` when a base file exists. A lone `.new` is not a recoverable saved page; if there was no base, an interrupted first write has no prior durable contents. Android 12+ `finishWrite()` can log and swallow sync/close/rename failures, so the writer explicitly syncs and verifies replacement; failures call `failWrite()` and remain observable. The directory entry itself is not fsynced, so abrupt power loss may still lose a just-replaced name. Pause, activity destruction and navigation enqueue pending work but do not wait. A process kill before completion can lose any pending in-memory snapshot; there is no process-death queue. This is intentional and documented, not a durability guarantee.
 
-## Screens
+## P0-S verification record
 
-- **Reader:** offline two-page fixed-layout local HTML, semantic block geometry gathered from live DOM after layout. Overlay samples are normalized to page-local layout coordinates; the source view and page rectangle are measured in the shared parent, not assumed from density. Circle a paragraph, then Ask. Exactly one touched block yields a deterministic local response; zero or multiple candidates are surfaced instead. Answer stays in controls, away from page geometry. Restart restores strokes and answer for each revision/layout/page key.
-- **Pen test:** standard stylus `MotionEvent` baseline, pressure where advertised, historical samples, event time and explicit eraser tool. Finger is not written. External latency measurement is necessary.
-- **Refresh test:** Android view invalidation versus ONYX `GC` request (only in ONYX build); neither claim about actual panel completion is implied by a method return.
-- **Diagnostics:** copyable capability snapshot and bounded event log.
+At app-source commit `5055fb498b876cac56e440f7d4356d8765c9da84` (included in verified repository revision `9d76856515f04b02d92c30b88f27992e34b107ab`), clean baseline and ONYX builds passed `testDebugUnitTest`, `assembleDebug`, and `assembleDebugAndroidTest`. Both exact commands were rerun after final dependency-verification metadata changes. Each variant ran 41 JVM tests (11 capture-session, 13 ink-model/codec, 17 persistence), all passing. Each AndroidTest APK compiled and its five instrumentation tests passed on the attached original Go103 using synthetic Android input and file fixtures. Synthetic `MotionEvent`s are not physical EMR or ONYX input.
 
-The WebView loads only bundled HTML/CSS and an inline geometry program for this fixed trusted fixture. Network loads, local file access, and navigation are disabled. The baseline APK requests no permissions. The ONYX APK requests no Android system permissions; AAPT shows only the app-scoped AndroidX dynamic-receiver permission.
+| Variant | APK | SHA-256 |
+|---|---|---|
+| Android baseline | `app/build/outputs/apk/debug/app-debug.apk` | `f3b7523c3deae7efc9cca1395e90d6f98dc121b7651516a8775f10fbb67418d4` |
+| Optional ONYX | `app/build/onyx/outputs/apk/debug/app-debug.apk` | `0ac34b1f63f7752ef469f1be3c7d1b55f34230f047641764629788a9023fbfb9` |
 
-## Optional ONYX candidate — experimental
+AAPT reports no requested Android system permissions for baseline. ONYX has no Android system permissions; its only declared permission is the app-scoped AndroidX dynamic-receiver permission. Synthetic integration details and separate benchmark stages are in [`docs/p0-result-template.md`](../../docs/p0-result-template.md).
 
-Build the variant with `.\gradlew.bat -PonyxSdk=true testDebugUnitTest assembleDebug`. It pins `onyxsdk-pen:1.5.4.4` and `onyxsdk-device:1.3.5.3` (resolved `onyxsdk-base:1.8.5.5`), plus HiddenApiBypass 4.3; the vendor Maven `proxy-public` repository supplies POM transitives. The APK is `app\build\onyx\outputs\apk\debug\app-debug.apk`, package `org.lemma.hardwarelab.onyx`. Its SHA-256 is `7257237442b3012fefb719f4403b87e0bc1db615bb4c477c76eeb129355c88ab`. `LabApplication` performs process-local HiddenApiBypass setup, `ResManager.init`, and `RxBaseAction.init` before activities load. The app reports initialization and explicitly reports fallback; it never labels Android fallback as ONYX.
+## Prototype boundaries
 
-On the attached original Go103 (Android 12/API 32, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`), this exact optional APK compiled, installed and launched. After choosing ONYX, TouchHelper initialized/opened and `isRawDrawingInputEnabled()` verified enabled. No real stylus callback, committed stroke, or physical live-ink preview was observed in this run. A separate exact-model/exact-firmware probe reports five raw strokes with this startup sequence ([reconnaissance](../../docs/research/p0-boox-technical-reconnaissance.md)); that is corroborating external evidence, not proof for this app.
+- **Reader:** bundled fixed-layout two-page HTML in WebView; semantic block geometry is measured after layout. Native vector overlay uses measured page-local geometry. Network loads, local file access, and navigation are disabled.
+- **Ink:** Android `MotionEvent` baseline, pressure/time where available, and optional ONYX raw path. Original vector history and immutable document/layout/page identity are preserved. Format 3 supports independent answer annotations and migrates formats 1 and 2.
+- **Capture:** activity, reader, geometry and interactive focus must all be eligible. Blocking dialogs suspend capture. Callbacks are session/page-owned; sealed/stale callbacks are rejected, safely attributable completed strokes are drained, and unfinished strokes are canceled. Uncertain vendor teardown blocks a second ONYX session; no undocumented recovery is attempted.
+- **Erase/refresh:** ONYX eraser is disabled pending a verified supported path. Native eraser and palm rejection remain physical tests. Android invalidation and ONYX GU/GC calls describe software requests, not panel response.
+- **Ask:** canned deterministic response only. Ask is disabled until valid semantic geometry exists.
 
-Pinned SDK POMs declare BSD-3-Clause, while AARs have no embedded notices; some transitive license metadata is missing or conflicting. Do not redistribute the ONYX build until its full dependency/license obligations are resolved. It is not needed to build or use the baseline.
+## Dependencies and licensing
 
-## BOOX sideload and handoff
+Resolved baseline runtime dependencies: Kotlin stdlib 2.1.21 (`org.jetbrains:annotations` 13.0) and `androidx.webkit:webkit` 1.16.0; transitives include AndroidX annotation/annotation-jvm 1.8.1, annotation-experimental 1.3.0, core 1.1.0, collection 1.0.0, lifecycle-runtime/common 2.0.0, versionedparcelable 1.1.0, and `org.jspecify:jspecify` 1.0.0. Their declared POM licenses are Apache-2.0. Test-only direct dependencies include JUnit 4.13.2, `org.json:json:20250107`, and AndroidX test runner 1.6.2.
 
-1. On the tablet, enable developer options by tapping Settings → About → Build number repeatedly; turn on USB debugging. Unlock tablet and accept the RSA prompt on the tablet.
-2. Connect USB; `adb devices -l` should show `device`, not `unauthorized`. Confirm `getprop ro.product.model` is `Go103` before installation.
-3. Build the baseline APK; verify its SHA-256. Install with serial-qualified `adb -s SERIAL install -r ...`; if Android reports this app package disabled, enable only it with `adb -s SERIAL shell pm enable --user 0 org.lemma.hardwarelab`. Launch using the command above. To test ONYX instead, install its separately built APK, enable only `org.lemma.hardwarelab.onyx` if disabled, and select **ONYX TouchHelper candidate** in the reader's Backend control.
-4. Copy the device report. Pen test: draw separate slow/fast lines, keep fingers on the screen, try available eraser, save, force-stop, reopen. Reader: circle equation and a margin note, use Ask, switch pages, force-stop/reopen, then inspect placement and ambiguity handling. Refresh: run page changes, clear and draw again.
-5. For H04 record stock BOOX Notes vs APK on the **same screen and date** using a high-speed phone camera. Film contact and first dark frame; estimate with uncertainty, at least 30 strokes per path; compute median/p95. Input timestamps/onDraw are app diagnostics only. Photograph ordinary partial updates and the GC control for ghosting. These external observations are essential.
-6. Run airplane-mode check on the device, then at least 10 minutes of real reading/writing; report missing ink/crashes. Airplane-mode and sustained-use results are manual observations, not guessed from build logs.
-7. Collect app log without user files: `adb -s SERIAL logcat -d -s LemmaLab:I AndroidRuntime:E > lemma-lab-log.txt`. Send the device report, APK SHA, firmware/build, H01–H10 notes, images/video, and stock comparison. Do not send ink/photos unless reviewed and authorized.
+ONYX adds `com.onyx.android.sdk:onyxsdk-pen:1.5.4.4`, `onyxsdk-device:1.3.5.3`, HiddenApiBypass 4.3, and AndroidX vector-drawable/animated 1.2.0. Resolved vendor transitives include ONYX base 1.8.5.5, baselite 1.1.1.3, penbrush 1.1.1.2, pennative 1.0.5, geometry 1.1.3.4 and commons-io 2.5; Fastjson2 2.0.48.android8; Retrofit 2.1.0; OkHttp/logging 4.10.0; Okio 3.0.0; Commons IO 2.13.0, Text 1.4, Lang 3.7 and Codec 1.13; RxJava 2.2.0/RxAndroid 2.1.0; EventBus 3.0.0; MMKV 1.0.19; Zip4j 2.11.5; FST 2.56 with Jackson Core 2.8.8/Javassist 3.21.0-GA/Objenesis 2.5.1; Joda-Time 2.10.14; UUID generator 4.1.0; SLF4J 1.7.36; EasyPermissions 0.2.1; AndroidX core 1.13.0, lifecycle 2.6.2, coroutines 1.6.4 and data binding 4.1.3, plus native pen/MMKV libraries. Gradle checksum verification covers resolved artifacts.
 
-## Status / limits
+The ONYX POMs declare BSD-3-Clause and HiddenApiBypass declares Apache-2.0. Vendor AARs have no complete embedded license/NOTICE bundle. `com.jakewharton.hugo.fix:hugo-annotations:1.2.3` is packaged and declares GPL-3.0. Several transitive vendor artifacts have missing or conflicting license declarations (including ONYX commons-io/pennative, MMKV, Retrofit, Commons IO/Text/Codec and SLF4J). **Redistribution and legal clearance remain unresolved; do not publish or redistribute the ONYX APK.**
 
-- Physical Go103 identity, reader, baseline stylus, annotation flow, persistence and optional SDK initialization have been observed; detailed scope/status is in `docs/p0-result-template.md`.
-- The ONYX raw callback/live-preview path, e-ink ghosting, and visible latency are not qualified yet.
-- No e-ink latency or ghosting metric is inferred from an event timestamp or software invalidation.
-- No P1, network, authentication, user data or server dependency.
+ONYX startup invokes broad process-local `HiddenApiBypass.addHiddenApiExemptions("")`. Required hidden classes and supported firmware ranges are undocumented. No exemption scope or global device security setting was changed. SDK/firmware compatibility remains a physical-device risk.
+
+## Final P0-H physical campaign
+
+Use the exact final APK hashes in the qualification report and record model, firmware, date and result per build:
+
+1. On the original Go103, draw with ONYX enabled. Verify raw callbacks, committed vectors, live ink during motion, navigation and restart persistence.
+2. Compare baseline and ONYX against stock BOOX Notes on the same display using at least 120-fps video and 30 strokes per path; record uncertainty, median/p95 visible latency, stalls and alignment.
+3. Observe panel-visible GU/GC refresh and ghosting; software requests alone are not evidence.
+4. Make a fresh unambiguous and ambiguous physical annotation; test native eraser and palm rejection.
+5. Read/write for at least ten minutes, then use airplane mode and verify reader, ink and reopen behavior.
+
+No P1 work, server, firmware change, additional permission or hardware workaround is included.

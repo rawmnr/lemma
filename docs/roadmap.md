@@ -2,16 +2,26 @@
 
 Only one phase is active at a time. Later items are directional, not commitments.
 
-## P0 — Hardware qualification (active)
+## P0 — Software ready; physical hardware qualification pending (active)
 
-- [ ] Build and sideload a standalone Android test APK.
-- [ ] Compare standard Android stylus events and Onyx accelerated ink paths.
-- [ ] Render a deterministic paginated local HTML fixture.
-- [ ] Annotate, persist/reopen and resolve a semantic block.
-- [ ] Show a canned contextual answer without shifting the original ink.
-- [ ] Record real-device results and choose a client architecture.
+P0-S and P0-H are independent gates. `P0_SOFTWARE_READY` does not mean global P0 completion; `P0_HARDWARE_PENDING` remains active until the final APK is physically qualified.
 
-Exit gate: reproducible physical-device evidence and an explicit GO / CONDITIONAL GO / BLOCKED decision. See [protocol](p0-hardware.md).
+### P0-S — Software qualification
+
+- [x] Build baseline and optional ONYX APKs and compile Android instrumentation tests.
+- [x] Pass deterministic model, capture-lifecycle, persistence-ordering, recovery and retry tests.
+- [x] Execute safe synthetic Android integration tests where a device/emulator is available.
+- [x] Configure and report pull-request CI for both variants.
+- [x] Document dependency integrity, notices, unresolved redistribution obligations, and process-kill durability limits.
+
+### P0-H — Physical hardware qualification
+
+- [ ] Final-APK ONYX raw callbacks and live ink during motion.
+- [ ] Pen-to-visible-ink latency against stock BOOX Notes; visible refresh/ghosting.
+- [ ] Fresh physical annotation anchoring, native eraser and palm rejection.
+- [ ] At least ten minutes of physical reading/writing and an airplane-mode device check.
+
+Exit gate: both software and physical gates pass before P0 is complete. See [protocol](p0-hardware.md) and [qualification report](p0-result-template.md).
 
 ## P1 — Agentic reader (not started)
 

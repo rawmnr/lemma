@@ -1,6 +1,6 @@
 # P0 — BOOX Go 10.3 hardware qualification
 
-**Status: NOT TESTED.** A known open [SDK issue #129](https://github.com/onyx-intl/OnyxAndroidDemo/issues/129) reports missing raw drawing callbacks on this model. Treat accelerated ink and WebView integration as unknown until measured.
+**P0-H status: PENDING.** P0-S software qualification is a separate gate; its current result is recorded in the [qualification report](p0-result-template.md). Neither gate alone marks global P0 complete. This protocol covers physical evidence only. Earlier physical observations remain build-specific and are not evidence for a new APK unless its exact hash is recorded.
 
 ## Goal
 
@@ -43,8 +43,20 @@ Measure pen-to-photon externally where possible; event timestamps alone cannot e
 
 ## Decision
 
-- GO: a viable measured path meets acceptance criteria.
-- CONDITIONAL GO: usable fallback with explicitly accepted compromises and remaining experiments.
-- BLOCKED: no acceptable pen experience; investigate alternatives before building the production reader.
+- P0-H GO: a physical path meets the hardware acceptance criteria; this does not imply software readiness or global P0 completion.
+- P0-H CONDITIONAL: evidence is incomplete or a specific physical limitation is accepted for further maintainer decision.
+- P0-H BLOCKED: no acceptable physical pen experience; investigate alternatives before building the production reader.
 
 Use [decision template](p0-result-template.md) to record results. An emulator can verify layout and persistence logic, never actual e-ink behavior.
+
+## Final physical campaign
+
+Use the final APK hashes listed in the report; record device model, Android version, firmware/build and test date. Do not clear app data or change firmware/security settings.
+
+1. Install the exact final baseline and optional ONYX APKs. In ONYX mode, confirm raw input is awaiting verification, then draw a fresh stroke and check callbacks, committed vectors and restart persistence.
+2. Observe live ink during motion. Compare baseline and ONYX against stock BOOX Notes on the same device with external video (at least 120 fps, 30 strokes per path); record frame uncertainty, median/P95, stalls and alignment.
+3. Request GU partial and GC full refresh; inspect panel-visible refresh and ghosting. These software requests are not panel evidence.
+4. Make a fresh unambiguous annotation and an ambiguous margin annotation; verify anchoring and explicit choice. Test the native eraser and palm rejection.
+5. Read and write continuously for at least ten minutes, then enable airplane mode and repeat reader, ink and reopen checks.
+
+This campaign requires a person holding the tablet and pen. Do not substitute synthetic MotionEvents or emulator results for any physical item. Report each observation against the exact APK SHA-256.

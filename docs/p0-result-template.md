@@ -1,103 +1,93 @@
-# P0 qualification report — BOOX Go 10.3
+# P0 qualification report — software and physical gates
 
-**Decision: PENDING HARDWARE VALIDATION.** The final builds were installed and exercised on the attached original Go103. On the final ONYX APK, TouchHelper initialized and raw drawing was enabled only after measured page geometry; session teardown/reattach worked across page changes, reader recreation, and activity pause/resume. No stylus stroke was made with that corrected build, so its raw callback, vector commit, and live ink remain unverified. An earlier ONYX APK did receive and persist one physical callback; the maintainer reported live, aligned, very fluid ink, without a measured latency.
+## Status
 
-## Device and environment
+- **P0-S: `P0_SOFTWARE_READY`.** Both variants build, deterministic JVM tests pass, synthetic Android instrumentation passes, and GitHub Actions passed its baseline and ONYX jobs.
+- **P0-H: `P0_HARDWARE_PENDING`.** No final-APK physical pen or panel qualification was performed in this session.
+- **Global P0: incomplete. P1: not started.** The two gate statuses are independent and do not imply global P0 completion.
 
-- Device: manufacturer `ONYX`, model `Go103` (original BOOX Go 10.3); Android 12 / API 32.
-- Firmware/build: `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, incremental `9661`.
-- Display: ADB reports `1860×2480`, `300 dpi`; portrait reader viewport `1378×1961` view px, `735×1046` CSS px, DPR `1.875`.
-- Host: Windows 10 x64; JDK 17.0.21.1; Gradle Wrapper 8.11.1; AGP 8.9.2; Kotlin plugin 2.1.21; compile/build tools 35; AndroidX WebKit 1.16.0.
-- Target SDK 34; minimum SDK 26. No Google Play Services requirement.
-- No root, bootloader, firmware, or persistent global setting changes. Wi-Fi was disabled for a short offline reader smoke test and restored to its connected state. Both package enablement states were restored to their original disabled-user state after testing.
+## Tested revisions and environment
 
-## Builds and APKs
+- Reviewed baseline: `76c8e40420d95c2eb3678ebfdbe1b0b3dad62747`.
+- App source/test commit: `5055fb498b876cac56e440f7d4356d8765c9da84` (no later app-source changes).
+- CI wrapper fix: `f9ef8a8b3f11c982a78df08e3e4c4a325221ca2d` invokes the non-executable checked-in wrapper via Bash.
+- Tested repository revision: `9d76856515f04b02d92c30b88f27992e34b107ab`. It includes strict dependency verification checksums for both Windows and Linux AAPT2, Maven metadata encountered by hosted resolution, and both legitimate Kotlin Android plugin marker POM variants.
+- Hosted run: [GitHub Actions run 47800648397](https://github.com/rawmnr/lemma/actions/runs/47800648397), baseline and ONYX jobs both successful on the tested revision.
+- Host: Windows 10 x64, Temurin JDK 17.0.21.1+2, Gradle Wrapper 8.11.1, Android Gradle Plugin 8.9.2, Kotlin plugin 2.1.21, compile SDK/build tools 35/35.0.0, target SDK 34, min SDK 26.
+- Device used for synthetic integration: original BOOX Go103, Android 12/API 32, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, display 1860×2480 at 300 dpi. Instrumentation used synthetic Android `MotionEvent`s and test data only—not a physical stylus/EMR/ONYX event. Package enablement was restored to its initial `disabled-user` state.
 
-Commands from repository root:
+## Commands and build results
+
+From the repository root:
 
 ```sh
 bash apps/android/gradlew --no-daemon -p apps/android testDebugUnitTest assembleDebug assembleDebugAndroidTest
 bash apps/android/gradlew --no-daemon -p apps/android -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
 ```
 
-Both commands completed `BUILD SUCCESSFUL`: 12 JVM tests passed for each variant (3 capture-session + 9 ink-model tests). Each variant also built an AndroidTest APK; all 3 instrumentation tests passed on the physical Go103 (atomic interrupted-write recovery, malformed-file preservation, synthetic persistence benchmark).
+Both variants completed `BUILD SUCCESSFUL` from a clean build environment; both exact commands were rerun successfully at tested revision `9d76856515f04b02d92c30b88f27992e34b107ab` after the final verification-metadata changes. Each variant passed **41 JVM tests**: 11 `CaptureSessionsTest`, 13 `InkModelTest`, 17 `PageStoreTest`; zero failures. Both AndroidTest APKs compiled. On the Go103, each variant also ran **5/5 instrumentation tests successfully**: two synthetic reader/capture lifecycle tests and three persistence/recovery/benchmark tests. These runs do not qualify physical pen input or visible e-ink behavior.
 
-Device instrumentation commands used after building:
-
-```sh
-adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
-adb install -t -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb shell am instrument -w -r org.lemma.hardwarelab.test/androidx.test.runner.AndroidJUnitRunner
-adb install -r apps/android/app/build/onyx/outputs/apk/debug/app-debug.apk
-adb install -t -r apps/android/app/build/onyx/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-adb shell am instrument -w -r org.lemma.hardwarelab.onyx.test/androidx.test.runner.AndroidJUnitRunner
-```
-
-| Variant | APK | Package | SHA-256 |
-|---|---|---|---|
-| Android baseline | `apps/android/app/build/outputs/apk/debug/app-debug.apk` | `org.lemma.hardwarelab` | `f30bd91c5b103a015bfc363b0b065576ccad8fa5020664171dbc666255fd1b95` |
-| Optional ONYX | `apps/android/app/build/onyx/outputs/apk/debug/app-debug.apk` | `org.lemma.hardwarelab.onyx` | `cd7579b1728146dd333ba0f5b1764faa72ada4d455edbfe0c3072988b9a900fa` |
-
-AAPT reports no Android permissions for the baseline and no Android system permissions for ONYX; the latter retains only its app-scoped AndroidX dynamic-receiver permission. The APKs are generated locally and are not committed.
-
-The ONYX `Application` uses `HiddenApiBypass.addHiddenApiExemptions("")` as a process-local non-public API workaround. The empty prefix is broad; narrower class-signature prefixes are supported by the library, but the vendor-required hidden classes are undocumented and no narrower exemption was guessed or tested.
-
-Pinned ONYX artifacts: `onyxsdk-pen:1.5.4.4`, `onyxsdk-device:1.3.5.3`, resolved `onyxsdk-base:1.8.5.5`, HiddenApiBypass 4.3. Vendor SDK POMs declare BSD-3-Clause, but AAR notices are absent and transitive binary license metadata is incomplete/conflicting. Keep this build local; do not redistribute until license obligations are resolved.
-
-Host-only warnings did not block either build: the shell wrapper emitted an invalid `ulimit -n` query; Gradle warned that SDK `platform-tools` was not installed/accepted in the local SDK; the ONYX base AAR emitted malformed format-string resource warnings and native libraries were packaged unstripped. Kotlin also warns about deprecated system-bar APIs.
-
-## Physical Go103 observations
-
-- Both final APKs installed with `adb install -r`, launched, force-stopped, and relaunched on Go103 without clearing app data. Their packages had been disabled by the user; they were enabled only for testing and restored to `disabled-user` afterward.
-- Both local HTML pages rendered on the actual device. Native page bounds remained `Bounds(0, 0, 1378.0001, 1960.9281)` across page changes and backend status; the page-local ONYX limit was consistently `Rect(0, 0 - 1378, 1960)`. Backend selector overlay did not change page geometry.
-- Standard Android backend received real EMR stylus `PEN` events. One observed stroke contained 823 samples; event age was 7 ms and the first `onDraw` occurred 12 ms after app receipt. The stroke was captured and persisted. These values are application-side timings, not visible panel latency.
-- Earlier baseline APK physical Ask test: ambiguous selection surfaced without an automatic block choice; explicit selection produced the deterministic answer. This was not repeated with the corrected build.
-- **Earlier ONYX APK only** (SHA-256 `7257237442b3012fefb719f4403b87e0bc1db615bb4c477c76eeb129355c88ab`): the maintainer traced one circle around the fixture equation. Logcat recorded ONYX pen begin/end, a 249-sample point list, vector commit, and save. The maintainer reported live ink following the pen and finishing aligned; “no perceived lag” is subjective. This does not qualify the corrected build.
-- **Final ONYX APK:** TouchHelper init and raw drawing enable succeeded on the exact device. Session 1 attached with geometry 1378×1961 and limit rect 0..1378×1960; a page switch closed it and attached session 2, home/reader recreation attached session 3, and pause/resume attached session 4. Every session reported “raw input not yet verified.” No final-build physical pen event occurred.
-- Final diagnostic export showed requested ONYX, effective Android after reader closure, initialized ONYX session 1 (closed), and “no raw callback committed”; SDK process initialization succeeded and no init error was reported.
-
-## Physical-device persistence benchmark
-
-Instrumented on the Go103 in both APK variants. A synthetic full sheet of 500 strokes × 24 samples (341,331 serialized bytes) was saved 40 times after one warm-up. These are synchronous serialization/disk timings, not sustained handwriting or pen-to-photon measurements.
-
-| Variant | Encode p50/p95 | Explicit fsync p50/p95 | Full save p50/p95 |
-|---|---:|---:|---:|
-| Android baseline | 54.244 / 63.816 ms | 7.881 / 12.051 ms | 63.219 / 74.160 ms |
-| ONYX | 58.695 / 61.905 ms | 8.594 / 12.012 ms | 66.340 / 73.736 ms |
-
-No asynchronous or multi-file persistence architecture was introduced. The synthetic benchmark does not establish performance during sustained physical writing.
-
-## H01–H10 matrix
-
-| ID | Status | Evidence / remaining work |
+| Variant | APK path | SHA-256 |
 |---|---|---|
-| H01 | PASS (both variants) | Both final APKs installed, launched, force-stopped, and relaunched. App data was retained. |
-| H02 | PARTIAL | An earlier Android-baseline build received a physical EMR stroke (823 samples; first app `onDraw` 12 ms after app receipt) and persisted it. These are app-side timestamps, not panel latency; no final-build stylus stroke was possible. |
-| H03 | PARTIAL | Earlier ONYX build: one physical callback/commit/live aligned ink. Final ONYX: SDK init, raw enable, geometry limit, page/recreation/pause-resume lifecycle verified; no physical raw callback or live ink with the final build. |
-| H04 | NOT TESTED | No high-frame-rate camera, visible-latency samples, median/P95, panel stalls, or stock BOOX Notes comparison. Maintainer's “no perceived lag” on the earlier build is subjective only. |
-| H05 | PARTIAL | Final ONYX issued GU partial and GC full refresh requests on-device without crashing. The panel-visible flash/ghosting effect was not observed or measured. |
-| H06 | PARTIAL | Earlier physical baseline Ask exposed ambiguity and required explicit selection. Final JVM tests cover erased strokes, distant question groups, and ambiguous semantic candidates; no final-build physical annotation was made. |
-| H07 | PASS (vector restore) | Existing ONYX vector history (22 strokes) loaded after final APK process restart; interrupted AtomicFile write restored the old sheet, malformed JSON was rejected without changing its bytes, and annotation serialization is unit-tested. The restored sheet had no saved answer. |
-| H08 | PASS (short session) | Final reader rendered both pages; page geometry and ONYX drawing limits stayed constant across page change, dialog, reader recreation, and pause/resume. No crash observed. Answer-region resize was not physically exercised. |
-| H09 | PASS (reader smoke) | With Wi-Fi disabled, final baseline APK remained open and rendered its local reader page. Wi-Fi was re-enabled and reconnected; both APK manifests have no `INTERNET` permission. |
-| H10 | NOT TESTED | No person performed a ≥10-minute sustained read/write session. The repeated-save benchmark is not an H10 substitute. |
+| Android baseline | `apps/android/app/build/outputs/apk/debug/app-debug.apk` | `f3b7523c3deae7efc9cca1395e90d6f98dc121b7651516a8775f10fbb67418d4` |
+| Optional ONYX | `apps/android/app/build/onyx/outputs/apk/debug/app-debug.apk` | `0ac34b1f63f7752ef469f1be3c7d1b55f34230f047641764629788a9023fbfb9` |
 
-## Latency and refresh limits
+AAPT permission checks: baseline requests no Android permissions. ONYX requests no Android system permission; it declares only `org.lemma.hardwarelab.onyx.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`, scoped to the app.
 
-No camera frame rate, measurement resolution, visible-latency sample count, median, P95, panel stalls, or BOOX Notes baseline exists. The suggested ≤50 ms median and ≤100 ms P95 targets remain unmeasured. User feedback on one earlier ONYX stroke was “no perceived lag” only. GU/GC requests were issued, but panel response/ghosting needs human observation. App event arrival, `onDraw`, and persistence timings do not establish pen-to-photon latency.
+### Build and CI warnings
 
-## Candidate decision and maintainer actions
+Builds passed with non-fatal host/tool warnings: Git Bash could not query `ulimit -n`; the local Android SDK lacked an accepted/installed `platform-tools` package (a separate local `adb.exe` was used); manifest `tools:remove`/`tools:replace` entries reported no matching declarations; Kotlin reports deprecated system-bar APIs. ONYX additionally emits vendor `format_minutes_seconds` resource-format warnings and packages `libc++_shared.so`, `libmmkv.so`, `libneopen_jni.so`, and `libonyx_pen_touch_reader.so` unstripped. Hosted Actions warned that checkout/setup-java/Android setup actions target deprecated Node 20 and setup-java v4 will stop receiving updates. None caused a build failure. No warning was suppressed or mistaken for device evidence.
 
-Recommendation: keep WebView + native vector overlay, with Android MotionEvent as the dependable baseline and ONYX TouchHelper optional/experimental. One earlier ONYX stroke justifies continued qualification, not production selection. Final lifecycle and SDK initialization work on the Go103, but corrected raw input remains unverified; latency, panel refresh, palm/eraser, and sustained-use evidence are missing. Decision remains **PENDING HARDWARE VALIDATION**. See the [technical reconnaissance](research/p0-boox-technical-reconnaissance.md) and [decision record](decisions/p0-reader-and-ink-candidate.md).
+## P0-S readiness matrix
 
-On the Go103:
+| Gate | Result | Evidence / remaining limit |
+|---|---|---|
+| S1 — non-blocking durable persistence | PASS | Immutable `PageKey` + `Sheet.Snapshot`; one sequential process writer; per-page revision ordering/coalescing; explicit dirty/pending/saving/saved/failed and retry; async reads; sync and replacement verification. Tests cover ordering, independent pages, failure/retry, interrupted `.new`/`.bak` recovery and latest durable reopen. Pending in-memory work can be lost on process death; contract is documented. |
+| S2 — capture lifecycle/callback ownership | PASS | Explicit activity/reader/geometry/focus/modal eligibility; fake backend lifecycle, focus, geometry, teardown failures and stale callbacks tested. Completed callbacks are drained only while their session/page ownership remains valid; callbacks after sealing are rejected; unfinished strokes are canceled. Uncertain ONYX teardown prevents opening a second session. Device tests exercise synthetic modal/navigation/activity lifecycle only. |
+| S3 — annotation integrity | PASS | Codec v3; formats 1 and 2 migrate to stable answer records. Multiple answers retain separate IDs, blocks, source stroke IDs, document/layout keys and timestamps. Erasure preserves history and answers; clear is explicit. Deterministic migration, restoration, invalid-reference, erase and independent-answer tests pass. |
+| S4 — UI state consistency | PASS | Erase mode propagates to new surfaces; Pen Test Clear targets the active sheet; duplicate Clear removed; Reader Clear refreshes answer state; ONYX eraser disabled pending verified support; Ask requires valid geometry; failed loads return Home; delayed callbacks reject disposed/suspended readers; save failures remain visible. Synthetic reader tests pass. |
+| S5 — deterministic tests | PASS | 41/41 JVM tests per variant and 5/5 synthetic Android instrumentation tests per variant. Instrumentation compiled and executed on a Go103; input was synthetic and is not hardware evidence. |
+| S6 — CI | PASS | Minimal PR/push matrix uses JDK 17, SDK 35, wrapper-JAR SHA verification, Gradle dependency verification, read-only `contents`, baseline and ONYX build/test/AndroidTest compilation. Both jobs succeeded on revision `9d76856515f04b02d92c30b88f27992e34b107ab`. No APK artifacts are published. |
+| S7 — dependency/licensing audit | PASS WITH ONYX RESTRICTION | Runtime dependency trees and SHA-256 verification metadata are recorded. Baseline POMs declare Apache-2.0. ONYX includes BSD-3-Clause SDK POMs, Apache-2.0 HiddenApiBypass and GPL-3.0 `hugo-annotations`; AAR notices and several transitive license declarations are missing/conflicting. **No ONYX redistribution clearance is claimed.** |
 
-1. Connect/unlock over USB; confirm `adb devices -l` reports `device`, then check `adb shell getprop ro.product.model` is `Go103`. Record the current firmware before testing.
-2. Install the baseline APK with `adb -s SERIAL install -r apps/android/app/build/outputs/apk/debug/app-debug.apk`. Install the optional experimental build with `adb -s SERIAL install -r apps/android/app/build/onyx/outputs/apk/debug/app-debug.apk`. If either package is disabled, temporarily enable it with `adb -s SERIAL shell pm enable --user 0 PACKAGE`; restore its prior enablement state after testing. Do not clear app data.
-3. Launch the chosen package (`org.lemma.hardwarelab` or `org.lemma.hardwarelab.onyx`), open Document reader → Backend → ONYX TouchHelper candidate. Confirm status says raw input is awaiting verification. The final build has not yet received a physical stylus stroke. Draw around the equation; observe live ink and alignment; after pen-up inspect callback, committed vector, page navigation and process-restart persistence.
-4. Repeat with the Android baseline and compare palm/finger interaction and the native eraser. Test a direct unambiguous paragraph and an ambiguous margin annotation; verify the latter does not auto-select.
-5. Compare baseline, ONYX and stock BOOX Notes under the same conditions with external video ≥120 fps and ≥30 strokes per path. Record camera fps, frame-based measurement uncertainty, median, P95 and stalls. Do not use app event/onDraw timing as panel latency.
-6. Observe GU/partial and GC/full refresh, page transitions, clearing and answer display in person. Run airplane mode and a ≥10-minute session; note crashes or lost ink.
-7. Collect `adb -s SERIAL logcat -d -s LemmaLab:I AndroidRuntime:E` and Diagnostics → Copy device report. Review for personal handwriting before sharing; do not send screenshots or ink unless authorized.
+## Persistence benchmark
 
-Current decision remains **PENDING HARDWARE VALIDATION**. Do not advance to P1.
+Instrumented on the Go103 using synthetic data: 500 strokes × 24 samples (12,000 samples), **341,357 serialized bytes**, 40 sequential saves. p50/p95 in milliseconds. “Write/sync/verify” includes file write, explicit `fd.sync()`, `finishWrite()`, and verification of the base bytes and absence of `.new`/`.bak`. “End-to-end durable” runs from request through successful completion; it is not UI-thread time.
+
+| Stage (p50 / p95) | Baseline | ONYX |
+|---|---:|---:|
+| UI snapshot preparation | 0.554 / 1.443 | 0.216 / 0.453 |
+| Queue submission | 0.415 / 0.759 | 0.192 / 0.362 |
+| Background serialization | 46.137 / 52.701 | 46.028 / 56.964 |
+| Background write + sync + verification | 11.892 / 13.948 | 11.512 / 14.664 |
+| End-to-end durable completion | 57.798 / 71.648 | 58.834 / 75.738 |
+
+The benchmark also logs queue wait, background-wait, write, sync, and finish/verify separately. It establishes stage timings for this synthetic sheet/device/run, not performance during physical handwriting. The previously supplied synchronous full-save benchmark—baseline p50/p95 63.219/74.160 ms; ONYX 66.340/73.736 ms; approximately 341 KB—remains historical evidence with no final-APK attribution. Do not compare it as an apples-to-apples improvement claim.
+
+## Persistence durability boundary
+
+The UI copies an immutable snapshot before submitting it. Workers receive only immutable page identity and snapshot objects, never a UI-owned `Sheet`. A single process writer serializes revisions; a newer request for one page cannot be overwritten by an older queued revision. A failed immutable snapshot remains available for explicit retry and stays visible through navigation and lifecycle transitions. Pause, destruction and shutdown enqueue, but do not synchronously wait for, disk I/O.
+
+Android `AtomicFile.readFully()` can restore `.bak`; a stale `.new` is discarded when a base exists. A lone `.new` is not a valid saved page, and an interrupted first write without a base has no earlier durable page to recover. Android 12+ `finishWrite()` can log and swallow sync/close/rename failures. The writer explicitly syncs the file descriptor, runs `finishWrite()`, then verifies the base contents and that `.new`/`.bak` are absent; failures invoke `failWrite()` and are surfaced. The parent directory is not fsynced, so abrupt power loss can still lose a recently replaced filename. **Any requested snapshot not yet confirmed saved can be lost if the process is killed.** No background worker or queue survives process death.
+
+## Historical physical evidence and provenance
+
+These observations predate the current APKs and remain tied to their own provenance:
+
+- ONYX physical stroke: exact earlier APK SHA-256 `7257237442b3012fefb719f4403b87e0bc1db615bb4c477c76eeb129355c88ab`; original Go103; one maintainer-drawn circle produced a 249-sample raw list, vector commit and save. The maintainer reported live aligned ink and “no perceived lag”; this is subjective and not a latency measurement.
+- Android baseline physical stroke: 823 samples, event age 7 ms, first app `onDraw` 12 ms after app receipt. The observation’s exact APK SHA was not recorded; it is intentionally unassigned and is not attributed to either current APK.
+- Other historical package/build observations apply only to their recorded APKs; no old measurement is attributed to the hashes in this report.
+
+No physical pen, native eraser, palm-rejection or panel-visible test was performed in this session. Synthetic MotionEvents, SDK initialization, invalidation calls, callback tests, and `onDraw` timing are not substitutes for physical evidence.
+
+## P0-H remaining physical campaign
+
+On the original unmodified Go103, using each exact final APK SHA above:
+
+1. In ONYX mode, make a fresh physical stroke; verify raw callbacks, committed vectors, live ink during motion and restart persistence.
+2. Compare live ink with stock BOOX Notes on the same display using ≥120-fps video and ≥30 strokes per path; record uncertainty, median/p95 visible latency, stalls and alignment.
+3. Observe panel-visible GU/GC refresh and ghosting; a software request alone is not evidence.
+4. Make fresh unambiguous and ambiguous physical annotations; test native eraser and palm rejection.
+5. Read/write for at least ten minutes, enable airplane mode and verify reader, ink and reopen behavior.
+
+Record device/firmware/date and each result against the exact APK SHA. Do not change firmware/security settings or introduce speculative workarounds. See [`docs/p0-hardware.md`](p0-hardware.md).
