@@ -53,6 +53,9 @@ internal class LabLog {
         }
         appendLine("Verified raw input: $raw")
         appendLine("ONYX initialization failure: ${backend.failure ?: "none"}")
+        appendLine("Capture eligibility: resumed=${backend.resumed}, interactive=${backend.interactive}")
+        appendLine("Hardware capture gate: " +
+            (backend.teardownBlockedBy?.let { "blocked by ONYX session $it (teardown could not be verified)" } ?: "open"))
         appendLine("ONYX SDK process initialization: ${LabApplication.sdkStatus}")
         val devices = InputDevice.getDeviceIds().asSequence().mapNotNull { InputDevice.getDevice(it) }.filter {
             it.supportsSource(InputDevice.SOURCE_STYLUS) || it.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)

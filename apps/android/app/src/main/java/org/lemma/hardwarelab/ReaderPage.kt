@@ -1,6 +1,5 @@
 package org.lemma.hardwarelab
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
@@ -16,9 +15,10 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import kotlin.math.min
 
-internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
+internal class ReaderPage(
     context: Context, private val pageId: String, private val ink: InkView,
-    private val onGeometry: (PageGeometry?) -> Unit, private val status: (String) -> Unit,
+    private val onGeometry: (PageGeometry?) -> Unit,
+    private val status: (String) -> Unit, private val onFailure: (String) -> Unit,
 ) : FrameLayout(context) {
     var blocks: List<Block> = emptyList()
         private set
@@ -50,33 +50,44 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
                     assetLoader.shouldInterceptRequest(url)
                 } else null
                 if (request.isForMainFrame) view.post {
-                    status(if (response == null) "Bundled page asset not found: ${url.path}" else "Bundled page asset served.")
+                    if (!disposed) status(if (response == null) "Bundled page asset not found: ${url.path}" else "Bundled page asset served.")
                 }
                 return response ?: forbidden()
             }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                if (url == assetUrl) status("Loading bundled page…")
+                if (url == assetUrl && !disposed) status("Loading bundled page…")
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
-                if (request.isForMainFrame) status("Bundled page load failed: ${error.description} (${error.errorCode}).")
+                if (request.isForMainFrame) fail("Bundled page load failed: ${error.description} (${error.errorCode}).")
             }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
-                if (request.isForMainFrame) status("Bundled page HTTP error: ${response.statusCode}.")
+                if (request.isForMainFrame) fail("Bundled page HTTP error: ${response.statusCode}.")
             }
             override fun onPageFinished(view: WebView, finished: String) {
-                if (finished == assetUrl) {
+                if (finished == assetUrl && !disposed) {
                     loaded = true
                     status("Page loaded; reader ${width}×${height}, WebView ${view.width}×${view.height}.")
                     measurePage()
                 }
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                dispose()
-                status("WebView renderer ended. Reopen Reader to retry.")
+                if (!disposed) {
+                    val message = "WebView renderer ended. Reopen Reader to retry."
+                    dispose()
+                    status(message)
+                    onFailure(message)
+                }
                 return true
             }
         }
         loadUrl(assetUrl)
+    }
+
+    private fun fail(message: String) {
+        if (disposed) return
+        suspendGeometry()
+        status(message)
+        onFailure(message)
     }
 
     init {
@@ -110,9 +121,10 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
 
     fun suspendGeometry() {
         generation++
+        // Close/drain the backend while the old geometry still belongs to this target.
+        onGeometry(null)
         ink.geometry = null
         blocks = emptyList()
-        onGeometry(null)
     }
 
     fun refreshGeometry() {
@@ -153,8 +165,7 @@ internal class ReaderPage @SuppressLint("SetJavaScriptEnabled") constructor(
                 status("$pageId ready · ${blocks.size} blocks · viewport ${web.width}×${web.height} px · CSS ${css.x}×${css.y} · DPR ${dom.getDouble("dpr")}")
             } catch (e: Exception) {
                 blocks = emptyList()
-                suspendGeometry()
-                status("Page geometry not available (${e.javaClass.simpleName}). Reopen Reader to retry.")
+                fail("Page geometry unavailable (${e.javaClass.simpleName}). Reopen Reader to retry.")
             }
         }
     }

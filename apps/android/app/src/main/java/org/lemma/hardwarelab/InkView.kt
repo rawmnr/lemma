@@ -17,6 +17,12 @@ internal class InkView(context: Context, private val log: LabLog, private val co
     var geometry: PageGeometry? = null
         set(value) { cancelStroke(); field = value; rebuild() }
     var eraseMode = false
+    var inputEligible = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) cancelStroke()
+        }
     var nativeCandidate = false
         set(value) { cancelStroke(); field = value }
 
@@ -40,8 +46,11 @@ internal class InkView(context: Context, private val log: LabLog, private val co
         }
     }
     private val traces = linkedMapOf<String, Trace>()
-    private class Capture(val tool: Tool, val trace: Trace, val arrival: Long, val sourceTime: Long?, val raw: Boolean) {
-        val samples = mutableListOf<Sample>()
+    private class Capture(
+        val tool: Tool, val trace: Trace, val arrival: Long, val sourceTime: Long?,
+        val raw: Boolean, val samples: MutableList<Sample> = mutableListOf(),
+    ) {
+        var rejectedSamples = 0
     }
     private var capture: Capture? = null
     private var drawTiming: Capture? = null
@@ -87,7 +96,7 @@ internal class InkView(context: Context, private val log: LabLog, private val co
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (nativeCandidate || geometry == null) return true
+        if (!inputEligible || nativeCandidate || geometry == null) return true
         val index = event.actionIndex
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -142,16 +151,45 @@ internal class InkView(context: Context, private val log: LabLog, private val co
     fun add(point: Point, timeMs: Long?, pressure: Float?, historical: Boolean = false) {
         val current = capture ?: return
         val g = geometry ?: return
-        if (!point.x.isFinite() || !point.y.isFinite()) return
+        // Android input rejects invalid/outside samples individually; the next valid point joins the prior accepted point.
+        if (!point.finite) {
+            current.rejectedSamples++
+            return
+        }
         val availablePressure = pressure?.takeIf(Float::isFinite)
-        current.samples.add(Sample(g.normalize(point), timeMs, availablePressure))
+        val normalized = g.normalize(point)
+        if (normalized.x !in 0f..1f || normalized.y !in 0f..1f) {
+            current.rejectedSamples++
+            return
+        }
+        current.samples.add(Sample(normalized, timeMs, availablePressure, if (current.raw) point else null))
         current.trace.add(point)
         log.sample(if (current.raw) "ONYX" else "Android", current.tool, !historical, historical, availablePressure)
     }
 
     fun finish(point: Point, timeMs: Long?, pressure: Float?) {
-        val current = capture ?: return
         add(point, timeMs, pressure)
+        commitCapture()
+    }
+
+    /** Commits a complete ONYX list without synthesizing or duplicating a pen-up sample. */
+    fun commitRaw(tool: Tool, samples: MutableList<Sample>): Boolean {
+        val g = geometry ?: return false
+        if (!inputEligible || capture != null || samples.isEmpty()) return false
+        for (sample in samples) {
+            val source = sample.sourcePoint ?: return false
+            if (!g.page.contains(source) || g.normalize(source) != sample.point) return false
+        }
+        val first = samples.first()
+        val trace = Trace(checkNotNull(first.sourcePoint))
+        for (index in 1 until samples.size) trace.add(checkNotNull(samples[index].sourcePoint))
+        capture = Capture(tool, trace, SystemClock.uptimeMillis(), first.timeMs, true, samples)
+        commitCapture()
+        return true
+    }
+
+    private fun commitCapture() {
+        val current = capture ?: return
         capture = null
         pointer = -1
         val stroke = Stroke(UUID.randomUUID().toString(), current.tool, current.samples)
@@ -160,7 +198,10 @@ internal class InkView(context: Context, private val log: LabLog, private val co
         else traces.keys.retainAll(sheet.visible.mapTo(hashSetOf(), Stroke::id))
         if (current.raw && stroke.tool == Tool.PEN) drawTiming = current
         postInvalidateOnAnimation()
-        log.event("${if (current.raw) "ONYX callback" else "Android event"}: ${stroke.tool} end, ${stroke.samples.size} samples; capture ${SystemClock.uptimeMillis() - current.arrival} ms")
+        val clipped = if (current.rejectedSamples == 0) "" else
+            "; ${current.rejectedSamples} outside/non-finite Android samples rejected (in-page samples retained)"
+        log.event("${if (current.raw) "ONYX callback" else "Android event"}: ${stroke.tool} end, " +
+            "${stroke.samples.size} samples; capture ${SystemClock.uptimeMillis() - current.arrival} ms$clipped")
         committed(stroke)
     }
 

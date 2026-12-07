@@ -1,12 +1,20 @@
 package org.lemma.hardwarelab
 
+import java.util.Collections
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 
-internal data class Point(val x: Float, val y: Float)
+internal data class Point(val x: Float, val y: Float) {
+    val finite get() = x.isFinite() && y.isFinite()
+}
 internal data class Bounds(val left: Float, val top: Float, val right: Float, val bottom: Float) {
     val width get() = right - left
     val height get() = bottom - top
+    val ordered get() = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+        width >= 0f && height >= 0f
+    val inPage get() = ordered && left in 0f..1f && top in 0f..1f &&
+        right in 0f..1f && bottom in 0f..1f
     fun contains(p: Point) = p.x >= left && p.x <= right && p.y >= top && p.y <= bottom
     fun intersects(other: Bounds) = left <= other.right && right >= other.left &&
         top <= other.bottom && bottom >= other.top
@@ -17,7 +25,7 @@ internal data class Bounds(val left: Float, val top: Float, val right: Float, va
 
 // Both native views share a parent. WebView DOM coordinates are viewport-relative CSS pixels.
 internal class PageGeometry(val page: Bounds) {
-    init { require(page.width.isFinite() && page.height.isFinite() && page.width > 0 && page.height > 0) }
+    init { require(page.ordered && page.width > 0 && page.height > 0) }
 
     fun normalize(p: Point) = Point((p.x - page.left) / page.width, (p.y - page.top) / page.height)
     fun pixel(p: Point) = Point(page.left + p.x * page.width, page.top + p.y * page.height)
@@ -25,6 +33,7 @@ internal class PageGeometry(val page: Bounds) {
     companion object {
         fun cssToView(css: Bounds, viewportCss: Point, view: Bounds): Bounds {
             require(viewportCss.x.isFinite() && viewportCss.y.isFinite() && viewportCss.x > 0 && viewportCss.y > 0)
+            require(css.ordered && view.ordered && view.width > 0 && view.height > 0)
             val x = view.width / viewportCss.x
             val y = view.height / viewportCss.y
             return Bounds(view.left + css.left * x, view.top + css.top * y,
@@ -34,9 +43,22 @@ internal class PageGeometry(val page: Bounds) {
 }
 
 internal enum class Tool { PEN, ERASER }
-internal data class Sample(val point: Point, val timeMs: Long?, val pressure: Float?)
-internal data class Stroke(val id: String, val tool: Tool, val samples: List<Sample>) {
-    init { require(samples.isNotEmpty()) }
+// Point is layout-normalized; ONYX also retains its original view-pixel coordinates.
+internal data class Sample(val point: Point, val timeMs: Long?, val pressure: Float?, val sourcePoint: Point? = null) {
+    init {
+        require(point.finite && point.x in 0f..1f && point.y in 0f..1f)
+        require(sourcePoint?.finite != false && pressure?.isFinite() != false)
+    }
+}
+
+@ConsistentCopyVisibility
+internal data class Stroke private constructor(val id: String, val tool: Tool, val samples: List<Sample>) {
+    companion object {
+        operator fun invoke(id: String, tool: Tool, samples: List<Sample>): Stroke {
+            require(id.isNotBlank() && samples.isNotEmpty())
+            return Stroke(id, tool, frozen(samples))
+        }
+    }
     val bounds = samples.fold(samples.first().point.let { Bounds(it.x, it.y, it.x, it.y) }) { b, s ->
         val p = s.point
         Bounds(min(b.left, p.x), min(b.top, p.y), max(b.right, p.x), max(b.bottom, p.y))
@@ -47,44 +69,89 @@ internal data class PageKey(val document: String, val revision: String, val layo
     init { require(listOf(document, revision, layout, page).all { it.matches(Regex("[a-z0-9-]+")) }) }
     fun fileName() = listOf(document, revision, layout, page).joinToString("_") + ".json"
 }
-internal data class Block(val id: String, val text: String, val bounds: Bounds)
+internal data class Block(val id: String, val text: String, val bounds: Bounds) {
+    init { require(id.isNotBlank() && bounds.inPage && bounds.width > 0 && bounds.height > 0) }
+}
 internal data class Selection(val blocks: List<Block>, val bounds: Bounds?, val strokes: List<Stroke>)
 internal data class Question(val key: PageKey, val block: Block, val ink: List<Stroke>)
-internal data class Annotation(val blockId: String, val strokeIds: List<String>, val bounds: Bounds,
-                               val createdAtMs: Long, val answer: String)
+@ConsistentCopyVisibility
+internal data class Annotation private constructor(
+    val id: String, val blockId: String, val strokeIds: List<String>, val bounds: Bounds,
+    val createdAtMs: Long, val answer: String,
+) {
+    companion object {
+        operator fun invoke(id: String, blockId: String, strokeIds: List<String>, bounds: Bounds,
+                            createdAtMs: Long, answer: String): Annotation {
+            require(id.isNotBlank() && blockId.isNotBlank() && bounds.inPage)
+            require(strokeIds.isNotEmpty() && strokeIds.toSet().size == strokeIds.size)
+            return Annotation(id, blockId, frozen(strokeIds), bounds, createdAtMs, answer)
+        }
+    }
+}
+
+private fun <T> frozen(values: Collection<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
+
 internal class Sheet(
-    val strokes: MutableList<Stroke> = mutableListOf(),
-    var annotation: Annotation? = null,
+    strokes: List<Stroke> = emptyList(),
+    annotations: List<Annotation> = emptyList(),
     questionSelection: Collection<String>? = null,
 ) {
-    val visible = mutableListOf<Stroke>()
+    private val history = strokes.toMutableList()
+    private val visibleInk = mutableListOf<Stroke>()
+    private val answers = annotations.toMutableList()
     private val questionIds = linkedSetOf<String>()
-    val questionStrokes get() = visible.filter { it.id in questionIds }
+    val strokes: List<Stroke> = Collections.unmodifiableList(history)
+    val visible: List<Stroke> = Collections.unmodifiableList(visibleInk)
+    val annotations: List<Annotation> = Collections.unmodifiableList(answers)
+    val questionStrokes get() = visibleInk.filter { it.id in questionIds }
 
     init {
-        strokes.forEach { stroke ->
-            if (stroke.tool == Tool.PEN) visible.add(stroke)
-            else visible.removeAll { erases(stroke, it) }
+        val byId = history.associateBy(Stroke::id)
+        require(byId.size == history.size) { "Duplicate stroke ID" }
+        require(answers.map(Annotation::id).toSet().size == answers.size) { "Duplicate annotation ID" }
+        val answered = hashSetOf<String>()
+        require(answers.all { a -> a.strokeIds.all { byId[it]?.tool == Tool.PEN && answered.add(it) } }) {
+            "Annotation references missing, reused or non-pen strokes"
         }
-        val selected = questionSelection ?: visible.filter { it.id !in annotation?.strokeIds.orEmpty() }.map(Stroke::id)
-        val visibleIds = visible.mapTo(hashSetOf(), Stroke::id)
-        require(selected.all { it in visibleIds }) { "Question selection must reference visible pen strokes" }
+        history.forEach(::updateVisible)
+        val selected = questionSelection ?: visibleInk.map(Stroke::id).filterNot(answered::contains)
+        val visibleIds = visibleInk.mapTo(hashSetOf(), Stroke::id)
+        require(selected.all { it in visibleIds && it !in answered } && selected.toSet().size == selected.size) {
+            "Question selection must reference distinct visible unanswered pen strokes"
+        }
         questionIds.addAll(selected)
     }
 
-    fun append(stroke: Stroke) {
-        strokes.add(stroke)
-        if (stroke.tool == Tool.PEN) {
-            visible.add(stroke)
-            questionIds.add(stroke.id)
-        } else {
-            visible.removeAll { erases(stroke, it) }
-            questionIds.retainAll(visible.mapTo(hashSetOf(), Stroke::id))
+    private fun updateVisible(stroke: Stroke) {
+        if (stroke.tool == Tool.PEN) visibleInk.add(stroke)
+        else visibleInk.removeAll {
+            erases(stroke, it).also { erased -> if (erased) questionIds.remove(it.id) }
         }
     }
 
-    fun consumeQuestion(ids: Collection<String>) { questionIds.removeAll(ids.toSet()) }
-    fun clear() { strokes.clear(); visible.clear(); questionIds.clear(); annotation = null }
+    fun append(stroke: Stroke) {
+        history.add(stroke)
+        updateVisible(stroke)
+        if (stroke.tool == Tool.PEN) questionIds.add(stroke.id)
+    }
+
+    fun recordAnswer(blockId: String, ids: List<String>, bounds: Bounds, createdAtMs: Long, answer: String): Annotation {
+        require(ids.all(questionIds::contains)) { "Only unanswered visible strokes can be answered" }
+        return Annotation(UUID.randomUUID().toString(), blockId, ids, bounds, createdAtMs, answer).also {
+            answers.add(it)
+            questionIds.removeAll(ids.toSet())
+        }
+    }
+
+    // Samples and answer references are frozen at construction; only the outer collections need copying.
+    class Snapshot(sheet: Sheet) {
+        val strokes = frozen(sheet.history)
+        val annotations = frozen(sheet.answers)
+        val questionIds = frozen(sheet.questionIds)
+        fun toSheet() = Sheet(strokes, annotations, questionIds)
+    }
+
+    fun clear() { history.clear(); visibleInk.clear(); questionIds.clear(); answers.clear() }
 }
 
 /** Groups selected pen strokes within a 3.5%-of-page normalized proximity; distinct groups require explicit Ask selection. */
@@ -113,6 +180,7 @@ internal fun select(
     marginLeft: Float,
     selectedStrokeIds: Set<String> = sheet.questionStrokes.mapTo(hashSetOf(), Stroke::id),
 ): Selection {
+    require(marginLeft.isFinite() && marginLeft in 0f..1f)
     val strokes = sheet.questionStrokes.filter { it.id in selectedStrokeIds }
     val bounds = strokes.map(Stroke::bounds).reduceOrNull(Bounds::union)
         ?: return Selection(emptyList(), null, emptyList())

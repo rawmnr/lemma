@@ -1,35 +1,75 @@
 package org.lemma.hardwarelab
 
-import androidx.test.platform.app.InstrumentationRegistry
+import android.content.Context
+import android.os.SystemClock
 import android.util.AtomicFile
 import android.util.Log
+import androidx.test.platform.app.InstrumentationRegistry
 import junit.framework.TestCase
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class PageStoreInstrumentedTest : TestCase() {
-    private fun store() = PageStore(InstrumentationRegistry.getInstrumentation().targetContext)
-    private fun atomic(page: String) = AtomicFile(File(InstrumentationRegistry.getInstrumentation().targetContext.filesDir,
-        PageKey("p0-atomic-test", "r1", "test-layout", page).fileName()))
-    private val page = PageKey("p0-atomic-test", "r1", "test-layout", "interrupted")
+    private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private fun store() = PageStore.get(context)
+    private fun key(page: String) = PageKey("p0-atomic-test", "r1", "test-layout", page)
+    private fun atomic(page: String) = AtomicFile(File(context.filesDir, key(page).fileName()))
+    private fun reopen(file: AtomicFile, key: PageKey) = file.openRead().use {
+        SheetCodec.decode(key, String(it.readBytes(), Charsets.UTF_8))
+    }
+
+    private fun awaitDurable(store: PageStore, key: PageKey, revision: Long) {
+        val done = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>()
+        val remove = store.observe(key) { state ->
+            if (state.failed && state.requestedRevision >= revision) {
+                failure.set(state.error ?: AssertionError("Save failed without an error"))
+                done.countDown()
+            } else if (state.saved && state.durableRevision >= revision) done.countDown()
+        }
+        try {
+            assertTrue("revision $revision did not reach a terminal save state", done.await(30, TimeUnit.SECONDS))
+            failure.get()?.let { throw AssertionError("revision $revision failed", it) }
+            assertTrue("requested revision is not durable", store.status(key).durableRevision >= revision)
+        } finally {
+            remove()
+        }
+    }
 
     fun testInterruptedAtomicWriteRestoresPreviousSheet() {
-        val file = atomic(page.page)
+        val page = "interrupted-${SystemClock.elapsedRealtime()}"
+        val key = key(page)
+        val file = atomic(page)
+        val store = store()
         try {
-            val original = Sheet(mutableListOf(Stroke("saved", Tool.PEN, listOf(
+            val original = Sheet(listOf(Stroke("saved", Tool.PEN, listOf(
                 Sample(Point(.2f, .3f), 1L, .5f), Sample(Point(.25f, .35f), 2L, .6f)))))
-            store().save(page, original)
-            val partial = file.startWrite()
-            partial.write("partial".toByteArray(Charsets.UTF_8))
+            val revision = store.submit(key, Sheet.Snapshot(original))
+            awaitDurable(store, key, revision)
+            assertFalse(File(context.filesDir, "${key.fileName()}.bak").exists())
+            assertFalse(File(context.filesDir, "${key.fileName()}.new").exists())
+            var partial = file.startWrite()
+            partial.write("failed".toByteArray(Charsets.UTF_8))
             file.failWrite(partial)
-            assertEquals(original.strokes, store().load(page).strokes)
+            assertEquals(original.strokes, reopen(file, key).strokes)
+
+            partial = file.startWrite()
+            partial.write("interrupted".toByteArray(Charsets.UTF_8))
+            partial.close() // emulate process death: do not call finishWrite or failWrite
+            assertEquals(original.strokes, reopen(file, key).strokes)
+            assertFalse(File(context.filesDir, "${key.fileName()}.bak").exists())
+            assertFalse(File(context.filesDir, "${key.fileName()}.new").exists())
         } finally {
             file.delete()
         }
     }
 
     fun testMalformedPageRemainsUntouchedWhenLoadRejectsIt() {
-        val key = page.copy(page = "malformed")
-        val file = atomic(key.page)
+        val page = "malformed-${SystemClock.elapsedRealtime()}"
+        val key = key(page)
+        val file = atomic(page)
         try {
             val malformed = "{malformed".toByteArray(Charsets.UTF_8)
             file.startWrite().also { it.write(malformed); file.finishWrite(it) }
@@ -45,19 +85,39 @@ class PageStoreInstrumentedTest : TestCase() {
             file.delete()
         }
     }
-    fun testSyntheticFullSheetPersistenceCostOnDevice() {
-        val key = page.copy(page = "benchmark")
-        val file = atomic(key.page)
+
+    fun testSyntheticFullSheetPersistenceStagesOnDevice() {
+        val page = "benchmark-${SystemClock.elapsedRealtime()}"
+        val key = key(page)
+        val file = atomic(page)
+        val store = store()
         try {
-            val sheet = Sheet((0 until 500).mapTo(mutableListOf()) { stroke ->
+            val sheet = Sheet((0 until 500).map { stroke ->
                 Stroke("s$stroke", Tool.PEN, (0 until 24).map { sample ->
                     Sample(Point((sample % 100) / 100f, (stroke % 100) / 100f),
-                        (stroke * 24L + sample), sample / 23f)
+                        stroke * 24L + sample, sample / 23f)
                 })
             })
-            val store = store()
-            store.save(key, sheet) // Warm-up; exclude it from the reported distribution.
-            val timings = List(40) { store.save(key, sheet) }
+            val warmup = store.submit(key, Sheet.Snapshot(sheet))
+            awaitDurable(store, key, warmup)
+
+            val snapshotNanos = LongArray(40)
+            val submitNanos = LongArray(40)
+            val timing = ArrayList<SaveTiming>(40)
+            repeat(40) { index ->
+                var revision = 0L
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    val snapshotStart = System.nanoTime()
+                    val snapshot = Sheet.Snapshot(sheet)
+                    snapshotNanos[index] = System.nanoTime() - snapshotStart
+                    val submitStart = System.nanoTime()
+                    revision = store.submit(key, snapshot)
+                    submitNanos[index] = System.nanoTime() - submitStart
+                }
+                awaitDurable(store, key, revision)
+                timing += checkNotNull(store.status(key).timing)
+            }
+
             fun median(values: List<Long>): Long {
                 val sorted = values.sorted()
                 return (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2
@@ -65,15 +125,24 @@ class PageStoreInstrumentedTest : TestCase() {
             fun p95(values: List<Long>): Long = values.sorted()[(values.size * 95 + 99) / 100 - 1]
             fun stats(label: String, values: List<Long>) =
                 "$label p50=${median(values) / 1_000}us p95=${p95(values) / 1_000}us"
-            Log.i("LemmaLab", "Synthetic full-sheet save: 500 strokes × 24 samples; 40 synchronous writes; ${timings.last().byteCount} B; " +
+            val backgroundWrite = timing.map { it.writeNanos + it.syncNanos + it.finishNanos }
+            Log.i("LemmaLab", "Synthetic async persistence: 500 strokes × 24 samples; 40 serial saves; " +
+                "${timing.last().byteCount} B; main-thread snapshot + submit; " +
                 listOf(
-                    stats("encode", timings.map { it.encodeNanos }),
-                    stats("open", timings.map { it.openNanos }),
-                    stats("write", timings.map { it.writeNanos }),
-                    stats("fsync", timings.map { it.syncNanos }),
-                    stats("finish", timings.map { it.finishNanos }),
-                    stats("total", timings.map { it.encodeNanos + it.openNanos + it.writeNanos + it.syncNanos + it.finishNanos }),
+                    stats("snapshot", snapshotNanos.toList()),
+                    stats("queue-submit", submitNanos.toList()),
+                    stats("store-queue", timing.map { it.queueNanos }),
+                    stats("background-wait", timing.map { it.waitNanos }),
+                    stats("background-serialize", timing.map { it.serializeNanos }),
+                    stats("background-write", timing.map { it.writeNanos }),
+                    stats("background-sync", timing.map { it.syncNanos }),
+                    stats("background-finish+verify", timing.map { it.finishNanos }),
+                    stats("background-write+sync+verify", backgroundWrite),
+                    stats("end-to-end-durable", timing.map { it.e2eNanos }),
                 ).joinToString("; "))
+            assertFalse(File(context.filesDir, "${key.fileName()}.bak").exists())
+            assertFalse(File(context.filesDir, "${key.fileName()}.new").exists())
+            assertEquals(sheet.strokes, reopen(file, key).strokes)
         } finally {
             file.delete()
         }

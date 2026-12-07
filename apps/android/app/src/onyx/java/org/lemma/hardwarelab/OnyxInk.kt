@@ -38,19 +38,22 @@ internal object OnyxInk {
 
         fun dispatchLocked(name: String, action: () -> Unit = {}) {
             val number = ++sequence
-            main.post {
-                sessions.accept(session) {
-                    log.event("ONYX session ${session.id} callback #$number: $name")
-                    action()
-                }
+            val accepted = sessions.post(session, "#$number $name") {
+                log.event("ONYX session ${session.id} callback #$number: $name")
+                action()
             }
+            if (!accepted) {
+                log.event("ONYX session ${session.id} callback #$number: $name rejected (session sealed or closed)")
+            }
+            main.post { sessions.pump(session) }
         }
 
         fun dispatch(name: String, action: () -> Unit = {}) {
             synchronized(order) { dispatchLocked(name, action) }
         }
 
-        fun snapshot(points: TouchPointList) = points.points.map { RawPoint.from(it) }
+        fun snapshot(points: TouchPointList) =
+            points.points.map { RawPoint(it.x, it.y, it.timestamp, it.pressure) }
         fun commit(points: List<RawPoint>, tool: Tool) {
             if (ink.geometry?.page != bounds) {
                 log.event("ONYX session ${session.id} $tool capture rejected: page geometry changed")
@@ -60,23 +63,19 @@ internal object OnyxInk {
                 log.event("ONYX session ${session.id} $tool callback contained no samples")
                 return
             }
-            if (points.any { !bounds.contains(it.point) }) {
-                log.event("ONYX session ${session.id} $tool callback rejected: coordinates outside measured page")
+            val samples = RawStroke.samples(points, bounds)
+            if (samples == null) {
+                val offender = RawStroke.offending(points, bounds)
+                log.event("ONYX session ${session.id} $tool point list rejected: ${offender?.reason ?: "invalid page"} " +
+                    "(raw ${offender?.point})")
                 return
             }
-            val first = points.first()
-            if (!ink.start(tool, first.point, first.time, first.pressure, raw = true)) {
-                log.event("ONYX session ${session.id} $tool point-list could not start inside measured page")
+            if (!ink.commitRaw(tool, samples)) {
+                log.event("ONYX session ${session.id} $tool point list rejected by the current ink surface")
                 return
             }
-            for (i in 1 until points.lastIndex) {
-                val point = points[i]
-                ink.add(point.point, point.time, point.pressure)
-            }
-            val last = points.last()
-            ink.finish(last.point, last.time, last.pressure)
             sessions.verified(session)
-            log.event("ONYX session ${session.id} $tool point-list committed (${points.size} samples)")
+            log.event("ONYX session ${session.id} $tool point-list committed (${samples.size} samples)")
         }
 
         val callback = object : RawInputCallback() {
@@ -116,13 +115,16 @@ internal object OnyxInk {
         }
 
         var opened: TouchHelper? = null
+        var creationAttempted = false
         try {
             log.event("ONYX session ${session.id} TouchHelper initialization attempted on ink view (${ink.width}×${ink.height}); limit rect $rect")
-            opened = TouchHelper.create(ink, TouchHelper.FEATURE_SF_TOUCH_RENDER, callback)
-                .setStrokeWidth(2.5f)
+            creationAttempted = true
+            val created = TouchHelper.create(ink, TouchHelper.FEATURE_SF_TOUCH_RENDER, callback)
+            opened = created
+            val activeHelper = checkNotNull(created.setStrokeWidth(2.5f)
                 .setLimitRect(rect, emptyList())
-                .openRawDrawing()
-            val activeHelper = checkNotNull(opened)
+                .openRawDrawing())
+            opened = activeHelper
             activeHelper.setRawDrawingRenderEnabled(true)
             activeHelper.setStrokeColor(Color.BLACK).setStrokeWidth(2.5f)
                 .setStrokeStyle(TouchHelper.STROKE_STYLE_FOUNTAIN)
@@ -132,30 +134,41 @@ internal object OnyxInk {
             log.event("ONYX session ${session.id} TouchHelper initialized and raw drawing enabled")
             return AutoCloseable {
                 ink.nativeCandidate = false
-                runCatching { activeHelper.setRawDrawingEnabled(false) }
-                    .onFailure { log.event("ONYX session ${session.id} disable failed: $it") }
-                runCatching { activeHelper.closeRawDrawing() }
-                    .onFailure { log.event("ONYX session ${session.id} closeRawDrawing failed: $it") }
-                log.event("ONYX session ${session.id} TouchHelper teardown complete")
+                val failures = close(activeHelper)
+                if (failures.isEmpty()) {
+                    log.event("ONYX session ${session.id} TouchHelper teardown complete")
+                } else {
+                    val summary = failures.joinToString("; ") { "${it.javaClass.simpleName}: ${it.message}" }
+                    log.event("ONYX session ${session.id} TouchHelper teardown uncertain: $summary")
+                    throw RuntimeException("TouchHelper teardown failed: $summary")
+                }
             }
         } catch (e: Exception) {
-            opened?.let { close(it) }
+            val failures = opened?.let(::close).orEmpty()
+            if (creationAttempted && (opened == null || failures.isNotEmpty())) {
+                CaptureGate.engage(session.id)
+                log.event("ONYX session ${session.id} init cleanup uncertain; hardware gate latched")
+            }
+            failures.filter { it !== e }.forEach(e::addSuppressed)
             ink.nativeCandidate = false
             throw e
         } catch (e: LinkageError) {
-            opened?.let { close(it) }
+            val failures = opened?.let(::close).orEmpty()
+            if (creationAttempted && (opened == null || failures.isNotEmpty())) {
+                CaptureGate.engage(session.id)
+                log.event("ONYX session ${session.id} init cleanup uncertain; hardware gate latched")
+            }
+            failures.filter { it !== e }.forEach(e::addSuppressed)
             ink.nativeCandidate = false
             throw e
-        }
+    }
     }
 
-    private data class RawPoint(val point: Point, val time: Long?, val pressure: Float?) {
-        companion object { fun from(p: TouchPoint) = RawPoint(Point(p.x, p.y), p.timestamp, p.pressure) }
-    }
-
-    private fun close(helper: TouchHelper) {
-        runCatching { helper.setRawDrawingEnabled(false) }
-        runCatching { helper.closeRawDrawing() }
+    private fun close(helper: TouchHelper): List<Throwable> {
+        val failures = mutableListOf<Throwable>()
+        runCatching { helper.setRawDrawingEnabled(false) }.onFailure { failures.add(it) }
+        runCatching { helper.closeRawDrawing() }.onFailure { failures.add(it) }
+        return failures
     }
 }
 
