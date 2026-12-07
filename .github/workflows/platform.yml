@@ -1,0 +1,141 @@
+name: Platform CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test-only-password@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.23.0
+      - name: Activate pinned pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.26.0 --activate
+          pnpm --version
+      - name: Install frozen workspace
+        run: pnpm install --frozen-lockfile
+      - name: Check formatting and lint
+        run: |
+          pnpm format:check
+          pnpm lint
+      - name: Typecheck and build/test packages with real PostgreSQL
+        run: |
+          pnpm typecheck
+          pnpm test
+
+  deployment-and-browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.23.0
+      - name: Activate pinned pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@12.26.0 --activate
+      - name: Install frozen workspace
+        run: pnpm install --frozen-lockfile
+      - name: Build production image
+        run: docker build --tag rawmnr/lemma-platform:local .
+      - name: Create disposable Compose credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p secrets
+          postgres_password="$(openssl rand -hex 32)"
+          migrator_password="$(openssl rand -hex 32)"
+          app_password="$(openssl rand -hex 32)"
+          pgboss_password="$(openssl rand -hex 32)"
+          printf '%s' "$postgres_password" > secrets/postgres_bootstrap_password
+          printf '%s' "$migrator_password" > secrets/lemma_migrator_password
+          printf '%s' "$app_password" > secrets/lemma_app_password
+          printf '%s' "$pgboss_password" > secrets/lemma_pgboss_password
+          printf 'postgresql://lemma_migrator:%s@postgres:5432/lemma' "$migrator_password" > secrets/lemma_migrator_database_url
+          printf 'postgresql://lemma_app:%s@postgres:5432/lemma' "$app_password" > secrets/lemma_app_database_url
+          printf 'postgresql://lemma_pgboss:%s@postgres:5432/lemma' "$pgboss_password" > secrets/lemma_pgboss_database_url
+          openssl rand -hex 32 > secrets/better_auth_secret
+          openssl rand -base64 32 > secrets/provider_master_key
+          printf '%s' 'lemma-ci-admin-password' > secrets/first_admin_password
+          cp .env.example .env
+          sed -i 's|^LEMMA_BASE_URL=.*|LEMMA_BASE_URL=http://127.0.0.1:3000|' .env
+          sed -i 's|^LEMMA_TRUSTED_ORIGINS=.*|LEMMA_TRUSTED_ORIGINS=http://127.0.0.1:3000|' .env
+      - name: Start isolated Compose stack
+        run: docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml up --build -d --wait --wait-timeout 180
+      - name: Bootstrap administrator
+        run: >-
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml
+          --profile setup run --rm lemma-bootstrap create-admin
+          --email=admin@lemma.test --name="CI administrator"
+          --password-file=/run/secrets/first_admin_password
+      - name: Install Playwright Chromium
+        run: pnpm --filter @lemma/web exec playwright install --with-deps chromium
+      - name: Exercise browser, auth, routing, isolation and restart recovery
+        env:
+          LEMMA_E2E_ADMIN_EMAIL: admin@lemma.test
+          LEMMA_E2E_ADMIN_PASSWORD: lemma-ci-admin-password
+          LEMMA_E2E_LEARNER_PASSWORD: lemma-ci-learner-password
+          LEMMA_E2E_RESTART_AFTER_RUN: '1'
+        run: pnpm test:e2e
+      - name: Verify clean-database backup and restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres \
+            pg_dump -U lemma_bootstrap -d lemma --format=custom --file=/tmp/lemma.dump
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml cp postgres:/tmp/lemma.dump ./lemma-ci.dump
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml --profile restore up -d postgres-restore
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml run --rm --no-deps \
+            -e POSTGRES_HOST=postgres-restore db-provision
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml cp ./lemma-ci.dump postgres-restore:/tmp/lemma.dump
+          docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
+            pg_restore -U lemma_bootstrap -d lemma --exit-on-error /tmp/lemma.dump
+          restored_accounts="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
+            psql -U lemma_bootstrap -d lemma -Atc 'SELECT count(*) FROM public."user"')"
+          restored_providers="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
+            psql -U lemma_bootstrap -d lemma -Atc "SELECT count(*) FROM app.provider_connections WHERE name='CI local provider'")"
+          restored_secrets="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
+            psql -U lemma_bootstrap -d lemma -Atc 'SELECT count(*) FROM app.encrypted_secrets')"
+          restored_runs="$(docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml exec -T postgres-restore \
+            psql -U lemma_bootstrap -d lemma -Atc "SELECT count(*) FROM app.agent_runs WHERE status='succeeded'")"
+          test "$restored_accounts" -eq 3
+          test "$restored_providers" -eq 1
+          test "$restored_secrets" -eq 1
+          test "$restored_runs" -ge 1
+      - name: Show deployment status
+        if: always()
+        run: docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml ps

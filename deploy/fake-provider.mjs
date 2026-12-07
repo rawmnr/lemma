@@ -1,0 +1,98 @@
+import { createServer } from "node:http";
+import { URL } from "node:url";
+import { stdout } from "node:process";
+
+const answer =
+  "A concept is an idea or category used to organize understanding. An assessable skill is an observable action that can be demonstrated and evaluated. One concept can support several assessable skills.";
+const server = createServer(async (request, response) => {
+  const url = new URL(request.url ?? "/", "http://localhost");
+  if (request.method === "GET" && url.pathname === "/health") {
+    response.writeHead(200, { "content-type": "text/plain" }).end("ok");
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/v1/models") {
+    response.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        object: "list",
+        data: [
+          {
+            id: "lemma-fake-model",
+            object: "model",
+            created: 0,
+            owned_by: "lemma-ci",
+          },
+        ],
+      }),
+    );
+    return;
+  }
+  if (
+    request.method !== "POST" ||
+    !["/v1/chat/completions", "/v1/completions"].includes(url.pathname)
+  ) {
+    response
+      .writeHead(404, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { message: "not found" } }));
+    return;
+  }
+  if (request.headers.authorization !== "Bearer lemma-ci-key") {
+    response
+      .writeHead(401, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { message: "invalid test key" } }));
+    return;
+  }
+
+  let body = "";
+  for await (const chunk of request) {
+    body += chunk;
+    if (body.length > 1_000_000) {
+      response.writeHead(413).end();
+      return;
+    }
+  }
+  try {
+    JSON.parse(body);
+  } catch {
+    response
+      .writeHead(400, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: { message: "invalid JSON" } }));
+    return;
+  }
+
+  if (url.pathname === "/v1/completions") {
+    response.writeHead(200, { "content-type": "application/json" }).end(
+      JSON.stringify({
+        id: "lemma-ci-completion",
+        object: "text_completion",
+        model: "lemma-fake-model",
+        choices: [{ index: 0, text: answer, finish_reason: "stop" }],
+        usage: { prompt_tokens: 32, completion_tokens: 38, total_tokens: 70 },
+      }),
+    );
+    return;
+  }
+
+  response.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+    connection: "keep-alive",
+  });
+  const chunk = (delta, finishReason = null, usage = undefined) => ({
+    id: "lemma-ci-chat",
+    object: "chat.completion.chunk",
+    created: 0,
+    model: "lemma-fake-model",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+    ...(usage ? { usage } : {}),
+  });
+  response.write(`data: ${JSON.stringify(chunk({ role: "assistant" }))}\n\n`);
+  response.write(`data: ${JSON.stringify(chunk({ content: answer }))}\n\n`);
+  response.write(
+    `data: ${JSON.stringify(chunk({}, "stop", { prompt_tokens: 32, completion_tokens: 38, total_tokens: 70 }))}\n\n`,
+  );
+  response.end("data: [DONE]\n\n");
+});
+
+server.listen(8080, "0.0.0.0", () =>
+  stdout.write("[fake-provider] ready on :8080\n"),
+);

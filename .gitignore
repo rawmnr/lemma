@@ -11,6 +11,10 @@ data/
 *.sqlite-*
 *.db
 *.db-*
+secrets/
+backups/
+*.dump
+*.backup
 
 # Node
 node_modules/

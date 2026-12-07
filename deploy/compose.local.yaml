@@ -1,0 +1,6 @@
+# Opt-in only: lets Windows/macOS/Linux host processes reach PostgreSQL for local development.
+# The production Compose file never publishes the database port.
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:54329:5432"
