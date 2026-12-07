@@ -1,0 +1,141 @@
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+
+const adminEmail = process.env["LEMMA_E2E_ADMIN_EMAIL"] ?? "admin@lemma.test";
+const adminPassword =
+  process.env["LEMMA_E2E_ADMIN_PASSWORD"] ?? "lemma-ci-admin-password";
+const learnerPassword =
+  process.env["LEMMA_E2E_LEARNER_PASSWORD"] ?? "lemma-ci-learner-password";
+const providerUrl =
+  process.env["LEMMA_E2E_PROVIDER_URL"] ?? "http://fake-provider:8080/v1";
+
+async function signIn(page: Page, email: string, password: string) {
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+}
+
+test("admin configures a provider, learners run privately, and task results are recoverable", async ({
+  page,
+}) => {
+  const runText = /A concept is an idea or category/;
+  const runSuffix = randomUUID().slice(0, 8);
+  const learnerA = `learner-a-${runSuffix}@lemma.test`;
+  const learnerB = `learner-b-${runSuffix}@lemma.test`;
+  const providerName = `CI local provider ${runSuffix}`;
+  const modelName = `LEMMA CI model ${runSuffix}`;
+
+  await page.goto("/");
+  await signIn(page, adminEmail, adminPassword);
+
+  await page.getByRole("button", { name: "Admin" }).click();
+  await page.getByPlaceholder("Name").fill("Learner A");
+  await page.getByPlaceholder("Email").fill(learnerA);
+  await page.getByPlaceholder("Initial password").fill(learnerPassword);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.getByText(learnerA)).toBeVisible();
+  await page.getByPlaceholder("Name").fill("Learner B");
+  await page.getByPlaceholder("Email").fill(learnerB);
+  await page.getByPlaceholder("Initial password").fill(learnerPassword);
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.getByText(learnerB)).toBeVisible();
+
+  await page.getByRole("button", { name: "Providers" }).click();
+  const providerForm = page
+    .locator("form")
+    .filter({ has: page.getByPlaceholder("Base URL") });
+  await providerForm.getByPlaceholder("Name").fill(providerName);
+  await providerForm.getByPlaceholder("Base URL").fill(providerUrl);
+  await providerForm
+    .getByPlaceholder("API key (optional)")
+    .fill("lemma-ci-key");
+  await providerForm.getByLabel("Allow private network").check();
+  await providerForm.getByRole("button", { name: "Add provider" }).click();
+  const providerRow = page.locator(".row").filter({ hasText: providerName });
+  await expect(providerRow).toBeVisible();
+  await providerRow.getByRole("button", { name: "Test" }).click();
+  await expect(
+    providerRow.getByText("Provider reached and answered the probe."),
+  ).toBeVisible({ timeout: 60_000 });
+
+  await page.getByRole("button", { name: "Models" }).click();
+  const modelForm = page
+    .locator("form")
+    .filter({ has: page.getByPlaceholder("Display name") });
+  await modelForm
+    .locator("select")
+    .first()
+    .selectOption({ label: providerName });
+  await modelForm.getByPlaceholder("Display name").fill(modelName);
+  await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
+  await modelForm.getByRole("button", { name: "Register model" }).click();
+  await expect(page.getByText(modelName)).toBeVisible();
+
+  await page.getByRole("button", { name: "Routing" }).click();
+  const routeRow = page
+    .locator(".row")
+    .filter({ hasText: "General reasoning" });
+  await routeRow.locator("select").selectOption({ label: modelName });
+  await routeRow.getByRole("button", { name: "Save" }).click();
+  await expect(routeRow.getByText(`currently ${modelName}`)).toBeVisible();
+
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await signIn(page, learnerA, learnerPassword);
+  await page.getByRole("button", { name: "Diagnose" }).click();
+  await page.getByRole("button", { name: "Run diagnostic" }).click();
+  await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
+  const runId = await page.locator("dd.mono").first().innerText();
+  expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
+  await page.getByRole("button", { name: "History" }).click();
+  const runLink = page.locator("button.row-link").filter({ hasText: runId });
+  await expect(runLink).toBeVisible();
+  await runLink.click();
+  await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
+
+  if (process.env["LEMMA_E2E_RESTART_AFTER_RUN"] === "1") {
+    const repoRoot = resolve(process.cwd(), "../..");
+    execFileSync(
+      "docker",
+      [
+        "compose",
+        "-f",
+        "deploy/compose.yaml",
+        "-f",
+        "deploy/compose.test.yaml",
+        "restart",
+        "lemma-app",
+        "lemma-worker",
+      ],
+      { cwd: repoRoot, stdio: "inherit" },
+    );
+    await expect
+      .poll(
+        async () =>
+          (
+            await fetch(
+              new URL(
+                "/api/health/ready",
+                process.env["LEMMA_E2E_BASE_URL"] ?? "http://127.0.0.1:3000",
+              ),
+            ).catch(() => null)
+          )?.status ?? 0,
+        { timeout: 60_000 },
+      )
+      .toBe(200);
+    await page.reload();
+    await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
+  }
+
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await signIn(page, learnerB, learnerPassword);
+  await page.goto(`/#/runs/${runId}`);
+  await expect(page.getByText(/not found|Run not found/i)).toBeVisible();
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await expect(
+    page.getByText("Nothing here yet — start your first diagnostic above."),
+  ).toBeVisible();
+});
