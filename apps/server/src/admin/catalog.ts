@@ -1,0 +1,614 @@
+import { randomUUID } from "node:crypto";
+import type { Context } from "hono";
+import { Hono } from "hono";
+import { desc, eq } from "drizzle-orm";
+import type { CapabilityRole } from "@lemma/contracts";
+import {
+  capabilityRoleSchema,
+  modelInputSchema,
+  modelSummarySchema,
+  providerInputSchema,
+  providerPatchSchema,
+  providerSummarySchema,
+  providerTestResultSchema,
+  routeInputSchema,
+  routeSummarySchema,
+} from "@lemma/contracts";
+import {
+  encryptedSecrets,
+  models as modelsTable,
+  providerConnections,
+  roleRoutes,
+} from "../db/domain-schema.js";
+import type { AppDb } from "../db/pool.js";
+import { withPrincipal, type Principal } from "../db/principal.js";
+import { ApiError, httpError, parseBody } from "../http/errors.js";
+import type { AppEnv } from "../http/env.js";
+import type { Envelope } from "../crypto/envelope.js";
+import {
+  ProviderCallError,
+  runDiagnosticCompletion,
+  type DiagnosticModelRef,
+} from "../llm/pi.js";
+import { ProviderSecurityError } from "../providers/secure-fetch.js";
+
+const PROBE_ERROR_MESSAGES: Record<string, string> = {
+  MISSING_CREDENTIAL: "No API key is configured for this provider.",
+  MISSING_BASE_URL: "The provider has no base URL.",
+  REQUEST_ABORTED: "The probe timed out or was aborted.",
+  PROVIDER_ERROR: "The provider rejected the probe request.",
+  NETWORK_POLICY: "The provider destination was denied by the network policy.",
+  DESTINATION_DENIED:
+    "The provider destination was denied by the network policy.",
+  PROVIDER_TEST_FAILED: "The provider test failed.",
+};
+
+function safeProbeMessage(errorCode: string): string {
+  return PROBE_ERROR_MESSAGES[errorCode] ?? "The provider test failed.";
+}
+
+const SECRET_CONTEXT = (providerId: string) =>
+  `lemma:v1:provider-secret:${providerId}:api_key`;
+
+export interface CatalogDeps {
+  db: AppDb;
+  envelope: Envelope | null;
+  defaultMaxOutputTokens: number;
+}
+
+interface ProviderRow {
+  id: string;
+  name: string;
+  protocol: "pi_native" | "openai_compatible";
+  providerId: string | null;
+  baseUrl: string | null;
+  allowPrivateNetwork: boolean;
+  timeoutMs: number;
+  enabled: boolean;
+  health: "unknown" | "ok" | "failed";
+  lastTestAt: Date | null;
+  lastTestError: string | null;
+}
+
+interface SecretRow {
+  payload: Buffer;
+  keyIdentifier: string;
+}
+
+function normalizeBaseUrl(url: string): string {
+  return url.endsWith("/") ? url.slice(0, -1) : url;
+}
+
+function iso(d: Date | null): string | null {
+  return d ? new Date(d).toISOString() : null;
+}
+
+function toProviderSummary(provider: ProviderRow, hasApiKey: boolean) {
+  const common = {
+    id: provider.id,
+    name: provider.name,
+    timeoutMs: provider.timeoutMs,
+    enabled: provider.enabled,
+    hasApiKey,
+    health: provider.health,
+    lastTestAt: iso(provider.lastTestAt),
+  };
+  if (provider.protocol === "pi_native") {
+    return providerSummarySchema.parse({
+      ...common,
+      protocol: "pi_native" as const,
+      providerId: "openai" as const,
+      baseUrl: null,
+    });
+  }
+  return providerSummarySchema.parse({
+    ...common,
+    protocol: "openai_compatible" as const,
+    providerId: null,
+    baseUrl: provider.baseUrl!,
+    allowPrivateNetwork: provider.allowPrivateNetwork,
+  });
+}
+
+async function getProviderWithSecret(
+  db: AppDb,
+  principal: Principal,
+  providerId: string,
+): Promise<{ provider: ProviderRow; secret: SecretRow | null } | null> {
+  return withPrincipal(db, principal, async (tx) => {
+    const prov = await tx
+      .select()
+      .from(providerConnections)
+      .where(eq(providerConnections.id, providerId))
+      .limit(1);
+    if (!prov[0]) return null;
+    const secrets = await tx
+      .select()
+      .from(encryptedSecrets)
+      .where(eq(encryptedSecrets.providerConnectionId, providerId))
+      .limit(1);
+    const provider: ProviderRow = prov[0] as ProviderRow;
+    const secret: SecretRow | null = secrets[0]
+      ? { payload: secrets[0].payload, keyIdentifier: secrets[0].keyIdentifier }
+      : null;
+    return { provider, secret };
+  });
+}
+
+async function apiKeyOf(
+  deps: CatalogDeps,
+  secret: SecretRow | null,
+  providerId: string,
+): Promise<string | null> {
+  if (!secret) return null;
+  if (!deps.envelope)
+    throw new ApiError(
+      500,
+      "MISSING_ENCRYPTION_KEY",
+      "Encryption key is not configured.",
+    );
+  if (secret.keyIdentifier !== deps.envelope.keyId) {
+    throw new ApiError(
+      500,
+      "SECRET_KEY_ROTATED",
+      "Secret was sealed with a different master key; re-enter the API key.",
+    );
+  }
+  return deps.envelope.open(secret.payload, SECRET_CONTEXT(providerId));
+}
+
+export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
+  const adminPrincipalOf = (c: Context<AppEnv>): Principal => ({
+    id: c.get("user").id,
+    role: "admin",
+  });
+
+  // ---- providers ----------------------------------------------------------
+
+  app.get("/providers", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const rows = await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const providers = await tx
+        .select()
+        .from(providerConnections)
+        .orderBy(desc(providerConnections.createdAt));
+      const secrets = await tx
+        .select({ providerId: encryptedSecrets.providerConnectionId })
+        .from(encryptedSecrets);
+      const withSecrets = new Set(secrets.map((s) => s.providerId));
+      return providers.map((p) =>
+        toProviderSummary(p as ProviderRow, withSecrets.has(p.id)),
+      );
+    });
+    return c.json(rows);
+  });
+
+  app.post("/providers", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const body = await parseBody(c, providerInputSchema);
+    if (!body.ok) return body.response;
+    const input = body.value;
+    const id = randomUUID();
+    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const values = {
+        id,
+        name: input.name,
+        protocol: input.protocol,
+        providerId: input.protocol === "pi_native" ? ("openai" as const) : null,
+        baseUrl:
+          input.protocol === "openai_compatible"
+            ? normalizeBaseUrl(input.baseUrl)
+            : null,
+        allowPrivateNetwork:
+          input.protocol === "openai_compatible"
+            ? input.allowPrivateNetwork
+            : false,
+        timeoutMs: input.timeoutMs,
+        enabled: input.enabled,
+        health: "unknown" as const,
+      };
+      try {
+        await tx.insert(providerConnections).values(values);
+      } catch (err) {
+        if (
+          String((err as { message?: string }).message).includes(
+            "duplicate key",
+          )
+        ) {
+          throw new ApiError(
+            409,
+            "PROVIDER_NAME_EXISTS",
+            "A provider with this name already exists.",
+          );
+        }
+        throw err;
+      }
+      if (input.apiKey) {
+        if (!deps.envelope)
+          throw new ApiError(
+            500,
+            "MISSING_ENCRYPTION_KEY",
+            "Encryption key is not configured; cannot store an API key.",
+          );
+        const payload = deps.envelope.seal(input.apiKey, SECRET_CONTEXT(id));
+        await tx.insert(encryptedSecrets).values({
+          providerConnectionId: id,
+          kind: "api_key",
+          keyIdentifier: deps.envelope.keyId,
+          payload,
+        });
+      }
+    });
+    const found = await getProviderWithSecret(deps.db, adminPrincipal, id);
+    return c.json(
+      toProviderSummary(found!.provider, found!.secret !== null),
+      201,
+    );
+  });
+
+  app.patch("/providers/:id", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const providerId = c.req.param("id");
+    const body = await parseBody(c, providerPatchSchema);
+    if (!body.ok) return body.response;
+    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const existing = await tx
+        .select()
+        .from(providerConnections)
+        .where(eq(providerConnections.id, providerId))
+        .limit(1);
+      if (!existing[0])
+        throw new ApiError(404, "PROVIDER_NOT_FOUND", "Provider not found.");
+      const patch = body.value;
+      const updates: Partial<typeof providerConnections.$inferInsert> = {
+        updatedAt: new Date(),
+      };
+      if (patch.name !== undefined) updates.name = patch.name;
+      if (patch.timeoutMs !== undefined) updates.timeoutMs = patch.timeoutMs;
+      if (patch.enabled !== undefined) updates.enabled = patch.enabled;
+      if (existing[0].protocol === "openai_compatible") {
+        if (patch.baseUrl !== undefined)
+          updates.baseUrl = normalizeBaseUrl(patch.baseUrl);
+        if (patch.allowPrivateNetwork !== undefined)
+          updates.allowPrivateNetwork = patch.allowPrivateNetwork;
+      } else if (
+        patch.baseUrl !== undefined ||
+        patch.allowPrivateNetwork !== undefined
+      ) {
+        throw new ApiError(
+          422,
+          "UNSUPPORTED_PROTOCOL_FIELD",
+          "pi_native providers do not take a base URL or network policy.",
+        );
+      }
+      if (patch.apiKey !== undefined) {
+        if (!deps.envelope)
+          throw new ApiError(
+            500,
+            "MISSING_ENCRYPTION_KEY",
+            "Encryption key is not configured; cannot store an API key.",
+          );
+        await tx
+          .insert(encryptedSecrets)
+          .values({
+            providerConnectionId: providerId,
+            kind: "api_key",
+            keyIdentifier: deps.envelope.keyId,
+            payload: deps.envelope.seal(
+              patch.apiKey,
+              SECRET_CONTEXT(providerId),
+            ),
+          })
+          .onConflictDoUpdate({
+            target: [
+              encryptedSecrets.providerConnectionId,
+              encryptedSecrets.kind,
+            ],
+            set: {
+              payload: deps.envelope.seal(
+                patch.apiKey,
+                SECRET_CONTEXT(providerId),
+              ),
+              keyIdentifier: deps.envelope.keyId,
+              createdAt: new Date(),
+            },
+          });
+      }
+      await tx
+        .update(providerConnections)
+        .set(updates)
+        .where(eq(providerConnections.id, providerId));
+    });
+    const found = await getProviderWithSecret(
+      deps.db,
+      adminPrincipal,
+      providerId,
+    );
+    return c.json(toProviderSummary(found!.provider, found!.secret !== null));
+  });
+
+  app.post("/providers/:id/test", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const providerId = c.req.param("id");
+    const found = await getProviderWithSecret(
+      deps.db,
+      adminPrincipal,
+      providerId,
+    );
+    if (!found)
+      return httpError(c, 404, "PROVIDER_NOT_FOUND", "Provider not found.");
+    const { provider, secret } = found;
+    const checkedAt = new Date();
+    const startedAt = Date.now();
+    let result: { ok: boolean; message: string; errorCode: string | null };
+    try {
+      const apiKey = await apiKeyOf(deps, secret, providerId);
+      // Probe with the provider's first enabled model id when declared, else a
+      // fixed representative id (the probe only exercises the completion path).
+      const probeModelId = await withPrincipal(
+        deps.db,
+        adminPrincipal,
+        async (tx) => {
+          const rows = await tx
+            .select({ modelId: modelsTable.modelId })
+            .from(modelsTable)
+            .where(eq(modelsTable.providerConnectionId, providerId))
+            .limit(1);
+          return rows[0]?.modelId ?? "gpt-4o-mini";
+        },
+      );
+      const ref: DiagnosticModelRef = {
+        protocol: provider.protocol,
+        providerName: provider.name,
+        modelId: probeModelId,
+        baseUrl: provider.baseUrl,
+        allowPrivateNetwork: provider.allowPrivateNetwork,
+        apiKey,
+        timeoutMs: provider.timeoutMs,
+        maxOutputTokens: 8,
+      };
+      await runDiagnosticCompletion(ref, {
+        signal: AbortSignal.timeout(provider.timeoutMs + 5_000),
+      });
+      result = {
+        ok: true,
+        message: "Provider reached and answered the probe.",
+        errorCode: null,
+      };
+    } catch (err) {
+      // Never expose raw provider SDK text or secrets; codes are safe.
+      const errorCode =
+        err instanceof ProviderSecurityError ||
+        (err instanceof ProviderCallError && err.code === "NETWORK_POLICY")
+          ? "DESTINATION_DENIED"
+          : err instanceof ProviderCallError
+            ? err.code
+            : "PROVIDER_TEST_FAILED";
+      result = { ok: false, message: safeProbeMessage(errorCode), errorCode };
+    }
+    const latencyMs = Date.now() - startedAt;
+    const health = result.ok ? ("ok" as const) : ("failed" as const);
+    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      await tx
+        .update(providerConnections)
+        .set({
+          health,
+          lastTestAt: checkedAt,
+          lastTestError: result.ok ? null : result.errorCode,
+          updatedAt: new Date(),
+        })
+        .where(eq(providerConnections.id, providerId));
+    });
+    return c.json(
+      providerTestResultSchema.parse({
+        ok: result.ok,
+        checkedAt: checkedAt.toISOString(),
+        latencyMs,
+        message: result.message,
+        errorCode: result.errorCode,
+      }),
+    );
+  });
+
+  // ---- models --------------------------------------------------------------
+
+  app.get("/models", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const rows = await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const result = await tx
+        .select()
+        .from(modelsTable)
+        .orderBy(desc(modelsTable.createdAt));
+      return result.map((m) =>
+        modelSummarySchema.parse({
+          id: m.id,
+          providerId: m.providerConnectionId,
+          modelId: m.modelId,
+          displayName: m.displayName,
+          capabilities: m.capabilities,
+          contextLimit: m.contextLimit,
+          outputLimit: m.outputLimit,
+          enabled: m.enabled,
+          probedCapabilities: m.probedCapabilities ?? null,
+        }),
+      );
+    });
+    return c.json(rows);
+  });
+
+  app.post("/models", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const body = await parseBody(c, modelInputSchema);
+    if (!body.ok) return body.response;
+    const input = body.value;
+    const id = randomUUID();
+    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const provider = await tx
+        .select()
+        .from(providerConnections)
+        .where(eq(providerConnections.id, input.providerId))
+        .limit(1);
+      if (!provider[0])
+        throw new ApiError(
+          422,
+          "MODEL_PROVIDER_NOT_FOUND",
+          "Provider does not exist.",
+        );
+      try {
+        await tx.insert(modelsTable).values({
+          id,
+          providerConnectionId: input.providerId,
+          modelId: input.modelId,
+          displayName: input.displayName,
+          capabilities: input.capabilities,
+          contextLimit: input.contextLimit,
+          outputLimit: input.outputLimit,
+          enabled: input.enabled,
+        });
+      } catch (err) {
+        if (
+          String((err as { message?: string }).message).includes(
+            "duplicate key",
+          )
+        ) {
+          throw new ApiError(
+            409,
+            "MODEL_EXISTS",
+            "This provider already has a model with that identifier.",
+          );
+        }
+        throw err;
+      }
+    });
+    const rows = await withPrincipal(deps.db, adminPrincipal, async (tx) =>
+      tx.select().from(modelsTable).where(eq(modelsTable.id, id)).limit(1),
+    );
+    const m = rows[0];
+    if (!m)
+      throw new ApiError(500, "INTERNAL_ERROR", "Model was not persisted.");
+    return c.json(
+      modelSummarySchema.parse({
+        id: m.id,
+        providerId: m.providerConnectionId,
+        modelId: m.modelId,
+        displayName: m.displayName,
+        capabilities: m.capabilities,
+        contextLimit: m.contextLimit,
+        outputLimit: m.outputLimit,
+        enabled: m.enabled,
+        probedCapabilities: null,
+      }),
+      201,
+    );
+  });
+
+  // ---- capability routing ---------------------------------------------------
+  const ALL_ROLES: CapabilityRole[] = [
+    "general_reasoning",
+    "document_generation",
+    "socratic_tutoring",
+    "structured_assessment",
+    "vision",
+    "speech_to_text",
+    "ocr",
+  ];
+
+  app.get("/routes", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const rows = await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const result = await tx
+        .select({ route: roleRoutes, modelName: modelsTable.displayName })
+        .from(roleRoutes)
+        .leftJoin(modelsTable, eq(modelsTable.id, roleRoutes.modelId));
+      const byRole = new Map(result.map((r) => [r.route.role, r]));
+      return ALL_ROLES.map((role) => {
+        const row = byRole.get(role);
+        return routeSummarySchema.parse({
+          role,
+          modelId: row ? row.route.modelId : null,
+          modelName: row ? row.modelName : null,
+          implemented: role === "general_reasoning",
+        });
+      });
+    });
+    return c.json(rows);
+  });
+
+  app.put("/routes/:capability", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const roleParam = c.req.param("capability");
+    const role = capabilityRoleSchema.safeParse(roleParam);
+    if (!role.success) {
+      return httpError(
+        c,
+        422,
+        "UNSUPPORTED_CAPABILITY",
+        `Capability '${roleParam}' is not a known role; supported roles: ${ALL_ROLES.join(", ")}.`,
+      );
+    }
+    const body = await parseBody(c, routeInputSchema);
+    if (!body.ok) return body.response;
+    const { modelId } = body.value;
+    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      if (modelId !== null) {
+        const model = await tx
+          .select()
+          .from(modelsTable)
+          .where(eq(modelsTable.id, modelId))
+          .limit(1);
+        if (!model[0])
+          throw new ApiError(422, "MODEL_NOT_FOUND", "Model does not exist.");
+        if (!model[0].capabilities.text) {
+          throw new ApiError(
+            422,
+            "MODEL_NOT_TEXTCAPABLE",
+            "Only models with the text capability can fill a text role.",
+          );
+        }
+        const provider = await tx
+          .select()
+          .from(providerConnections)
+          .where(eq(providerConnections.id, model[0].providerConnectionId))
+          .limit(1);
+        if (!provider[0]?.enabled) {
+          throw new ApiError(
+            422,
+            "PROVIDER_DISABLED",
+            "The model belongs to a disabled provider.",
+          );
+        }
+      }
+      await tx
+        .insert(roleRoutes)
+        .values({
+          role: role.data,
+          modelId,
+          updatedAt: new Date(),
+          updatedBy: adminPrincipal.id,
+        })
+        .onConflictDoUpdate({
+          target: roleRoutes.role,
+          set: { modelId, updatedAt: new Date(), updatedBy: adminPrincipal.id },
+        });
+    });
+    const rows = await withPrincipal(deps.db, adminPrincipal, async (tx) => {
+      const result = await tx
+        .select({ route: roleRoutes, modelName: modelsTable.displayName })
+        .from(roleRoutes)
+        .leftJoin(modelsTable, eq(modelsTable.id, roleRoutes.modelId))
+        .where(eq(roleRoutes.role, role.data));
+      return result[0];
+    });
+    return c.json(
+      routeSummarySchema.parse({
+        role: role.data,
+        modelId: rows ? rows.route.modelId : null,
+        modelName: rows ? rows.modelName : null,
+        implemented: role.data === "general_reasoning",
+      }),
+    );
+  });
+
+  return app;
+}

@@ -1,5 +1,3 @@
 # Shared contracts
 
-Future versioned schemas for document revisions, semantic blocks, layout anchors, ink strokes, annotation threads, topics, skills and assessment evidence.
-
-Define concrete schemas when a vertical slice needs them; see [architecture](../../docs/architecture.md). Do not freeze speculative APIs during P0.
+The browser-safe package currently validates the bounded diagnostic request and result shapes and account roles/run states. Keep shared schemas independent from database, filesystem and credential code. Add contracts with each vertical slice; do not define speculative document/annotation APIs before they are needed.
