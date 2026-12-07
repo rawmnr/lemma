@@ -3,7 +3,7 @@
 ## Status
 
 - **P0-S: `P0_SOFTWARE_READY`.** Both variants build, deterministic JVM tests pass, synthetic Android instrumentation passes, and GitHub Actions passed its baseline and ONYX jobs.
-- **P0-H: `P0_HARDWARE_PENDING`.** The maintainer found the standalone baseline app too slow and chose ONYX. Other physical observations are recorded below; native eraser and objective measurements remain incomplete. This does not imply global P0 completion.
+- **P0-H: `P0_HARDWARE_PENDING`.** The maintainer chose ONYX after finding the standalone baseline app too slow and explicitly waived the native-eraser test for this PR. Eraser behavior is not qualified; objective latency measurement remains unavailable. Do not infer global P0 completion.
 - **Global P0: incomplete. P1: not started.** The two gate statuses are independent and do not imply global P0 completion.
 
 ## Tested revisions and environment
@@ -90,15 +90,15 @@ The following user-reported observations apply to **LEMMA ONYX**, SHA-256 `187ef
 - Page changes appeared fast and showed no visible ghosting. The user found no GU/GC controls in the app; no explicit refresh request was tested.
 - A fresh unambiguous annotation anchored correctly. An ambiguous annotation offered an explicit choice; the earlier answer and ink remained.
 - Palm rejection was reported as working. Ten minutes of reading/writing and the airplane-mode read/page/ink/reopen check were reported successful.
-- The stylus has no physical eraser. The app toolbar eraser is disabled, so native eraser behavior was **not tested**.
+- The stylus has no physical eraser and the app toolbar eraser is disabled. The maintainer explicitly chose to skip this test for the PR; native eraser support remains **unverified and unsupported by the app UI**.
 
 The standalone **LEMMA BASELINE** APK (SHA-256 `58273bd33196add5da183258b5103f189b84ce1fdcafd35ed68c51f9e69c6621`) was physically tried and felt too slow; the maintainer chose to continue with LEMMA ONYX. This is a subjective result, not a measured latency comparison.
 
-## P0-H remaining physical qualification
+## P0-H status and remaining evidence
 
 P0-H remains pending. Outstanding evidence:
 
-- Native eraser testing, if a compatible stylus/eraser becomes available; otherwise maintainer decision to accept the limitation.
+- Native eraser: waived by the maintainer for this PR; this is not a pass and no support is claimed.
 - Objective latency comparison, only if recording equipment becomes available. Current ONYX-versus-Notes result is subjective.
 - Raw callback/sample counts and explicit GU/GC panel-refresh observations were unavailable in this app session; page-turn appearance alone does not establish those measurements.
 
