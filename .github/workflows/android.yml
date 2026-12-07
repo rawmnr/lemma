@@ -50,7 +50,7 @@ jobs:
         working-directory: apps/android
         run: |
           if [ "${{ matrix.variant }}" = "onyx" ]; then
-            ./gradlew -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
+            bash ./gradlew -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
           else
-            ./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest
+            bash ./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest
           fi
