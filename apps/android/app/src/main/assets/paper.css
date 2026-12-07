@@ -1,0 +1,17 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; overflow: hidden; background: white; color: black; }
+html { -webkit-text-size-adjust: none; text-size-adjust: none; }
+main { position: absolute; width: 520px; height: 740px; transform-origin: 0 0;
+       font-family: serif; border: 1px solid black; }
+article { position: absolute; left: 28px; top: 26px; width: 348px; }
+header { font: bold 11px sans-serif; letter-spacing: .14em; border-bottom: 1px solid;
+         padding-bottom: 8px; margin-bottom: 20px; }
+h1 { font-size: 34px; line-height: 1.05; margin: 0 0 18px; }
+h2 { font-size: 22px; margin: 0 0 10px; }
+p { font-size: 17px; line-height: 1.4; margin: 0 0 22px; }
+.equation { text-align: center; padding: 18px 0; border-top: 1px solid; border-bottom: 1px solid; font-size: 22px; }
+aside { position: absolute; left: 398px; right: 0; top: 0; bottom: 0;
+        border-left: 1px solid; padding: 26px 8px; font: bold 10px sans-serif; letter-spacing: .10em; }
+figure { margin: 0 0 22px; }
+figcaption { font-size: 14px; }
+footer { position: absolute; bottom: 20px; left: 28px; font: 11px sans-serif; letter-spacing: .1em; }

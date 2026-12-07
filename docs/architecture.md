@@ -1,6 +1,8 @@
 # Architecture and boundaries
 
-Status: proposed target architecture. P0 decisions are provisional until measured on the target hardware.
+Status: accepted P0 candidate architecture; **P0-S is `P0_SOFTWARE_READY`** on verified revision `9d76856515f04b02d92c30b88f27992e34b107ab`; **P0-H remains `P0_HARDWARE_PENDING`**. This is not global P0 completion.
+
+P0 has independent gates: **P0-S** (software qualification) and **P0-H** (physical hardware qualification). Target statuses are `P0_SOFTWARE_READY` and `P0_HARDWARE_PENDING`; neither means global P0 completion. P1 remains blocked until the physical gate and maintainer decision.
 
 ## Modules
 
@@ -22,6 +24,8 @@ The document model contains semantic blocks (paragraph, heading, equation, figur
 
 An annotation stores document ID, revision ID, layout ID, page ID, semantic block anchors, normalized coordinates, and vector strokes with pressure/time when available. Derived crops and transcriptions are optional. Preserve original strokes; never silently relocate spatial ink after a layout change. Keep the original layout addressable when re-anchoring is ambiguous.
 
+For P0, each page is keyed by immutable document revision, layout and page identity. A page contains immutable vector stroke history, a derived visible-ink set, unanswered stroke IDs, and independent answer records that retain their semantic block and original stroke IDs. Erasing changes visibility and unanswered state; it does not rewrite historical strokes or answered records. Explicit Clear is the only operation that clears the whole page aggregate.
+
 A question carries selected block text, an optional image crop, the learner's explicit request and relevant conversation context. The response is a separate thread object, not a destructive edit of the published document.
 
 ## Learner state (P2)
@@ -41,6 +45,8 @@ Initial tool surface at P1: publish document, retrieve annotation context, post 
 Target deployment: HTTPS over the private tailnet, Tailscale Serve or an equivalent reverse proxy. Trust proxy identity only when direct backend access is prevented; enforce per-user authorization if multiple users are introduced. No public backend exposure by default. Keep auth tokens and learner material out of Git. Explicit user consent to submit handwritten crops to remote providers.
 
 Prefer idempotent annotation/question submission, durable local pending work and clear retry status. The server is authoritative for synchronized domain state. The P0 prototype must work without any server.
+
+P0 local persistence snapshots the page aggregate on the UI thread, then queues immutable snapshots to one process-owned sequential worker. Serialization and disk reads/writes run off-main. Newer per-page revisions supersede queued snapshots; an in-flight older revision completes before the latest queued revision. A page restores its latest pending or newly durable snapshot while the process remains alive; activity-generation checks reject stale restore callbacks. The UI distinguishes pending, saving, saved and failed; failure retains the snapshot for explicit retry. Activity pause/destruction enqueue state but do not wait for disk I/O. Abrupt process death can lose any snapshot not yet durably completed; no background-memory queue survives process death. Durable completion means explicit file sync plus verified AtomicFile replacement, not a guarantee against directory-metadata loss on sudden power failure.
 
 ## Open decisions
 

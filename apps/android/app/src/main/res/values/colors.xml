@@ -1,0 +1,5 @@
+<resources>
+    <color name="launcher_baseline_background">#275D8C</color>
+    <color name="launcher_onyx_background">#35434F</color>
+    <color name="launcher_onyx_accent">#FFD166</color>
+</resources>
