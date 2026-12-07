@@ -102,6 +102,8 @@ test("admin configures a provider, learners run privately, and task results are 
       "docker",
       [
         "compose",
+        "--env-file",
+        ".env",
         "-f",
         "deploy/compose.yaml",
         "-f",
