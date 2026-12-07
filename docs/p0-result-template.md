@@ -3,7 +3,7 @@
 ## Status
 
 - **P0-S: `P0_SOFTWARE_READY`.** Both variants build, deterministic JVM tests pass, synthetic Android instrumentation passes, and GitHub Actions passed its baseline and ONYX jobs.
-- **P0-H: `P0_HARDWARE_PENDING`.** No final-APK physical pen or panel qualification was performed in this session.
+- **P0-H: `P0_HARDWARE_PENDING`.** The maintainer found the standalone baseline app too slow and chose ONYX. Other physical observations are recorded below; native eraser and objective measurements remain incomplete. This does not imply global P0 completion.
 - **Global P0: incomplete. P1: not started.** The two gate statuses are independent and do not imply global P0 completion.
 
 ## Tested revisions and environment
@@ -78,16 +78,29 @@ These observations predate the current APKs and remain tied to their own provena
 - Android baseline physical stroke: 823 samples, event age 7 ms, first app `onDraw` 12 ms after app receipt. The observation’s exact APK SHA was not recorded; it is intentionally unassigned and is not attributed to either current APK.
 - Other historical package/build observations apply only to their recorded APKs; no old measurement is attributed to the hashes in this report.
 
-No physical pen, native eraser, palm-rejection or panel-visible test was performed in this session. Synthetic MotionEvents, SDK initialization, invalidation calls, callback tests, and `onDraw` timing are not substitutes for physical evidence.
+## Maintainer-reported physical observations — 2026-12-07
 
-## P0-H remaining physical campaign
+Device: BOOX Go103, Android 12, build `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, fingerprint `ONYX/BOOX_Tab_EEA/BOOX_Tab:12/SP1A.210812.016/2212291810:user/release-keys`. The two APKs were installed with `adb install -r`, matched the hashes below, and were enabled. No app data was cleared.
 
-On the original unmodified Go103, using each exact final APK SHA above:
+The following user-reported observations apply to **LEMMA ONYX**, SHA-256 `187ef7d877023b823dee9c10ed9bd4ddad0e00d40e5711c0ee8ddf53a94e4035`:
 
-1. In ONYX mode, make a fresh physical stroke; verify raw callbacks, committed vectors, live ink during motion and restart persistence.
-2. Compare live ink with stock BOOX Notes on the same display using ≥120-fps video and ≥30 strokes per path; record uncertainty, median/p95 visible latency, stalls and alignment.
-3. Observe panel-visible GU/GC refresh and ghosting; a software request alone is not evidence.
-4. Make fresh unambiguous and ambiguous physical annotations; test native eraser and palm rejection.
-5. Read/write for at least ten minutes, enable airplane mode and verify reader, ink and reopen behavior.
+- ONYX selected successfully with no error; status read “awaiting raw input.” A fresh physical pen stroke rendered complete, aligned, and without apparent missing points. The UI showed no callback/sample count; none was captured from logs.
+- The user perceived no ONYX-to-Notes latency and found ONYX similar to BOOX Notes. The Android backend felt slower, including when the standalone LEMMA BASELINE app was tried. No high-speed video or objective latency measurement was possible; both comparisons remain subjective.
+- The stroke remained aligned after page navigation and after force-stop/relaunch.
+- Page changes appeared fast and showed no visible ghosting. The user found no GU/GC controls in the app; no explicit refresh request was tested.
+- A fresh unambiguous annotation anchored correctly. An ambiguous annotation offered an explicit choice; the earlier answer and ink remained.
+- Palm rejection was reported as working. Ten minutes of reading/writing and the airplane-mode read/page/ink/reopen check were reported successful.
+- The stylus has no physical eraser. The app toolbar eraser is disabled, so native eraser behavior was **not tested**.
 
-Record device/firmware/date and each result against the exact APK SHA. Do not change firmware/security settings or introduce speculative workarounds. See [`docs/p0-hardware.md`](p0-hardware.md).
+The standalone **LEMMA BASELINE** APK (SHA-256 `58273bd33196add5da183258b5103f189b84ce1fdcafd35ed68c51f9e69c6621`) was physically tried and felt too slow; the maintainer chose to continue with LEMMA ONYX. This is a subjective result, not a measured latency comparison.
+
+## P0-H remaining physical qualification
+
+P0-H remains pending. Outstanding evidence:
+
+- Native eraser testing, if a compatible stylus/eraser becomes available; otherwise maintainer decision to accept the limitation.
+- Objective latency comparison, only if recording equipment becomes available. Current ONYX-versus-Notes result is subjective.
+- Raw callback/sample counts and explicit GU/GC panel-refresh observations were unavailable in this app session; page-turn appearance alone does not establish those measurements.
+
+Do not attribute any current observation to another APK hash, claim exact callback counts or quantified latency, or treat untested items as passed. See [`docs/p0-hardware.md`](p0-hardware.md) for the campaign protocol.
+
