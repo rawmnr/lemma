@@ -1,6 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -61,9 +65,8 @@ function connString(
 }
 
 /**
- * Tiny OpenAI-compatible streaming stub (standard SSE chat.completion.chunk).
- * Deterministic per test; `onFirstRequest` resolves on the first request so a
- * test can observe that the handler is in flight without wall-clock sleeps.
+ * OpenAI-compatible fake provider. It calls the fixed deterministic tool
+ * before returning the final diagnostic answer.
  */
 function startCompletionStub(
   options: {
@@ -71,7 +74,7 @@ function startCompletionStub(
     inputTokens?: number;
     outputTokens?: number;
     delayMs?: number;
-    onRequest?: () => void;
+    onRequest?: (count: number) => void;
   } = {},
 ): Promise<{
   url: string;
@@ -86,40 +89,100 @@ function startCompletionStub(
   const inputTokens = options.inputTokens ?? 12;
   const outputTokens = options.outputTokens ?? 9;
   let requests = 0;
-  let signaled = false;
-  const server: Server = createServer((_req, res) => {
+  const server: Server = createServer(async (req, res) => {
     requests++;
-    if (!signaled) {
-      signaled = true;
-      options.onRequest?.();
-    }
-    const chunks = [
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        model: "probe-model",
-        choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
-        usage: null,
-      },
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        model: "probe-model",
-        choices: [],
-        usage: {
-          prompt_tokens: inputTokens,
-          completion_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-        },
-      },
-      {
-        id: "chatcmpl-test",
-        object: "chat.completion.chunk",
-        model: "probe-model",
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-        usage: null,
-      },
-    ];
+    options.onRequest?.(requests);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const toolCall = payload.tools?.some(
+      (tool: { function?: { name?: string } }) =>
+        tool.function?.name === "diagnostic_acknowledgement",
+    );
+    const toolResult = payload.messages?.some(
+      (message: { role?: string }) => message.role === "tool",
+    );
+    const chunks =
+      toolCall && !toolResult
+        ? [
+            {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              model: "probe-model",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "lemma-tool-call",
+                        type: "function",
+                        function: {
+                          name: "diagnostic_acknowledgement",
+                          arguments: "{}",
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+              usage: null,
+            },
+            {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              model: "probe-model",
+              choices: [
+                {
+                  index: 0,
+                  delta: {},
+                  finish_reason: "tool_calls",
+                },
+              ],
+              usage: {
+                prompt_tokens: inputTokens,
+                completion_tokens: outputTokens,
+                total_tokens: inputTokens + outputTokens,
+              },
+            },
+          ]
+        : [
+            {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              model: "probe-model",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    content: toolResult ? "READY DIAGNOSTIC_TOOL_OK." : text,
+                  },
+                  finish_reason: null,
+                },
+              ],
+              usage: null,
+            },
+            {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              model: "probe-model",
+              choices: [],
+              usage: {
+                prompt_tokens: inputTokens,
+                completion_tokens: outputTokens,
+                total_tokens: inputTokens + outputTokens,
+              },
+            },
+            {
+              id: "chatcmpl-test",
+              object: "chat.completion.chunk",
+              model: "probe-model",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: null,
+            },
+          ];
     res.writeHead(200, { "content-type": "text/event-stream" });
     void (async () => {
       if (options.delayMs !== undefined) {
@@ -131,7 +194,7 @@ function startCompletionStub(
       res.end("data: [DONE]\n\n");
     })();
   });
-  server.on("close", () => resolveClosed());
+  server.on("close", resolveClosed);
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const address = server.address() as AddressInfo;
@@ -172,6 +235,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
   let stubFast: { url: string; requests(): number; close(): Promise<void> };
   let stubDelayed: { url: string; requests(): number; close(): Promise<void> };
   let firstRequestSeen: Promise<void>;
+  let onDelayedRequest = (_count: number) => {};
   let seeded: {
     fastModelId: string;
     delayedModelId: string;
@@ -467,7 +531,10 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     });
     stubDelayed = await startCompletionStub({
       delayMs: 600,
-      onRequest: () => resolveFirstRequest(),
+      onRequest: (count) => {
+        resolveFirstRequest();
+        onDelayedRequest(count);
+      },
     });
 
     // Provider configuration (admin side). The "dead" provider points nowhere
@@ -488,7 +555,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
         `INSERT INTO app.models
          (id, provider_connection_id, model_id, display_name, capabilities, output_limit, enabled)
          VALUES ('${modelId}', '${providerId}', 'probe-model', 'Probe',
-                 '{"text":true,"image":false,"tools":false,"structured":false}'::jsonb, 128, true)`,
+                 '{"text":true,"image":false,"tools":true,"structured":false}'::jsonb, 128, true)`,
       );
       const context = `lemma:v1:provider-secret:${providerId}:api_key`;
       const payload = envelope.seal("test-api-key", context);
@@ -523,6 +590,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       maxActiveRunsPerOwner: 2,
       diagnosticMaxOutputTokens: 128,
       log: (message: string) => console.log(`[test-worker] ${message}`),
+      piDurableDir: join(tmpdir(), `lemma-pi-durable-${suffix}`),
     };
   }, 120_000);
 
@@ -541,6 +609,9 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       await stubDelayed?.close();
     } catch {
       /* best effort */
+    }
+    if (workerCtx) {
+      await rm(workerCtx.piDurableDir, { recursive: true, force: true });
     }
     try {
       await appPool?.end();
@@ -882,7 +953,23 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     expect(after.errorCode).toBeNull();
     expect(after.startedAt).toBeTruthy();
     expect(after.finishedAt).toBeTruthy();
-    expect((after.output as { text: string }).text).toBe("Probe is ready.");
+    expect((after.output as { text: string }).text).toBe(
+      "READY DIAGNOSTIC_TOOL_OK.",
+    );
+    const durable = new DatabaseSync(
+      join(workerCtx.piDurableDir, `${run.id}.sqlite`),
+      { readOnly: true },
+    );
+    try {
+      const result = durable
+        .prepare(
+          "SELECT count(*) AS count FROM entries WHERE json_extract(record, '$.kind') = 'pi.tool-result'",
+        )
+        .get() as { count: number };
+      expect(Number(result.count)).toBe(1);
+    } finally {
+      durable.close();
+    }
     const usage = after.usage as {
       inputTokens: number;
       outputTokens: number;
@@ -899,6 +986,157 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     expect(events.length).toBe(1);
     expect((events[0] as { input_tokens: number }).input_tokens).toBe(12);
     expect((events[0] as { output_tokens: number }).output_tokens).toBe(9);
+  });
+
+  it("resumes a committed Pi tool result after process termination", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setRoute(seeded.delayedModelId);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    const databasePath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    const ref = {
+      protocol: "openai_compatible",
+      providerName: "probe-delayed",
+      modelId: "probe-model",
+      baseUrl: `${stubDelayed.url}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: "test-api-key",
+      timeoutMs: 5000,
+      maxOutputTokens: 128,
+    };
+    const script = `
+      import { runDurableDiagnostic } from "./src/llm/pi-durable.ts";
+      await runDurableDiagnostic(
+        JSON.parse(process.env.LEMMA_DURABLE_REF),
+        process.env.LEMMA_RUN_ID,
+        process.env.LEMMA_DURABLE_DB,
+        new AbortController().signal,
+      );
+    `;
+    const nextRequest = stubDelayed.requests() + 2;
+    let resolveCheckpoint: () => void = () => {};
+    const toolCheckpointReached = new Promise<void>((resolve) => {
+      resolveCheckpoint = resolve;
+    });
+    onDelayedRequest = (count) => {
+      if (count === nextRequest) resolveCheckpoint();
+    };
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          LEMMA_DURABLE_REF: JSON.stringify(ref),
+          LEMMA_RUN_ID: run.id,
+          LEMMA_DURABLE_DB: databasePath,
+        },
+        stdio: ["ignore", "ignore", "pipe"],
+      },
+    );
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const childExit = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+    }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    await Promise.race([
+      toolCheckpointReached,
+      childExit.then(({ code, signal }) => {
+        throw new Error(
+          `Durable child exited before checkpoint: ${code}/${signal} ${stderr}`,
+        );
+      }),
+    ]);
+    expect(child.kill()).toBe(true);
+    const killed = await childExit;
+    expect(killed.signal).toBe("SIGTERM");
+    const durable = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const result = durable
+        .prepare(
+          "SELECT count(*) AS count FROM entries WHERE json_extract(record, '$.kind') = 'pi.tool-result'",
+        )
+        .get() as { count: number };
+      expect(Number(result.count)).toBe(1);
+    } finally {
+      durable.close();
+    }
+    onDelayedRequest = () => {};
+    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      id: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, job!.id);
+    let resumedJob: FetchedJob | null = null;
+    for (let attempt = 0; attempt < 100 && !resumedJob; attempt++) {
+      resumedJob = await fetchOwnJob(run.id);
+      if (!resumedJob) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(resumedJob).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(resumedJob!),
+      new AbortController().signal,
+    );
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("succeeded");
+    const resumed = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const result = resumed
+        .prepare(
+          "SELECT count(*) AS count FROM entries WHERE json_extract(record, '$.kind') = 'pi.tool-result'",
+        )
+        .get() as { count: number };
+      expect(Number(result.count)).toBe(1);
+    } finally {
+      resumed.close();
+    }
+  }, 30_000);
+
+  it("isolates SQLite agent sessions for two learners", async () => {
+    const owners = [ownerId(), ownerId()];
+    const runs = await Promise.all(
+      owners.map(async (owner) => {
+        await createUser(owner);
+        return createDiagnosticRun(
+          repo,
+          principalOf(owner),
+          randomUUID(),
+          MAX_RUN_SECONDS,
+          2,
+        );
+      }),
+    );
+    for (const { run } of runs) await handleOwn(run.id);
+    const requestIds = runs.map(({ run }) => {
+      const durable = new DatabaseSync(
+        join(workerCtx.piDurableDir, `${run.id}.sqlite`),
+        { readOnly: true },
+      );
+      try {
+        return durable
+          .prepare("SELECT request_id FROM submissions")
+          .all()
+          .map((row) => row["request_id"]);
+      } finally {
+        durable.close();
+      }
+    });
+    expect(requestIds).toEqual([[runs[0]!.run.id], [runs[1]!.run.id]]);
   });
 
   it("persists only a stable code for provider failures (no raw text)", async () => {

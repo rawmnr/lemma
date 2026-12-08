@@ -34,9 +34,9 @@ Store evidence separately from computed mastery. The service validates promotion
 
 ## Agent execution
 
-P1.0 uses a restricted Pi provider adapter in the worker. Credentials are explicit per execution and encrypted at rest with an external key. The server owns provider routing, an endpoint destination policy, time/output budgets and authorization. The diagnostic has a fixed educational prompt and no access to shell, files, provider configuration or arbitrary network destinations. Persist terminal run state and usage independently of SDK transcripts; retries may repeat an external call but must not duplicate a committed result.
+P1.0 uses Pi Durable's native SQLite storage for diagnostic transcripts, model checkpoints and tool results. The worker keeps provider routing, credentials, the pinned fetch policy, cancellation, budgets and PostgreSQL finalization. PostgreSQL owns runs, learner access and usage. pg-boss owns admission, dispatch and worker-loss recovery. SQLite state is per run and is not authoritative domain data; provider inference can repeat after a crash.
 
-The low-level Pi choice and mandatory caller-owned fetch policy are recorded in [ADR 0003](adr/0003-pi-ai-transport.md) and [the Pi qualification](p1-0-pi.md).
+The SQLite storage and P1.1 adoption gate are recorded in [ADR 0006](adr/0006-pi-durable-diagnostic-runtime.md). The low-level Pi choice and mandatory caller-owned fetch policy are recorded in [ADR 0003](adr/0003-pi-ai-transport.md) and [the Pi qualification](p1-0-pi.md).
 
 After P1.0, document publication, annotation context and replies can be added as explicit, authorized tools. MCP, assessment and mastery updates are not part of this increment.
 
