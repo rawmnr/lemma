@@ -23,7 +23,7 @@ The pinned Better Auth `1.7.30` `setUserPassword` operation updates the credenti
 
 P1.0 does not implement learner-data export or complete account deletion. All reachable Better Auth and LEMMA deletion routes are blocked; the runtime database role lacks `DELETE` on `public.user`. This remains an explicit MVP-002 requirement, tracked in the roadmap. A host/infrastructure administrator with database, filesystem or process control can inspect learner data and application memory; LEMMA does not promise privacy from the instance owner.
 
-Rate limiting and cookies remain Better Auth-owned. The deployment must use a stable HTTPS `BETTER_AUTH_URL`, exact trusted origins and host-only `HttpOnly; SameSite=Lax; Secure` cookies. Custom state-changing LEMMA routes require a trusted `Origin`. Forwarded client IPs are trusted only from explicitly configured reverse-proxy addresses; that proxy must replace, not append to, client-supplied forwarding headers. Keep the application port loopback-bound unless a documented network boundary is provided.
+Authentication uses `HttpOnly; SameSite=Lax` host-only cookies and `Secure` on HTTPS. Production sign-in is limited to 10 attempts per minute per observed client address; administrator password confirmation is limited to 5 per minute. Forwarded IPs are trusted only from explicitly configured reverse-proxy addresses, and that proxy must replace client-supplied forwarding headers. Hono requires a trusted `Origin` for state-changing requests, including the allowlisted Better Auth POST routes. Keep the application port loopback-bound unless a documented network boundary is provided.
 
 ## Evidence
 
