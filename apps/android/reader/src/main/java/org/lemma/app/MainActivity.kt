@@ -54,6 +54,8 @@ class MainActivity : Activity() {
         private const val KEY_SERVER_URL = "server_url"
         /** User-agent token the web app uses to detect the tablet shell. */
         private const val UA_TOKEN = "LEMMAApp/1.0"
+        /** Fail-closed timeout for asynchronous WebView storage cleanup. */
+        private const val WIPE_TIMEOUT_MS = 5000L
     }
 
     private lateinit var config: ServerConfig
@@ -152,13 +154,18 @@ class MainActivity : Activity() {
         if (previous != null && previous != normalized) {
             // Server switch: complete the wipe of the previous server's data
             // (cookies, DOM storage, caches, HTTP cache) BEFORE navigating to
-            // the new origin, so no stale private content can reappear.
+            // the new origin, so no stale private content can reappear. The
+            // wipe is asynchronous; navigation happens in its completion.
             webView?.stopLoading()
-            val wiped = wipeWebViewData()
-            if (!wiped) {
-                configError.setText(R.string.server_url_wipe_failed)
-                return
+            wipeWebViewData { wiped ->
+                if (wiped) {
+                    config.setServerUrl(normalized)
+                    loadServer(normalized)
+                } else {
+                    configError.setText(R.string.server_url_wipe_failed)
+                }
             }
+            return
         }
         config.setServerUrl(normalized)
         loadServer(normalized)
@@ -230,11 +237,13 @@ class MainActivity : Activity() {
     /**
      * Removes every trace of the previous server: web-app browser storage
      * (localStorage, Cache API), session cookies, DOM storage, HTTP cache,
-     * history and form data. Blocks until the asynchronous cookie/storage
-     * removals report completion; returns false if they did not (fail closed:
-     * the caller must not navigate to the new origin).
+     * history and form data. Fully asynchronous — [onComplete] runs on the
+     * main thread once the cookie removals report completion (or after a
+     * fail-closed timeout); an already-empty cookie store counts as success.
+     * The caller must navigate to the new origin only when [onComplete]
+     * receives true.
      */
-    private fun wipeWebViewData(): Boolean {
+    private fun wipeWebViewData(onComplete: (Boolean) -> Unit) {
         val wv = webView
         if (wv != null) {
             // Clear browser storage owned by the web app (Cache API, localStorage).
@@ -244,28 +253,35 @@ class MainActivity : Activity() {
                 null,
             )
         }
-        val cookies = java.util.concurrent.CountDownLatch(2)
-        val cookieOk = booleanArrayOf(false, false)
-        CookieManager.getInstance().removeAllCookies { ok ->
-            cookieOk[0] = ok
-            cookies.countDown()
-        }
-        CookieManager.getInstance().removeSessionCookies {
-            cookieOk[1] = true
-            cookies.countDown()
-        }
-        return try {
-            cookies.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            CookieManager.getInstance().flush()
+        val cookieManager = CookieManager.getInstance()
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        var finished = false
+        fun finish(ok: Boolean) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacksAndMessages(null)
+            cookieManager.flush()
             WebStorage.getInstance().deleteAllData()
             wv?.clearCache(true)
             wv?.clearHistory()
             wv?.clearFormData()
-            cookieOk[0] && cookieOk[1]
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
+            onComplete(ok)
         }
+        // Fail closed: if the cookie callbacks never arrive, do not navigate.
+        handler.postDelayed({ finish(false) }, WIPE_TIMEOUT_MS)
+        if (!cookieManager.hasCookies()) {
+            // Nothing to remove; an already-empty cookie store is success.
+            finish(true)
+            return
+        }
+        var remaining = 2
+        var ok = true
+        fun cookieDone(success: Boolean) {
+            if (!success) ok = false
+            if (--remaining == 0) finish(ok)
+        }
+        cookieManager.removeAllCookies { cookieDone(it) }
+        cookieManager.removeSessionCookies { cookieDone(true) }
     }
 
     private class LemmaWebViewClient(

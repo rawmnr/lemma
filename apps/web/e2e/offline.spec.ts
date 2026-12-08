@@ -23,6 +23,9 @@ function mockApi(context: import("@playwright/test").BrowserContext) {
   void context.route("**/api/auth/sign-out", (route) =>
     route.fulfill({ json: { success: true } }),
   );
+  void context.route("**/api/auth/sign-in/email", (route) =>
+    route.fulfill({ json: { success: true } }),
+  );
 }
 
 // Playwright route mocks fulfill even while the context is offline, so a
@@ -34,6 +37,7 @@ async function disconnect(context: import("@playwright/test").BrowserContext) {
   await context.unroute(`**/api/documents/${documentId}`);
   await context.unroute("**/api/documents");
   await context.unroute("**/api/auth/sign-out");
+  await context.unroute("**/api/auth/sign-in/email");
 }
 
 async function storageState(page: import("@playwright/test").Page) {
@@ -43,6 +47,7 @@ async function storageState(page: import("@playwright/test").Page) {
     ),
     manifest: window.localStorage.getItem("lemma-offline:manifest:v1"),
     account: window.localStorage.getItem("lemma:last-account:v1"),
+    localLogout: window.localStorage.getItem("lemma:local-logout:v1"),
   }));
 }
 
@@ -199,6 +204,7 @@ test("failed-network logout does not resurrect the account on cold offline start
   let state = await storageState(page);
   expect(state.account).toBeNull();
   expect(state.manifest).toBeNull();
+  expect(state.localLogout).toBe("1");
 
   // Cold offline restart: the account must stay signed out.
   await page.reload();
@@ -206,4 +212,37 @@ test("failed-network logout does not resurrect the account on cold offline start
   state = await storageState(page);
   expect(state.account).toBeNull();
   expect(state.caches).toEqual([]);
+});
+
+test("offline logout persists across online reconnect with a still-valid server cookie until voluntary sign-in", async ({
+  page,
+  context,
+}) => {
+  mockApi(context);
+  await page.goto("/");
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+
+  // Offline logout: server call fails, local logout marker is persisted.
+  await disconnect(context);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  expect((await storageState(page)).localLogout).toBe("1");
+
+  // Reconnect while the server session cookie is still valid: the explicit
+  // local logout must win — no session resurrection.
+  mockApi(context);
+  await context.setOffline(false);
+  await page.waitForTimeout(500);
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  expect((await storageState(page)).account).toBeNull();
+
+  // Voluntary sign-in lifts the local logout and restores the shell.
+  await page.getByLabel("Email").fill("offline@lemma.test");
+  await page.getByLabel("Password").fill("correct horse battery staple");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  expect((await storageState(page)).localLogout).toBeNull();
+  expect((await storageState(page)).account).toContain("offline-user");
 });

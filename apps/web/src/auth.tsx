@@ -16,11 +16,16 @@ import type { Me } from "./types";
 /**
  * Last signed-in account, recorded only after a successful authenticated
  * /api/me. It lets the app reopen downloaded lessons while offline; a 401
- * (revoked session) removes it together with all private cached content, and
- * a local (possibly offline) logout removes it too, so an offline cold start
- * cannot resurrect an account the user signed out of.
+ * (revoked session) removes it together with all private cached content.
  */
 const LAST_ACCOUNT_KEY = "lemma:last-account:v1";
+
+/**
+ * Explicit local logout marker. Set by signOut (including a failed-network
+ * logout) and cleared only by a voluntary sign-in. While set, neither an
+ * offline restore nor a still-valid server cookie may resurrect a session.
+ */
+const LOCAL_LOGOUT_KEY = "lemma:local-logout:v1";
 
 function readLastAccount(): Me | null {
   try {
@@ -52,6 +57,23 @@ function writeLastAccount(account: Me | null): void {
   }
 }
 
+function readLocalLogout(): boolean {
+  try {
+    return window.localStorage.getItem(LOCAL_LOGOUT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeLocalLogout(value: boolean): void {
+  try {
+    if (value) window.localStorage.setItem(LOCAL_LOGOUT_KEY, "1");
+    else window.localStorage.removeItem(LOCAL_LOGOUT_KEY);
+  } catch {
+    /* best effort */
+  }
+}
+
 interface AuthContextValue {
   me: Me | null;
   loading: boolean;
@@ -69,18 +91,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
   const meRef = useRef<Me | null>(null);
+  // Monotonic sequence so a stale concurrent loadMe response can never
+  // overwrite the result of a newer one.
+  const loadSeq = useRef(0);
   useEffect(() => {
     meRef.current = me;
   }, [me]);
 
   const loadMe = useCallback(async (): Promise<Me | null> => {
+    const seq = ++loadSeq.current;
+    const stale = () => seq !== loadSeq.current;
     try {
       const profile = await meApi.get();
-      // Compare the persisted identity before replacing it: switching accounts
-      // must drop the previous account's private cache first.
+      if (stale()) return meRef.current;
+      if (readLocalLogout()) {
+        // Explicit local logout persists until a voluntary sign-in, even if
+        // the server cookie is still valid.
+        setMe(null);
+        return null;
+      }
+      // Compare the persisted identity before replacing it: switching
+      // accounts must drop the previous account's private cache first.
       const persisted = readLastAccount();
       if (persisted && persisted.id !== profile.id) {
         await clearOfflineData();
+        if (stale()) return meRef.current;
       }
       setMe(profile);
       setOffline(false);
@@ -88,17 +123,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return profile;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
+        if (stale()) return meRef.current;
         // Revoked session: revalidation failed, drop private cached content
         // and the persisted identity so it cannot be restored offline.
         await clearOfflineData();
+        if (stale()) return meRef.current;
         writeLastAccount(null);
         setMe(null);
         return null;
       }
       if (err instanceof ApiError && err.status === 0) {
+        if (stale()) return meRef.current;
         // Network unreachable: restore the last authenticated account so
-        // downloaded lessons remain readable offline. A disconnected device
-        // cannot know about remote revocation until it reconnects.
+        // downloaded lessons remain readable offline — unless the user
+        // explicitly logged out locally. A disconnected device cannot know
+        // about remote revocation until it reconnects.
+        if (readLocalLogout()) {
+          setMe(null);
+          return null;
+        }
         const last = readLastAccount();
         if (last) {
           setMe(last);
@@ -153,6 +196,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(
     async (email: string, password: string) => {
       await authApi.signInEmail(email, password);
+      // Voluntary sign-in lifts an explicit local logout.
+      writeLocalLogout(false);
       await loadMe();
       navigate("/");
     },
@@ -164,30 +209,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await authApi.signOut();
     } catch {
       // Offline logout: the server call fails, but local cleanup still runs
-      // so the account is not resurrected on the next offline cold start.
+      // and the explicit local-logout marker prevents resurrection.
     }
     // Await private cache cleanup before leaving the authenticated shell.
     await clearOfflineData();
     writeLastAccount(null);
+    writeLocalLogout(true);
     setMe(null);
     setOffline(false);
     navigate("/login");
   }, []);
-
-  // Offline content is partitioned by account: clear private cached lessons on
-  // logout and on account switch, awaiting cleanup before the marker changes.
-  const lastAccountId = useRef<string | null>(null);
-  useEffect(() => {
-    const accountId = me?.id ?? null;
-    const previous = lastAccountId.current;
-    lastAccountId.current = accountId;
-    if (previous !== null && previous !== accountId) {
-      void (async () => {
-        await clearOfflineData();
-        writeLastAccount(me);
-      })();
-    }
-  }, [me]);
 
   const value = useMemo(
     () => ({ me, loading, offline, signIn, signOut }),
