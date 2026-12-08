@@ -1,6 +1,6 @@
 # Architecture and boundaries
 
-**Status:** `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_1_A_IN_PROGRESS`. The [conditional P1.0 transition](adr/0001-conditional-p1-0-transition.md) remains in force. P1.1-A authorizes private scientific lesson generation, review, publication, and desktop retrieval. It does not complete global P0 or qualify production Android.
+**Status:** `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_1_A_SOFTWARE_QUALIFIED` · `P1_1_B_IN_PROGRESS`. The [conditional P1.0 transition](adr/0001-conditional-p1-0-transition.md) remains in force. P1.1-A has software qualification; real-provider validation remains pending. P1.1-B authorizes the browser reader only. Neither phase completes global P0 or qualifies production Android.
 
 ## Modules
 
@@ -14,7 +14,7 @@ PostgreSQL is authoritative for server state and durable jobs. Use reviewed vers
 
 ## Document pipeline
 
-P1.1-A generates a versioned semantic AST with title, summary, and validated blocks. The server assigns stable block IDs. PostgreSQL stores private drafts and immutable published revisions. The trusted renderer emits semantic HTML from text nodes only. No arbitrary HTML, scripts, remote active content, or executed code is accepted. Fixed pagination, math rendering, source metadata, imports, and reading/annotation behavior remain later P1.1 work.
+P1.1-A generates a versioned semantic AST with title, summary, and validated blocks. The server assigns stable block IDs. PostgreSQL stores private drafts and immutable published revisions. The trusted renderer emits semantic HTML from text nodes; the browser reader renders KaTeX with trust disabled. Model output never supplies executable HTML, scripts, remote active content, or code.
 
 ## Annotation contract (conceptual)
 
@@ -49,6 +49,6 @@ P0 local persistence snapshots the page aggregate on the UI thread, then queues 
 ## Open decisions
 
 - Production Android: supported ONYX firmware range, measured pen latency and panel refresh, native eraser behavior, and redistribution clearance.
-- Later: production reader layout, offline synchronization, and document/ink export formats.
+- Future work: physical BOOX reader qualification, offline document caching, and document/ink export formats.
 
 Resolve these when evidence and phase scope require it.

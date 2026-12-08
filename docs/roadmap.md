@@ -31,15 +31,21 @@ P1.0 provisions, disables and resets accounts but does not delete/export account
 
 ## P1.1 — Agentic reader
 
-### P1.1-A — Document generation (`P1_1_A_IN_PROGRESS`)
+### P1.1-A — Document generation (`P1_1_A_SOFTWARE_QUALIFIED`)
 
 Generate a structured scientific lesson through Pi Durable. Review the private draft, publish one immutable revision, and reopen it in the private desktop library. Use the existing provider route and durable worker. Fake-provider evidence is automated evidence, not provider qualification.
 
-Exit gate for P1.1-A: valid and invalid output behavior, owner isolation, replay-safe publication, immutable revisions, and the browser generate/preview/publish/reopen flow pass. Real-provider status remains pending unless a configured authorized provider is exercised.
+Software qualification passed for valid and invalid output, owner isolation, replay-safe publication, immutable revisions, and the browser generate/preview/publish/reopen flow. Real-provider validation remains pending. P1.1-A does not complete global P0 or the full P1.1 exit gate.
 
-### P1.1-B — Reader and BOOX (not started)
+### P1.1-B — Scientific reader (`P1_1_B_IN_PROGRESS`)
 
-Deliver fixed pagination, offline reading, annotations, contextual Ask, and physical BOOX acceptance. P1.0 hardware qualification limitations still apply. P1.1-A does not complete the P1.1 exit gate.
+Deliver the desktop browser reader for published lessons. Use one versioned BOOX-oriented viewport profile, fixed measured pagination, safe local math rendering, semantic block IDs, page geometry, navigation, and local position recovery.
+
+Exit gate for this increment: the French scientific fixture passes the browser pagination, math-safety, content-coverage, geometry-stability, navigation, and reopen checks. This browser gate does not qualify the physical BOOX or the full reader MVP.
+
+### Future BOOX reader increment (not started)
+
+Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Add offline caching and native ink only in an authorized later increment. P0 hardware limitations remain open.
 
 ## P2 — Learning core (not started)
 

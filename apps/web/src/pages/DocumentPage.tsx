@@ -34,6 +34,7 @@ export function DocumentPage({ id }: { id: string }) {
         {doc && (
           <DocumentView
             ast={doc.ast}
+            revisionId={doc.revisionId}
             byline={`AI-generated lesson · published ${formatDate(doc.publishedAt)} · revision ${shortId(doc.revisionId)}`}
           />
         )}
