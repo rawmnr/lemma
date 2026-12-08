@@ -23,14 +23,14 @@ Registry metadata queried using `npm view <package> name version engines license
 | node-postgres | 8.23.1 | Real pool and Drizzle adapter verified against PostgreSQL 18.6. |
 | pg-boss | 12.41.0 | Real transactional publishing, retries, DLQ routing and process restart against PostgreSQL 18.6. |
 | Pi LLM API | `@earendil-works/pi-ai` 1.8.0 | Registry MIT; Node >=22.19; per-call credentials, fetch, stream, abort and usage confirmed in synthetic tests. Caller-owned fetch must block redirects and enforce destination policy. [Full report](p1-0-pi.md). |
-| PostgreSQL | 18.6 | Windows PostgreSQL qualification plus GitHub Actions PostgreSQL service and Compose deployment/restore passed; migrations, pooling, RLS, JSONB, recursive CTE, crash recovery and logical restore. See [PostgreSQL report](p1-0-postgres.md) and [platform CI](https://github.com/rawmnr/lemma/actions/runs/47948917922). |
+| PostgreSQL | 18.6 | Windows PostgreSQL qualification; pre-stabilization CI service/Compose evidence is historical only (run 47948917922). Post-stabilization deployment and restore evidence is recorded below. Migrations, pooling, RLS, JSONB, recursive CTE, crash recovery and logical restore. See [PostgreSQL report](p1-0-postgres.md). |
 | Vite | 8.4.1 | Registry MIT package; [official guide](https://vite.dev/guide/) states Node >=20.19 or >=22.12. |
 | React / React DOM | 19.3.1 | Registry MIT package. |
 | Zod | 4.6.7 | Registry MIT package. |
 | Vitest | 5.1.2 | Registry MIT package; engines support Node 24. |
-| Playwright | 1.65.2 | Registry Apache-2.0 package; Chromium installed and the host admin/learner workflow passed. [Official docs](https://playwright.dev/docs/intro) list supported Windows/Linux environments. |
+| Playwright | 1.65.2 | Registry Apache-2.0 package; Chromium installed and the pre-stabilization host admin/learner workflow passed. Current stabilization E2E evidence is recorded below. [Official docs](https://playwright.dev/docs/intro) list supported Windows/Linux environments. |
 
-The lockfile pins the same-day Better Auth 1.7.30 release with an exact-family `minimumReleaseAgeExclude`: registry metadata showed it as the stable package version at selection time, and it passed 133/133 auth checks across protocol, modes, raw-pool and Drizzle suites. All other resolutions retain the 24-hour minimum release age with strict metadata handling. Frozen lockfile installation passed. The host currently has Node v24.13.0, below the workspace minimum `>=24.23.0`; the Dockerfile and CI pin Node 24.23.0, and the production image build and deployment passed.
+The lockfile pins the same-day Better Auth 1.7.30 release with an exact-family `minimumReleaseAgeExclude`: registry metadata showed it as the stable package version at selection time, and it passed 133/133 auth checks across protocol, modes, raw-pool and Drizzle suites. All other resolutions retain the 24-hour minimum release age with strict metadata handling. Frozen lockfile installation passed. The host currently has Node v24.13.0, below the workspace minimum `>=24.23.0`; the Dockerfile and CI pin Node 24.23.0. The pre-stabilization image build/deployment in run 47948917922 is historical only.
 
 ## Experiments
 
@@ -38,7 +38,7 @@ The lockfile pins the same-day Better Auth 1.7.30 release with an exact-family `
 
 The initial dependency resolution reported an ESLint deprecation and a Vite peer issue; those were corrected before the committed lockfile and subsequent frozen install/build/test checks.
 
-The Windows Docker Desktop configuration check passed. Local image pulls failed at Docker Hub/CloudFront with `EOF`, so no local Windows Compose runtime was demonstrated. GitHub Actions successfully built the pinned image and completed the clean Compose startup, migrations, account/provider/browser workflow, service restart and backup/restore smoke in [platform run 47948917922](https://github.com/rawmnr/lemma/actions/runs/47948917922).
+The Windows Docker Desktop configuration check passed. Local image pulls failed at Docker Hub/CloudFront with `EOF`, so no local Windows Compose runtime was demonstrated. Pre-stabilization GitHub deployment evidence is historical only; post-stabilization Compose startup and restore evidence is recorded below.
 
 - The pinned Pi lower-level API is qualified by deterministic synthetic HTTP tests; see [Pi qualification](p1-0-pi.md). The higher-level `@earendil-works/pi-coding-agent` runtime was not selected because it defaults to settings, resources, session files and tools that LEMMA does not need.
 - Better Auth + Hono + Drizzle: [auth qualification](p1-0-auth.md), 133/133 automated checks passed across protocol, mode, PostgreSQL 18.6 raw-pool and Drizzle-adapter suites. This qualifies the library seam, not the LEMMA account implementation. Same-origin Android 12 authentication is assessed at protocol level; physical WebView/device validation is explicitly unknown.
@@ -52,6 +52,14 @@ The Windows Docker Desktop configuration check passed. Local image pulls failed 
 - CI backed up PostgreSQL and restored it into a clean PG 18.6 Compose service; assertions confirmed 3 public user rows, 1 CI provider, 1 encrypted secret and at least 1 succeeded run. Separately, a host restore started a new API/worker, decrypted the backed-up provider credential, tested the fake provider and recovered the same learner run; that restored database had 7 users/accounts, 3 providers/secrets/models, 1 route, 3 runs and 3 pg-boss jobs.
 - Provider execution evidence remains simulated only. No authorized real provider endpoint was available or called; no provider credentials or personal CLI credentials were used. Android authentication remains protocol-level only, with no physical device/WebView test. ONYX redistribution clearance is unresolved.
 
+## Stabilization verification
+
+The corrected code and E2E tests were tested at `31d865cd150671c2600da6d2a26f30ff7f1aac5b`. On the preceding server implementation commit `2a11da5eaee28c1927071e6c15daae08b3606d4b`, local `corepack pnpm test` passed 132 server tests (real PostgreSQL 18.6), 7 contracts tests and 12 web unit tests; `typecheck`, `lint`, `format:check` and production `build` passed. The subsequent E2E-only fixes passed local formatting and lint.
+
+Post-stabilization [platform CI run 48007111048](https://github.com/rawmnr/lemma/actions/runs/48007111048) passed checks and the clean Docker Compose/browser workflow, including PostgreSQL migrations, bootstrap, account/provider workflows, diagnostic execution, service restart recovery and backup/restore. [Android run 48007111004](https://github.com/rawmnr/lemma/actions/runs/48007111004) passed both baseline and ONYX build variants. Earlier post-stabilization run 48005859005 exposed two E2E test assumptions (probing before an enabled model existed and an ambiguous keyless locator); commits `fdc560ae0fb5d7ba6273c165277d016f68fb334b` and `31d865cd150671c2600da6d2a26f30ff7f1aac5b` corrected them, and the final run above passed.
+
+No authorized real inference endpoint or credentials were available; provider execution remains deterministic fake-provider evidence only. No physical Android/WebView authentication test was performed; the protocol-level assessment is documented above. Local Windows Compose could not pull Docker Hub images (`EOF`); deployment evidence is from the clean GitHub Linux workflow. Learner export and complete account deletion remain deferred, with reachable deletion endpoints blocked and MVP-002 tracked. These changes do not alter `P0_SOFTWARE_READY`, `P0_HARDWARE_CONDITIONAL` or the unresolved ONYX redistribution restriction.
+
 ## Readiness
 
-`P1_0_NOT_READY`. The review-blocking corrective changes have not yet passed the required post-change regression, deployment, backup/restore and Android CI gates. No real provider endpoint has been called; use `P1_0_SOFTWARE_READY_PROVIDER_PENDING` only after all software/deployment gates pass, and `P1_0_READY` only after real provider execution and all essential qualification gates pass.
+`P1_0_SOFTWARE_READY_PROVIDER_PENDING`. Post-stabilization software, PostgreSQL, account-isolation, CI deployment, browser, restart and backup/restore gates passed. The real-provider execution gate remains pending, so this is not `P1_0_READY` and does not claim full MVP readiness.
