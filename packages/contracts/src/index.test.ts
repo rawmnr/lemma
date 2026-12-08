@@ -17,6 +17,11 @@ import {
   providerSummarySchema,
   publishedDocumentSchema,
   runTypeSchema,
+  startConversationRequestSchema,
+  tutorConversationDetailSchema,
+  tutorConversationListSchema,
+  tutorConversationSchema,
+  tutorTurnSchema,
 } from "./index.js";
 
 describe("diagnostic contracts", () => {
@@ -318,5 +323,76 @@ describe("contextual ask contracts", () => {
       askInteractionSchema.safeParse({ ...base, status: "bogus" }).success,
     ).toBe(false);
     expect(askInteractionListSchema.safeParse([base]).success).toBe(true);
+  });
+});
+
+describe("tutor conversation contracts", () => {
+  const ask = {
+    idempotencyKey: "de305d54-75b4-431b-adb2-eb6b9e546014",
+    documentId: "20000000-0000-4000-8000-000000000001",
+    revisionId: "30000000-0000-4000-8000-000000000001",
+    blockId: "10000000-0000-4000-8000-000000000002",
+    question: "Why does the total energy stay constant?",
+  };
+  it("accepts an optional conversationId on ask requests", () => {
+    expect(contextualAskRequestSchema.safeParse(ask).success).toBe(true);
+    expect(
+      contextualAskRequestSchema.safeParse({
+        ...ask,
+        conversationId: "50000000-0000-4000-8000-000000000001",
+      }).success,
+    ).toBe(true);
+    expect(
+      contextualAskRequestSchema.safeParse({ ...ask, conversationId: "nope" })
+        .success,
+    ).toBe(false);
+  });
+  it("validates conversation start and detail shapes", () => {
+    const start = {
+      documentId: ask.documentId,
+      revisionId: ask.revisionId,
+      blockId: ask.blockId,
+    };
+    expect(startConversationRequestSchema.safeParse(start).success).toBe(true);
+    expect(
+      startConversationRequestSchema.safeParse({ ...start, extra: 1 }).success,
+    ).toBe(false);
+    const conversation = {
+      id: "50000000-0000-4000-8000-000000000001",
+      documentId: ask.documentId,
+      revisionId: ask.revisionId,
+      blockId: ask.blockId,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+    };
+    expect(tutorConversationSchema.safeParse(conversation).success).toBe(true);
+    expect(tutorConversationListSchema.safeParse([conversation]).success).toBe(
+      true,
+    );
+    const turn = {
+      runId: ask.idempotencyKey,
+      question: ask.question,
+      answer: { text: "Because $E$ is conserved." },
+      status: "succeeded",
+      errorCode: null,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      completedAt: "2026-12-08T10:00:05.000Z",
+    };
+    expect(tutorTurnSchema.safeParse(turn).success).toBe(true);
+    expect(
+      tutorTurnSchema.safeParse({
+        ...turn,
+        answer: null,
+        status: "failed",
+        errorCode: "PROVIDER_ERROR",
+        completedAt: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      tutorConversationDetailSchema.safeParse({
+        conversation,
+        turns: [turn],
+      }).success,
+    ).toBe(true);
   });
 });

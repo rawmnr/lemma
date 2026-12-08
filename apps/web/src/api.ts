@@ -14,6 +14,9 @@ import type {
   RunDetail,
   RunStatus,
   RunSummary,
+  StartConversationRequest,
+  TutorConversation,
+  TutorConversationDetail,
 } from "@lemma/contracts";
 import type {
   AdminUser,
@@ -174,6 +177,17 @@ export const askApi = {
     request<AskInteraction[]>(
       `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
     ),
+  startConversation: (body: StartConversationRequest) =>
+    request<TutorConversation>("/api/ask/conversations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  conversations: (documentId: string, revisionId: string, blockId: string) =>
+    request<TutorConversation[]>(
+      `/api/ask/conversations?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
+    ),
+  conversationDetail: (id: string) =>
+    request<TutorConversationDetail>(`/api/ask/conversations/${id}`),
 };
 
 export const adminApi = {

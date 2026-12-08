@@ -419,3 +419,175 @@ test("submission is disabled offline with an explicit explanation", async ({
   await expect(panel.getByTestId("ask-submit")).toBeDisabled();
   expect(askCalled).toBe(false);
 });
+
+test("persistent conversation: new conversation, follow-ups, reload and resume", async ({
+  page,
+  context,
+}) => {
+  const convId = "50000000-0000-4000-8000-000000000001";
+  const turn1Run = "40000000-0000-4000-8000-000000000010";
+  const turn2Run = "40000000-0000-4000-8000-000000000011";
+  const answer1 = "First answer: $E_{total}$ stays constant.";
+  const answer2 =
+    "Follow-up: kinetic energy converts. $$E_k = \frac{1}{2}mv^2$$";
+  const conversation = {
+    id: convId,
+    documentId,
+    revisionId,
+    blockId: blockA,
+    createdAt: "2026-12-08T10:00:00.000Z",
+    updatedAt: "2026-12-08T10:00:00.000Z",
+  };
+  // Mutable detail: grows as turns complete.
+  const detail = { conversation, turns: [] as unknown[] };
+  const turn = (
+    runId: string,
+    question: string,
+    answer: string | null,
+    status: string,
+  ) => ({
+    runId,
+    question,
+    answer: answer === null ? null : { text: answer },
+    status,
+    errorCode: null,
+    createdAt: "2026-12-08T10:00:00.000Z",
+    completedAt: status === "succeeded" ? "2026-12-08T10:00:05.000Z" : null,
+  });
+
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  context.route("**/api/ask/conversations**", (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === "POST") {
+      return route.fulfill({ status: 201, json: conversation });
+    }
+    if (url.pathname.endsWith(convId)) {
+      return route.fulfill({ json: detail });
+    }
+    return route.fulfill({
+      json: detail.turns.length > 0 ? [conversation] : [],
+    });
+  });
+  const askCalls: Record<string, unknown>[] = [];
+  context.route("**/api/ask", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = JSON.parse(route.request().postData() ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    askCalls.push(body);
+    const conversationCalls = askCalls.filter(
+      (c) => c.conversationId === convId,
+    );
+    const runId =
+      body.conversationId === convId
+        ? conversationCalls.length === 1
+          ? turn1Run
+          : turn2Run
+        : "40000000-0000-4000-8000-000000000009";
+    return route.fulfill({
+      status: 201,
+      json: interaction({
+        id: runId,
+        question: String(body.question),
+        status: "queued",
+        answer: null,
+        completedAt: null,
+      }),
+    });
+  });
+  const runAnswer = (id: string, text: string) => ({
+    id,
+    status: "succeeded",
+    runType: "contextual_ask",
+    createdAt: "2026-12-08T10:00:00.000Z",
+    providerName: "fake",
+    modelName: "lemma-fake-model",
+    startedAt: "2026-12-08T10:00:01.000Z",
+    completedAt: "2026-12-08T10:00:05.000Z",
+    result: { text },
+    errorCode: null,
+    usage: null,
+  });
+  context.route(`**/api/runs/${turn1Run}`, (route) =>
+    route.fulfill({ status: 200, json: runAnswer(turn1Run, answer1) }),
+  );
+  context.route(`**/api/runs/${turn2Run}`, (route) =>
+    route.fulfill({ status: 200, json: runAnswer(turn2Run, answer2) }),
+  );
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const block = reader.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(block).toBeVisible();
+  const layoutBefore = await reader.getAttribute("data-layout-id");
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+
+  // Start a new conversation and ask the first question.
+  await panel.getByTestId("ask-new-conversation").click();
+  await expect(panel.getByTestId("ask-conversation-open")).toBeVisible();
+  await panel.getByLabel("Follow-up question").fill("Why is energy conserved?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "First answer",
+  );
+  expect(askCalls[0]!["conversationId"]).toBe(convId);
+  detail.turns.push(
+    turn(turn1Run, "Why is energy conserved?", answer1, "succeeded"),
+  );
+
+  // Follow-up referencing the previous answer; chronological rendering.
+  await panel.getByLabel("Follow-up question").fill("And kinetic energy?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "Follow-up: kinetic energy converts",
+  );
+  expect(askCalls[1]!["conversationId"]).toBe(convId);
+  // Distinct idempotency keys for the two turns.
+  expect(askCalls[1]!["idempotencyKey"]).not.toBe(
+    askCalls[0]!["idempotencyKey"],
+  );
+  detail.turns.push(
+    turn(turn2Run, "And kinetic energy?", answer2, "succeeded"),
+  );
+  await expect(
+    panel.getByTestId("ask-turn").nth(1).getByTestId("ask-turn-answer"),
+  ).toContainText("Follow-up");
+  await expect(
+    panel.getByTestId("ask-turn-answer").first().locator(".katex"),
+  ).toBeVisible();
+  await expect(
+    panel.getByTestId("ask-turn").nth(1).locator(".math-display .katex"),
+  ).toBeVisible();
+
+  // Layout untouched by the conversation UI.
+  expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
+
+  // Reload: resume the same conversation with both turns committed.
+  await page.reload();
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const reloadedBlock = reader.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(reloadedBlock).toBeVisible();
+  await reloadedBlock.click();
+  const reopened = page.getByTestId("ask-panel");
+  await reopened.getByTestId("ask-conversation-item").click();
+  await expect(reopened.getByTestId("ask-turn")).toHaveCount(2);
+  await expect(reopened.getByTestId("ask-turn-question").first()).toContainText(
+    "Why is energy conserved?",
+  );
+  await expect(reopened.getByTestId("ask-turn-answer").first()).toContainText(
+    "First answer",
+  );
+  await expect(reopened.getByTestId("ask-turn-answer").nth(1)).toContainText(
+    "Follow-up",
+  );
+});

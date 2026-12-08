@@ -735,6 +735,30 @@ h4 {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.ask-conversations-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ask-conversations ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ask-conversation-turns {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ask-turn {
+  border: 1px solid var(--border);
+  padding: 8px 10px;
+}
 .ask-history ul {
   list-style: none;
   margin: 6px 0 0;

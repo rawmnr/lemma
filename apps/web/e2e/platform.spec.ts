@@ -232,7 +232,44 @@ test(
       "Margin tutor answer",
       { timeout: 60_000 },
     );
-    await reopenedPanel.getByRole("button", { name: "Close" }).click();
+    // P1.2-B: start a persistent conversation on the same block and ask a
+    // follow-up; both turns commit and render chronologically.
+    await reopenedPanel.getByTestId("ask-new-conversation").click();
+    await reopenedPanel
+      .getByLabel("Follow-up question")
+      .fill("Why does the total energy stay constant?");
+    await reopenedPanel.getByTestId("ask-submit").click();
+    await expect(reopenedPanel.getByTestId("ask-answer-text")).toContainText(
+      "Margin tutor answer",
+      { timeout: 60_000 },
+    );
+    await reopenedPanel
+      .getByLabel("Follow-up question")
+      .fill("And what about kinetic energy?");
+    await reopenedPanel.getByTestId("ask-submit").click();
+    await expect(reopenedPanel.getByTestId("ask-answer-text")).toContainText(
+      "Margin tutor answer",
+      { timeout: 60_000 },
+    );
+    await expect(reopenedPanel.getByTestId("ask-turn")).toHaveCount(2);
+    // Reload and resume the same conversation.
+    await page.reload();
+    const convBlock = page
+      .locator(".reader-page .reader-page-block[data-block-id]")
+      .filter({ hasText: "Energy transfers between forms" })
+      .first();
+    await expect(convBlock).toBeVisible();
+    await convBlock.click();
+    const resumedPanel = page.getByTestId("ask-panel");
+    await resumedPanel.getByTestId("ask-conversation-item").click();
+    await expect(resumedPanel.getByTestId("ask-turn")).toHaveCount(2);
+    await expect(
+      resumedPanel.getByTestId("ask-turn-question").first(),
+    ).toContainText("Why does the total energy stay constant?");
+    await expect(
+      resumedPanel.getByTestId("ask-turn-answer").first(),
+    ).toContainText("Margin tutor answer");
+    await resumedPanel.getByRole("button", { name: "Close" }).click();
     await expect(page.getByTestId("ask-panel")).toHaveCount(0);
     const documentUrl = page.url();
     await page.getByRole("button", { name: "Sign out" }).click();

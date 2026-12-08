@@ -375,11 +375,13 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0006_reconcile_pending.sql",
       "0007_documents.sql",
       "0008_ask.sql",
+      "0009_tutor_conversations.sql",
     ]) {
       await apply(file);
     }
     // Idempotent re-run of the additive ask migration.
     await apply("0008_ask.sql");
+    await apply("0009_tutor_conversations.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();

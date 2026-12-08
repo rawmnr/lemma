@@ -5,11 +5,13 @@ import type {
   DocumentAst,
   RunDetail,
   RunStatus,
+  TutorConversation,
+  TutorConversationDetail,
 } from "@lemma/contracts";
 
 import { askApi, isTerminal, runsApi, runStatusLabel } from "./api";
 
-import { formatDate } from "./format";
+import { formatDate, shortId } from "./format";
 
 import { TextWithMath } from "./DocumentView";
 
@@ -83,11 +85,17 @@ export function AskPanel({
   const [question, setQuestion] = useState("");
   // Stable idempotency key for the current logical submission: reused across
   // retries of the same question, so a lost response can never duplicate a
-  // committed Ask (the server replays the original run for the same key).
+  // committed Ask. Cleared after successful admission, so a deliberately
+  // repeated identical question starts a new turn.
   const [draft, setDraft] = useState<{ key: string; question: string } | null>(
     null,
   );
   const [history, setHistory] = useState<AskInteraction[]>([]);
+  const [conversations, setConversations] = useState<TutorConversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<
+    string | null
+  >(null);
+  const [detail, setDetail] = useState<TutorConversationDetail | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [pending, setPending] = useState<RunDetail | null>(null);
   const [pollFailures, setPollFailures] = useState(0);
@@ -96,31 +104,41 @@ export function AskPanel({
   const [openId, setOpenId] = useState<string | null>(null);
 
   const refreshHistory = useCallback(async () => {
-    const interactions = await askApi.interactions(
-      documentId,
-      revisionId,
-      block.id,
-    );
+    const [interactions, convs] = await Promise.all([
+      askApi.interactions(documentId, revisionId, block.id),
+      askApi.conversations(documentId, revisionId, block.id),
+    ]);
     setHistory(interactions);
+    setConversations(convs);
   }, [documentId, revisionId, block.id]);
 
-  // Load this anchor's history on mount; recover an active interaction so a
-  // reopen resumes polling a run that is still queued/running in the
-  // background (submitted runs are durable server-side and are never
-  // cancelled by closing or reopening the panel).
+  const refreshDetail = useCallback(async () => {
+    if (!activeConversationId) return;
+    setDetail(await askApi.conversationDetail(activeConversationId));
+  }, [activeConversationId]);
+
+  // Load this anchor's standalone history and conversations on mount.
   useEffect(() => {
     let cancelled = false;
     setHistory([]);
+    setConversations([]);
+    setDetail(null);
+    setActiveConversationId(null);
     setPending(null);
     setPendingId(null);
     setOpenId(null);
     setPollFailures(0);
     setError("");
-    askApi
-      .interactions(documentId, revisionId, block.id)
-      .then((interactions) => {
+    Promise.all([
+      askApi.interactions(documentId, revisionId, block.id),
+      askApi.conversations(documentId, revisionId, block.id),
+    ])
+      .then(([interactions, convs]) => {
         if (cancelled) return;
         setHistory(interactions);
+        setConversations(convs);
+        // Recover an active conversation turn: resume the most recent
+        // conversation that still has a queued/running turn.
         const active = interactions.find((item) =>
           ACTIVE_STATUSES.includes(item.status),
         );
@@ -139,23 +157,54 @@ export function AskPanel({
     };
   }, [anchorKey, documentId, revisionId, block.id]);
 
-  // Bounded polling with recovery: transient failures are retried up to
-  // MAX_CONSECUTIVE_POLL_ERRORS times, then polling pauses with a visible
-  // error and a manual retry instead of silently stopping.
+  // Load the active conversation's committed turns (resume after reopen).
   useEffect(() => {
-    if (!pendingId) return;
-    if (pending && isTerminal(pending.status)) return;
+    if (!activeConversationId) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    askApi
+      .conversationDetail(activeConversationId)
+      .then((value) => {
+        if (!cancelled) setDetail(value);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled)
+          setError(
+            err instanceof Error ? err.message : "Failed to load conversation",
+          );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConversationId, anchorKey]);
+
+  // Bounded polling with recovery: watch the in-flight submission, else any
+  // active turn of the open conversation (recovered on reopen). Transient
+  // failures retry up to MAX_CONSECUTIVE_POLL_ERRORS times, then pause with
+  // a visible error and a manual retry.
+  const activeTurn = detail?.turns.find((turn) =>
+    ACTIVE_STATUSES.includes(turn.status),
+  );
+  const watchId = pendingId ?? activeTurn?.runId ?? null;
+  const watchTerminal =
+    (pendingId === null || (pending !== null && isTerminal(pending.status))) &&
+    (activeTurn === undefined || isTerminal(activeTurn.status));
+  useEffect(() => {
+    if (!watchId || watchTerminal) return;
     if (pollFailures >= MAX_CONSECUTIVE_POLL_ERRORS) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       runsApi
-        .detail(pendingId)
-        .then((detail) => {
+        .detail(watchId)
+        .then((runDetail) => {
           if (cancelled) return;
           setPollFailures(0);
-          setPending(detail);
-          if (isTerminal(detail.status)) {
-            refreshHistory().catch(() => undefined);
+          if (pendingId === watchId) setPending(runDetail);
+          if (isTerminal(runDetail.status)) {
+            void refreshDetail().catch(() => undefined);
+            void refreshHistory().catch(() => undefined);
           }
         })
         .catch(() => {
@@ -166,13 +215,44 @@ export function AskPanel({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [pendingId, pending, pollFailures, anchorKey, refreshHistory]);
+  }, [
+    watchId,
+    watchTerminal,
+    pollFailures,
+    pendingId,
+    anchorKey,
+    refreshDetail,
+    refreshHistory,
+  ]);
 
+  const conversationBusy = activeTurn !== undefined;
   const pendingActive = pending !== null && !isTerminal(pending.status);
+
+  async function startNewConversation() {
+    if (submitting || offline) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      const conversation = await askApi.startConversation({
+        documentId,
+        revisionId,
+        blockId: block.id,
+      });
+      setActiveConversationId(conversation.id);
+      await refreshHistory();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to start conversation",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function submit() {
     const trimmed = question.trim();
-    if (!trimmed || submitting || pendingActive || offline) return;
+    if (!trimmed || submitting || pendingActive || conversationBusy || offline)
+      return;
     const key =
       draft && draft.question === trimmed ? draft.key : crypto.randomUUID();
     setDraft({ key, question: trimmed });
@@ -185,16 +265,22 @@ export function AskPanel({
         revisionId,
         blockId: block.id,
         question: trimmed,
+        ...(activeConversationId === null
+          ? {}
+          : { conversationId: activeConversationId }),
       });
-      // The admission response is authoritative: the ask is committed (or the
-      // same logical submission was replayed), so clear the draft and watch
-      // the returned run. The run continues durably even if the panel closes.
+      // The admission response is authoritative: the turn is committed (or
+      // the same logical submission was replayed). Clear the draft key so a
+      // deliberately repeated identical question creates a new turn, and the
+      // run continues durably even if the panel closes.
+      setDraft(null);
       setQuestion("");
       setPendingId(interaction.id);
       setPending(toRunDetailView(interaction));
       setOpenId(interaction.id);
       setPollFailures(0);
       void refreshHistory().catch(() => undefined);
+      void refreshDetail().catch(() => undefined);
     } catch (err) {
       setError(
         `${err instanceof Error ? err.message : "Failed to submit question"}. ` +
@@ -229,7 +315,9 @@ export function AskPanel({
         </p>
       )}
       <div className="ask-form">
-        <label htmlFor="ask-question">Your question</label>
+        <label htmlFor="ask-question">
+          {activeConversationId ? "Follow-up question" : "Your question"}
+        </label>
         <textarea
           id="ask-question"
           rows={3}
@@ -239,7 +327,13 @@ export function AskPanel({
         />
         <button
           onClick={() => void submit()}
-          disabled={!question.trim() || submitting || pendingActive || offline}
+          disabled={
+            !question.trim() ||
+            submitting ||
+            pendingActive ||
+            conversationBusy ||
+            offline
+          }
           data-testid="ask-submit"
         >
           {submitting ? "Submitting…" : "Ask"}
@@ -286,6 +380,74 @@ export function AskPanel({
           )}
         </div>
       )}
+      <div className="ask-conversations">
+        <div className="ask-conversations-head">
+          <h3>Conversations</h3>
+          <button
+            className="secondary small"
+            data-testid="ask-new-conversation"
+            onClick={() => void startNewConversation()}
+            disabled={submitting || offline}
+          >
+            New conversation
+          </button>
+        </div>
+        {conversations.length > 0 && (
+          <ul>
+            {conversations.map((conversation) => (
+              <li key={conversation.id}>
+                <button
+                  className="secondary ask-history-item"
+                  data-testid={`ask-conversation-${conversation.id === activeConversationId ? "open" : "item"}`}
+                  onClick={() =>
+                    setActiveConversationId(
+                      activeConversationId === conversation.id
+                        ? null
+                        : conversation.id,
+                    )
+                  }
+                >
+                  Conversation {shortId(conversation.id)} ·{" "}
+                  {formatDate(conversation.createdAt)}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {detail && (
+          <div
+            className="ask-conversation-turns"
+            data-testid="ask-conversation"
+          >
+            {detail.turns.map((turn, index) => (
+              <div className="ask-turn" data-testid="ask-turn" key={turn.runId}>
+                <p
+                  className="ask-question-full"
+                  data-testid="ask-turn-question"
+                >
+                  {index + 1}. {turn.question}
+                </p>
+                {turn.answer ? (
+                  <div
+                    className="ask-answer-body"
+                    data-testid="ask-turn-answer"
+                  >
+                    <TextWithMath text={turn.answer.text} />
+                  </div>
+                ) : turn.status === "failed" ? (
+                  <p className="error">Failed: {turn.errorCode}</p>
+                ) : ACTIVE_STATUSES.includes(turn.status) ? (
+                  <Spinner
+                    label={`Answering… ${runStatusLabel(turn.status)}`}
+                  />
+                ) : (
+                  <p className="muted">{runStatusLabel(turn.status)}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
       {history.length > 0 && (
         <div className="ask-history">
           <h3>Previous asks on this block</h3>

@@ -57,9 +57,15 @@ Select a semantic block in a published lesson, ask a question, receive a context
 
 Software gate: fake-provider integration tests cover select → ask → answer → reopen, authorized-context delivery to the provider, rejection of invalid revision/block combinations and cross-account requests, idempotent retries, and failed/cancelled/stale runs never publishing answers; browser e2e covers the reader flow and layout stability; existing reader/offline tests stay green. Real-provider validation and physical BOOX qualification remain pending (`BOOX_HARDWARE_PENDING`).
 
+### P1.2-B — Persistent tutor conversations (`P1_2_B_IN_PROGRESS` on `p1/tutor-conversations`)
+
+Extend independent contextual Ask interactions into persistent multi-turn tutoring conversations anchored to immutable lesson content. A conversation has a stable identity scoped to (owner, document, revision, block); each turn is a `contextual_ask` run carrying the conversation id, admitted through the same pg-boss queue, budgets and idempotency as standalone asks, and executed in a per-conversation Pi Durable session (one SQLite file per conversation; the root conversation is created on the first turn and resumed on every later one, so the provider sees the committed transcript without the server rebuilding the prompt). PostgreSQL owns the conversation row, the committed question/answer messages (`app.tutor_conversations`, `app.tutor_messages`) and the run lifecycle; turn admission locks the conversation row and refuses a second active turn (409 `CONVERSATION_BUSY`), and the partial unique message indexes plus the fenced run transition make retries, cancellation and stale attempts unable to duplicate or reorder committed answers. Answers are committed only by a won fenced success; failed/cancelled/stale turns never publish one. The Ask panel gains conversation start/open/resume with chronological turns and follow-up input; standalone Ask interactions and their history are preserved unchanged; the reader layout stays immutable. The margin-tutor skill now supports follow-ups, clarification and progressive depth while keeping the selected block as the sole document source and treating source text as untrusted data.
+
+Software gate: fake-provider integration tests cover multi-turn continuity (the provider transcript contains earlier Q&A), conversation independence on the same block, per-conversation turn serialization, anchor-mismatch and cross-account rejection, idempotent retries, and no answer committed for failed/cancelled turns; browser e2e covers new conversation → ask → follow-up → reload → resume in both mocked and real-stack runs. Real-provider validation and physical BOOX qualification remain pending (`BOOX_HARDWARE_PENDING`).
+
 ### Future increments (not started)
 
-Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync, multi-turn Ask and voice are authorized only in later increments. P0 hardware limitations remain open.
+Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync, voice and richer tutoring are authorized only in later increments. P0 hardware limitations remain open.
 
 ## P2 — Learning core (not started)
 

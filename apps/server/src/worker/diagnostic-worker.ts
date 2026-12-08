@@ -31,10 +31,14 @@ import {
 } from "../llm/pi.js";
 import {
   runDurableAsk,
+  runDurableConversationTurn,
   runDurableDiagnostic,
   runDurableDocument,
 } from "../llm/pi-durable.js";
-import { resolveAuthorizedBlockTx } from "../ask/ask-service.js";
+import {
+  resolveAuthorizedBlockTx,
+  storeAnswerMessage,
+} from "../ask/ask-service.js";
 import {
   claimRun,
   finalizeRun,
@@ -153,17 +157,36 @@ export async function handleDiagnosticJob(
     question: string;
     documentTitle: string;
     block: DocumentAst["blocks"][number];
+    conversationId: string | null;
+    firstTurn: boolean;
   } | null = null;
   if (askRun && askRequest) {
-    const resolved = await withPrincipal(ctx.db, owner, async (tx) =>
-      resolveAuthorizedBlockTx(
+    const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
+      const block = await resolveAuthorizedBlockTx(
         tx,
         ownerId,
         askRequest.documentId,
         askRequest.revisionId,
         askRequest.blockId,
-      ),
-    );
+      );
+      if (block.kind !== "ok") return block;
+      // A conversation turn resumes the per-conversation Pi Durable session;
+      // firstTurn decides whether the anchor context is (re)sent as the
+      // opening user message or the transcript already carries it.
+      let firstTurn = true;
+      const conversationId = askRequest.conversationId ?? null;
+      if (conversationId) {
+        const prior = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.tutor_messages
+          WHERE conversation_id = ${conversationId}
+            AND role = 'question'
+            AND run_id <> ${runId}
+        `);
+        firstTurn = Number(prior.rows[0]?.["n"] ?? 0) === 0;
+      }
+      return { ...block, conversationId, firstTurn };
+    });
     if (resolved.kind !== "ok") {
       await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
       return;
@@ -172,6 +195,8 @@ export async function handleDiagnosticJob(
       question: askRequest.question,
       documentTitle: resolved.title,
       block: resolved.block,
+      conversationId: resolved.conversationId,
+      firstTurn: resolved.firstTurn,
     };
   }
 
@@ -283,16 +308,27 @@ export async function handleDiagnosticJob(
     let outcome: DiagnosticOutcome;
     let documentAst: DocumentAst | null = null;
     if (askRun && askContext) {
-      outcome = await runDurableAsk(
-        ref,
-        runId,
-        join(ctx.piDurableDir, `${runId}.sqlite`),
-        askContext,
-        AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(ref.timeoutMs + 10_000),
-        ]),
-      );
+      outcome = askContext.conversationId
+        ? await runDurableConversationTurn(
+            ref,
+            runId,
+            join(ctx.piDurableDir, `${askContext.conversationId}.sqlite`),
+            askContext,
+            AbortSignal.any([
+              controller.signal,
+              AbortSignal.timeout(ref.timeoutMs + 10_000),
+            ]),
+          )
+        : await runDurableAsk(
+            ref,
+            runId,
+            join(ctx.piDurableDir, `${runId}.sqlite`),
+            askContext,
+            AbortSignal.any([
+              controller.signal,
+              AbortSignal.timeout(ref.timeoutMs + 10_000),
+            ]),
+          );
     } else if (documentRun) {
       const result = await runDurableDocument(
         ref,
@@ -414,6 +450,16 @@ export async function handleDiagnosticJob(
       // Only a won fenced success transition may create a publishable draft.
       if (documentAst)
         await storeDocumentDraft(tx, runId, ownerId, documentAst);
+      // Same fence for conversation turns: only the winning attempt commits
+      // the answer message (the partial unique index dedupes replays).
+      if (askContext?.conversationId && validated?.success)
+        await storeAnswerMessage(
+          tx,
+          runId,
+          ownerId,
+          askContext.conversationId,
+          validated.data.text,
+        );
       await tx
         .insert(usageEvents)
         .values({
