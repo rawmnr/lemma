@@ -1,6 +1,6 @@
-import { rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { loadConfig } from "./config.js";
 import { createEnvelope, loadEnvelopeKey } from "./crypto/envelope.js";
 import { createDb, createPool } from "./db/pool.js";
@@ -15,6 +15,8 @@ import {
 
 export async function main(): Promise<void> {
   const cfg = loadConfig();
+  const piDurableDir = resolve(cfg.piDurableDir);
+  await mkdir(piDurableDir, { recursive: true, mode: 0o700 });
   const readyFile =
     process.env["LEMMA_WORKER_READY_FILE"] ??
     join(tmpdir(), "lemma-worker-ready");
@@ -51,6 +53,7 @@ export async function main(): Promise<void> {
     maxActiveRunsPerOwner: cfg.maxActiveRunsPerOwner,
     diagnosticMaxOutputTokens: cfg.diagnosticMaxOutputTokens,
     log: (message: string) => console.log(`[worker] ${message}`),
+    piDurableDir,
   };
   const reconcileStop = startRunReconciler(
     ctx,

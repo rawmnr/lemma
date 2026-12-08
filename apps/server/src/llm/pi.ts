@@ -1,23 +1,14 @@
-import { createModels, createProvider } from "@earendil-works/pi-ai";
-import type { Model } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  createModels,
+  createProvider,
+  isRetryableAssistantError,
+  type AssistantMessage,
+  type Model,
+} from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { createPinnedFetch } from "./transport.js";
-
-/**
- * Bounded diagnostic completion through pi-ai 1.8.0 (docs/p1-0-pi.md).
- *
- * - Fixed, harmless prompts; no tools, no files, no shell, no learner content.
- * - Per-call credentials (options.apiKey); nothing ambient.
- * - Per-call transport guard (options.fetch): origin allowlist + no redirects
- *   + private-network policy (openai_compatible).
- * - Bounded lifecycle: caller signal, provider timeoutMs, model maxTokens cap,
- *   and a hard output-character cap enforced while collecting the stream.
- *
- * pi_native (openai): the SDK default endpoint (api.openai.com) is fixed by
- * the server; the model id is looked up in the built-in catalog and falls
- * back to a fabricated openai-completions model for uncataloged ids.
- */
 
 export interface DiagnosticModelRef {
   protocol: "pi_native" | "openai_compatible";
@@ -57,7 +48,7 @@ export class ProviderCallError extends Error {
 }
 
 export const DIAGNOSTIC_SYSTEM_PROMPT =
-  "You are the LEMMA diagnostic probe. You answer exactly one short, factual sentence per request. You never use tools.";
+  "You are the LEMMA diagnostic probe. You answer exactly one short, factual sentence per request. If diagnostic_acknowledgement is available, call it exactly once before answering; never use any other tool.";
 export const DIAGNOSTIC_USER_PROMPT =
   "Reply with the single word READY and one short sentence stating the model configuration you are running on.";
 export const PROBE_USER_PROMPT = "Reply with the single word pong.";
@@ -88,28 +79,6 @@ const NOOP_API_KEY_AUTH = {
 
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_ORIGIN = "https://api.openai.com";
-
-interface StreamLike {
-  [Symbol.asyncIterator](): AsyncIterator<{
-    type: string;
-    delta?: string;
-    reason?: string;
-    error?: { errorMessage?: string };
-  }>;
-  result(): Promise<{
-    stopReason?: string;
-    errorMessage?: string;
-    durationMs?: number;
-    usage?: {
-      input?: number;
-      output?: number;
-      cacheRead?: number;
-      cacheWrite?: number;
-      totalTokens?: number;
-      cost?: { total?: number };
-    };
-  }>;
-}
 
 function baseModel(
   providerName: string,
@@ -207,16 +176,7 @@ function resolveModel(ref: DiagnosticModelRef): {
   return { models, model: fabricated };
 }
 
-export interface RunCompletionOptions {
-  signal: AbortSignal;
-  /** Probe mode uses the tiny canned prompt; otherwise the fixed diagnostic. */
-  probeMode?: boolean;
-}
-
-export async function runDiagnosticCompletion(
-  ref: DiagnosticModelRef,
-  opts: RunCompletionOptions,
-): Promise<DiagnosticOutcome> {
+export function diagnosticModel(ref: DiagnosticModelRef) {
   const { models, model } = resolveModel(ref);
   const allowedOrigins =
     ref.protocol === "pi_native"
@@ -230,145 +190,174 @@ export async function runDiagnosticCompletion(
       "openai_compatible provider requires a base URL.",
     );
   }
-  // `apiKey: null` is explicit keyless: send no credential header on the wire
-  // and never resolve ambient credentials. A stored key is kept verbatim.
+
   const fetchFn = createPinnedFetch({
     allowedOrigins,
     allowPrivateNetwork: ref.allowPrivateNetwork,
     keyless: ref.apiKey === null,
   });
 
-  const startedAt = Date.now();
-  const userPrompt =
-    opts.probeMode === true ? PROBE_USER_PROMPT : DIAGNOSTIC_USER_PROMPT;
-  const context = {
-    systemPrompt: DIAGNOSTIC_SYSTEM_PROMPT,
-    messages: [
-      { role: "user" as const, content: userPrompt, timestamp: Date.now() },
-    ],
-  };
-  // Bound abort: independent controller so an output-cap overflow closes the
-  // wire immediately instead of draining a stream that ignored max_tokens.
-  const bound = new AbortController();
-  // Option shape per pi-ai 1.8.0 docs (per-call apiKey/fetch/signal/maxRetries/
-  // timeoutMs/identity); exact option typing for samplingParams is reconciled
-  // with the installed package at first verification.
-  const stream = models.stream(model, context, {
-    // The SDK requires a truthy client key; keyless calls still carry the
-    // sentinel locally and the transport strips it from the wire.
-    apiKey: ref.apiKey ?? KEYLESS_CLIENT_API_KEY,
-    fetch: fetchFn,
-    signal: AbortSignal.any([opts.signal, bound.signal]),
-    maxRetries: 1,
-    maxRetryDelayMs: 5_000,
-    timeoutMs: ref.timeoutMs,
-    identity: { attribution: "lemma" },
-    samplingParams: {
-      maxTokens: Math.min(Math.max(ref.maxOutputTokens, 16), 4096),
-    },
-  } as never) as unknown as StreamLike;
-
-  let text = "";
-  let stopReason = "unknown";
-  let errorMessage: string | null = null;
-  let truncated = false;
-  for await (const event of stream) {
-    if (event.type === "text_delta" && typeof event.delta === "string") {
-      if (text.length < MAX_OUTPUT_CHARS) {
-        text += event.delta;
-        if (text.length > MAX_OUTPUT_CHARS) {
-          // Truncate to the validated size so the outcome always persists.
-          text = text.slice(0, MAX_OUTPUT_CHARS);
+  const stream = models.streamSimple.bind(models);
+  models.streamSimple = (selected, context, opts) => {
+    const output = createAssistantMessageEventStream();
+    const limit = new AbortController();
+    const signal = AbortSignal.any(
+      opts?.signal ? [opts.signal, limit.signal] : [limit.signal],
+    );
+    const source = stream(selected, context, {
+      ...opts,
+      apiKey: ref.apiKey ?? KEYLESS_CLIENT_API_KEY,
+      fetch: fetchFn,
+      signal,
+      maxRetries: 0,
+      timeoutMs: ref.timeoutMs,
+      transport: "sse",
+      samplingParams: {
+        maxTokens: model.maxTokens,
+      },
+    });
+    void (async () => {
+      let text = "";
+      let chars = 0;
+      for await (const event of source) {
+        if (event.type === "text_delta") {
+          text += event.delta;
+          chars += event.delta.length;
+        }
+        if (chars >= MAX_OUTPUT_CHARS) {
+          limit.abort();
+          break;
         }
       }
-      if (text.length >= MAX_OUTPUT_CHARS) {
-        // Hard collection cap: abort the wire instead of draining a stream
-        // that ignored the token bound; keep the bounded text.
-        truncated = true;
-        bound.abort();
-        break;
-      }
-    } else if (event.type === "done" && typeof event.reason === "string") {
-      stopReason = event.reason;
-    } else if (event.type === "error") {
-      stopReason = event.reason ?? "error";
-      errorMessage = event.error?.errorMessage ?? null;
-    }
-  }
-  const finalMessage = await stream.result();
-  if (truncated) {
-    // The completion answered and was bounded; the wire abort was ours, not
-    // an error: report the truncation like an OpenAI length finish.
-    stopReason = "length";
-    errorMessage = null;
-  } else {
-    if (
-      !errorMessage &&
-      finalMessage.errorMessage &&
-      finalMessage.stopReason === "error"
-    ) {
-      errorMessage = finalMessage.errorMessage;
-    }
-    if (
-      !errorMessage &&
-      (finalMessage.stopReason === "aborted" || stopReason === "aborted")
-    ) {
-      errorMessage = "aborted";
-    }
-  }
-  const usage = finalMessage.usage;
-  // Measure token presence, never the SDK's fabricated zero usage: pi-ai
-  // initializes usage to all-zero and replaces it only when the provider
-  // actually reported a usage chunk.
-  const usageReported =
-    usage !== undefined &&
-    (usage.input ?? 0) +
-      (usage.output ?? 0) +
-      (usage.cacheRead ?? 0) +
-      (usage.cacheWrite ?? 0) >
-      0;
-  const outcome: DiagnosticOutcome = {
-    text,
-    inputTokens:
-      usageReported && typeof usage?.input === "number" ? usage.input : null,
-    outputTokens:
-      usageReported && typeof usage?.output === "number" ? usage.output : null,
-    // Cost stays unknown (null) unless it came from known rates on measured
-    // usage; the SDK's zero-forever cost total is never reported.
-    costUsd:
-      usageReported &&
-      typeof usage?.cost?.total === "number" &&
-      usage.cost.total > 0
-        ? usage.cost.total
-        : null,
-    durationMs:
-      typeof finalMessage.durationMs === "number"
-        ? finalMessage.durationMs
-        : Date.now() - startedAt,
-    stopReason,
-    errorMessage,
-  };
-  if (!truncated) {
-    if (stopReason === "error" || finalMessage.stopReason === "error") {
-      const errorDetail = outcome.errorMessage ?? "";
-      const isNetworkPolicy =
-        /insecure-public-http|unapproved-private|unsafe-destination|origin-change|redirect-rejected|ssl|tls|certificate|dns-error/.test(
-          errorDetail,
+      const message = await source.result();
+      if (limit.signal.aborted && !opts?.signal?.aborted) {
+        output.end(
+          safeAssistantMessage(message, {
+            content: [{ type: "text", text: text.slice(0, MAX_OUTPUT_CHARS) }],
+            stopReason: "length",
+          }),
         );
-      throw new ProviderCallError(
-        isNetworkPolicy ? "NETWORK_POLICY" : "PROVIDER_ERROR",
-        isNetworkPolicy
-          ? "The provider request was blocked by the destination network policy."
-          : "The provider request failed.",
-        errorDetail || undefined,
-      );
-    }
-    if (stopReason === "aborted" || finalMessage.stopReason === "aborted") {
-      throw new ProviderCallError(
-        "REQUEST_ABORTED",
-        "The provider request was aborted.",
-      );
-    }
+      } else if (
+        message.stopReason === "error" ||
+        message.stopReason === "aborted"
+      ) {
+        const code = providerError(message.errorMessage);
+        const retryable =
+          code === "PROVIDER_ERROR" && isRetryableAssistantError(message);
+        output.end(
+          safeAssistantMessage(message, {
+            content: [],
+            stopReason: message.stopReason,
+            errorMessage: retryable
+              ? "PROVIDER_ERROR (service unavailable)"
+              : code,
+          }),
+        );
+      } else {
+        output.end(message);
+      }
+    })();
+    return output;
+  };
+  return { models, model };
+}
+
+function providerError(detail = "") {
+  return /insecure-public-http|unapproved-private|unsafe-destination|origin-change|redirect-rejected|ssl|tls|certificate|dns-error/.test(
+    detail,
+  )
+    ? "NETWORK_POLICY"
+    : "PROVIDER_ERROR";
+}
+function safeAssistantMessage(
+  message: AssistantMessage,
+  result: Pick<AssistantMessage, "content" | "stopReason"> &
+    Partial<Pick<AssistantMessage, "errorMessage">>,
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content: result.content,
+    api: message.api,
+    provider: message.provider,
+    model: message.model,
+    usage: message.usage,
+    stopReason: result.stopReason,
+    timestamp: message.timestamp,
+    ...(message.durationMs === undefined
+      ? {}
+      : { durationMs: message.durationMs }),
+    ...(result.errorMessage === undefined
+      ? {}
+      : { errorMessage: result.errorMessage }),
+  };
+}
+
+export function diagnosticAnswer(message: AssistantMessage): DiagnosticOutcome {
+  const { usage } = message;
+  const reported =
+    usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0;
+  return {
+    text: message.content
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .join(""),
+    inputTokens: reported ? usage.input : null,
+    outputTokens: reported ? usage.output : null,
+    costUsd: reported && usage.cost.total > 0 ? usage.cost.total : null,
+    durationMs: message.durationMs ?? 0,
+    stopReason: message.stopReason,
+    errorMessage: null,
+  };
+}
+
+export async function runDiagnosticCompletion(
+  ref: DiagnosticModelRef,
+  opts: { signal: AbortSignal; probeMode?: boolean },
+): Promise<DiagnosticOutcome> {
+  const { models, model } = diagnosticModel(ref);
+  const message = await models
+    .streamSimple(
+      model,
+      {
+        systemPrompt: DIAGNOSTIC_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: "user",
+            content:
+              opts.probeMode === true
+                ? PROBE_USER_PROMPT
+                : DIAGNOSTIC_USER_PROMPT,
+            timestamp: Date.now(),
+          },
+        ],
+      },
+      {
+        signal: opts.signal,
+        identity: {
+          attribution: {
+            name: "LEMMA",
+            url: "https://github.com/rawmnr/lemma",
+          },
+        },
+      },
+    )
+    .result();
+  if (message.stopReason === "aborted") {
+    throw new ProviderCallError(
+      "REQUEST_ABORTED",
+      "The provider request was aborted.",
+    );
   }
-  return outcome;
+  if (message.stopReason === "error") {
+    if (message.errorMessage === "NETWORK_POLICY") {
+      throw new ProviderCallError(
+        "NETWORK_POLICY",
+        "The provider request was blocked by the destination network policy.",
+      );
+    }
+    throw new ProviderCallError(
+      "PROVIDER_ERROR",
+      "The provider request failed.",
+    );
+  }
+  return diagnosticAnswer(message);
 }

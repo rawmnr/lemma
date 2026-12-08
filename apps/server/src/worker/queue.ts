@@ -2,6 +2,8 @@
 export const DIAGNOSTIC_QUEUE = "diagnostic";
 export const DIAGNOSTIC_DLQ = "diagnostic-dlq";
 export const DIAGNOSTIC_RETRY_LIMIT = 2;
+/** pg-boss retries only after this worker heartbeat expires, not provider failures. */
+export const DIAGNOSTIC_HEARTBEAT_SECONDS = 30;
 export const DIAGNOSTIC_RETRY_DELAY_SECONDS = 5;
 
 export const DIAGNOSTIC_QUEUE_POLICY = {
@@ -27,10 +29,15 @@ export function diagnosticSendOptions(maxRunSeconds: number): {
   retryDelay: number;
   deadLetter: string;
   expireInSeconds: number;
+  heartbeatSeconds: number;
 } {
   const expireInSeconds = Math.min(
     Math.max(Math.trunc(maxRunSeconds), EXPIRE_MIN_SECONDS),
     EXPIRE_MAX_SECONDS,
   );
-  return { ...DIAGNOSTIC_QUEUE_POLICY, expireInSeconds };
+  return {
+    ...DIAGNOSTIC_QUEUE_POLICY,
+    expireInSeconds,
+    heartbeatSeconds: DIAGNOSTIC_HEARTBEAT_SECONDS,
+  };
 }

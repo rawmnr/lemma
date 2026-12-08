@@ -107,6 +107,7 @@ services:
       LEMMA_SECRET_KEY_FILE: /run/secrets/provider_master_key
       LEMMA_SECRET_KEY_ID: ${LEMMA_SECRET_KEY_ID:-primary}
       LEMMA_WORKER_READY_FILE: /tmp/lemma-worker-ready
+      LEMMA_PI_DURABLE_DIR: /var/lib/lemma/agent-runs
     secrets:
       - app_database_url
       - pgboss_database_url
@@ -131,6 +132,8 @@ services:
     depends_on:
       pgboss-migrate:
         condition: service_completed_successfully
+    volumes:
+      - pi_durable_data:/var/lib/lemma/agent-runs
     restart: unless-stopped
     stop_grace_period: 30s
 
@@ -235,6 +238,7 @@ networks:
 
 volumes:
   postgres_data:
+  pi_durable_data:
 
 secrets:
   postgres_bootstrap_password:

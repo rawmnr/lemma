@@ -27,6 +27,10 @@ COPY --from=build --chown=node:node /workspace/apps/server/dist apps/server/dist
 COPY --from=build --chown=node:node /workspace/apps/server/migrations apps/server/migrations
 COPY --from=build --chown=node:node /workspace/apps/web/dist apps/web/dist
 COPY --from=build --chown=node:node /workspace/packages/contracts/dist packages/contracts/dist
+RUN mkdir -p /var/lib/lemma/agent-runs \
+ && chown node:node /var/lib/lemma/agent-runs \
+ && chmod 0700 /var/lib/lemma/agent-runs
+
 USER node
 EXPOSE 3000
 CMD ["node", "apps/server/dist/index.js"]

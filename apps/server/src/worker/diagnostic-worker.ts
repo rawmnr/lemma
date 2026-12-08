@@ -1,5 +1,6 @@
-import { eq, sql } from "drizzle-orm";
+import { join } from "node:path";
 import type { Job } from "pg-boss";
+import { eq, sql } from "drizzle-orm";
 import { diagnosticResultSchema } from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
 import {
@@ -16,12 +17,8 @@ import {
   withPrincipal,
   type Principal,
 } from "../db/principal.js";
-import {
-  ProviderCallError,
-  runDiagnosticCompletion,
-  type DiagnosticModelRef,
-} from "../llm/pi.js";
-import { DIAGNOSTIC_RETRY_LIMIT } from "./queue.js";
+import { ProviderCallError, type DiagnosticModelRef } from "../llm/pi.js";
+import { runDurableDiagnostic } from "../llm/pi-durable.js";
 import {
   claimRun,
   finalizeRun,
@@ -36,17 +33,11 @@ export interface WorkerContext extends LifecycleContext {
   envelope: Envelope | null;
   diagnosticMaxOutputTokens: number;
   maxActiveRunsPerOwner: number;
+  piDurableDir: string;
 }
 
-export const RETRY_LIMIT = DIAGNOSTIC_RETRY_LIMIT;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const RETRIABLE_CODES: Record<string, true> = {
-  PROVIDER_ERROR: true,
-  REQUEST_ABORTED: true,
-  PROVIDER_FAILED: true,
-};
-
 const SECRET_CONTEXT = (providerId: string) =>
   `lemma:v1:provider-secret:${providerId}:api_key`;
 
@@ -99,11 +90,10 @@ async function finalizePostClaim(
  * principal after locking the auth owner row (S4 admission/claim) or re-
  * checking it (success/failure finalization), so a racing admin disable
  * always wins. Routing resolves the configured general_reasoning model;
- * execution is a fixed, harmless, bounded completion through pi-ai with
- * per-call credentials and a pinned fetch. Cancellation is cooperative: the
- * flag is polled and the provider stream aborted. Retryable provider errors
- * rethrow (pg-boss requeues with backoff); the final attempt persists only a
- * stable error code, never raw provider text.
+ * execution is a fixed, harmless Pi Durable conversation with a bounded
+ * deterministic tool, per-call credentials, and the pinned fetch. Cancellation
+ * is cooperative. Pi retries provider attempts; pg-boss retries worker loss.
+ * PostgreSQL alone commits the validated diagnostic result and usage.
  */
 export async function handleDiagnosticJob(
   ctx: WorkerContext,
@@ -239,12 +229,15 @@ export async function handleDiagnosticJob(
   };
 
   try {
-    const outcome = await runDiagnosticCompletion(ref, {
-      signal: AbortSignal.any([
+    const outcome = await runDurableDiagnostic(
+      ref,
+      runId,
+      join(ctx.piDurableDir, `${runId}.sqlite`),
+      AbortSignal.any([
         controller.signal,
         AbortSignal.timeout(ref.timeoutMs + 10_000),
       ]),
-    });
+    );
     // 5. Atomic success: lock the auth owner row first (a disable that
     //    committed wins), settle the job fenced to this attempt, then write
     //    output + usage + usage event in the same transaction.
@@ -335,18 +328,11 @@ export async function handleDiagnosticJob(
   } catch (err) {
     const code =
       err instanceof ProviderCallError ? err.code : "PROVIDER_FAILED";
-    const cancelled = await isCancellationRequested(ctx, ownerId, runId);
-    const retryCount = typeof job.retryCount === "number" ? job.retryCount : 0;
-    if (
-      !cancelled &&
-      RETRIABLE_CODES[code] === true &&
-      retryCount < RETRY_LIMIT
-    ) {
-      // Transient provider failure: keep the run visible as running; pg-boss
-      // requeues with backoff. Final attempt fails the run deterministically.
+    if (shutdownSignal.aborted && code === "REQUEST_ABORTED") {
       cleanup();
       throw err;
     }
+    const cancelled = await isCancellationRequested(ctx, ownerId, runId);
     await finalizePostClaim(ctx, job, owner, runId, cancelled ? null : code);
     cleanup();
   }

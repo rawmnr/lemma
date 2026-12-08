@@ -21,6 +21,7 @@ const envSchema = z.object({
   LEMMA_SECRET_KEY: z.string().optional(),
   LEMMA_SECRET_KEY_FILE: z.string().optional(),
   LEMMA_SECRET_KEY_ID: z.string().default("primary"),
+  LEMMA_PI_DURABLE_DIR: z.string().min(1).default("./data/agent-runs"),
   LEMMA_MAX_RUN_SECONDS: z.coerce.number().int().positive().default(900),
   /** Per-owner admission budget: active runs (queued/running/cancellation_requested). */
   LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: z.coerce
@@ -84,6 +85,7 @@ export interface AppConfig {
   runReconcileIntervalSeconds: number;
   diagnosticTimeoutMs: number;
   diagnosticMaxOutputTokens: number;
+  piDurableDir: string;
 }
 
 export class ConfigError extends Error {
@@ -116,6 +118,7 @@ function resolveFileValues(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     DATABASE_MIGRATOR_URL: readConfigValue(source, "DATABASE_MIGRATOR_URL"),
     DATABASE_PGBOSS_URL: readConfigValue(source, "DATABASE_PGBOSS_URL"),
     BETTER_AUTH_SECRET: readConfigValue(source, "BETTER_AUTH_SECRET"),
+    LEMMA_PI_DURABLE_DIR: readConfigValue(source, "LEMMA_PI_DURABLE_DIR"),
   };
 }
 
@@ -197,5 +200,6 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     runReconcileIntervalSeconds: e.LEMMA_RUN_RECONCILE_INTERVAL_SECONDS,
     diagnosticTimeoutMs: e.LEMMA_DIAGNOSTIC_TIMEOUT_MS,
     diagnosticMaxOutputTokens: e.LEMMA_DIAGNOSTIC_MAX_OUTPUT_TOKENS,
+    piDurableDir: e.LEMMA_PI_DURABLE_DIR,
   };
 }

@@ -53,14 +53,22 @@ const server = createServer(async (request, response) => {
       return;
     }
   }
+  let payload;
   try {
-    JSON.parse(body);
+    payload = JSON.parse(body);
   } catch {
     response
       .writeHead(400, { "content-type": "application/json" })
       .end(JSON.stringify({ error: { message: "invalid JSON" } }));
     return;
   }
+
+  const toolCall = payload.tools?.some(
+    (tool) => tool.function?.name === "diagnostic_acknowledgement",
+  );
+  const toolResult = payload.messages?.some(
+    (message) => message.role === "tool",
+  );
 
   if (url.pathname === "/v1/completions") {
     response.writeHead(200, { "content-type": "application/json" }).end(
@@ -88,11 +96,19 @@ const server = createServer(async (request, response) => {
     choices: [{ index: 0, delta, finish_reason: finishReason }],
     ...(usage ? { usage } : {}),
   });
-  response.write(`data: ${JSON.stringify(chunk({ role: "assistant" }))}\n\n`);
-  response.write(`data: ${JSON.stringify(chunk({ content: answer }))}\n\n`);
-  response.write(
-    `data: ${JSON.stringify(chunk({}, "stop", { prompt_tokens: 32, completion_tokens: 38, total_tokens: 70 }))}\n\n`,
-  );
+  if (toolCall && !toolResult) {
+    response.write(
+      `data: ${JSON.stringify(chunk({ tool_calls: [{ index: 0, id: "lemma-tool-call", type: "function", function: { name: "diagnostic_acknowledgement", arguments: "{}" } }] }))}\n\n`,
+    );
+    response.write(
+      `data: ${JSON.stringify(chunk({}, "tool_calls", { prompt_tokens: 32, completion_tokens: 4, total_tokens: 36 }))}\n\n`,
+    );
+  } else {
+    response.write(`data: ${JSON.stringify(chunk({ content: answer }))}\n\n`);
+    response.write(
+      `data: ${JSON.stringify(chunk({}, "stop", { prompt_tokens: 32, completion_tokens: 8, total_tokens: 40 }))}\n\n`,
+    );
+  }
   response.end("data: [DONE]\n\n");
 });
 
