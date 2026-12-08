@@ -666,7 +666,7 @@ test("switching conversations keeps submissions isolated and resumes polling per
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context, {
-    list: () => [convB, convA].slice(0, createdCount).reverse().map(convMeta),
+    list: () => [convA, convB].slice(0, createdCount).reverse().map(convMeta),
     detail: (id) => ({
       conversation: convMeta(id),
       turns: [...(turns.get(id)?.entries() ?? [])].map(([runId, t]) => ({
