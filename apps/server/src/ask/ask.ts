@@ -50,21 +50,25 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
     );
   });
 
-  // Reopen previous interactions anchored to a semantic block.
+  // Reopen previous interactions anchored to a semantic block. The revision
+  // is part of the anchor identity: pass revisionId to scope the history to
+  // one immutable revision.
   app.get("/interactions", async (c) => {
     const documentId = c.req.query("documentId");
     const blockId = c.req.query("blockId");
+    const revisionId = c.req.query("revisionId");
     if (
       !documentId ||
       !UUID_RE.test(documentId) ||
       !blockId ||
-      !UUID_RE.test(blockId)
+      !UUID_RE.test(blockId) ||
+      (revisionId !== undefined && !UUID_RE.test(revisionId))
     ) {
       return httpError(
         c,
         400,
         "VALIDATION_ERROR",
-        "Query parameters documentId and blockId must be UUIDs.",
+        "Query parameters documentId and blockId must be UUIDs; revisionId, when present, must be a UUID.",
       );
     }
     const user = c.get("user");
@@ -73,6 +77,7 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
       principalOf(user),
       documentId,
       blockId,
+      revisionId,
     );
     return c.json(askInteractionListSchema.parse(interactions));
   });

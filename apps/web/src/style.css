@@ -729,6 +729,7 @@ h4 {
 .ask-answer-body {
   font-size: 14px;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .ask-question-full {
   font-size: 13px;

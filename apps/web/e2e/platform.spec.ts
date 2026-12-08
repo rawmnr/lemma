@@ -136,6 +136,16 @@ test("admin configures a provider, learners run privately, and task results are 
   await expect(
     documentRouteRow.getByText(`currently ${modelName}`),
   ).toBeVisible();
+  // P1.2-A: the margin tutor route is implemented and configurable in the UI.
+  const marginRouteRow = page
+    .locator(".row")
+    .filter({ hasText: "Margin tutoring" });
+  await expect(marginRouteRow.getByText("Implemented")).toBeVisible();
+  await marginRouteRow.locator("select").selectOption({ label: modelName });
+  await marginRouteRow.getByRole("button", { name: "Save" }).click();
+  await expect(
+    marginRouteRow.getByText(`currently ${modelName}`),
+  ).toBeVisible();
 
   await page.getByRole("button", { name: "Sign out" }).click();
   await signIn(page, learnerA, learnerPassword);
@@ -183,6 +193,44 @@ test("admin configures a provider, learners run privately, and task results are 
   await expect(
     page.locator(".reader-page").getByText(/AI-generated lesson · published/),
   ).toBeVisible();
+  // P1.2-A: select a semantic block, ask, and receive the fake provider's
+  // margin-tutor answer (with display math) in the separate Ask panel.
+  const lessonBlock = page
+    .locator(".reader-page .reader-page-block[data-block-id]")
+    .filter({ hasText: "Energy transfers between forms" })
+    .first();
+  await expect(lessonBlock).toBeVisible();
+  await lessonBlock.click();
+  const askPanel = page.getByTestId("ask-panel");
+  await expect(askPanel).toBeVisible();
+  await expect(askPanel.getByTestId("ask-preview")).toContainText(
+    "Energy transfers between forms",
+  );
+  await askPanel
+    .getByLabel("Your question")
+    .fill("Why does the total energy stay constant?");
+  await askPanel.getByTestId("ask-submit").click();
+  await expect(askPanel.getByTestId("ask-answer-text")).toContainText(
+    "Margin tutor answer",
+    { timeout: 60_000 },
+  );
+  await expect(
+    askPanel.getByTestId("ask-answer-text").locator(".math-display .katex"),
+  ).toBeVisible();
+  // Reload: the interaction reopens from the persisted per-block history.
+  await page.reload();
+  const reopenedBlock = page
+    .locator(".reader-page .reader-page-block[data-block-id]")
+    .filter({ hasText: "Energy transfers between forms" })
+    .first();
+  await expect(reopenedBlock).toBeVisible();
+  await reopenedBlock.click();
+  const reopenedPanel = page.getByTestId("ask-panel");
+  await reopenedPanel.getByTestId("ask-history-item").click();
+  await expect(reopenedPanel.getByTestId("ask-history-answer")).toContainText(
+    "Margin tutor answer",
+    { timeout: 60_000 },
+  );
   const documentUrl = page.url();
   await page.getByRole("button", { name: "Sign out" }).click();
   await signIn(page, learnerB, resetLearnerPassword);

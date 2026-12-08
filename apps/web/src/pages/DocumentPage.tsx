@@ -147,6 +147,7 @@ export function DocumentPage({ id }: { id: string }) {
               ast={current.document.ast}
               revisionId={current.document.revisionId}
               documentId={current.document.id}
+              offline={offline}
               byline={`AI-generated lesson · published ${formatDate(current.document.publishedAt)} · revision ${shortId(current.document.revisionId)}`}
             />
           </>

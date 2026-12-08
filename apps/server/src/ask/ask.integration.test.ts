@@ -595,12 +595,30 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       principalOf(owner),
       document.id,
       block.id,
+      document.revisionId,
     );
     expect(interactions).toHaveLength(1);
     expect(interactions[0]!.id).toBe(run.id);
     expect(interactions[0]!.status).toBe("succeeded");
     expect(interactions[0]!.answer?.text).toBe(after.output?.text);
     expect(interactions[0]!.question).toBe("Why is total energy constant?");
+    // The revision is part of the anchor identity: a foreign revision sees
+    // nothing, and omitting it lists across revisions.
+    const otherRevision = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+      randomUUID(),
+    );
+    expect(otherRevision).toEqual([]);
+    const unscoped = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+    );
+    expect(unscoped).toHaveLength(1);
 
     // The immutable revision is untouched by the interaction.
     const revisionAfter = await asApp(
@@ -668,6 +686,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       principalOf(other),
       document.id,
       block.id,
+      document.revisionId,
     );
     expect(hidden).toEqual([]);
     // No run rows were created for any rejected submission.
@@ -720,6 +739,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       principalOf(owner),
       document.id,
       block.id,
+      document.revisionId,
     );
     expect(interactions).toHaveLength(2);
     for (const interaction of interactions) {

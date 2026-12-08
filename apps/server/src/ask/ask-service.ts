@@ -178,6 +178,7 @@ export async function listBlockInteractions(
   principal: Principal,
   documentId: string,
   blockId: string,
+  revisionId?: string,
   limit = 100,
 ): Promise<AskInteraction[]> {
   const bounded = Math.min(Math.max(limit, 1), 200);
@@ -190,6 +191,7 @@ export async function listBlockInteractions(
         ON r.id = i.run_id AND r.owner_id = i.owner_id
       WHERE i.document_id = ${documentId}
         AND i.block_id = ${blockId}
+        AND (${revisionId ?? null}::uuid IS NULL OR i.revision_id = ${revisionId ?? null}::uuid)
       ORDER BY i.created_at DESC
       LIMIT ${bounded}
     `);

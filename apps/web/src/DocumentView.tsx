@@ -40,6 +40,26 @@ function MathExpression({
 }
 
 export function TextWithMath({ text }: { text: string }) {
+  // Display math $$...$$ is extracted first (it may span line breaks); inline
+  // $...$ is then resolved within the remaining plain-text segments. Anything
+  // malformed stays literal text and MathExpression falls back safely.
+  const segments = text.split(/(\$\$[\s\S]+?\$\$)/g);
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.length > 4 &&
+        segment.startsWith("$$") &&
+        segment.endsWith("$$") ? (
+          <MathExpression key={index} source={segment.slice(2, -2)} display />
+        ) : (
+          <InlineTextWithMath key={index} text={segment} />
+        ),
+      )}
+    </>
+  );
+}
+
+function InlineTextWithMath({ text }: { text: string }) {
   const parts = text.split(/(?<!\\)\$([^$\n]+)(?<!\\)\$/g);
   return (
     <>
@@ -107,11 +127,13 @@ function Reader({
   revisionId,
   byline,
   documentId,
+  offline,
 }: {
   ast: DocumentAst;
   revisionId: string;
   byline?: string;
   documentId?: string;
+  offline?: boolean;
 }) {
   const flow = useRef<HTMLDivElement>(null);
   const [measurement, setMeasurement] = useState<{
@@ -131,6 +153,11 @@ function Reader({
   // state: it never touches the measure flow, pagination, layout id or block
   // geometry.
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  // A different document or revision is a different reading anchor: drop any
+  // stale selection so Ask state can never leak across anchors.
+  useEffect(() => {
+    setSelectedBlockId(null);
+  }, [documentId, revisionId]);
   const page = layout && position.layoutId === layout.id ? position.page : 0;
   const readingKey = layout ? `lemma-reading:${layout.id}` : "";
   const items = [
@@ -303,9 +330,11 @@ function Reader({
       </article>
       {askEnabled && selectedBlock && (
         <AskPanel
+          key={`${documentId}/${revisionId}/${selectedBlock.id}`}
           documentId={documentId}
           revisionId={revisionId}
           block={selectedBlock}
+          {...(offline === undefined ? {} : { offline })}
           onClose={() => setSelectedBlockId(null)}
         />
       )}
@@ -318,11 +347,13 @@ export function DocumentView({
   byline,
   revisionId,
   documentId,
+  offline,
 }: {
   ast: DocumentAst;
   byline?: string;
   revisionId?: string;
   documentId?: string;
+  offline?: boolean;
 }) {
   if (revisionId)
     return (
@@ -331,6 +362,7 @@ export function DocumentView({
         revisionId={revisionId}
         {...(byline === undefined ? {} : { byline })}
         {...(documentId === undefined ? {} : { documentId })}
+        {...(offline === undefined ? {} : { offline })}
       />
     );
   return (

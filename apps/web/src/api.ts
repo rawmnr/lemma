@@ -170,9 +170,9 @@ export const askApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  interactions: (documentId: string, blockId: string) =>
+  interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(
-      `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&blockId=${encodeURIComponent(blockId)}`,
+      `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
     ),
 };
 

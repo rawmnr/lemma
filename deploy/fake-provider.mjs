@@ -68,6 +68,12 @@ const server = createServer(async (request, response) => {
       typeof message.content === "string" &&
       message.content.includes("Write a focused scientific lesson"),
   );
+  const marginTutorOutput = payload.messages?.some(
+    (message) =>
+      message.role === "system" &&
+      typeof message.content === "string" &&
+      message.content.includes("margin tutor"),
+  );
   const content = documentOutput
     ? JSON.stringify({
         version: 1,
@@ -91,7 +97,9 @@ const server = createServer(async (request, response) => {
           },
         ],
       })
-    : answer;
+    : marginTutorOutput
+      ? "Margin tutor answer: the total energy stays constant in a closed system.\n$$E_{total} = constant$$"
+      : answer;
 
   const toolCall = payload.tools?.some(
     (tool) => tool.function?.name === "diagnostic_acknowledgement",

@@ -569,6 +569,18 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     "speech_to_text",
     "ocr",
   ];
+  /**
+   * Roles with a shipped implementation (a worker code path plus admin UI
+   * controls). One shared predicate for GET and PUT so the two can never
+   * disagree; roles outside this set fail safe as unrouted/unavailable.
+   */
+  const IMPLEMENTED_ROLES: ReadonlySet<CapabilityRole> = new Set([
+    "general_reasoning",
+    "document_generation",
+    "margin_tutoring",
+  ]);
+  const isImplementedRole = (role: CapabilityRole): boolean =>
+    IMPLEMENTED_ROLES.has(role);
   /** Input modalities each role requires from a routed model. */
   const ROLE_MODALITIES: Record<CapabilityRole, readonly ("text" | "image")[]> =
     {
@@ -596,8 +608,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           role,
           modelId: row ? row.route.modelId : null,
           modelName: row ? row.modelName : null,
-          implemented:
-            role === "general_reasoning" || role === "document_generation",
+          implemented: isImplementedRole(role),
         });
       });
     });
@@ -685,9 +696,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         role: role.data,
         modelId: rows ? rows.route.modelId : null,
         modelName: rows ? rows.modelName : null,
-        implemented:
-          role.data === "general_reasoning" ||
-          role.data === "document_generation",
+        implemented: isImplementedRole(role.data),
       }),
     );
   });
