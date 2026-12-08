@@ -6,6 +6,7 @@ import { createEnvelope, loadEnvelopeKey } from "./crypto/envelope.js";
 import { createDb, createPool } from "./db/pool.js";
 import { handleDiagnosticJob } from "./worker/diagnostic-worker.js";
 import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./worker/queue.js";
+import { startRunReconciler } from "./worker/reconcile.js";
 import {
   createRuntimeBoss,
   ensureDiagnosticQueue,
@@ -44,11 +45,17 @@ export async function main(): Promise<void> {
 
   const ctx = {
     db,
+    boss: bossRuntime.boss,
     envelope,
     maxRunSeconds: cfg.maxRunSeconds,
+    maxActiveRunsPerOwner: cfg.maxActiveRunsPerOwner,
     diagnosticMaxOutputTokens: cfg.diagnosticMaxOutputTokens,
     log: (message: string) => console.log(`[worker] ${message}`),
   };
+  const reconcileStop = startRunReconciler(
+    ctx,
+    cfg.runReconcileIntervalSeconds,
+  );
 
   const shutdownController = new AbortController();
   const shutdown = () => shutdownController.abort();
@@ -82,6 +89,7 @@ export async function main(): Promise<void> {
   if (shutdownController.signal.aborted) resolveShutdown();
   await shutdownComplete;
   ctx.log("shutting down");
+  reconcileStop.stop();
   try {
     await bossRuntime.boss.stop({ graceful: true, timeout: 20_000 });
   } finally {

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { z } from "zod";
 
 const envSchema = z.object({
@@ -16,10 +17,39 @@ const envSchema = z.object({
     .min(32, "BETTER_AUTH_SECRET is required (>= 32 chars, high entropy)"),
   BETTER_AUTH_URL: z.string().url().default("http://localhost:3000"),
   LEMMA_TRUSTED_ORIGINS: z.string().default(""),
+  LEMMA_TRUSTED_PROXIES: z.string().default(""),
   LEMMA_SECRET_KEY: z.string().optional(),
   LEMMA_SECRET_KEY_FILE: z.string().optional(),
   LEMMA_SECRET_KEY_ID: z.string().default("primary"),
   LEMMA_MAX_RUN_SECONDS: z.coerce.number().int().positive().default(900),
+  /** Per-owner admission budget: active runs (queued/running/cancellation_requested). */
+  LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .default(2),
+  /** Maximum instance-wide diagnostic jobs: queued, active, or scheduled for retry. */
+  LEMMA_MAX_GLOBAL_QUEUED_RUNS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(10_000)
+    .default(100),
+  /** Per-owner submissions in a rolling one-minute window. */
+  LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(120)
+    .default(10),
+  /** How often the periodic run reconciler pass runs (bounded per pass). */
+  LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(5)
+    .max(3600)
+    .default(30),
   LEMMA_DIAGNOSTIC_TIMEOUT_MS: z.coerce
     .number()
     .int()
@@ -43,11 +73,15 @@ export interface AppConfig {
   authSecret: string;
   baseUrl: string;
   trustedOrigins: string[];
-  /** base64-encoded 32-byte AES-256-GCM master key; null = encryption unavailable */
+  trustedProxies: string[];
   secretKey: string | null;
   secretKeyFile: string | null;
   secretKeyId: string;
   maxRunSeconds: number;
+  maxActiveRunsPerOwner: number;
+  maxGlobalQueuedRuns: number;
+  maxRunSubmissionsPerMinute: number;
+  runReconcileIntervalSeconds: number;
   diagnosticTimeoutMs: number;
   diagnosticMaxOutputTokens: number;
 }
@@ -113,6 +147,22 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
       "LEMMA_SECRET_KEY_FILE is required in production for provider credential encryption.",
     );
   }
+  const trustedProxies = e.LEMMA_TRUSTED_PROXIES.split(",")
+    .map((proxy) => proxy.trim())
+    .filter(Boolean);
+  for (const proxy of trustedProxies) {
+    const [address, prefix, ...extra] = proxy.split("/");
+    const ipVersion = address ? isIP(address) : 0;
+    const validPrefix =
+      prefix === undefined ||
+      (/^\d+$/.test(prefix) &&
+        Number(prefix) <= (ipVersion === 4 ? 32 : ipVersion === 6 ? 128 : 0));
+    if (!ipVersion || !validPrefix || extra.length > 0) {
+      throw new ConfigError(
+        "LEMMA_TRUSTED_PROXIES must contain comma-separated IP addresses or CIDR ranges.",
+      );
+    }
+  }
   const baseOrigin = new URL(e.BETTER_AUTH_URL).origin;
   const extra = e.LEMMA_TRUSTED_ORIGINS.split(",")
     .map((s) => s.trim())
@@ -136,10 +186,15 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     authSecret: e.BETTER_AUTH_SECRET,
     baseUrl: e.BETTER_AUTH_URL,
     trustedOrigins,
+    trustedProxies,
     secretKey: e.LEMMA_SECRET_KEY ?? null,
     secretKeyFile: e.LEMMA_SECRET_KEY_FILE ?? null,
     secretKeyId: e.LEMMA_SECRET_KEY_ID,
     maxRunSeconds: e.LEMMA_MAX_RUN_SECONDS,
+    maxActiveRunsPerOwner: e.LEMMA_MAX_ACTIVE_RUNS_PER_OWNER,
+    maxGlobalQueuedRuns: e.LEMMA_MAX_GLOBAL_QUEUED_RUNS,
+    maxRunSubmissionsPerMinute: e.LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE,
+    runReconcileIntervalSeconds: e.LEMMA_RUN_RECONCILE_INTERVAL_SECONDS,
     diagnosticTimeoutMs: e.LEMMA_DIAGNOSTIC_TIMEOUT_MS,
     diagnosticMaxOutputTokens: e.LEMMA_DIAGNOSTIC_MAX_OUTPUT_TOKENS,
   };

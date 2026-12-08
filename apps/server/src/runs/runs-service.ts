@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type { RunDetail, RunSummary, RunStatus } from "@lemma/contracts";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
@@ -7,7 +7,7 @@ import { agentRuns, runOwnership } from "../db/domain-schema.js";
 import type { AppDb } from "../db/pool.js";
 import { withPrincipal, type Principal } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { DIAGNOSTIC_QUEUE, diagnosticSendOptions } from "../worker/queue.js";
 
 export interface RunRepo {
   db: AppDb;
@@ -66,14 +66,123 @@ export function toRunDetail(run: RunRow): RunDetail {
 }
 
 /**
+ * S4 admission lock: locks the auth owner row (FOR SHARE, first in the
+ * transaction — the same user-before-domain lock order admin disable uses
+ * with FOR UPDATE) and serializes per-owner admission on a transaction-scoped
+ * advisory lock. A banned/deleted account cannot create or race a new run.
+ */
+async function lockAccountForAdmission(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  principal: Principal,
+): Promise<void> {
+  const identity = await tx.execute(
+    sql`SELECT banned FROM public."user" WHERE id = ${principal.id} FOR SHARE`,
+  );
+  const banned = identity.rows[0]?.["banned"];
+  if (identity.rows.length === 0 || banned === true) {
+    throw new ApiError(
+      403,
+      "OWNER_DISABLED",
+      "Account is disabled; runs cannot be created.",
+    );
+  }
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || ${principal.id}, 0))`,
+  );
+}
+
+/** S4 budget: counts the owner's active runs (queued/running/cancellation_requested). */
+async function assertRunBudget(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  principal: Principal,
+  maxActiveRunsPerOwner: number,
+): Promise<void> {
+  const counted = await tx
+    .select({ n: sql<number>`count(*)::int` })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.ownerId, principal.id),
+        inArray(agentRuns.status, [
+          "queued",
+          "running",
+          "cancellation_requested",
+        ]),
+      ),
+    );
+  const active = counted[0]?.n ?? 0;
+  if (active >= maxActiveRunsPerOwner) {
+    throw new ApiError(
+      409,
+      "RUN_BUDGET_EXCEEDED",
+      "Too many active runs; wait for a run to finish.",
+    );
+  }
+}
+/** S4 per-owner submission rate; idempotency is checked before this budget. */
+async function assertSubmissionRate(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  principal: Principal,
+  maxSubmissionsPerMinute: number,
+): Promise<void> {
+  const counted = await tx
+    .select({ n: sql<number>`count(*)::int` })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.ownerId, principal.id),
+        gt(agentRuns.createdAt, sql`now() - interval '1 minute'`),
+      ),
+    );
+  if ((counted[0]?.n ?? 0) >= maxSubmissionsPerMinute) {
+    throw new ApiError(
+      429,
+      "RUN_RATE_LIMITED",
+      "Too many run submissions; wait a minute before trying again.",
+    );
+  }
+}
+
+/** S4 instance queue cap. The pg-boss table is shared queue metadata, not learner content. */
+async function assertGlobalQueueBudget(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  maxGlobalQueuedRuns: number,
+): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:global', 0))`,
+  );
+  const counted = await tx.execute(sql`
+    SELECT count(*)::int AS n
+    FROM pgboss.job
+    WHERE name = ${DIAGNOSTIC_QUEUE}
+      AND state IN ('created', 'retry', 'active')
+  `);
+  if (Number(counted.rows[0]?.["n"] ?? 0) >= maxGlobalQueuedRuns) {
+    throw new ApiError(
+      503,
+      "GLOBAL_QUEUE_FULL",
+      "The instance queue is full; try again when a run completes or is cancelled.",
+    );
+  }
+}
+
+/**
  * Creates a run and durably publishes the diagnostic job in the same
  * transaction (pg-boss `fromDrizzle` adapter, qualified in docs/p1-0-postgres.md).
  * Replays return the existing run (idempotency scoped per owner).
+ *
+ * S3: the lifecycle deadline is persisted on the run row (deadline_at) and on
+ * the pg-boss job (expire_seconds) at publication, so a deadline survives
+ * process restarts and config changes.
  */
 export async function createDiagnosticRun(
   repo: RunRepo,
   principal: Principal,
   idempotencyKey: string,
+  maxRunSeconds: number,
+  maxActiveRunsPerOwner: number,
+  maxGlobalQueuedRuns = 100,
+  maxSubmissionsPerMinute = 10,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
   if (!boss) {
@@ -84,6 +193,7 @@ export async function createDiagnosticRun(
     );
   }
   return withPrincipal(repo.db, principal, async (tx) => {
+    await lockAccountForAdmission(tx, principal);
     const existing = await tx
       .select()
       .from(agentRuns)
@@ -95,6 +205,9 @@ export async function createDiagnosticRun(
       )
       .limit(1);
     if (existing[0]) return { run: existing[0] as RunRow, created: false };
+    await assertRunBudget(tx, principal, maxActiveRunsPerOwner);
+    await assertSubmissionRate(tx, principal, maxSubmissionsPerMinute);
+    await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
 
     const id = randomUUID();
     const inserted = await tx
@@ -115,12 +228,17 @@ export async function createDiagnosticRun(
       const jobId = await boss.send(
         DIAGNOSTIC_QUEUE,
         { runId: id },
-        { db: fromDrizzle(tx, sql), ...DIAGNOSTIC_QUEUE_POLICY },
+        { db: fromDrizzle(tx, sql), ...diagnosticSendOptions(maxRunSeconds) },
       );
-      await tx
-        .update(agentRuns)
-        .set({ jobId: String(jobId), updatedAt: new Date() })
-        .where(eq(agentRuns.id, id));
+      // Persisted lifecycle: job id fence + durable deadline for the worker
+      // and reconciler (raw columns; see migration 0004).
+      await tx.execute(
+        sql`UPDATE app.agent_runs SET
+              job_id = ${String(jobId)},
+              deadline_at = now() + ${Math.max(1, Math.trunc(maxRunSeconds))} * interval '1 second',
+              updated_at = now()
+            WHERE id = ${id}`,
+      );
       // Ownership directory for the worker's reauthorization (same tx).
       await tx
         .insert(runOwnership)
@@ -178,18 +296,69 @@ export async function getRun(
 }
 
 /**
- * Requests cancellation: marks the run cancellation_requested and, when the
- * pg-boss job is still queued, cancels it immediately (run becomes
- * `cancelled`). In-flight jobs are stopped cooperatively by the worker, which
- * polls this flag and aborts the provider stream.
+ * Requests cancellation. Queued or in-flight pg-boss jobs are cancelled
+ * transactionally (same tx, `{ db: tx }`); a cancelled job finalizes the run
+ * as `cancelled` immediately, otherwise the run stays `cancellation_requested`
+ * and the worker (or reconciler) finishes it cooperatively.
+ *
+ * Job and run rows are touched in job-before-run order inside this tx,
+ * matching the worker's finalize tx, so the two paths cannot deadlock.
  */
 export async function requestCancelRun(
   repo: RunRepo,
   principal: Principal,
   runId: string,
 ): Promise<RunRow> {
-  const run = await withPrincipal(repo.db, principal, async (tx) => {
-    const updated = await tx
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const current = await tx
+      .select()
+      .from(agentRuns)
+      .where(and(eq(agentRuns.id, runId), eq(agentRuns.ownerId, principal.id)))
+      .limit(1);
+    const run = current[0] as RunRow | undefined;
+    if (!run) throw new ApiError(404, "RUN_NOT_FOUND", "Run not found.");
+    if (run.status === "cancellation_requested" || run.status === "cancelled") {
+      return run;
+    }
+    if (!ACTIVE_STATUSES.includes(run.status)) {
+      throw new ApiError(
+        409,
+        "RUN_NOT_CANCELLABLE",
+        `Run cannot be cancelled in state ${run.status}.`,
+      );
+    }
+    let cancelled = false;
+    if (repo.boss && run.jobId) {
+      try {
+        // v12 API: cancel(queue, id, { db }) -> CommandResponse{affected}.
+        const response = await repo.boss.cancel(DIAGNOSTIC_QUEUE, run.jobId, {
+          db: fromDrizzle(tx, sql),
+        });
+        cancelled = response.affected > 0;
+      } catch {
+        // Job already settled (claimed/expired): the worker flag poll or the
+        // reconciler finalizes the run; nothing to do here.
+      }
+    }
+    if (cancelled) {
+      const finalized = await tx
+        .update(agentRuns)
+        .set({
+          status: "cancelled",
+          finishedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(agentRuns.id, run.id),
+            eq(agentRuns.ownerId, principal.id),
+            inArray(agentRuns.status, ACTIVE_STATUSES),
+          ),
+        )
+        .returning();
+      if (finalized[0]) return finalized[0] as RunRow;
+    }
+    const flagged = await tx
       .update(agentRuns)
       .set({
         status: "cancellation_requested",
@@ -198,50 +367,18 @@ export async function requestCancelRun(
       })
       .where(
         and(
-          eq(agentRuns.id, runId),
+          eq(agentRuns.id, run.id),
           eq(agentRuns.ownerId, principal.id),
           inArray(agentRuns.status, ACTIVE_STATUSES),
         ),
       )
       .returning();
-    if (updated[0]) return updated[0] as RunRow;
-    const rows = await tx
+    if (flagged[0]) return flagged[0] as RunRow;
+    const reread = await tx
       .select()
       .from(agentRuns)
-      .where(and(eq(agentRuns.id, runId), eq(agentRuns.ownerId, principal.id)))
+      .where(and(eq(agentRuns.id, run.id), eq(agentRuns.ownerId, principal.id)))
       .limit(1);
-    return rows[0] as RunRow | undefined;
+    return reread[0] as RunRow;
   });
-  if (!run) throw new ApiError(404, "RUN_NOT_FOUND", "Run not found.");
-  if (run.status !== "cancellation_requested") {
-    throw new ApiError(
-      409,
-      "RUN_NOT_CANCELLABLE",
-      `Run cannot be cancelled in state ${run.status}.`,
-    );
-  }
-  // Best-effort immediate cancellation of a still-queued job (v12 API:
-  // cancel(queue, id) -> CommandResponse{affected}).
-  if (repo.boss && run.jobId) {
-    try {
-      const response = await repo.boss.cancel(DIAGNOSTIC_QUEUE, run.jobId);
-      if (response.affected > 0) {
-        return withPrincipal(repo.db, principal, async (tx) => {
-          const finalized = await tx
-            .update(agentRuns)
-            .set({
-              status: "cancelled",
-              finishedAt: new Date(),
-              updatedAt: new Date(),
-            })
-            .where(eq(agentRuns.id, run.id))
-            .returning();
-          return finalized[0] as RunRow;
-        });
-      }
-    } catch {
-      // Job already claimed or gone: the worker finalizes on its next poll.
-    }
-  }
-  return run;
 }

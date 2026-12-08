@@ -1,9 +1,8 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { Job } from "pg-boss";
 import { diagnosticResultSchema } from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
 import {
-  agentRuns,
   encryptedSecrets,
   models as modelsTable,
   providerConnections,
@@ -22,24 +21,26 @@ import {
   runDiagnosticCompletion,
   type DiagnosticModelRef,
 } from "../llm/pi.js";
+import { DIAGNOSTIC_RETRY_LIMIT } from "./queue.js";
+import {
+  claimRun,
+  finalizeRun,
+  lockUserBanned,
+  readRun,
+  settleDiagnosticJob,
+  type LifecycleContext,
+} from "./lifecycle.js";
 
-export interface WorkerContext {
+export interface WorkerContext extends LifecycleContext {
   db: AppDb;
   envelope: Envelope | null;
-  maxRunSeconds: number;
   diagnosticMaxOutputTokens: number;
-  log(message: string): void;
+  maxActiveRunsPerOwner: number;
 }
 
-export const RETRY_LIMIT = 2;
+export const RETRY_LIMIT = DIAGNOSTIC_RETRY_LIMIT;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CLAIMABLE: ("queued" | "running")[] = ["queued", "running"];
-const ACTIVE: ("queued" | "running" | "cancellation_requested")[] = [
-  "queued",
-  "running",
-  "cancellation_requested",
-];
 const RETRIABLE_CODES: Record<string, true> = {
   PROVIDER_ERROR: true,
   REQUEST_ABORTED: true,
@@ -49,62 +50,60 @@ const RETRIABLE_CODES: Record<string, true> = {
 const SECRET_CONTEXT = (providerId: string) =>
   `lemma:v1:provider-secret:${providerId}:api_key`;
 
-interface RunRow {
-  id: string;
-  ownerId: string;
-  status: string;
-  errorCode: string | null;
-  createdAt: Date;
-}
-
-async function selectRun(
-  ctx: WorkerContext,
-  ownerId: string,
-  runId: string,
-): Promise<RunRow | null> {
-  return withPrincipal(ctx.db, { id: ownerId, role: "learner" }, async (tx) => {
-    const rows = await tx
-      .select()
-      .from(agentRuns)
-      .where(eq(agentRuns.id, runId))
-      .limit(1);
-    return (rows[0] as RunRow | undefined) ?? null;
-  });
-}
-
-async function finalizeRun(
-  ctx: WorkerContext,
-  ownerId: string,
-  runId: string,
-  status: "succeeded" | "failed" | "cancelled",
-  errorCode: string | null,
-): Promise<void> {
-  await withPrincipal(ctx.db, { id: ownerId, role: "learner" }, async (tx) => {
-    await tx
-      .update(agentRuns)
-      .set({ status, errorCode, finishedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, ACTIVE)));
-  });
-}
-
 async function isCancellationRequested(
   ctx: WorkerContext,
   ownerId: string,
   runId: string,
 ): Promise<boolean> {
-  const run = await selectRun(ctx, ownerId, runId);
-  return run?.status === "cancellation_requested";
+  return withPrincipal(ctx.db, { id: ownerId, role: "learner" }, async (tx) => {
+    const run = await readRun(tx, runId);
+    return run?.status === "cancellation_requested";
+  });
+}
+
+/**
+ * Terminal finalize for a failure that happens after the claim: the auth
+ * owner row is re-checked under lock (a racing admin disable wins over
+ * failure too), the pg-boss job is settled fenced to this attempt, and the
+ * run write is fenced to the exact job and attempt.
+ */
+async function finalizePostClaim(
+  ctx: WorkerContext,
+  job: Job<unknown>,
+  owner: Principal,
+  runId: string,
+  code: string | null,
+): Promise<void> {
+  await withPrincipal(ctx.db, owner, async (tx) => {
+    const banned = await lockUserBanned(tx, owner.id);
+    if (banned) {
+      await finalizeRun(ctx, tx, runId, "cancelled", null, {
+        jobId: job.id,
+        jobRetryCount: job.retryCount,
+        requireClaim: true,
+      });
+      return;
+    }
+    await finalizeRun(ctx, tx, runId, "failed", code, {
+      jobId: job.id,
+      jobRetryCount: job.retryCount,
+      requireClaim: true,
+    });
+  });
 }
 
 /**
  * Durable diagnostic job handler. Reauthorizes from the run row (never from
  * job/client input): the owner id is derived through the SECURITY DEFINER
- * bridge, the account must exist and not be banned, and every domain write
- * happens under that owner's transaction-local principal. Routing resolves
- * the configured general_reasoning model; execution is a fixed, harmless,
- * bounded completion through pi-ai with per-call credentials and a pinned
- * fetch. Cancellation is cooperative: the flag is polled and the provider
- * stream aborted.
+ * bridge, and every domain write happens under that owner's transaction-local
+ * principal after locking the auth owner row (S4 admission/claim) or re-
+ * checking it (success/failure finalization), so a racing admin disable
+ * always wins. Routing resolves the configured general_reasoning model;
+ * execution is a fixed, harmless, bounded completion through pi-ai with
+ * per-call credentials and a pinned fetch. Cancellation is cooperative: the
+ * flag is polled and the provider stream aborted. Retryable provider errors
+ * rethrow (pg-boss requeues with backoff); the final attempt persists only a
+ * stable error code, never raw provider text.
  */
 export async function handleDiagnosticJob(
   ctx: WorkerContext,
@@ -128,45 +127,14 @@ export async function handleDiagnosticJob(
     .limit(1);
   const ownerId: unknown = ownerResult[0]?.ownerId;
   if (typeof ownerId !== "string") return; // run gone (tenant deleted): nothing to authorize
-  const userResult = await ctx.db.execute(
-    sql`SELECT banned FROM "user" WHERE id = ${ownerId}`,
-  );
-  const banned = userResult.rows[0]?.["banned"];
-  if (banned === undefined) return; // account deleted
-  if (banned === true) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "OWNER_DISABLED");
-    return;
-  }
   const owner: Principal = { id: ownerId, role: "learner" };
 
-  // 2. Claim, with bounded lifecycle.
-  const run = await withPrincipal(ctx.db, owner, async (tx) => {
-    const claimed = await tx
-      .update(agentRuns)
-      .set({ status: "running", startedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(agentRuns.id, runId), inArray(agentRuns.status, CLAIMABLE)))
-      .returning();
-    if (claimed[0]) return claimed[0] as RunRow;
-    const rows = await tx
-      .select()
-      .from(agentRuns)
-      .where(eq(agentRuns.id, runId))
-      .limit(1);
-    return rows[0] as RunRow | undefined;
-  });
-  if (!run) return;
-  if (run.status === "cancelled") return;
-  if (run.status === "cancellation_requested") {
-    await finalizeRun(ctx, ownerId, runId, "cancelled", null);
-    return;
-  }
-  const lifecycleDeadline =
-    new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000;
-  if (Date.now() > lifecycleDeadline) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "RUN_TIMEOUT");
-    return;
-  }
-  if (run.status !== "running") return;
+  // 2. Fenced claim: user row lock (S4), terminal/deadline/budget branches,
+  //    then the queued->running transition recording job id + attempt.
+  const claimOutcome = await withPrincipal(ctx.db, owner, async (tx) =>
+    claimRun(ctx, tx, job, runId, ownerId),
+  );
+  if (claimOutcome !== "claimed") return;
 
   // 3. Routing + provider config (trusted worker reads under system admin).
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
@@ -202,43 +170,40 @@ export async function handleDiagnosticJob(
   });
 
   if (!config) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "ROUTE_NOT_CONFIGURED");
+    await finalizePostClaim(ctx, job, owner, runId, "ROUTE_NOT_CONFIGURED");
     return;
   }
   if (!config.model) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "MODEL_NOT_FOUND");
+    await finalizePostClaim(ctx, job, owner, runId, "MODEL_NOT_FOUND");
     return;
   }
   if (!config.provider) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "PROVIDER_NOT_FOUND");
+    await finalizePostClaim(ctx, job, owner, runId, "PROVIDER_NOT_FOUND");
     return;
   }
   const { model, provider, secret } = config;
   if (!provider.enabled) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "PROVIDER_DISABLED");
+    await finalizePostClaim(ctx, job, owner, runId, "PROVIDER_DISABLED");
     return;
   }
+  // S5: an explicitly keyless connection needs no credential — pass apiKey
+  // null so pi-ai sends no credential header. Otherwise a stored secret must
+  // exist, be decryptable and match the mounted key (stable codes only).
   let apiKey: string | null = null;
-  if (secret) {
+  if (provider.keyless !== true) {
+    if (!secret) {
+      await finalizePostClaim(ctx, job, owner, runId, "MISSING_CREDENTIAL");
+      return;
+    }
     if (!ctx.envelope) {
-      await finalizeRun(
-        ctx,
-        ownerId,
-        runId,
-        "failed",
-        "MISSING_ENCRYPTION_KEY",
-      );
+      await finalizePostClaim(ctx, job, owner, runId, "MISSING_ENCRYPTION_KEY");
       return;
     }
     if (secret.keyIdentifier !== ctx.envelope.keyId) {
-      await finalizeRun(ctx, ownerId, runId, "failed", "SECRET_KEY_ROTATED");
+      await finalizePostClaim(ctx, job, owner, runId, "SECRET_KEY_ROTATED");
       return;
     }
     apiKey = ctx.envelope.open(secret.payload, SECRET_CONTEXT(provider.id));
-  }
-  if (!apiKey) {
-    await finalizeRun(ctx, ownerId, runId, "failed", "MISSING_CREDENTIAL");
-    return;
   }
 
   const ref: DiagnosticModelRef = {
@@ -280,43 +245,77 @@ export async function handleDiagnosticJob(
         AbortSignal.timeout(ref.timeoutMs + 10_000),
       ]),
     });
-    const cancelled = await isCancellationRequested(ctx, ownerId, runId);
-    if (cancelled) {
-      await finalizeRun(ctx, ownerId, runId, "cancelled", null);
-      cleanup();
-      return;
-    }
-    const text = outcome.text.trim();
-    const validated = diagnosticResultSchema.safeParse({ text });
-    if (!validated.success) {
-      await finalizeRun(ctx, ownerId, runId, "failed", "INVALID_OUTPUT");
-      cleanup();
-      return;
-    }
+    // 5. Atomic success: lock the auth owner row first (a disable that
+    //    committed wins), settle the job fenced to this attempt, then write
+    //    output + usage + usage event in the same transaction.
     await withPrincipal(ctx.db, owner, async (tx) => {
-      const updated = await tx
-        .update(agentRuns)
-        .set({
-          status: "succeeded",
-          output: { text: validated.data.text },
-          usage: {
-            inputTokens: outcome.inputTokens,
-            outputTokens: outcome.outputTokens,
-            costUsd: outcome.costUsd,
-          },
-          providerName: provider.name,
-          modelName: model.modelId,
-          finishedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(
-          and(
-            eq(agentRuns.id, runId),
-            inArray(agentRuns.status, ["queued", "running"]),
-          ),
-        )
-        .returning();
-      if (updated[0]) {
+      const banned = await lockUserBanned(tx, ownerId);
+      const run = await readRun(tx, runId);
+      if (!run) return;
+      if (
+        run.status === "cancelled" ||
+        run.status === "failed" ||
+        run.status === "succeeded"
+      ) {
+        // Terminal (e.g. an admin cancel landed): settle the job, keep state.
+        await settleDiagnosticJob(
+          ctx,
+          tx,
+          job.id,
+          job.retryCount,
+          run.status === "cancelled" ? "cancel" : "complete",
+        );
+        return;
+      }
+      if (banned || run.status === "cancellation_requested") {
+        await finalizeRun(ctx, tx, runId, "cancelled", null, {
+          jobId: job.id,
+          jobRetryCount: job.retryCount,
+          requireClaim: false,
+        });
+        return;
+      }
+      if (run.attempt !== job.retryCount) {
+        // A newer attempt owns the run (only reachable in exotic race
+        // states); settle this attempt's job — fenced to it — and leave the
+        // run to the owner.
+        await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+        return;
+      }
+      const text = outcome.text.trim();
+      const validated = diagnosticResultSchema.safeParse({ text });
+      if (!validated.success) {
+        await finalizeRun(ctx, tx, runId, "failed", "INVALID_OUTPUT", {
+          jobId: job.id,
+          jobRetryCount: job.retryCount,
+          requireClaim: true,
+        });
+        return;
+      }
+      const outputJson = JSON.stringify({ text: validated.data.text });
+      const usageJson = JSON.stringify({
+        inputTokens: outcome.inputTokens,
+        outputTokens: outcome.outputTokens,
+        costUsd: outcome.costUsd,
+      });
+      // Settle the job first (job-before-run order); fenced to this attempt.
+      await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+      const updated = await tx.execute(sql`
+        UPDATE app.agent_runs
+        SET status = 'succeeded',
+            output = ${outputJson}::jsonb,
+            usage = ${usageJson}::jsonb,
+            provider_name = ${provider.name},
+            model_name = ${model.modelId},
+            finished_at = now(),
+            updated_at = now()
+        WHERE id = ${runId}
+          AND status IN ('queued','running','cancellation_requested')
+          AND job_id = ${run.jobId}
+          AND attempt = ${job.retryCount}
+        RETURNING id
+      `);
+      if (updated.rows.length > 0) {
         await tx
           .insert(usageEvents)
           .values({
@@ -332,12 +331,6 @@ export async function handleDiagnosticJob(
           .onConflictDoNothing();
       }
     });
-    // A cancellation that landed between the poll and the write left the run
-    // in cancellation_requested: finalize it cancelled now.
-    const finalState = await selectRun(ctx, ownerId, runId);
-    if (finalState && finalState.status === "cancellation_requested") {
-      await finalizeRun(ctx, ownerId, runId, "cancelled", null);
-    }
     cleanup();
   } catch (err) {
     const code =
@@ -354,13 +347,7 @@ export async function handleDiagnosticJob(
       cleanup();
       throw err;
     }
-    await finalizeRun(
-      ctx,
-      ownerId,
-      runId,
-      cancelled ? "cancelled" : "failed",
-      cancelled ? null : code,
-    );
+    await finalizePostClaim(ctx, job, owner, runId, cancelled ? null : code);
     cleanup();
   }
 }

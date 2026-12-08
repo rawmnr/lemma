@@ -11,6 +11,97 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
 });
 
+describe("loadConfig run lifecycle settings", () => {
+  const base = {
+    DATABASE_URL: "postgres://app@db/lemma",
+    BETTER_AUTH_SECRET: "x".repeat(32),
+  };
+
+  it("defaults the admission budgets and reconcile interval", () => {
+    const config = loadConfig(base);
+    expect(config.maxActiveRunsPerOwner).toBe(2);
+    expect(config.maxGlobalQueuedRuns).toBe(100);
+    expect(config.maxRunSubmissionsPerMinute).toBe(10);
+    expect(config.runReconcileIntervalSeconds).toBe(30);
+  });
+
+  it("accepts explicit admission budgets and reconcile interval values", () => {
+    const config = loadConfig({
+      ...base,
+      LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: "7",
+      LEMMA_MAX_GLOBAL_QUEUED_RUNS: "250",
+      LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE: "12",
+      LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: "60",
+    });
+    expect(config.maxActiveRunsPerOwner).toBe(7);
+    expect(config.maxGlobalQueuedRuns).toBe(250);
+    expect(config.maxRunSubmissionsPerMinute).toBe(12);
+    expect(config.runReconcileIntervalSeconds).toBe(60);
+  });
+
+  it("rejects out-of-range or non-integer budget values", () => {
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: "0" }),
+    ).toThrow(/LEMMA_MAX_ACTIVE_RUNS_PER_OWNER/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: "51" }),
+    ).toThrow(/LEMMA_MAX_ACTIVE_RUNS_PER_OWNER/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: "2.5" }),
+    ).toThrow(/LEMMA_MAX_ACTIVE_RUNS_PER_OWNER/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_GLOBAL_QUEUED_RUNS: "0" }),
+    ).toThrow(/LEMMA_MAX_GLOBAL_QUEUED_RUNS/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_GLOBAL_QUEUED_RUNS: "10001" }),
+    ).toThrow(/LEMMA_MAX_GLOBAL_QUEUED_RUNS/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE: "0" }),
+    ).toThrow(/LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE: "121" }),
+    ).toThrow(/LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE/);
+  });
+
+  it("rejects out-of-range reconcile intervals", () => {
+    expect(() =>
+      loadConfig({ ...base, LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: "4" }),
+    ).toThrow(/LEMMA_RUN_RECONCILE_INTERVAL_SECONDS/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: "99999" }),
+    ).toThrow(/LEMMA_RUN_RECONCILE_INTERVAL_SECONDS/);
+  });
+});
+
+describe("trusted proxy configuration", () => {
+  const base = {
+    DATABASE_URL: "postgres://app@db/lemma",
+    BETTER_AUTH_SECRET: "x".repeat(32),
+  };
+
+  it("defaults to trusting no forwarded client IPs", () => {
+    expect(loadConfig(base).trustedProxies).toEqual([]);
+  });
+
+  it("accepts explicit proxy IPs and CIDR ranges", () => {
+    expect(
+      loadConfig({
+        ...base,
+        LEMMA_TRUSTED_PROXIES: "127.0.0.1, 2001:db8::/32",
+      }).trustedProxies,
+    ).toEqual(["127.0.0.1", "2001:db8::/32"]);
+  });
+
+  it("rejects malformed proxy ranges", () => {
+    expect(() =>
+      loadConfig({ ...base, LEMMA_TRUSTED_PROXIES: "127.0.0.1/33" }),
+    ).toThrow(/LEMMA_TRUSTED_PROXIES/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_TRUSTED_PROXIES: "proxy.local" }),
+    ).toThrow(/LEMMA_TRUSTED_PROXIES/);
+  });
+});
+
 describe("loadConfig secret files", () => {
   it("loads required database and authentication secrets from mounted files", () => {
     const dir = mkdtempSync(join(tmpdir(), "lemma-config-"));

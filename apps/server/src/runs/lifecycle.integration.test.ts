@@ -1,0 +1,1063 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Client } from "pg";
+import type { Pool } from "pg";
+import type { Job } from "pg-boss";
+import { createDb, createPool } from "../db/pool.js";
+import { withPrincipal } from "../db/principal.js";
+import { createEnvelope, type Envelope } from "../crypto/envelope.js";
+import {
+  createRuntimeBoss,
+  ensureDiagnosticQueue,
+  ensurePgbossInstall,
+  type BossRuntime,
+} from "../worker/boss.js";
+import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { finalizeRun } from "../worker/lifecycle.js";
+import { reconcileRuns } from "../worker/reconcile.js";
+import {
+  handleDiagnosticJob,
+  type WorkerContext,
+} from "../worker/diagnostic-worker.js";
+import {
+  createDiagnosticRun,
+  requestCancelRun,
+  type RunRepo,
+} from "./runs-service.js";
+
+/**
+ * S3/S4 durable lifecycle integration suite (real PostgreSQL, isolated).
+ * Gated on TEST_DATABASE_URL (a superuser URL; see the platform CI env).
+ * Creates a throwaway database + randomly named roles, applies the REAL
+ * migrations (0001, 0002, 0004 with role names substituted), installs pg-boss
+ * against it, and drives the actual runs-service / worker / reconciler code —
+ * including a local OpenAI-compatible completion stub for the success path.
+ */
+const MIGRATIONS_DIR = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "migrations",
+);
+
+const superUrl = process.env["TEST_DATABASE_URL"];
+
+function connString(
+  url: URL,
+  database: string,
+  user?: string,
+  password?: string,
+): string {
+  const u = new URL(url.toString());
+  u.pathname = `/${database}`;
+  if (user !== undefined) u.username = encodeURIComponent(user);
+  if (password !== undefined) u.password = encodeURIComponent(password);
+  return u.toString();
+}
+
+/**
+ * Tiny OpenAI-compatible streaming stub (standard SSE chat.completion.chunk).
+ * Deterministic per test; `onFirstRequest` resolves on the first request so a
+ * test can observe that the handler is in flight without wall-clock sleeps.
+ */
+function startCompletionStub(
+  options: {
+    text?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+    delayMs?: number;
+    onRequest?: () => void;
+  } = {},
+): Promise<{
+  url: string;
+  requests(): number;
+  close(): Promise<void>;
+}> {
+  let resolveClosed: () => void = () => {};
+  const closed: Promise<void> = new Promise((resolve) => {
+    resolveClosed = resolve;
+  });
+  const text = options.text ?? "Probe is ready.";
+  const inputTokens = options.inputTokens ?? 12;
+  const outputTokens = options.outputTokens ?? 9;
+  let requests = 0;
+  let signaled = false;
+  const server: Server = createServer((_req, res) => {
+    requests++;
+    if (!signaled) {
+      signaled = true;
+      options.onRequest?.();
+    }
+    const chunks = [
+      {
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        model: "probe-model",
+        choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+        usage: null,
+      },
+      {
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        model: "probe-model",
+        choices: [],
+        usage: {
+          prompt_tokens: inputTokens,
+          completion_tokens: outputTokens,
+          total_tokens: inputTokens + outputTokens,
+        },
+      },
+      {
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        model: "probe-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: null,
+      },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    void (async () => {
+      if (options.delayMs !== undefined) {
+        await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+      }
+      for (const chunk of chunks) {
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      }
+      res.end("data: [DONE]\n\n");
+    })();
+  });
+  server.on("close", () => resolveClosed());
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address() as AddressInfo;
+      resolve({
+        url: `http://127.0.0.1:${address.port}`,
+        requests: () => requests,
+        close: () => {
+          server.close();
+          return closed;
+        },
+      });
+    });
+  });
+}
+
+describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
+  const suffix = randomUUID().slice(0, 8);
+  const dbName = `lemma_p1life_${suffix}`;
+  const roles = {
+    migrator: `lemma_p1life_migrator_${suffix}`,
+    app: `lemma_p1life_app_${suffix}`,
+    pgboss: `lemma_p1life_pgboss_${suffix}`,
+  };
+  const passwords = {
+    migrator: randomBytes(16).toString("hex"),
+    app: randomBytes(16).toString("hex"),
+    pgboss: randomBytes(16).toString("hex"),
+  };
+  const MAX_RUN_SECONDS = 60;
+
+  let superClient: Client;
+  let appClient: Client;
+  let appPool: Pool;
+  let bossRuntime: BossRuntime;
+  let envelope: Envelope;
+  let repo: RunRepo;
+  let workerCtx: WorkerContext;
+  let stubFast: { url: string; requests(): number; close(): Promise<void> };
+  let stubDelayed: { url: string; requests(): number; close(): Promise<void> };
+  let firstRequestSeen: Promise<void>;
+  let seeded: {
+    fastModelId: string;
+    delayedModelId: string;
+    deadModelId: string;
+  };
+
+  /** Runs a statement as the app role, optionally with a tenant principal. */
+  const asApp = async (
+    text: string,
+    gucs: Record<string, string> = {},
+    values: unknown[] = [],
+  ): Promise<unknown[]> => {
+    await appClient.query("BEGIN");
+    for (const [key, value] of Object.entries(gucs)) {
+      await appClient.query(`SELECT set_config('${key}', $1, true)`, [value]);
+    }
+    try {
+      const result = await appClient.query(text, values);
+      return result.rows;
+    } finally {
+      await appClient.query("COMMIT").catch(() => undefined);
+    }
+  };
+
+  const ownerId = () => `learner-${randomUUID().slice(0, 8)}`;
+  const createUser = async (id: string) =>
+    appClient.query(
+      `INSERT INTO public."user" (id, name, email, email_verified, role, banned, created_at, updated_at)
+       VALUES ($1, 'Learner', $2, true, 'user', false, now(), now())`,
+      [id, `${id}@lemma.test`],
+    );
+  const banUser = async (id: string) =>
+    appClient.query(`UPDATE public."user" SET banned = true WHERE id = $1`, [
+      id,
+    ]);
+  const principalOf = (id: string) => ({ id, role: "learner" as const });
+
+  interface RunView {
+    id: string;
+    status: string | null;
+    errorCode: string | null;
+    attempt: number;
+    deadlineAt: Date | null;
+    startedAt: Date | null;
+    finishedAt: Date | null;
+    output: unknown;
+    usage: unknown;
+    jobId: string | null;
+  }
+
+  const toDate = (value: unknown): Date | null =>
+    value === null || value === undefined
+      ? null
+      : value instanceof Date
+        ? value
+        : new Date(String(value));
+
+  const readRun = async (id: string, owner: string): Promise<RunView> => {
+    const rows = await asApp(
+      `SELECT id, status, error_code, attempt, deadline_at, started_at, finished_at,
+              output, usage, job_id
+       FROM app.agent_runs WHERE id = '${id}'`,
+      { "app.principal_id": owner },
+    );
+    const row = rows[0] as Record<string, unknown> | undefined;
+    if (!row) throw new Error(`run ${id} not found`);
+    return {
+      id: String(row["id"]),
+      status: row["status"] == null ? null : String(row["status"]),
+      errorCode: row["error_code"] == null ? null : String(row["error_code"]),
+      attempt: Number(row["attempt"] ?? 0),
+      deadlineAt: toDate(row["deadline_at"]),
+      startedAt: toDate(row["started_at"]),
+      finishedAt: toDate(row["finished_at"]),
+      output: row["output"],
+      usage: row["usage"],
+      jobId: row["job_id"] == null ? null : String(row["job_id"]),
+    };
+  };
+
+  const jobState = async (jobId: string): Promise<string | null> => {
+    const result = await appClient.query(
+      `SELECT state::text AS state FROM pgboss.job WHERE id = $1`,
+      [jobId],
+    );
+    return result.rows.length > 0
+      ? (result.rows[0] as { state: string }).state
+      : null;
+  };
+
+  interface FetchedJob {
+    id: string;
+    retryCount: number;
+    data: { runId?: unknown };
+  }
+
+  /** Builds a shape the handler's Job parameter accepts. */
+  const pseudoJob = (
+    job: FetchedJob,
+    retryCount?: number,
+  ): Job<{ runId?: unknown }> => ({
+    id: job.id,
+    name: DIAGNOSTIC_QUEUE,
+    retryCount: retryCount ?? job.retryCount,
+    data: job.data,
+    expireInSeconds: MAX_RUN_SECONDS,
+    heartbeatSeconds: null,
+    signal: new AbortController().signal,
+  });
+
+  /**
+   * Fetches the next ready job. Jobs left over from an earlier test (its run
+   * already terminal) are cancelled and skipped so each test only handles the
+   * job it created.
+   */
+  const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        batchSize: 1,
+        includeMetadata: true,
+      });
+      const job: FetchedJob | undefined = jobs[0] as FetchedJob | undefined;
+      if (!job) return null;
+      if (String(job.data?.runId) === runId) return job;
+      await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+    }
+    return null;
+  };
+
+  /** Fetches, then handles, the current job for `runId`. */
+  const handleOwn = async (
+    runId: string,
+    retryCount?: number,
+  ): Promise<void> => {
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!, retryCount),
+      new AbortController().signal,
+    );
+  };
+
+  const setRoute = async (modelId: string) => {
+    await asApp(
+      `UPDATE app.role_routes SET model_id = $1, updated_at = now()
+       WHERE role = 'general_reasoning'`,
+      { "app.principal_id": "system", "app.principal_role": "admin" },
+      [modelId],
+    );
+  };
+  const asAdmin = async (text: string) =>
+    asApp(text, {
+      "app.principal_id": "system",
+      "app.principal_role": "admin",
+    });
+
+  beforeAll(async () => {
+    superClient = new Client({ connectionString: superUrl });
+    await superClient.connect();
+    const parsed = new URL(superUrl!);
+
+    await superClient.query(`CREATE DATABASE ${dbName}`);
+    const migratorUrl = connString(
+      parsed,
+      dbName,
+      roles.migrator,
+      passwords.migrator,
+    );
+    const appUrl = connString(parsed, dbName, roles.app, passwords.app);
+
+    for (const [key, value] of Object.entries(roles)) {
+      await superClient.query(
+        `CREATE ROLE ${value} LOGIN PASSWORD '${passwords[key as keyof typeof passwords]}'`,
+      );
+    }
+    await superClient.query(
+      `GRANT CREATE ON DATABASE ${dbName} TO ${roles.migrator}`,
+    );
+    await superClient.query(
+      `GRANT CONNECT ON DATABASE ${dbName} TO ${roles.migrator}, ${roles.app}, ${roles.pgboss}`,
+    );
+    await superClient.query(
+      `GRANT CREATE ON DATABASE ${dbName} TO ${roles.pgboss}`,
+    );
+    // ensurePgbossInstall grants the pgboss schema to the verbatim lemma_app
+    // role; make sure it exists (grants are database-local, so a real role of
+    // that name on the shared cluster is not affected).
+    await superClient.query(
+      `DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'lemma_app') THEN CREATE ROLE lemma_app; END IF; END $$`,
+    );
+
+    const adminDb = new Client({
+      connectionString: connString(parsed, dbName),
+    });
+    await adminDb.connect();
+    await adminDb.query(
+      `GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migrator}`,
+    );
+    await adminDb.end();
+
+    const substitute = (sqlText: string) =>
+      sqlText
+        .replaceAll("lemma_migrator", roles.migrator)
+        .replaceAll("lemma_app", roles.app)
+        .replaceAll("lemma_pgboss", roles.pgboss);
+    const apply = async (file: string) => {
+      const sqlText = substitute(
+        readFileSync(join(MIGRATIONS_DIR, file), "utf8"),
+      );
+      const migrator = new Client({ connectionString: migratorUrl });
+      await migrator.connect();
+      try {
+        await migrator.query(sqlText);
+      } finally {
+        await migrator.end();
+      }
+    };
+    const applyList = [
+      "0001_platform.sql",
+      "0002_auth.sql",
+      "0003_account_lifecycle.sql",
+      "0004_lifecycle.sql",
+      "0005_provider_keyless.sql",
+    ];
+    for (const file of applyList) {
+      await apply(file);
+    }
+    // Idempotency: a plain re-run of the lifecycle migration must not fail.
+    await apply("0004_lifecycle.sql");
+
+    appClient = new Client({ connectionString: appUrl });
+    await appClient.connect();
+    await appClient.query(`SELECT set_config('app.principal_id', '', true)`);
+    appPool = createPool(appUrl, "lemma-test-app");
+    const db = createDb(appPool);
+    repo = { db, boss: null as never };
+
+    // pg-boss install (owner role) + grants for the random test app role
+    // (the runtime role in deployment is lemma_app; here it is randomized).
+    const ownerPool = createPool(
+      connString(parsed, dbName, roles.pgboss, passwords.pgboss),
+      "lemma-test-pgboss-owner",
+    );
+    try {
+      await ensurePgbossInstall(ownerPool);
+    } finally {
+      await ownerPool.end();
+    }
+    // Grants are database-local: run them from a superuser session connected
+    // to the throwaway database (like the other per-database grants above).
+    const pgbossAdmin = new Client({
+      connectionString: connString(parsed, dbName),
+    });
+    await pgbossAdmin.connect();
+    try {
+      await pgbossAdmin.query(`GRANT USAGE ON SCHEMA pgboss TO ${roles.app}`);
+      await pgbossAdmin.query(
+        `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA pgboss TO ${roles.app}`,
+      );
+      await pgbossAdmin.query(
+        `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA pgboss TO ${roles.app}`,
+      );
+      await pgbossAdmin.query(
+        `GRANT UPDATE (cron_on, flow_on, reindex_on, monitor_backoff_on) ON pgboss.version TO ${roles.app}`,
+      );
+    } finally {
+      await pgbossAdmin.end();
+    }
+
+    bossRuntime = await createRuntimeBoss(appPool);
+    repo.boss = bossRuntime.boss;
+    await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+
+    envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
+
+    // Local OpenAI-compatible completion stubs (fast + slow, for the race).
+    stubFast = await startCompletionStub();
+    let resolveFirstRequest: () => void = () => {};
+    firstRequestSeen = new Promise<void>((resolve) => {
+      resolveFirstRequest = resolve;
+    });
+    stubDelayed = await startCompletionStub({
+      delayMs: 600,
+      onRequest: () => resolveFirstRequest(),
+    });
+
+    // Provider configuration (admin side). The "dead" provider points nowhere
+    // (base_url NULL is rejected by the CHECK, so use an unroutable address).
+    const seed = async (
+      name: string,
+      baseUrl: string,
+    ): Promise<{ providerId: string; modelId: string }> => {
+      const providerId = randomUUID();
+      await asAdmin(
+        `INSERT INTO app.provider_connections
+         (id, name, protocol, provider_id, base_url, allow_private_network, timeout_ms, enabled)
+         VALUES ('${providerId}', '${name}', 'openai_compatible', NULL, '${baseUrl}',
+                 true, 5000, true)`,
+      );
+      const modelId = randomUUID();
+      await asAdmin(
+        `INSERT INTO app.models
+         (id, provider_connection_id, model_id, display_name, capabilities, output_limit, enabled)
+         VALUES ('${modelId}', '${providerId}', 'probe-model', 'Probe',
+                 '{"text":true,"image":false,"tools":false,"structured":false}'::jsonb, 128, true)`,
+      );
+      const context = `lemma:v1:provider-secret:${providerId}:api_key`;
+      const payload = envelope.seal("test-api-key", context);
+      await asApp(
+        `INSERT INTO app.encrypted_secrets
+         (provider_connection_id, kind, key_identifier, payload)
+         VALUES ($1, 'api_key', 'test-key', $2)`,
+        { "app.principal_id": "system", "app.principal_role": "admin" },
+        [providerId, payload],
+      );
+      return { providerId, modelId };
+    };
+
+    const fast = await seed("probe-fast", `${stubFast.url}/v1`);
+    const delayed = await seed("probe-delayed", `${stubDelayed.url}/v1`);
+    const dead = await seed("probe-dead", "http://127.0.0.1:1/v1");
+    seeded = {
+      fastModelId: fast.modelId,
+      delayedModelId: delayed.modelId,
+      deadModelId: dead.modelId,
+    };
+    await asAdmin(
+      `INSERT INTO app.role_routes (role, model_id)
+       VALUES ('general_reasoning', '${fast.modelId}')`,
+    );
+
+    workerCtx = {
+      db,
+      boss: bossRuntime.boss,
+      envelope,
+      maxRunSeconds: MAX_RUN_SECONDS,
+      maxActiveRunsPerOwner: 2,
+      diagnosticMaxOutputTokens: 128,
+      log: (message: string) => console.log(`[test-worker] ${message}`),
+    };
+  }, 120_000);
+
+  afterAll(async () => {
+    try {
+      await bossRuntime?.stop();
+    } catch {
+      /* best effort */
+    }
+    try {
+      await stubFast?.close();
+    } catch {
+      /* best effort */
+    }
+    try {
+      await stubDelayed?.close();
+    } catch {
+      /* best effort */
+    }
+    try {
+      await appPool?.end();
+    } catch {
+      /* best effort */
+    }
+    try {
+      await appClient?.end();
+    } catch {
+      /* best effort */
+    }
+    try {
+      await superClient.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
+      for (const role of Object.values(roles)) {
+        await superClient.query(`DROP ROLE IF EXISTS ${role}`);
+      }
+    } catch {
+      /* best effort */
+    } finally {
+      await superClient.end().catch(() => undefined);
+    }
+  });
+
+  it("enforces owner, global-queue, and per-owner submission budgets", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const keyA = randomUUID();
+    const keyB = randomUUID();
+    const first = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      keyA,
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const second = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      keyB,
+      MAX_RUN_SECONDS,
+      2,
+    );
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(true);
+    // Third active run for the same owner is refused.
+    await expect(
+      createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        2,
+      ),
+    ).rejects.toMatchObject({ code: "RUN_BUDGET_EXCEEDED" });
+    // A replay of an existing key is idempotent and not budgeted.
+    const replay = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      keyB,
+      MAX_RUN_SECONDS,
+      2,
+    );
+    expect(replay.created).toBe(false);
+    expect(replay.run.id).toBe(second.run.id);
+    // Settle both so no ready job leaks into later tests.
+    expect(
+      (await requestCancelRun(repo, principalOf(owner), first.run.id)).status,
+    ).toBe("cancelled");
+    expect(
+      (await requestCancelRun(repo, principalOf(owner), second.run.id)).status,
+    ).toBe("cancelled");
+    const globalOwners = [ownerId(), ownerId()];
+    await Promise.all(globalOwners.map(createUser));
+    const globalRequests = globalOwners.map((owner) => ({
+      owner,
+      key: randomUUID(),
+    }));
+    const globalResults = await Promise.allSettled(
+      globalRequests.map(({ owner, key }) =>
+        createDiagnosticRun(
+          repo,
+          principalOf(owner),
+          key,
+          MAX_RUN_SECONDS,
+          2,
+          1,
+          10,
+        ),
+      ),
+    );
+    const admitted = globalResults.flatMap((result, index) =>
+      result.status === "fulfilled" ? [{ result, index }] : [],
+    );
+    expect(admitted).toHaveLength(1);
+    const globalFailure = globalResults.find(
+      (result) => result.status === "rejected",
+    );
+    expect(globalFailure).toMatchObject({
+      reason: { code: "GLOBAL_QUEUE_FULL" },
+    });
+    const winner = admitted[0];
+    if (!winner) throw new Error("Expected one globally admitted run.");
+    const winnerRequest = globalRequests[winner.index]!;
+    const replayAtCapacity = await createDiagnosticRun(
+      repo,
+      principalOf(winnerRequest.owner),
+      winnerRequest.key,
+      MAX_RUN_SECONDS,
+      2,
+      1,
+      10,
+    );
+    expect(replayAtCapacity.created).toBe(false);
+    expect(replayAtCapacity.run.id).toBe(winner.result.value.run.id);
+    for (const { result, index } of admitted) {
+      expect(
+        (
+          await requestCancelRun(
+            repo,
+            principalOf(globalRequests[index]!.owner),
+            result.value.run.id,
+          )
+        ).status,
+      ).toBe("cancelled");
+    }
+
+    const rateOwner = ownerId();
+    await createUser(rateOwner);
+    const rateKeys = [randomUUID(), randomUUID()];
+    const rateRuns = [];
+    for (const key of rateKeys) {
+      rateRuns.push(
+        await createDiagnosticRun(
+          repo,
+          principalOf(rateOwner),
+          key,
+          MAX_RUN_SECONDS,
+          10,
+          100,
+          2,
+        ),
+      );
+    }
+    await expect(
+      createDiagnosticRun(
+        repo,
+        principalOf(rateOwner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        10,
+        100,
+        2,
+      ),
+    ).rejects.toMatchObject({ code: "RUN_RATE_LIMITED" });
+    const rateReplay = await createDiagnosticRun(
+      repo,
+      principalOf(rateOwner),
+      rateKeys[0]!,
+      MAX_RUN_SECONDS,
+      10,
+      100,
+      2,
+    );
+    expect(rateReplay.created).toBe(false);
+    for (const { run } of rateRuns) {
+      expect(
+        (await requestCancelRun(repo, principalOf(rateOwner), run.id)).status,
+      ).toBe("cancelled");
+    }
+  });
+
+  it("rejects a banned owner (races admin disable)", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await banUser(owner);
+    await expect(
+      createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        2,
+      ),
+    ).rejects.toMatchObject({ code: "OWNER_DISABLED" });
+    const rows = await asApp(`SELECT count(*)::int AS n FROM app.agent_runs`, {
+      "app.principal_id": owner,
+    });
+    expect((rows[0] as { n: number }).n).toBe(0);
+  });
+
+  it("persists the deadline and honours it at claim", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const row = await readRun(run.id, owner);
+    expect(row.deadlineAt).toBeTruthy();
+    // Move the persisted deadline into the past (deterministic: no wall-clock
+    // sleep — the deadline is a DB-side timestamp the claim compares against).
+    await asApp(
+      `UPDATE app.agent_runs SET deadline_at = now() - interval '1 second'
+       WHERE id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    await handleOwn(run.id);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("RUN_TIMEOUT");
+    expect(after.startedAt).toBeNull(); // never claimed
+  });
+
+  it("refuses to claim when the per-owner budget is exhausted", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+    );
+    await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+    );
+    // Claim with a shrunken budget (config change): the first fetched run sees
+    // the other queued run and fails; the surviving job leaks into no later
+    // test because fetchOwnJob settles foreign jobs.
+    const tightCtx = { ...workerCtx, maxActiveRunsPerOwner: 1 };
+    const runs = await asApp(
+      `SELECT id FROM app.agent_runs ORDER BY created_at`,
+      { "app.principal_id": owner },
+    );
+    const firstRunId = String((runs[0] as { id: string }).id);
+    const jobA = await fetchOwnJob(firstRunId);
+    expect(jobA).not.toBeNull();
+    await handleDiagnosticJob(
+      tightCtx,
+      pseudoJob(jobA!),
+      new AbortController().signal,
+    );
+    const all = await asApp(
+      `SELECT status, error_code FROM app.agent_runs ORDER BY created_at`,
+      { "app.principal_id": owner },
+    );
+    const failed = all.find(
+      (r) => (r as { error_code: string }).error_code === "RUN_BUDGET_EXCEEDED",
+    );
+    expect(failed).toBeTruthy();
+    expect((failed as { status: string }).status).toBe("failed");
+  });
+
+  it("cancels a run whose cancellation was requested before claim", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    await asApp(
+      `UPDATE app.agent_runs SET status = 'cancellation_requested', cancel_requested_at = now()
+       WHERE id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    await handleOwn(run.id);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("cancelled");
+  });
+
+  it("cancels a queued run transactionally (job and run settle together)", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const cancelled = await requestCancelRun(repo, principalOf(owner), run.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.jobId).toBeTruthy();
+    expect(await jobState(cancelled.jobId!)).toBe("cancelled");
+  });
+
+  it("lets a mid-flight admin disable win over success", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setRoute(seeded.delayedModelId);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    const handling = handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    // The disable lands while the provider call is still streaming: wait for
+    // the stub to have received the request (a real signal), then ban.
+    await firstRequestSeen;
+    await banUser(owner);
+    await handling;
+    await setRoute(seeded.fastModelId);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("cancelled");
+    expect(after.output).toBeNull();
+  });
+
+  it("persists output and usage atomically and settles the job on success", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    await handleOwn(run.id);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("succeeded");
+    expect(after.errorCode).toBeNull();
+    expect(after.startedAt).toBeTruthy();
+    expect(after.finishedAt).toBeTruthy();
+    expect((after.output as { text: string }).text).toBe("Probe is ready.");
+    const usage = after.usage as {
+      inputTokens: number;
+      outputTokens: number;
+      costUsd: number | null;
+    };
+    expect(usage.inputTokens).toBe(12);
+    expect(usage.outputTokens).toBe(9);
+    expect(usage.costUsd).toBeNull();
+    expect(await jobState(String(after.jobId))).toBe("completed");
+    const events = await asApp(
+      `SELECT input_tokens, output_tokens FROM app.usage_events WHERE run_id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    expect(events.length).toBe(1);
+    expect((events[0] as { input_tokens: number }).input_tokens).toBe(12);
+    expect((events[0] as { output_tokens: number }).output_tokens).toBe(9);
+  });
+
+  it("persists only a stable code for provider failures (no raw text)", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setRoute(seeded.deadModelId);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    // Final attempt (retryCount == RETRY_LIMIT) so the failure is terminal.
+    await handleOwn(run.id, 2);
+    await setRoute(seeded.fastModelId);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("PROVIDER_ERROR");
+    expect(after.output).toBeNull();
+    expect(after.usage).toBeNull();
+  });
+
+  it("fences finalization by attempt and exact job", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const row = await readRun(run.id, owner);
+    const jobId = String(row.jobId);
+
+    // A foreign job (different id) can never settle this run.
+    const foreign = await withPrincipal(
+      repo.db,
+      principalOf(owner),
+      async (tx) =>
+        finalizeRun(workerCtx, tx, run.id, "failed", "X", {
+          jobId: "00000000-0000-0000-0000-000000000000",
+          jobRetryCount: 0,
+          requireClaim: false,
+        }),
+    );
+    expect(foreign).toBe(false);
+    expect((await readRun(run.id, owner)).status).toBe("queued");
+
+    // A stale attempt (claim lost to a newer one) cannot settle either.
+    const stale = await withPrincipal(repo.db, principalOf(owner), async (tx) =>
+      finalizeRun(workerCtx, tx, run.id, "failed", "X", {
+        jobId,
+        jobRetryCount: 1,
+        requireClaim: true,
+      }),
+    );
+    expect(stale).toBe(false);
+    expect((await readRun(run.id, owner)).status).toBe("queued");
+
+    // The matching attempt settles it.
+    const matching = await withPrincipal(
+      repo.db,
+      principalOf(owner),
+      async (tx) =>
+        finalizeRun(workerCtx, tx, run.id, "failed", "FENCED_OK", {
+          jobId,
+          jobRetryCount: 0,
+          requireClaim: true,
+        }),
+    );
+    expect(matching).toBe(true);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("FENCED_OK");
+  });
+
+  it("cancels at claim when the owner was disabled meanwhile", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    // The disable lands after publication but before the worker claims; the
+    // claim's locked user-row check must win over execution.
+    await banUser(owner);
+    await handleOwn(run.id);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("cancelled");
+    expect(after.startedAt).toBeNull();
+  });
+
+  it("reconciles a disabled owner's queued work (no legacy pending runs)", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    await banUser(owner);
+    const result = await reconcileRuns(workerCtx);
+    expect(result.disabled).toBeGreaterThanOrEqual(1);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("cancelled");
+    expect(await jobState(String(after.jobId))).toBe("cancelled");
+  });
+
+  it("reconciles expired active jobs to RUN_TIMEOUT", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    // Simulate a worker that died mid-attempt: rewind started_on past expiry.
+    await appClient.query(
+      `UPDATE pgboss.job SET started_on = now() - interval '2 hours' WHERE id = $1`,
+      [job!.id],
+    );
+    const result = await reconcileRuns(workerCtx);
+    expect(result.expired).toBeGreaterThanOrEqual(1);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("RUN_TIMEOUT");
+  });
+
+  it("reconciles terminal jobs whose run never settled", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    // Cancelled job with an unsettled run.
+    const first = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const jobA = await fetchOwnJob(first.run.id);
+    expect(jobA).not.toBeNull();
+    await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, jobA!.id);
+    // Completed job with an unsettled run.
+    const second = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const jobB = await fetchOwnJob(second.run.id);
+    expect(jobB).not.toBeNull();
+    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, jobB!.id, null);
+    const result = await reconcileRuns(workerCtx);
+    expect(result.terminal).toBeGreaterThanOrEqual(2);
+    const afterA = await readRun(first.run.id, owner);
+    expect(afterA.status).toBe("cancelled");
+    const afterB = await readRun(second.run.id, owner);
+    expect(afterB.status).toBe("failed");
+    expect(afterB.errorCode).toBe("RUN_UNSETTLED");
+  });
+});

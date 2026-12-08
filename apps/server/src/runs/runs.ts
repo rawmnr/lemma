@@ -50,6 +50,10 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
       ctx.repo,
       principalOf(user),
       body.value.idempotencyKey,
+      ctx.config.maxRunSeconds,
+      ctx.config.maxActiveRunsPerOwner,
+      ctx.config.maxGlobalQueuedRuns,
+      ctx.config.maxRunSubmissionsPerMinute,
     );
     return c.json(runDetailSchema.parse(toRunDetail(run)), created ? 201 : 200);
   });
