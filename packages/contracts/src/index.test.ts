@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   accountCreateSchema,
+  askInteractionListSchema,
+  askInteractionSchema,
+  capabilityRoleSchema,
+  contextualAskRequestSchema,
   diagnosticRequestSchema,
   diagnosticResultSchema,
   documentAstSchema,
@@ -12,6 +16,7 @@ import {
   providerTestResultSchema,
   providerSummarySchema,
   publishedDocumentSchema,
+  runTypeSchema,
 } from "./index.js";
 
 describe("diagnostic contracts", () => {
@@ -245,5 +250,73 @@ describe("account contracts", () => {
         password: "another-secure-passphrase",
       }).success,
     ).toBe(true);
+  });
+});
+
+describe("contextual ask contracts", () => {
+  const valid = {
+    idempotencyKey: "de305d54-75b4-431b-adb2-eb6b9e546014",
+    documentId: "20000000-0000-4000-8000-000000000001",
+    revisionId: "30000000-0000-4000-8000-000000000001",
+    blockId: "10000000-0000-4000-8000-000000000002",
+    question: "Why does the total energy stay constant?",
+  };
+  it("accepts a full ask request and trims/bounds the question", () => {
+    expect(contextualAskRequestSchema.safeParse(valid).success).toBe(true);
+    const parsed = contextualAskRequestSchema.parse({
+      ...valid,
+      question: "  padded question  ",
+    });
+    expect(parsed.question).toBe("padded question");
+    expect(
+      contextualAskRequestSchema.safeParse({ ...valid, question: "" }).success,
+    ).toBe(false);
+    expect(
+      contextualAskRequestSchema.safeParse({
+        ...valid,
+        question: "x".repeat(4001),
+      }).success,
+    ).toBe(false);
+  });
+  it("rejects extra client fields and non-UUID anchors", () => {
+    expect(
+      contextualAskRequestSchema.safeParse({ ...valid, ownerId: "other" })
+        .success,
+    ).toBe(false);
+    expect(
+      contextualAskRequestSchema.safeParse({ ...valid, blockId: "not-a-uuid" })
+        .success,
+    ).toBe(false);
+  });
+  it("accepts the contextual_ask run type and margin_tutoring role", () => {
+    expect(runTypeSchema.safeParse("contextual_ask").success).toBe(true);
+    expect(capabilityRoleSchema.safeParse("margin_tutoring").success).toBe(
+      true,
+    );
+  });
+  it("shapes interactions with answers only as text", () => {
+    const base = {
+      id: valid.idempotencyKey,
+      documentId: valid.documentId,
+      revisionId: valid.revisionId,
+      blockId: valid.blockId,
+      question: valid.question,
+      status: "succeeded",
+      answer: { text: "Because $E$ is conserved." },
+      errorCode: null,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      completedAt: "2026-12-08T10:00:05.000Z",
+    };
+    expect(askInteractionSchema.safeParse(base).success).toBe(true);
+    expect(
+      askInteractionSchema.safeParse({ ...base, answer: null }).success,
+    ).toBe(true);
+    expect(
+      askInteractionSchema.safeParse({ ...base, answer: { text: "" } }).success,
+    ).toBe(false);
+    expect(
+      askInteractionSchema.safeParse({ ...base, status: "bogus" }).success,
+    ).toBe(false);
+    expect(askInteractionListSchema.safeParse([base]).success).toBe(true);
   });
 });

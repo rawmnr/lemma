@@ -8,6 +8,8 @@ import {
   type ReaderLayout,
 } from "./readerLayout";
 
+import { AskPanel } from "./AskPanel";
+
 type Block = DocumentAst["blocks"][number];
 
 function MathExpression({
@@ -37,7 +39,7 @@ function MathExpression({
   }
 }
 
-function TextWithMath({ text }: { text: string }) {
+export function TextWithMath({ text }: { text: string }) {
   const parts = text.split(/(?<!\\)\$([^$\n]+)(?<!\\)\$/g);
   return (
     <>
@@ -104,10 +106,12 @@ function Reader({
   ast,
   revisionId,
   byline,
+  documentId,
 }: {
   ast: DocumentAst;
   revisionId: string;
   byline?: string;
+  documentId?: string;
 }) {
   const flow = useRef<HTMLDivElement>(null);
   const [measurement, setMeasurement] = useState<{
@@ -123,6 +127,10 @@ function Reader({
       ? measurement.layout
       : null;
   const [position, setPosition] = useState({ layoutId: "", page: 0 });
+  // Semantic block selection for contextual Ask. Selection is a pure visual
+  // state: it never touches the measure flow, pagination, layout id or block
+  // geometry.
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const page = layout && position.layoutId === layout.id ? position.page : 0;
   const readingKey = layout ? `lemma-reading:${layout.id}` : "";
   const items = [
@@ -212,6 +220,10 @@ function Reader({
 
   const current = layout?.pages[page];
   const visible = current ? items.slice(current.start, current.end) : [];
+  const askEnabled = documentId !== undefined;
+  const selectedBlock = selectedBlockId
+    ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
+    : null;
   return (
     <>
       <style>{katexCss}</style>
@@ -270,16 +282,33 @@ function Reader({
       >
         {visible.map(({ id, element, key }) => (
           <div
-            className="reader-page-block"
+            className={
+              id && askEnabled
+                ? `reader-page-block is-selectable${selectedBlockId === id ? " is-selected" : ""}`
+                : "reader-page-block"
+            }
             data-block-id={id ?? undefined}
             data-layout-item={key}
             data-geometry={id ? JSON.stringify(current?.blocks[id]) : undefined}
+            onClick={
+              id && askEnabled
+                ? () => setSelectedBlockId(selectedBlockId === id ? null : id)
+                : undefined
+            }
             key={key}
           >
             {element}
           </div>
         ))}
       </article>
+      {askEnabled && selectedBlock && (
+        <AskPanel
+          documentId={documentId}
+          revisionId={revisionId}
+          block={selectedBlock}
+          onClose={() => setSelectedBlockId(null)}
+        />
+      )}
     </>
   );
 }
@@ -288,10 +317,12 @@ export function DocumentView({
   ast,
   byline,
   revisionId,
+  documentId,
 }: {
   ast: DocumentAst;
   byline?: string;
   revisionId?: string;
+  documentId?: string;
 }) {
   if (revisionId)
     return (
@@ -299,6 +330,7 @@ export function DocumentView({
         ast={ast}
         revisionId={revisionId}
         {...(byline === undefined ? {} : { byline })}
+        {...(documentId === undefined ? {} : { documentId })}
       />
     );
   return (

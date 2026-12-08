@@ -6,11 +6,11 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P1.1-C — BOOX Reader Integration
+## Current phase: P1.2-A — Contextual Ask
 
-Implement only P1.1-C in the [MVP specification](docs/mvp-spec.md): a minimal production Android shell (`org.lemma.app`, Gradle module `apps/android/reader`; the Hardware Lab `:app` stays unchanged) that loads the existing web app in a hardened WebView against one configured HTTPS server, with same-origin Better Auth sessions, origin-restricted navigation, explicit offline download/reopen of published lessons in browser storage, and the tablet-adapted reader shell. Do not start P1.2, ONYX integration, ink, Ask, voice, or the learning core.
+Implement only P1.2-A in the [MVP specification](docs/mvp-spec.md) (MVP-014): select a semantic block in a published lesson, ask a question, receive a contextual answer through Pi Durable and reopen the interaction later. The submission contract (document ID, revision ID, block ID, question, idempotency key) is independent of input modality so future handwriting, vision and voice reuse the same path. Do not start multi-turn conversations, RAG, a knowledge graph, ONYX integration, ink, voice, or the learning core.
 
-P1.1-A is software-qualified, P1.1-B is browser-qualified and P1.1-C is software-ready (`P1_1_C_SOFTWARE_READY`); physical BOOX validation (`BOOX_HARDWARE_PENDING`), live-server authentication and real-provider validation remain pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
+P1.1-A is software-qualified, P1.1-B is browser-qualified and P1.1-C is software-ready (`P1_1_C_SOFTWARE_READY`); P1.2-A is software-ready on `p1/contextual-ask` with fake-provider CI coverage. Physical BOOX validation (`BOOX_HARDWARE_PENDING`), live-server authentication and real-provider validation remain pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
 
 ## Engineering rules
 

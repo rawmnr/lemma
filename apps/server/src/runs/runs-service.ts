@@ -10,7 +10,11 @@ import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
 import type { AppDb } from "../db/pool.js";
-import { withPrincipal, type Principal } from "../db/principal.js";
+import {
+  withPrincipal,
+  type DbExecutor,
+  type Principal,
+} from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
 import { DIAGNOSTIC_QUEUE, diagnosticSendOptions } from "../worker/queue.js";
 
@@ -19,13 +23,23 @@ export interface RunRepo {
   boss: Boss | null;
 }
 
+export type RunRequestPayload =
+  | { idempotencyKey: string; prompt?: string }
+  | {
+      idempotencyKey: string;
+      documentId: string;
+      revisionId: string;
+      blockId: string;
+      question: string;
+    };
+
 export interface RunRow {
   id: string;
   ownerId: string;
   status: RunStatus;
   runType: RunType;
   jobId: string | null;
-  request: { idempotencyKey: string; prompt?: string };
+  request: RunRequestPayload;
   output: { text: string } | null;
   usage: {
     inputTokens: number | null;
@@ -40,19 +54,34 @@ export interface RunRow {
   finishedAt: Date | null;
 }
 
-type RunRequest =
+export type RunRequest =
   | { runType: "diagnostic"; prompt?: never }
-  | { runType: "document_generation"; prompt: string };
+  | { runType: "document_generation"; prompt: string }
+  | {
+      runType: "contextual_ask";
+      documentId: string;
+      revisionId: string;
+      blockId: string;
+      question: string;
+    };
 
 function assertMatchingIdempotencyRequest(
   run: RunRow,
   request: RunRequest,
 ): void {
-  if (
-    run.runType !== request.runType ||
-    (request.runType === "document_generation" &&
-      run.request.prompt !== request.prompt)
-  ) {
+  const stored = run.request;
+  const askStored = "documentId" in stored ? stored : null;
+  const matches =
+    run.runType === request.runType &&
+    (request.runType !== "document_generation" ||
+      ("prompt" in stored && stored.prompt === request.prompt)) &&
+    (request.runType !== "contextual_ask" ||
+      (askStored !== null &&
+        askStored.documentId === request.documentId &&
+        askStored.revisionId === request.revisionId &&
+        askStored.blockId === request.blockId &&
+        askStored.question === request.question));
+  if (!matches) {
     throw new ApiError(
       409,
       "IDEMPOTENCY_KEY_REUSED",
@@ -186,7 +215,15 @@ async function assertGlobalQueueBudget(
   }
 }
 
-async function createRun(
+/**
+ * Admission hook run inside the admission transaction, after the run row is
+ * inserted (so dependent rows like the ask interaction anchor can reference
+ * it) and before the job is enqueued. Throwing (e.g. ApiError) rolls back the
+ * whole admission.
+ */
+export type AdmitHook = (tx: DbExecutor, runId: string) => Promise<void>;
+
+export async function createRun(
   repo: RunRepo,
   principal: Principal,
   idempotencyKey: string,
@@ -195,12 +232,15 @@ async function createRun(
   maxGlobalQueuedRuns: number,
   maxSubmissionsPerMinute: number,
   request: RunRequest,
+  admit?: AdmitHook,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
   const normalizedRequest: RunRequest =
     request.runType === "document_generation"
       ? { runType: "document_generation", prompt: request.prompt.trim() }
-      : request;
+      : request.runType === "contextual_ask"
+        ? { ...request, question: request.question.trim() }
+        : request;
 
   if (!boss) {
     throw new ApiError(
@@ -246,13 +286,24 @@ async function createRun(
                 idempotencyKey,
                 prompt: normalizedRequest.prompt,
               }
-            : { idempotencyKey },
+            : normalizedRequest.runType === "contextual_ask"
+              ? {
+                  idempotencyKey,
+                  documentId: normalizedRequest.documentId,
+                  revisionId: normalizedRequest.revisionId,
+                  blockId: normalizedRequest.blockId,
+                  question: normalizedRequest.question,
+                }
+              : { idempotencyKey },
       })
       .onConflictDoNothing({
         target: [agentRuns.ownerId, agentRuns.idempotencyKey],
       })
       .returning();
     if (inserted[0]) {
+      // Runs after the run insert so dependent rows (ask anchor) can reference
+      // it; still inside the admission transaction, so a throw rolls back both.
+      if (admit) await admit(tx, id);
       const jobId = await boss.send(
         DIAGNOSTIC_QUEUE,
         { runId: id },

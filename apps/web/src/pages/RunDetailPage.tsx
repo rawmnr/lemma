@@ -4,7 +4,7 @@ import { navigate } from "../router";
 
 export function RunDetailPage({ runId }: { runId: string }) {
   const [runType, setRunType] = useState<
-    "diagnostic" | "document_generation" | null
+    "diagnostic" | "document_generation" | "contextual_ask" | null
   >(null);
   const isDocument = runType === "document_generation";
   return (

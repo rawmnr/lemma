@@ -128,7 +128,16 @@ export const agentRuns = app.table(
     status: text("status").notNull().default("queued"),
     idempotencyKey: uuid("idempotency_key").notNull(),
     request: jsonb("request")
-      .$type<{ idempotencyKey: string; prompt?: string }>()
+      .$type<
+        | { idempotencyKey: string; prompt?: string }
+        | {
+            idempotencyKey: string;
+            documentId: string;
+            revisionId: string;
+            blockId: string;
+            question: string;
+          }
+      >()
       .notNull(),
     output: jsonb("output").$type<{ text: string } | null>(),
     usage: jsonb("usage").$type<RunUsageShape | null>(),

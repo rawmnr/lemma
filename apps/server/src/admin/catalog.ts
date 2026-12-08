@@ -562,6 +562,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
   const ALL_ROLES: CapabilityRole[] = [
     "general_reasoning",
     "document_generation",
+    "margin_tutoring",
     "socratic_tutoring",
     "structured_assessment",
     "vision",
@@ -573,6 +574,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     {
       general_reasoning: ["text"],
       document_generation: ["text"],
+      margin_tutoring: ["text"],
       socratic_tutoring: ["text"],
       structured_assessment: ["text"],
       vision: ["text", "image"],

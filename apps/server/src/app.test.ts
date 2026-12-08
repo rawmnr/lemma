@@ -52,6 +52,8 @@ describe("server surface", () => {
     const app = createApp(stubContext());
     expect((await app.request("/api/me")).status).toBe(401);
     expect((await app.request("/api/runs")).status).toBe(401);
+    expect((await app.request("/api/ask")).status).toBe(401);
+    expect((await app.request("/api/ask/interactions")).status).toBe(401);
     expect(
       (
         await app.request("/api/runs", {
