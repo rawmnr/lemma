@@ -488,10 +488,16 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  let started = false;
   conversationsRoute(context, {
-    created: conversation,
-    list: () => (detail.turns.length > 0 ? [conversation] : []),
+    list: () => (started ? [conversation] : []),
     detail: (id) => (id === convId ? detail : null),
+  });
+  // Registered after the helper so it wins for POST /api/ask/conversations.
+  context.route("**/api/ask/conversations", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    started = true;
+    return route.fulfill({ status: 201, json: conversation });
   });
   const askCalls: Record<string, unknown>[] = [];
   context.route("**/api/ask", (route) => {
