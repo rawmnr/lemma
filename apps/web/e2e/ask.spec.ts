@@ -41,6 +41,28 @@ function interactionsRoute(
   });
 }
 
+function conversationsRoute(
+  context: import("@playwright/test").BrowserContext,
+  opts: {
+    list?: () => unknown[];
+    detail?: (id: string) => unknown;
+    created?: unknown;
+  } = {},
+) {
+  return context.route("**/api/ask/conversations**", (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() === "POST") {
+      return route.fulfill({ status: 201, json: opts.created ?? {} });
+    }
+    const segments = url.pathname.split("/");
+    const id = segments[segments.length - 1];
+    if (id !== "conversations" && opts.detail) {
+      return route.fulfill({ json: opts.detail(id) });
+    }
+    return route.fulfill({ json: opts.list ? opts.list() : [] });
+  });
+}
+
 function askSubmitRoute(
   context: import("@playwright/test").BrowserContext,
   handler: (
@@ -116,6 +138,7 @@ test("select, ask, display+inline math answer, reload and reopen; geometry untou
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
+  conversationsRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: interaction({ status: "queued", answer: null }),
@@ -164,6 +187,7 @@ test("select, ask, display+inline math answer, reload and reopen; geometry untou
 
   // Reload: the committed interaction reopens from the persisted history.
   interactionsRoute(context, new Map([[blockA, [interaction()]]]));
+  conversationsRoute(context);
   await page.reload();
   await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
   expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
@@ -193,6 +217,7 @@ test("switching blocks isolates Ask state per anchor", async ({
   documentRoute(context);
   const history = new Map<string, unknown[]>([[blockA, [activeA]]]);
   interactionsRoute(context, history);
+  conversationsRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: activeA,
@@ -249,6 +274,7 @@ test("lost submission response retries with the same idempotency key", async ({
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
+  conversationsRoute(context);
   askSubmitRoute(
     context,
     (_body, all) =>
@@ -301,6 +327,7 @@ test("transient polling failures recover automatically, then pause with manual r
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
+  conversationsRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: interaction({ status: "queued", answer: null }),
@@ -359,6 +386,7 @@ test("reopening the panel recovers an active run from history", async ({
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map([[blockA, [active]]]));
+  conversationsRoute(context);
   const counter = { n: 0 };
   context.route(`**/api/runs/${runId}`, (route) => {
     counter.n += 1;
@@ -398,6 +426,7 @@ test("submission is disabled offline with an explicit explanation", async ({
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
+  conversationsRoute(context);
   let askCalled = false;
   context.route("**/api/ask", (route) => {
     askCalled = true;
@@ -458,17 +487,11 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
-  context.route("**/api/ask/conversations**", (route) => {
-    const url = new URL(route.request().url());
-    if (route.request().method() === "POST") {
-      return route.fulfill({ status: 201, json: conversation });
-    }
-    if (url.pathname.endsWith(convId)) {
-      return route.fulfill({ json: detail });
-    }
-    return route.fulfill({
-      json: detail.turns.length > 0 ? [conversation] : [],
-    });
+  conversationsRoute(context);
+  conversationsRoute(context, {
+    created: conversation,
+    list: () => (detail.turns.length > 0 ? [conversation] : []),
+    detail: (id) => (id === convId ? detail : null),
   });
   const askCalls: Record<string, unknown>[] = [];
   context.route("**/api/ask", (route) => {
