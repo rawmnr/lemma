@@ -16,10 +16,23 @@
 -- committed messages. Answers are written only by the fenced success
 -- transition of the run, so failed/cancelled/stale turns never publish one.
 --
--- Grants: explicit per table. lemma_app gets SELECT/INSERT/UPDATE on
--- conversations (updated_at advances per turn) and SELECT/INSERT on messages;
--- DELETE is granted to nobody (messages cascade on conversation removal only,
--- which itself is restricted by the document FK).
+-- Consistency: the worker verifies the Pi Durable transcript lineage against
+-- the committed PostgreSQL messages before every continuation and recovers a
+-- durably completed turn via its submission request id. When no safe recovery
+-- exists (cancelled/stale execution left uncommitted entries in the session,
+-- missing session state, or a route/model change), the turn fails with
+-- SESSION_INCONSISTENT / SESSION_MODEL_MISMATCH; a conversation with such a
+-- committed turn is reported as state='inconsistent' — readable, but it
+-- admits no new turns and the UI offers starting a new conversation.
+--
+-- Context bound: a conversation admits at most 100 turns
+-- (MAX_CONVERSATION_TURNS in ask-service.ts); no summarization engine exists.
+--
+-- Grants: explicit per table. lemma_app gets SELECT/INSERT on conversations
+-- plus UPDATE restricted to the updated_at column (state flips are admin-
+-- only), and SELECT/INSERT on messages; DELETE is granted to nobody (messages
+-- cascade on conversation removal only, which itself is restricted by the
+-- document FK).
 
 -- 1. Conversations: one row per explicitly started conversation.
 CREATE TABLE IF NOT EXISTS app.tutor_conversations (
@@ -30,6 +43,7 @@ CREATE TABLE IF NOT EXISTS app.tutor_conversations (
   block_id    uuid NOT NULL,
   created_at  timestamptz NOT NULL DEFAULT now(),
   updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tutor_conversations_id_owner_unique UNIQUE (id, owner_id),
   CONSTRAINT tutor_conversations_document_owner_fk
     FOREIGN KEY (document_id, owner_id) REFERENCES app.documents(id, owner_id) ON DELETE RESTRICT
 );
@@ -41,13 +55,18 @@ CREATE INDEX IF NOT EXISTS tutor_conversations_block_idx
 -- only on fenced success. run_id is unique per role via partial indexes.
 CREATE TABLE IF NOT EXISTS app.tutor_messages (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  conversation_id uuid NOT NULL
-    REFERENCES app.tutor_conversations(id) ON DELETE CASCADE,
+  conversation_id uuid NOT NULL,
   owner_id        text NOT NULL,
   run_id          uuid NOT NULL,
   role            text NOT NULL CHECK (role IN ('question','answer')),
   text            text NOT NULL,
-  created_at      timestamptz NOT NULL DEFAULT now()
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT tutor_messages_conversation_owner_fk
+    FOREIGN KEY (conversation_id, owner_id)
+    REFERENCES app.tutor_conversations(id, owner_id) ON DELETE CASCADE,
+  CONSTRAINT tutor_messages_run_owner_fk
+    FOREIGN KEY (run_id, owner_id)
+    REFERENCES app.agent_runs(id, owner_id) ON DELETE CASCADE
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS tutor_messages_question_run_uidx
@@ -73,6 +92,7 @@ BEGIN
   END IF;
 END $$;
 
--- 4. Runtime grants (see header comment).
-GRANT SELECT, INSERT, UPDATE ON app.tutor_conversations TO lemma_app;
+-- 4. Runtime grants (see header comment): conversation updates are restricted
+-- to the updated_at column (anchors and identity are immutable).
+GRANT SELECT, INSERT, UPDATE (updated_at) ON app.tutor_conversations TO lemma_app;
 GRANT SELECT, INSERT ON app.tutor_messages TO lemma_app;

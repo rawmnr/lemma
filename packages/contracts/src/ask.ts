@@ -29,13 +29,17 @@ export const startConversationRequestSchema = z.strictObject({
 /**
  * Stable conversation identity, scoped to owner, document, revision and
  * semantic block. Standalone Ask interactions (no conversationId) are
- * unaffected and keep their own history.
+ * unaffected and keep their own history. `state` is 'inconsistent' when a
+ * committed turn failed with SESSION_INCONSISTENT or SESSION_MODEL_MISMATCH
+ * (the durable Pi session could not be verified against committed turns):
+ * the conversation stays readable but admits no new turns.
  */
 export const tutorConversationSchema = z.strictObject({
   id: uuid,
   documentId: uuid,
   revisionId: uuid,
   blockId: uuid,
+  state: z.enum(["active", "inconsistent"]),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 });

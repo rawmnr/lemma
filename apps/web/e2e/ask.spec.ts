@@ -464,6 +464,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
     documentId,
     revisionId,
     blockId: blockA,
+    state: "active" as const,
     createdAt: "2026-12-08T10:00:00.000Z",
     updatedAt: "2026-12-08T10:00:00.000Z",
   };
@@ -630,5 +631,167 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   );
   await expect(reopened.getByTestId("ask-turn-answer").nth(1)).toContainText(
     "Follow-up",
+  );
+});
+
+test("switching conversations keeps submissions isolated and resumes polling per conversation", async ({
+  page,
+  context,
+}) => {
+  const convA = "50000000-0000-4000-8000-000000000010";
+  const convB = "50000000-0000-4000-8000-000000000011";
+  const runA = "40000000-0000-4000-8000-000000000020";
+  const runB = "40000000-0000-4000-8000-000000000021";
+  const convMeta = (id: string) => ({
+    id,
+    documentId,
+    revisionId,
+    blockId: blockA,
+    state: "active" as const,
+    createdAt: "2026-12-08T10:00:00.000Z",
+    updatedAt: "2026-12-08T10:00:00.000Z",
+  });
+  // Per-conversation live turn state.
+  const turns = new Map<
+    string,
+    Map<string, { question: string; answer: string | null; status: string }>
+  >(
+    new Map([
+      [convA, new Map()],
+      [convB, new Map()],
+    ]),
+  );
+  let createdCount = 0;
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  conversationsRoute(context, {
+    list: () => [convB, convA].slice(0, createdCount).reverse().map(convMeta),
+    detail: (id) => ({
+      conversation: convMeta(id),
+      turns: [...(turns.get(id)?.entries() ?? [])].map(([runId, t]) => ({
+        runId,
+        question: t.question,
+        answer: t.answer === null ? null : { text: t.answer },
+        status: t.status,
+        errorCode: null,
+        createdAt: "2026-12-08T10:00:00.000Z",
+        completedAt:
+          t.status === "succeeded" ? "2026-12-08T10:00:05.000Z" : null,
+      })),
+    }),
+  });
+  // POST creates conversations in order A then B.
+  context.route("**/api/ask/conversations", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    createdCount += 1;
+    return route.fulfill({
+      status: 201,
+      json: convMeta(createdCount === 1 ? convA : convB),
+    });
+  });
+  const askCalls: Record<string, unknown>[] = [];
+  context.route("**/api/ask", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = JSON.parse(route.request().postData() ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    askCalls.push(body);
+    const convId = String(body.conversationId);
+    const runId = convId === convA ? runA : runB;
+    turns.get(convId)!.set(runId, {
+      question: String(body.question),
+      answer: null,
+      status: "queued",
+    });
+    return route.fulfill({
+      status: 201,
+      json: interaction({
+        id: runId,
+        question: String(body.question),
+        status: "queued",
+        answer: null,
+        completedAt: null,
+      }),
+    });
+  });
+  const runJson = (id: string, status: string, text: string | null) => ({
+    id,
+    status,
+    runType: "contextual_ask",
+    createdAt: "2026-12-08T10:00:00.000Z",
+    providerName: "fake",
+    modelName: "lemma-fake-model",
+    startedAt: "2026-12-08T10:00:01.000Z",
+    completedAt: status === "succeeded" ? "2026-12-08T10:00:05.000Z" : null,
+    result: text === null ? null : { text },
+    errorCode: null,
+    usage: null,
+  });
+  // Turn A stays running for two polls, then succeeds; turn B succeeds at once.
+  let pollsA = 0;
+  context.route(`**/api/runs/${runA}`, (route) => {
+    pollsA += 1;
+    const done = pollsA > 2;
+    const t = turns.get(convA)!.get(runA)!;
+    t.status = done ? "succeeded" : "running";
+    t.answer = done ? "Answer in A." : null;
+    return route.fulfill({
+      status: 200,
+      json: runJson(runA, t.status, t.answer),
+    });
+  });
+  context.route(`**/api/runs/${runB}`, (route) => {
+    const t = turns.get(convB)!.get(runB)!;
+    t.status = "succeeded";
+    t.answer = "Answer in B.";
+    return route.fulfill({
+      status: 200,
+      json: runJson(runB, "succeeded", t.answer),
+    });
+  });
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  await expect(block).toBeVisible();
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+
+  // Submit the same question text in conversation A (stays running).
+  await panel.getByTestId("ask-new-conversation").click();
+  await expect(panel.getByTestId("ask-conversation-open")).toBeVisible();
+  await panel.getByLabel("Follow-up question").fill("Same question?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toBeHidden();
+  await expect(panel.getByTestId("ask-answer")).toBeVisible();
+  expect(askCalls[0]!["conversationId"]).toBe(convA);
+
+  // Switch to a new conversation B and submit the identical text: the
+  // idempotency key must be scoped per conversation, so this is a new turn.
+  await panel.getByTestId("ask-new-conversation").click();
+  await panel.getByLabel("Follow-up question").fill("Same question?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "Answer in B.",
+  );
+  expect(askCalls[1]!["conversationId"]).toBe(convB);
+  expect(askCalls[1]!["idempotencyKey"]).not.toBe(
+    askCalls[0]!["idempotencyKey"],
+  );
+
+  // Switch back to A: its still-running turn is recovered from the detail and
+  // keeps polling until terminal, without being disturbed by B.
+  await panel.getByTestId("ask-conversation-item").click();
+  await expect(panel.getByTestId("ask-conversation-open")).toBeVisible();
+  await expect(panel.getByTestId("ask-turn")).toHaveCount(1);
+  await expect(panel.getByTestId("ask-turn-answer")).toContainText(
+    "Answer in A.",
+  );
+  await expect(panel.getByTestId("ask-turn-question")).toContainText(
+    "Same question?",
   );
 });

@@ -362,10 +362,21 @@ describe("tutor conversation contracts", () => {
       documentId: ask.documentId,
       revisionId: ask.revisionId,
       blockId: ask.blockId,
+      state: "active" as const,
       createdAt: "2026-12-08T10:00:00.000Z",
       updatedAt: "2026-12-08T10:00:00.000Z",
     };
     expect(tutorConversationSchema.safeParse(conversation).success).toBe(true);
+    expect(
+      tutorConversationSchema.safeParse({
+        ...conversation,
+        state: "inconsistent",
+      }).success,
+    ).toBe(true);
+    expect(
+      tutorConversationSchema.safeParse({ ...conversation, state: "bogus" })
+        .success,
+    ).toBe(false);
     expect(tutorConversationListSchema.safeParse([conversation]).success).toBe(
       true,
     );

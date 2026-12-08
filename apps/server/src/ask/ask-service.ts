@@ -112,6 +112,49 @@ const ACTIVE_TURN_STATUSES = sql.raw(
 );
 
 /**
+ * Explicit context bound for a tutor conversation (no summarization engine):
+ * at most this many committed question turns are admitted per conversation.
+ */
+export const MAX_CONVERSATION_TURNS = 100;
+
+/**
+ * Run error codes that mark a conversation inconsistent: the durable Pi
+ * session could not be verified against the committed PostgreSQL turns (or
+ * the route/model changed under it), so the conversation stays readable but
+ * admits no new turns.
+ */
+const INCONSISTENT_ERROR_CODES = sql.raw(
+  "'SESSION_INCONSISTENT','SESSION_MODEL_MISMATCH'",
+);
+
+/**
+ * Whether a conversation has a committed turn whose durable session lineage
+ * could not be verified. Computed from committed run error codes so the
+ * conversations table itself never needs an update beyond updated_at.
+ */
+const INCONSISTENT_EXISTS = sql`
+  EXISTS (
+    SELECT 1
+    FROM app.tutor_messages q
+    JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
+    WHERE q.conversation_id = app.tutor_conversations.id
+      AND r.error_code IN (${INCONSISTENT_ERROR_CODES})
+  )
+`;
+
+function toConversation(row: Record<string, unknown>) {
+  return tutorConversationSchema.parse({
+    id: String(row["id"]),
+    documentId: String(row["document_id"]),
+    revisionId: String(row["revision_id"]),
+    blockId: String(row["block_id"]),
+    state: row["inconsistent"] ? "inconsistent" : "active",
+    createdAt: toIso(row["created_at"]),
+    updatedAt: toIso(row["updated_at"]),
+  });
+}
+
+/**
  * Explicitly starts a new tutor conversation anchored to a semantic block.
  * The document/revision/block triple is authorized against the immutable
  * revision before the row is created.
@@ -155,17 +198,11 @@ export async function startConversation(
         ${input.revisionId},
         ${input.blockId}
       )
-      RETURNING id, document_id, revision_id, block_id, created_at, updated_at
+      RETURNING id, document_id, revision_id, block_id,
+                false AS inconsistent,
+                created_at, updated_at
     `);
-    const row = inserted.rows[0]!;
-    return tutorConversationSchema.parse({
-      id: String(row["id"]),
-      documentId: String(row["document_id"]),
-      revisionId: String(row["revision_id"]),
-      blockId: String(row["block_id"]),
-      createdAt: toIso(row["created_at"]),
-      updatedAt: toIso(row["updated_at"]),
-    });
+    return toConversation(inserted.rows[0]!);
   });
 }
 
@@ -181,7 +218,9 @@ export async function listConversations(
   const bounded = Math.min(Math.max(limit, 1), 100);
   return withPrincipal(repo.db, principal, async (tx) => {
     const result = await tx.execute(sql`
-      SELECT id, document_id, revision_id, block_id, created_at, updated_at
+      SELECT id, document_id, revision_id, block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at
       FROM app.tutor_conversations
       WHERE document_id = ${documentId}
         AND block_id = ${blockId}
@@ -189,16 +228,7 @@ export async function listConversations(
       ORDER BY created_at DESC
       LIMIT ${bounded}
     `);
-    return tutorConversationListSchema.parse(
-      result.rows.map((row) => ({
-        id: String(row["id"]),
-        documentId: String(row["document_id"]),
-        revisionId: String(row["revision_id"]),
-        blockId: String(row["block_id"]),
-        createdAt: toIso(row["created_at"]),
-        updatedAt: toIso(row["updated_at"]),
-      })),
-    );
+    return tutorConversationListSchema.parse(result.rows.map(toConversation));
   });
 }
 
@@ -214,7 +244,9 @@ export async function getConversationDetail(
 ): Promise<TutorConversationDetail | null> {
   return withPrincipal(repo.db, principal, async (tx) => {
     const conv = await tx.execute(sql`
-      SELECT id, document_id, revision_id, block_id, created_at, updated_at
+      SELECT id, document_id, revision_id, block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at
       FROM app.tutor_conversations
       WHERE id = ${conversationId}
       LIMIT 1
@@ -235,14 +267,7 @@ export async function getConversationDetail(
       ORDER BY q.created_at, q.id
     `);
     return tutorConversationDetailSchema.parse({
-      conversation: {
-        id: String(convRow["id"]),
-        documentId: String(convRow["document_id"]),
-        revisionId: String(convRow["revision_id"]),
-        blockId: String(convRow["block_id"]),
-        createdAt: toIso(convRow["created_at"]),
-        updatedAt: toIso(convRow["updated_at"]),
-      },
+      conversation: toConversation(convRow),
       turns: messages.rows.map((row) => ({
         runId: String(row["run_id"]),
         question: String(row["question"]),
@@ -325,7 +350,8 @@ export async function createContextualAsk(
       }
       if (input.conversationId !== undefined) {
         const conv = await tx.execute(sql`
-          SELECT id, document_id, revision_id, block_id
+          SELECT id, document_id, revision_id, block_id,
+                 ${INCONSISTENT_EXISTS} AS inconsistent
           FROM app.tutor_conversations
           WHERE id = ${input.conversationId}
           FOR UPDATE
@@ -347,6 +373,30 @@ export async function createContextualAsk(
             409,
             "CONVERSATION_ANCHOR_MISMATCH",
             "Conversation anchors do not match the submitted document, revision and block.",
+          );
+        }
+        // Fail closed: a conversation whose durable session could not be
+        // verified against committed turns stays readable but admits no new
+        // turns; the learner starts a new conversation instead.
+        if (convRow["inconsistent"]) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_INCONSISTENT",
+            "This conversation can no longer be continued; start a new one.",
+          );
+        }
+        // Explicit context bound: cap the committed turns per conversation.
+        const turns = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.tutor_messages
+          WHERE conversation_id = ${input.conversationId}
+            AND role = 'question'
+        `);
+        if (Number(turns.rows[0]?.["n"] ?? 0) >= MAX_CONVERSATION_TURNS) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_LIMIT_REACHED",
+            "This conversation reached its turn limit; start a new one.",
           );
         }
         // Serialize turns within the conversation: at most one active turn.

@@ -158,7 +158,7 @@ export async function handleDiagnosticJob(
     documentTitle: string;
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
-    firstTurn: boolean;
+    committedAnswers: number;
   } | null = null;
   if (askRun && askRequest) {
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
@@ -170,22 +170,22 @@ export async function handleDiagnosticJob(
         askRequest.blockId,
       );
       if (block.kind !== "ok") return block;
-      // A conversation turn resumes the per-conversation Pi Durable session;
-      // firstTurn decides whether the anchor context is (re)sent as the
-      // opening user message or the transcript already carries it.
-      let firstTurn = true;
+      // A conversation turn resumes the per-conversation Pi Durable session.
+      // committedAnswers is the authoritative lineage the durable session is
+      // verified against before continuation — an admitted question row alone
+      // does not prove the session was initialized.
+      let committedAnswers = 0;
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
-        const prior = await tx.execute(sql`
+        const answers = await tx.execute(sql`
           SELECT count(*)::int AS n
           FROM app.tutor_messages
           WHERE conversation_id = ${conversationId}
-            AND role = 'question'
-            AND run_id <> ${runId}
+            AND role = 'answer'
         `);
-        firstTurn = Number(prior.rows[0]?.["n"] ?? 0) === 0;
+        committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
       }
-      return { ...block, conversationId, firstTurn };
+      return { ...block, conversationId, committedAnswers };
     });
     if (resolved.kind !== "ok") {
       await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
@@ -196,7 +196,7 @@ export async function handleDiagnosticJob(
       documentTitle: resolved.title,
       block: resolved.block,
       conversationId: resolved.conversationId,
-      firstTurn: resolved.firstTurn,
+      committedAnswers: resolved.committedAnswers,
     };
   }
 

@@ -23,6 +23,9 @@ import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
+import type { DiagnosticModelRef } from "../llm/pi.js";
+import { runDurableConversationTurn } from "../llm/pi-durable.js";
+import type { DocumentAst } from "@lemma/contracts";
 import { publishDocument } from "../documents/documents.js";
 import {
   createDocumentGenerationRun,
@@ -806,6 +809,339 @@ describe.skipIf(!superUrl)(
         { "app.principal_id": owner },
       );
       expect(Number((answers[0] as { n: number }).n)).toBe(0);
+    });
+
+    // DiagnosticModelRef matching the seeded fake provider route, for
+    // driving the Pi Durable layer directly (simulates a worker that
+    // completed the durable turn but crashed before the SQL fence).
+    const tutorRef = (): DiagnosticModelRef => ({
+      protocol: "openai_compatible",
+      providerName: "tutor-fake",
+      modelId: "probe-model",
+      baseUrl: `${fake.url}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: "test-api-key",
+      timeoutMs: 5000,
+      maxOutputTokens: 128,
+    });
+    const marginBodies = () =>
+      fake
+        .bodies()
+        .filter((body) =>
+          JSON.stringify((body as { messages?: unknown[] }).messages).includes(
+            "margin tutor",
+          ),
+        );
+    const executeTurnDirectly = (
+      conversationId: string,
+      runId: string,
+      block: DocumentAst["blocks"][number],
+      documentTitle: string,
+      question: string,
+      committedAnswers: number,
+    ) =>
+      runDurableConversationTurn(
+        tutorRef(),
+        runId,
+        join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
+        { question, documentTitle, block, committedAnswers },
+        new AbortController().signal,
+      );
+
+    it("re-initializes from the anchor when the first turn was cancelled before execution", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+
+      // First turn admitted, then cancelled before the worker claimed it: the
+      // question row exists but the Pi session was never initialized.
+      const turn1 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Cancelled before start?",
+        conversation.id,
+      );
+      expect(
+        (await requestCancelRun(repo, principalOf(owner), turn1.run.id)).status,
+      ).toBe("cancelled");
+
+      // The follow-up must still see the authorized anchor context, not a
+      // bare question against an empty session.
+      const bodiesBefore = marginBodies().length;
+      const turn2 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "What is conserved?",
+        conversation.id,
+      );
+      await handleOwn(turn2.run.id);
+      expect((await readRun(turn2.run.id, owner)).status).toBe("succeeded");
+
+      const bodies = marginBodies().slice(bodiesBefore);
+      expect(bodies).toHaveLength(1);
+      const userMessages = (
+        bodies[0] as { messages: { role: string; content?: unknown }[] }
+      ).messages.filter((m) => m.role === "user");
+      expect(userMessages).toHaveLength(1);
+      const anchor = JSON.parse(String(userMessages[0]!.content));
+      expect(anchor.question).toBe("What is conserved?");
+      expect(anchor.block.id).toBe(block.id);
+      expect(anchor.documentTitle).toBe(document.ast.title);
+
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.turns).toHaveLength(2);
+      expect(detail!.turns[0]!.status).toBe("cancelled");
+      expect(detail!.turns[0]!.answer).toBeNull();
+      expect(detail!.turns[1]!.answer?.text).toContain(
+        "Margin answer. Question: What is conserved?",
+      );
+    });
+
+    it("recovers a durably completed turn on redelivery without another provider call", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const turn1 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "First?",
+        conversation.id,
+      );
+      await handleOwn(turn1.run.id);
+      expect((await readRun(turn1.run.id, owner)).status).toBe("succeeded");
+
+      // Turn 2: the worker completes the durable turn, then "crashes" before
+      // the PostgreSQL success fence — the run stays running in PG.
+      const turn2 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Second?",
+        conversation.id,
+      );
+      const bodiesBefore = marginBodies().length;
+      const outcome = await executeTurnDirectly(
+        conversation.id,
+        turn2.run.id,
+        block,
+        document.ast.title,
+        "Second?",
+        1,
+      );
+      expect(outcome.text).toContain("Margin answer. Question: Second?");
+      expect(marginBodies().length).toBe(bodiesBefore + 1);
+
+      // pg-boss redelivers the same job: the worker must recover the committed
+      // answer from the durable session, not call the provider again.
+      await handleOwn(turn2.run.id);
+      expect((await readRun(turn2.run.id, owner)).status).toBe("succeeded");
+      expect(marginBodies().length).toBe(bodiesBefore + 1);
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.turns[1]!.answer?.text).toContain(
+        "Margin answer. Question: Second?",
+      );
+
+      // The next turn's on-wire transcript contains each committed answer
+      // exactly once — no duplicated durable entries.
+      const turn3 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Third?",
+        conversation.id,
+      );
+      await handleOwn(turn3.run.id);
+      const last = marginBodies().at(-1)!;
+      const wire = JSON.stringify((last as { messages: unknown[] }).messages);
+      expect(wire).toContain("Margin answer. Question: Second?");
+      expect(wire.split("Margin answer. Question: Second?").length - 1).toBe(1);
+      expect(wire).toContain("Third?");
+    });
+
+    it("fails closed when a turn completed durably but was cancelled before SQL success", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const turn1 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Will diverge?",
+        conversation.id,
+      );
+      // Durable completion happens, then the run is cancelled before the
+      // fenced SQL success: the session holds an uncommitted answer.
+      await executeTurnDirectly(
+        conversation.id,
+        turn1.run.id,
+        block,
+        document.ast.title,
+        "Will diverge?",
+        0,
+      );
+      expect(
+        (await requestCancelRun(repo, principalOf(owner), turn1.run.id)).status,
+      ).toBe("cancelled");
+
+      // The next turn detects the lineage mismatch, fails with
+      // SESSION_INCONSISTENT and never reaches the provider.
+      const bodiesBefore = marginBodies().length;
+      const turn2 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Follow after divergence?",
+        conversation.id,
+      );
+      await handleOwn(turn2.run.id);
+      const failed = await readRun(turn2.run.id, owner);
+      expect(failed.status).toBe("failed");
+      expect(failed.error_code).toBe("SESSION_INCONSISTENT");
+      expect(marginBodies().length).toBe(bodiesBefore);
+
+      // The conversation is now read-only: readable, but no new turns.
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.conversation.state).toBe("inconsistent");
+      await expect(
+        askTurn(owner, document, block.id, "One more?", conversation.id),
+      ).rejects.toMatchObject({ code: "CONVERSATION_INCONSISTENT" });
+    });
+
+    it("refuses continuation when the routed model changed under the conversation", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const turn1 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "First?",
+        conversation.id,
+      );
+      await handleOwn(turn1.run.id);
+      expect((await readRun(turn1.run.id, owner)).status).toBe("succeeded");
+
+      // Admin re-routes margin_tutoring to a different provider/model.
+      await setRoute("margin_tutoring", deadModelId);
+      const bodiesBefore = marginBodies().length;
+      const turn2 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "After re-route?",
+        conversation.id,
+      );
+      await handleOwn(turn2.run.id);
+      await setRoute("margin_tutoring", fastModelId);
+      const failed = await readRun(turn2.run.id, owner);
+      expect(failed.status).toBe("failed");
+      expect(failed.error_code).toBe("SESSION_MODEL_MISMATCH");
+      expect(marginBodies().length).toBe(bodiesBefore);
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.conversation.state).toBe("inconsistent");
+    });
+
+    it("enforces composite owner FKs and the updated_at-only update grant", async () => {
+      const owner = ownerId();
+      const other = ownerId();
+      await createUser(owner);
+      await createUser(other);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        "FK probe?",
+        conversation.id,
+      );
+
+      // Composite (run_id, owner_id) FK: another owner's id must be rejected.
+      await expect(
+        asApp(
+          `INSERT INTO app.tutor_messages (conversation_id, owner_id, run_id, role, text)
+           VALUES ('${conversation.id}', '${other}', '${turn.run.id}', 'answer', 'forged')`,
+          { "app.principal_id": other },
+        ),
+      ).rejects.toThrow();
+      // Composite (conversation_id, owner_id) FK: mismatched owner rejected.
+      await expect(
+        asApp(
+          `INSERT INTO app.tutor_messages (conversation_id, owner_id, run_id, role, text)
+           VALUES ('${conversation.id}', '${owner}', '${turn.run.id}', 'answer', 'x')
+           ON CONFLICT DO NOTHING`,
+          { "app.principal_id": owner },
+        ),
+      ).resolves.toBeDefined();
+      await expect(
+        asApp(
+          `INSERT INTO app.tutor_messages (conversation_id, owner_id, run_id, role, text)
+           VALUES ('${conversation.id}', '${owner}', '${randomUUID()}', 'question', 'x')`,
+          { "app.principal_id": owner },
+        ),
+      ).rejects.toThrow();
+
+      // UPDATE grant is restricted to updated_at: anchor columns are denied.
+      await expect(
+        asApp(
+          `UPDATE app.tutor_conversations SET block_id = '${block.id}' WHERE id = '${conversation.id}'`,
+          { "app.principal_id": owner },
+        ),
+      ).rejects.toThrow();
+      await expect(
+        asApp(
+          `UPDATE app.tutor_conversations SET updated_at = now() WHERE id = '${conversation.id}'`,
+          { "app.principal_id": owner },
+        ),
+      ).resolves.toBeDefined();
     });
 
     it("rejects cross-account conversation access", async () => {
