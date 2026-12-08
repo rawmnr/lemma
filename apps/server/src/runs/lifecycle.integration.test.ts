@@ -261,6 +261,15 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       ? (result.rows[0] as { state: string }).state
       : null;
   };
+  const jobIdForRun = async (runId: string): Promise<string> => {
+    const result = await appClient.query<{ id: string }>(
+      `SELECT id::text AS id FROM pgboss.job
+       WHERE name = $1 AND data->>'runId' = $2`,
+      [DIAGNOSTIC_QUEUE, runId],
+    );
+    if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
+    return result.rows[0].id;
+  };
 
   interface FetchedJob {
     id: string;
@@ -1099,8 +1108,8 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       MAX_RUN_SECONDS,
       2,
     );
-    expect(run.jobId).not.toBeNull();
-    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, run.jobId!, null);
+    const jobId = await jobIdForRun(run.id);
+    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, jobId, null);
 
     const first = await reconcileRuns(workerCtx);
     expect(first.terminal).toBe(25);
@@ -1149,11 +1158,11 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       MAX_RUN_SECONDS,
       2,
     );
-    expect(run.jobId).not.toBeNull();
+    const jobId = await jobIdForRun(run.id);
     await appClient.query(
       `UPDATE pgboss.job SET created_on = now() + interval '1 minute'
        WHERE id = $1`,
-      [run.jobId!],
+      [jobId],
     );
     await banUser(owner);
 
