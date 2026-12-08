@@ -67,3 +67,82 @@ describe("createPinnedFetch destination guard", () => {
     );
   });
 });
+
+describe("createPinnedFetch — explicit keyless", () => {
+  let server: Server;
+  let baseUrl: string;
+  let seenAuthorization: string | undefined;
+
+  beforeEach(async () => {
+    seenAuthorization = undefined;
+    server = createServer((req, res) => {
+      seenAuthorization = req.headers.authorization;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("no test server address");
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("never sends credential headers for keyless calls", async () => {
+    const fetchFn = createPinnedFetch({
+      allowedOrigins: [baseUrl],
+      allowPrivateNetwork: true,
+      keyless: true,
+    });
+    await fetchFn(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer lemma-keyless",
+        "x-api-key": "dummy-key",
+        "cf-aig-authorization": "dummy-token",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(seenAuthorization).toBeUndefined();
+  });
+
+  it("passes Authorization through for keyed calls", async () => {
+    const fetchFn = createPinnedFetch({
+      allowedOrigins: [baseUrl],
+      allowPrivateNetwork: true,
+    });
+    await fetchFn(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: "Bearer real-key" },
+    });
+    expect(seenAuthorization).toBe("Bearer real-key");
+  });
+
+  it("keeps destination checks intact for keyless calls", async () => {
+    const fetchFn = createPinnedFetch({
+      allowedOrigins: ["http://127.0.0.1:1"],
+      allowPrivateNetwork: true,
+      keyless: true,
+    });
+    await expect(fetchFn(`${baseUrl}/chat/completions`)).rejects.toThrow(
+      /origin/i,
+    );
+  });
+
+  it("still blocks private destinations for keyless calls without approval", async () => {
+    const fetchFn = createPinnedFetch({
+      allowedOrigins: [baseUrl],
+      allowPrivateNetwork: false,
+      keyless: true,
+    });
+    await expect(fetchFn(`${baseUrl}/chat/completions`)).rejects.toThrow(
+      /private/i,
+    );
+  });
+});

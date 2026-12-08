@@ -35,7 +35,10 @@ const server = createServer(async (request, response) => {
       .end(JSON.stringify({ error: { message: "not found" } }));
     return;
   }
-  if (request.headers.authorization !== "Bearer lemma-ci-key") {
+  const authorization = request.headers.authorization;
+  // Requests without any Authorization are accepted (explicit keyless
+  // providers); a present key must still be the test key.
+  if (authorization !== undefined && authorization !== "Bearer lemma-ci-key") {
     response
       .writeHead(401, { "content-type": "application/json" })
       .end(JSON.stringify({ error: { message: "invalid test key" } }));

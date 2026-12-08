@@ -59,6 +59,7 @@ export const accountCreateSchema = z
   .strict();
 export const passwordResetSchema = z
   .object({
+    currentPassword: z.string().min(1).max(128),
     password: z.string().min(12).max(128),
   })
   .strict();
@@ -87,32 +88,40 @@ const httpUrlSchema = z
 const providerInputCommon = {
   name: z.string().trim().min(1).max(100),
   timeoutMs: z.number().int().min(1_000).max(120_000).default(30_000),
+  /** Explicit intent that the provider needs no API key (no outbound Authorization, no ambient credentials). */
+  keyless: z.boolean().default(false),
   apiKey: z.string().min(1).max(4_096).optional(),
   enabled: z.boolean().default(true),
 };
-export const providerInputSchema = z.discriminatedUnion("protocol", [
-  z
-    .object({
-      ...providerInputCommon,
-      protocol: z.literal("pi_native"),
-      providerId: z.literal("openai"),
-    })
-    .strict(),
-  z
-    .object({
-      ...providerInputCommon,
-      protocol: z.literal("openai_compatible"),
-      providerId: z.null().default(null),
-      baseUrl: httpUrlSchema,
-      allowPrivateNetwork: z.boolean().default(false),
-    })
-    .strict(),
-]);
+export const providerInputSchema = z
+  .discriminatedUnion("protocol", [
+    z
+      .object({
+        ...providerInputCommon,
+        protocol: z.literal("pi_native"),
+        providerId: z.literal("openai"),
+      })
+      .strict(),
+    z
+      .object({
+        ...providerInputCommon,
+        protocol: z.literal("openai_compatible"),
+        providerId: z.null().default(null),
+        baseUrl: httpUrlSchema,
+        allowPrivateNetwork: z.boolean().default(false),
+      })
+      .strict(),
+  ])
+  .refine(
+    (value) => !(value.keyless && value.apiKey),
+    "A keyless provider cannot carry an API key.",
+  );
 const providerSummaryCommon = {
   id: z.string().uuid(),
   name: z.string(),
   timeoutMs: z.number().int(),
   enabled: z.boolean(),
+  keyless: z.boolean(),
   hasApiKey: z.boolean(),
   health: providerHealthSchema,
   lastTestAt: z.string().datetime().nullable(),
@@ -142,13 +151,19 @@ export const providerPatchSchema = z
     baseUrl: httpUrlSchema.optional(),
     allowPrivateNetwork: z.boolean().optional(),
     timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
-    apiKey: z.string().min(1).max(4_096).optional(),
+    /** `null` clears the stored key (explicit keyless); a string replaces it. */
+    apiKey: z.string().min(1).max(4_096).nullable().optional(),
+    keyless: z.boolean().optional(),
     enabled: z.boolean().optional(),
   })
   .strict()
   .refine(
     (value) => Object.keys(value).length > 0,
     "At least one field is required",
+  )
+  .refine(
+    (value) => !(value.keyless === true && typeof value.apiKey === "string"),
+    "A keyless provider cannot carry an API key.",
   );
 export const providerTestResultSchema = z
   .object({

@@ -9,6 +9,7 @@ const adminPassword =
   process.env["LEMMA_E2E_ADMIN_PASSWORD"] ?? "lemma-ci-admin-password";
 const learnerPassword =
   process.env["LEMMA_E2E_LEARNER_PASSWORD"] ?? "lemma-ci-learner-password";
+const resetLearnerPassword = "lemma-ci-reset-learner-password";
 const providerUrl =
   process.env["LEMMA_E2E_PROVIDER_URL"] ?? "http://fake-provider:8080/v1";
 
@@ -43,6 +44,15 @@ test("admin configures a provider, learners run privately, and task results are 
   await page.getByPlaceholder("Initial password").fill(learnerPassword);
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(page.getByText(learnerB)).toBeVisible();
+
+  const learnerBRow = page.locator("tr").filter({ hasText: learnerB });
+  await learnerBRow.getByRole("button", { name: "Reset password" }).click();
+  await page
+    .getByPlaceholder("Your administrator password")
+    .fill(adminPassword);
+  await page.getByPlaceholder("New password").fill(resetLearnerPassword);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByPlaceholder("New password")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Providers" }).click();
   const providerForm = page
@@ -133,11 +143,58 @@ test("admin configures a provider, learners run privately, and task results are 
   }
 
   await page.getByRole("button", { name: "Sign out" }).click();
-  await signIn(page, learnerB, learnerPassword);
+  await signIn(page, learnerB, resetLearnerPassword);
   await page.goto(`/#/runs/${runId}`);
   await expect(page.getByText(/not found|Run not found/i)).toBeVisible();
   await page.getByRole("button", { name: "History", exact: true }).click();
   await expect(
     page.getByText("Nothing here yet — start your first diagnostic above."),
   ).toBeVisible();
+});
+
+test("admin probes an explicit keyless provider without any API key", async ({
+  page,
+}) => {
+  const runSuffix = randomUUID().slice(0, 8);
+  const providerName = `CI keyless provider ${runSuffix}`;
+  const modelName = `LEMMA CI keyless model ${runSuffix}`;
+
+  await page.goto("/");
+  await signIn(page, adminEmail, adminPassword);
+  await page.getByRole("button", { name: "Admin" }).click();
+  await page.getByRole("button", { name: "Providers" }).click();
+
+  const providerForm = page
+    .locator("form")
+    .filter({ has: page.getByPlaceholder("Base URL") });
+  await providerForm.getByPlaceholder("Name").fill(providerName);
+  await providerForm.getByPlaceholder("Base URL").fill(providerUrl);
+  await providerForm.getByLabel("Keyless (no API key)").check();
+  await providerForm.getByLabel("Allow private network").check();
+  await providerForm.getByRole("button", { name: "Add provider" }).click();
+  const providerRow = page.locator(".row").filter({ hasText: providerName });
+  await expect(providerRow).toBeVisible();
+  await expect(providerRow.getByText("Keyless")).toBeVisible();
+
+  // A probe needs an enabled model to be meaningful.
+  await page.getByRole("button", { name: "Models" }).click();
+  const modelForm = page
+    .locator("form")
+    .filter({ has: page.getByPlaceholder("Display name") });
+  await modelForm
+    .locator("select")
+    .first()
+    .selectOption({ label: providerName });
+  await modelForm.getByPlaceholder("Display name").fill(modelName);
+  await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
+  await modelForm.getByRole("button", { name: "Register model" }).click();
+  await expect(page.getByText(modelName)).toBeVisible();
+
+  await page.getByRole("button", { name: "Providers" }).click();
+  await providerRow.getByRole("button", { name: "Test" }).click();
+  // The fake provider answers keyless requests; reaching it proves the wire
+  // carried no Authorization.
+  await expect(
+    providerRow.getByText("Provider reached and answered the probe."),
+  ).toBeVisible({ timeout: 60_000 });
 });

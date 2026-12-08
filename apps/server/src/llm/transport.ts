@@ -15,12 +15,29 @@ export interface DestinationPolicy {
   allowedOrigins: readonly string[];
   /** Explicit admin approval (`allowPrivateNetwork` on openai_compatible). */
   allowPrivateNetwork: boolean;
+  /**
+   * Explicit keyless mode: strip every credential header (Authorization and
+   * common SDK alternates) before the request goes out. The provider SDK
+   * still attaches a dummy client key, so this is the only place a keyless
+   * wire guarantee can be enforced; DNS/origin/redirect/private checks are
+   * unaffected (they live in secure-fetch below).
+   */
+  keyless?: boolean;
 }
 
 export type PinnedFetch = (
   input: RequestInfo | URL,
   init?: RequestInit,
 ) => Promise<Response>;
+
+/** Credential headers never sent for explicit keyless provider calls. */
+const CREDENTIAL_HEADERS = [
+  "authorization",
+  "proxy-authorization",
+  "cf-aig-authorization",
+  "api-key",
+  "x-api-key",
+];
 
 export function createPinnedFetch(policy: DestinationPolicy): PinnedFetch {
   const origin = policy.allowedOrigins[0];
@@ -31,7 +48,18 @@ export function createPinnedFetch(policy: DestinationPolicy): PinnedFetch {
     origin,
     allowPrivateOrigin: policy.allowPrivateNetwork,
   });
-  return async (input, init) =>
-    // Redirects are never followed; normalize any caller request to 'manual'.
-    providerFetch(input, { ...(init ?? {}), redirect: "manual" as const });
+  return async (input, init) => {
+    let headers = init?.headers;
+    if (policy.keyless === true && headers !== undefined) {
+      const stripped = new Headers(headers);
+      for (const name of CREDENTIAL_HEADERS) stripped.delete(name);
+      headers = stripped;
+    }
+    return providerFetch(input, {
+      ...(init ?? {}),
+      ...(headers === undefined ? {} : { headers }),
+      // Redirects are never followed; normalize any caller request to 'manual'.
+      redirect: "manual" as const,
+    });
+  };
 }

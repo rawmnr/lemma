@@ -724,3 +724,49 @@ describe("createProviderFetch — real stack against a local server", () => {
     await vi.waitFor(() => expect(closeSpy).toHaveBeenCalled());
   });
 });
+
+describe("createProviderFetch — cancellation", () => {
+  const ABORT = () =>
+    new DOMException("The operation was aborted.", "AbortError");
+
+  it("aborts while the hostname is still resolving (early shutdown)", async () => {
+    const h = harness();
+    // The resolver never settles: the caller signal must win over DNS.
+    const resolver = vi.fn(
+      () => new Promise<readonly string[]>(() => undefined),
+    );
+    const fetch = createProviderFetch({ origin: ORIGIN, ...h, resolver });
+    const controller = new AbortController();
+    const pending = fetch("/v1", { signal: controller.signal });
+    controller.abort(ABORT());
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(resolver).toHaveBeenCalledTimes(1);
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects immediately when the signal is already aborted", async () => {
+    const h = harness();
+    const resolver = vi.fn(async () => ["8.8.8.8"]);
+    const fetch = createProviderFetch({ origin: ORIGIN, ...h, resolver });
+    const controller = new AbortController();
+    controller.abort(ABORT());
+    await expect(
+      fetch("/v1", { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(resolver).not.toHaveBeenCalled();
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("unblocks once DNS settles even with a late-aborted signal", async () => {
+    const h = harness();
+    const resolver = vi.fn(async () => ["8.8.8.8"]);
+    const fetch = createProviderFetch({ origin: ORIGIN, ...h, resolver });
+    const controller = new AbortController();
+    const response = await fetch("/v1", { signal: controller.signal });
+    expect(response.status).toBe(200);
+    // Aborting after the response returned must not affect the settled call.
+    controller.abort(ABORT());
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.calls[0]?.init.signal).toBe(controller.signal);
+  });
+});

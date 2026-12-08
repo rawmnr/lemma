@@ -111,7 +111,7 @@ function UserTable({
   const [error, setError] = useState("");
   const [resetId, setResetId] = useState("");
   const [newPassword, setNewPassword] = useState("");
-
+  const [currentPassword, setCurrentPassword] = useState("");
   async function run(
     id: string,
     op: () => Promise<unknown>,
@@ -137,14 +137,21 @@ function UserTable({
   const saveReset = async (id: string) => {
     if (newPassword.length < 12)
       return setError("Password must be at least 12 characters");
+    if (!currentPassword)
+      return setError("Confirm your administrator password");
     if (
       await run(
         id,
-        () => adminApi.resetPassword(id, newPassword),
+        () =>
+          adminApi.resetPassword(id, {
+            currentPassword,
+            password: newPassword,
+          }),
         "Password reset",
       )
     ) {
       setNewPassword("");
+      setCurrentPassword("");
     }
   };
 
@@ -190,7 +197,11 @@ function UserTable({
                   <button
                     className="small"
                     disabled={busyId === u.id}
-                    onClick={() => setResetId(resetId === u.id ? "" : u.id)}
+                    onClick={() => {
+                      setResetId(resetId === u.id ? "" : u.id);
+                      setCurrentPassword("");
+                      setNewPassword("");
+                    }}
                   >
                     Reset password
                   </button>
@@ -202,6 +213,13 @@ function UserTable({
       </div>
       {resetId && (
         <div className="inline-form">
+          <input
+            type="password"
+            value={currentPassword}
+            placeholder="Your administrator password"
+            autoComplete="current-password"
+            onChange={(e) => setCurrentPassword(e.target.value)}
+          />
           <input
             type="password"
             value={newPassword}
@@ -217,7 +235,14 @@ function UserTable({
           >
             Save
           </button>
-          <button className="secondary" onClick={() => setResetId("")}>
+          <button
+            className="secondary"
+            onClick={() => {
+              setResetId("");
+              setCurrentPassword("");
+              setNewPassword("");
+            }}
+          >
             Dismiss
           </button>
         </div>
@@ -387,8 +412,12 @@ function ProviderRow({
           </span>
           <span className="muted small">
             {provider.enabled ? "Enabled" : "Disabled"} ·{" "}
-            {provider.hasApiKey ? "API key set" : "No API key"} · health{" "}
-            {provider.health}
+            {provider.keyless
+              ? "Keyless"
+              : provider.hasApiKey
+                ? "API key set"
+                : "No API key"}{" "}
+            · health {provider.health}
             {provider.timeoutMs ? ` · ${provider.timeoutMs}ms timeout` : ""}
           </span>
           {provider.lastTestAt && (
@@ -457,6 +486,7 @@ function ProviderEdit({
   );
   const [timeoutMs, setTimeoutMs] = useState(String(provider.timeoutMs));
   const [apiKey, setApiKey] = useState("");
+  const [keyless, setKeyless] = useState(provider.keyless);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -471,7 +501,12 @@ function ProviderEdit({
       ...(provider.protocol === "openai_compatible"
         ? { baseUrl: baseUrl.trim(), allowPrivateNetwork }
         : {}),
-      ...(key ? { apiKey: key } : {}),
+      // Keyless is explicit: switching it on clears any stored key.
+      ...(keyless
+        ? { keyless: true, apiKey: null as null }
+        : key
+          ? { keyless: false, apiKey: key }
+          : { keyless: false }),
     };
     try {
       await adminApi.patchProvider(provider.id, patch);
@@ -538,8 +573,19 @@ function ProviderEdit({
             autoComplete="new-password"
           />
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={keyless}
+            onChange={(event) => {
+              setKeyless(event.target.checked);
+              if (event.target.checked) setApiKey("");
+            }}
+          />
+          Keyless (no API key — removes the stored key, sends no Authorization)
+        </label>
         <p className="muted small">
-          Leave the key blank to keep the current credential.
+          Leave the key blank to keep the current credential when not keyless.
         </p>
         <ErrorBox message={error} />
         <div className="actions">
@@ -569,6 +615,7 @@ function ProviderCreate({ onCreated }: { onCreated: () => void }) {
   const [allowPrivateNetwork, setAllowPrivateNetwork] = useState(false);
   const [timeoutMs, setTimeoutMs] = useState("30000");
   const [apiKey, setApiKey] = useState("");
+  const [keyless, setKeyless] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -582,7 +629,8 @@ function ProviderCreate({ onCreated }: { onCreated: () => void }) {
         name: name.trim(),
         enabled: true,
         timeoutMs: Number(timeoutMs),
-        ...(key ? { apiKey: key } : {}),
+        keyless,
+        ...(key && !keyless ? { apiKey: key } : {}),
       };
       await adminApi.createProvider(
         protocol === "pi_native"
@@ -647,12 +695,25 @@ function ProviderCreate({ onCreated }: { onCreated: () => void }) {
           min={1000}
           max={120000}
         />
-        <input
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder="API key (optional)"
-          type="password"
-        />
+        {!keyless && (
+          <input
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder="API key (optional)"
+            type="password"
+          />
+        )}
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={keyless}
+            onChange={(e) => {
+              setKeyless(e.target.checked);
+              if (e.target.checked) setApiKey("");
+            }}
+          />
+          Keyless (no API key)
+        </label>
         {protocol === "openai_compatible" && (
           <label className="check">
             <input

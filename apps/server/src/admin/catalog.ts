@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Context } from "hono";
 import { Hono } from "hono";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { CapabilityRole } from "@lemma/contracts";
 import {
   capabilityRoleSchema,
@@ -63,6 +63,7 @@ interface ProviderRow {
   providerId: string | null;
   baseUrl: string | null;
   allowPrivateNetwork: boolean;
+  keyless: boolean;
   timeoutMs: number;
   enabled: boolean;
   health: "unknown" | "ok" | "failed";
@@ -89,6 +90,7 @@ function toProviderSummary(provider: ProviderRow, hasApiKey: boolean) {
     name: provider.name,
     timeoutMs: provider.timeoutMs,
     enabled: provider.enabled,
+    keyless: provider.keyless,
     hasApiKey,
     health: provider.health,
     lastTestAt: iso(provider.lastTestAt),
@@ -204,6 +206,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           input.protocol === "openai_compatible"
             ? input.allowPrivateNetwork
             : false,
+        keyless: input.keyless ?? false,
         timeoutMs: input.timeoutMs,
         enabled: input.enabled,
         health: "unknown" as const,
@@ -283,37 +286,54 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         );
       }
       if (patch.apiKey !== undefined) {
-        if (!deps.envelope)
-          throw new ApiError(
-            500,
-            "MISSING_ENCRYPTION_KEY",
-            "Encryption key is not configured; cannot store an API key.",
-          );
-        await tx
-          .insert(encryptedSecrets)
-          .values({
-            providerConnectionId: providerId,
-            kind: "api_key",
-            keyIdentifier: deps.envelope.keyId,
-            payload: deps.envelope.seal(
-              patch.apiKey,
-              SECRET_CONTEXT(providerId),
-            ),
-          })
-          .onConflictDoUpdate({
-            target: [
-              encryptedSecrets.providerConnectionId,
-              encryptedSecrets.kind,
-            ],
-            set: {
+        if (patch.apiKey === null) {
+          // Explicit keyless/clear: remove the stored credential entirely.
+          await tx
+            .delete(encryptedSecrets)
+            .where(eq(encryptedSecrets.providerConnectionId, providerId));
+        } else {
+          if (!deps.envelope)
+            throw new ApiError(
+              500,
+              "MISSING_ENCRYPTION_KEY",
+              "Encryption key is not configured; cannot store an API key.",
+            );
+          await tx
+            .insert(encryptedSecrets)
+            .values({
+              providerConnectionId: providerId,
+              kind: "api_key",
+              keyIdentifier: deps.envelope.keyId,
               payload: deps.envelope.seal(
                 patch.apiKey,
                 SECRET_CONTEXT(providerId),
               ),
-              keyIdentifier: deps.envelope.keyId,
-              createdAt: new Date(),
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: [
+                encryptedSecrets.providerConnectionId,
+                encryptedSecrets.kind,
+              ],
+              set: {
+                payload: deps.envelope.seal(
+                  patch.apiKey,
+                  SECRET_CONTEXT(providerId),
+                ),
+                keyIdentifier: deps.envelope.keyId,
+                createdAt: new Date(),
+              },
+            });
+        }
+      }
+      if (patch.keyless !== undefined) {
+        updates.keyless = patch.keyless;
+        if (patch.keyless === true) {
+          // Keyless is atomic: a stored credential must never ride along, or
+          // the probe would still send it as Authorization.
+          await tx
+            .delete(encryptedSecrets)
+            .where(eq(encryptedSecrets.providerConnectionId, providerId));
+        }
       }
       await tx
         .update(providerConnections)
@@ -344,38 +364,73 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     let result: { ok: boolean; message: string; errorCode: string | null };
     try {
       const apiKey = await apiKeyOf(deps, secret, providerId);
-      // Probe with the provider's first enabled model id when declared, else a
-      // fixed representative id (the probe only exercises the completion path).
-      const probeModelId = await withPrincipal(
-        deps.db,
-        adminPrincipal,
-        async (tx) => {
-          const rows = await tx
-            .select({ modelId: modelsTable.modelId })
-            .from(modelsTable)
-            .where(eq(modelsTable.providerConnectionId, providerId))
-            .limit(1);
-          return rows[0]?.modelId ?? "gpt-4o-mini";
-        },
-      );
-      const ref: DiagnosticModelRef = {
-        protocol: provider.protocol,
-        providerName: provider.name,
-        modelId: probeModelId,
-        baseUrl: provider.baseUrl,
-        allowPrivateNetwork: provider.allowPrivateNetwork,
-        apiKey,
-        timeoutMs: provider.timeoutMs,
-        maxOutputTokens: 8,
-      };
-      await runDiagnosticCompletion(ref, {
-        signal: AbortSignal.timeout(provider.timeoutMs + 5_000),
-      });
-      result = {
-        ok: true,
-        message: "Provider reached and answered the probe.",
-        errorCode: null,
-      };
+      if (!apiKey && !provider.keyless) {
+        // Only an explicit keyless provider may be probed without a key.
+        result = {
+          ok: false,
+          message: "No API key is configured for this provider.",
+          errorCode: "MISSING_CREDENTIAL",
+        };
+      } else {
+        // Probe the first enabled model id when declared; pi_native falls back
+        // to a catalog model id, but a compat provider with no enabled model
+        // has nothing meaningful to probe.
+        const probeModelId = await withPrincipal(
+          deps.db,
+          adminPrincipal,
+          async (tx) => {
+            const rows = await tx
+              .select({ modelId: modelsTable.modelId })
+              .from(modelsTable)
+              .where(
+                and(
+                  eq(modelsTable.providerConnectionId, providerId),
+                  eq(modelsTable.enabled, true),
+                ),
+              )
+              .limit(1);
+            return (
+              rows[0]?.modelId ??
+              (provider.protocol === "pi_native" ? "gpt-4o-mini" : null)
+            );
+          },
+        );
+        if (probeModelId === null) {
+          result = {
+            ok: false,
+            message: "Add an enabled model to this provider before testing.",
+            errorCode: "MODEL_REQUIRED",
+          };
+        } else {
+          const ref: DiagnosticModelRef = {
+            protocol: provider.protocol,
+            providerName: provider.name,
+            modelId: probeModelId,
+            baseUrl: provider.baseUrl,
+            allowPrivateNetwork: provider.allowPrivateNetwork,
+            apiKey,
+            timeoutMs: provider.timeoutMs,
+            maxOutputTokens: 8,
+          };
+          const outcome = await runDiagnosticCompletion(ref, {
+            signal: AbortSignal.timeout(provider.timeoutMs + 5_000),
+          });
+          if (outcome.text.trim().length === 0) {
+            // A probe that answers nothing is a failed probe, not a success.
+            result = {
+              ok: false,
+              message: "The provider returned an empty response.",
+              errorCode: "EMPTY_RESPONSE",
+            };
+          } else {
+            result = {
+              ok: true,
+              message: "Provider reached and answered the probe.",
+              errorCode: null,
+            };
+          }
+        }
+      }
     } catch (err) {
       // Never expose raw provider SDK text or secrets; codes are safe.
       const errorCode =
@@ -513,6 +568,17 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     "speech_to_text",
     "ocr",
   ];
+  /** Input modalities each role requires from a routed model. */
+  const ROLE_MODALITIES: Record<CapabilityRole, readonly ("text" | "image")[]> =
+    {
+      general_reasoning: ["text"],
+      document_generation: ["text"],
+      socratic_tutoring: ["text"],
+      structured_assessment: ["text"],
+      vision: ["text", "image"],
+      speech_to_text: ["text"],
+      ocr: ["text", "image"],
+    };
 
   app.get("/routes", async (c) => {
     const adminPrincipal = adminPrincipalOf(c);
@@ -559,11 +625,22 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           .limit(1);
         if (!model[0])
           throw new ApiError(422, "MODEL_NOT_FOUND", "Model does not exist.");
-        if (!model[0].capabilities.text) {
+        const targetModel = model[0];
+        if (!targetModel.enabled) {
           throw new ApiError(
             422,
-            "MODEL_NOT_TEXTCAPABLE",
-            "Only models with the text capability can fill a text role.",
+            "MODEL_DISABLED",
+            "The model is disabled; enable it before routing to it.",
+          );
+        }
+        const missing = ROLE_MODALITIES[role.data].filter(
+          (modality) => !targetModel.capabilities[modality],
+        );
+        if (missing.length > 0) {
+          throw new ApiError(
+            422,
+            "MODEL_MODALITY_MISMATCH",
+            `The ${role.data} role needs the ${missing.join("+")} modality, which the model does not declare.`,
           );
         }
         const provider = await tx

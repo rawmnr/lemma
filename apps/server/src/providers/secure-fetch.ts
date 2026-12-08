@@ -500,6 +500,40 @@ const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
   });
 };
 
+// --- abort propagation ------------------------------------------------------
+
+/** Standard AbortError, matching what undici/undici-raised signals produce. */
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason !== undefined && signal.reason instanceof Error) {
+    return signal.reason;
+  }
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+/**
+ * Races a promise against a caller AbortSignal. Used around DNS resolution so
+ * an early shutdown/cancellation aborts even while the hostname is being
+ * resolved, before any connection exists. The underlying request itself keeps
+ * undici's own signal handling (the signal is passed through in `init`).
+ */
+function raceSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | null | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  // Executor form: the workspace target lib (ES2023) has no
+  // Promise.withResolvers typing, and Node 24 emits the primitive resolve
+  // pair this helper needs to race one promise against an external signal.
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
 // --- entry point ------------------------------------------------------------
 
 export function createProviderFetch(
@@ -538,10 +572,12 @@ export function createProviderFetch(
       }
     }
 
-    const addresses = await resolveAndValidate(
-      url.hostname,
-      resolver,
-      allowPrivateOrigin,
+    // DNS resolution is cancellable: an early shutdown/cancellation aborts
+    // while the hostname is still being resolved, before any connection.
+    if (init?.signal?.aborted) throw abortError(init.signal);
+    const addresses = await raceSignal(
+      resolveAndValidate(url.hostname, resolver, allowPrivateOrigin),
+      init?.signal,
     );
     if (
       url.protocol === "http:" &&

@@ -82,6 +82,7 @@ describe("provider contracts", () => {
       allowPrivateNetwork: false,
       timeoutMs: 30_000,
       enabled: true,
+      keyless: false,
       hasApiKey: true,
       health: "unknown",
       lastTestAt: null,
@@ -103,6 +104,7 @@ describe("provider contracts", () => {
         baseUrl: null,
         timeoutMs: 30_000,
         enabled: true,
+        keyless: false,
         hasApiKey: false,
         health: "unknown",
         lastTestAt: null,
@@ -149,8 +151,10 @@ describe("account contracts", () => {
       accountCreateSchema.safeParse({ ...account, role: "owner" }).success,
     ).toBe(false);
     expect(
-      passwordResetSchema.safeParse({ password: "another-secure-passphrase" })
-        .success,
+      passwordResetSchema.safeParse({
+        currentPassword: "administrator-password",
+        password: "another-secure-passphrase",
+      }).success,
     ).toBe(true);
   });
 });

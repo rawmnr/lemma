@@ -12,6 +12,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import { user } from "./auth-schema.js";
 
 /** drizzle 0.45 has no `bytea` builder in pg-core; declare the column type. */
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
@@ -38,6 +39,8 @@ export const providerConnections = app.table("provider_connections", {
   allowPrivateNetwork: boolean("allow_private_network")
     .notNull()
     .default(false),
+  /** Explicit admin intent: the provider needs no API key (no ambient or outbound Authorization). */
+  keyless: boolean("keyless").notNull().default(false),
   timeoutMs: integer("timeout_ms").notNull().default(30_000),
   enabled: boolean("enabled").notNull().default(true),
   health: text("health").notNull().default("unknown"),
@@ -118,7 +121,9 @@ export const agentRuns = app.table(
   "agent_runs",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    ownerId: text("owner_id").notNull(),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "restrict" }),
     runType: text("run_type").notNull().default("diagnostic"),
     status: text("status").notNull().default("queued"),
     idempotencyKey: uuid("idempotency_key").notNull(),
@@ -133,6 +138,9 @@ export const agentRuns = app.table(
       withTimezone: true,
       mode: "date",
     }),
+    // Mirrors migration 0004_lifecycle.sql (durable run settlement).
+    attempt: integer("attempt").notNull().default(0),
+    deadlineAt: timestamp("deadline_at", { withTimezone: true, mode: "date" }),
     startedAt: timestamp("started_at", { withTimezone: true, mode: "date" }),
     finishedAt: timestamp("finished_at", { withTimezone: true, mode: "date" }),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" })

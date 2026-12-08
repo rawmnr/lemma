@@ -62,8 +62,29 @@ export const DIAGNOSTIC_USER_PROMPT =
   "Reply with the single word READY and one short sentence stating the model configuration you are running on.";
 export const PROBE_USER_PROMPT = "Reply with the single word pong.";
 
-/** Hard cap on collected text; also bounded by the shared result schema (12k). */
-export const MAX_OUTPUT_CHARS = 16_000;
+/** Hard cap on collected text; equals the shared result schema max (12k), so
+ * a bounded completion always validates when persisted. */
+export const MAX_OUTPUT_CHARS = 12_000;
+
+/**
+ * Sentinel client key the OpenAI SDK requires even for keyless calls. It
+ * never reaches the wire: the pinned transport strips credential headers
+ * whenever a call is keyless.
+ */
+const KEYLESS_CLIENT_API_KEY = "lemma-keyless";
+
+/**
+ * Provider auth that never resolves ambient credentials (env vars, SDK
+ * defaults). A per-call `apiKey` still wins (resolve.js checks overrides
+ * first); with none, `{ auth: {} }` means "no key" instead of pi-ai's
+ * env-key fallback.
+ */
+const NOOP_API_KEY_AUTH = {
+  apiKey: {
+    name: "lemma",
+    resolve: async () => ({ auth: {} }),
+  },
+};
 
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_ORIGIN = "https://api.openai.com";
@@ -136,17 +157,25 @@ function resolveModel(ref: DiagnosticModelRef): {
         id: providerId,
         name: ref.providerName,
         baseUrl: ref.baseUrl!,
-        auth: {
-          apiKey: { name: providerId, resolve: async () => ({ auth: {} }) },
-        },
+        auth: NOOP_API_KEY_AUTH,
         models: [model],
         api: openAICompletionsApi(),
       }),
     );
     return { models, model };
   }
-  // pi_native: openai, SDK default endpoint, catalog-first lookup.
-  models.setProvider(openaiProvider());
+  // pi_native: openai, SDK default endpoint, catalog-first lookup. The
+  // provider's env-key auth is replaced so no ambient credential (e.g.
+  // OPENAI_API_KEY) can ever be resolved; per-call apiKey still wins.
+  const openai = openaiProvider();
+  // The Provider type marks `auth` readonly, but swapping the env-key auth
+  // for the noop auth is a deliberate per-call config decision (no ambient
+  // credentials), not a read of SDK data.
+  const mutableOpenai = openai as unknown as {
+    auth: typeof NOOP_API_KEY_AUTH;
+  };
+  mutableOpenai.auth = NOOP_API_KEY_AUTH;
+  models.setProvider(openai);
   const catalogued = models.getModel("openai", ref.modelId!);
   if (catalogued) {
     // The catalog's API union is narrower than its runtime OpenAI-compatible value.
@@ -170,7 +199,7 @@ function resolveModel(ref: DiagnosticModelRef): {
       id: "openai",
       name: "OpenAI",
       baseUrl: OPENAI_DEFAULT_BASE_URL,
-      auth: { apiKey: { name: "openai", resolve: async () => ({ auth: {} }) } },
+      auth: NOOP_API_KEY_AUTH,
       models: [fabricated],
       api: openAICompletionsApi(),
     }),
@@ -188,12 +217,6 @@ export async function runDiagnosticCompletion(
   ref: DiagnosticModelRef,
   opts: RunCompletionOptions,
 ): Promise<DiagnosticOutcome> {
-  if (!ref.apiKey) {
-    throw new ProviderCallError(
-      "MISSING_CREDENTIAL",
-      "No API key is configured for this provider.",
-    );
-  }
   const { models, model } = resolveModel(ref);
   const allowedOrigins =
     ref.protocol === "pi_native"
@@ -207,9 +230,12 @@ export async function runDiagnosticCompletion(
       "openai_compatible provider requires a base URL.",
     );
   }
+  // `apiKey: null` is explicit keyless: send no credential header on the wire
+  // and never resolve ambient credentials. A stored key is kept verbatim.
   const fetchFn = createPinnedFetch({
     allowedOrigins,
     allowPrivateNetwork: ref.allowPrivateNetwork,
+    keyless: ref.apiKey === null,
   });
 
   const startedAt = Date.now();
@@ -221,13 +247,18 @@ export async function runDiagnosticCompletion(
       { role: "user" as const, content: userPrompt, timestamp: Date.now() },
     ],
   };
+  // Bound abort: independent controller so an output-cap overflow closes the
+  // wire immediately instead of draining a stream that ignored max_tokens.
+  const bound = new AbortController();
   // Option shape per pi-ai 1.8.0 docs (per-call apiKey/fetch/signal/maxRetries/
   // timeoutMs/identity); exact option typing for samplingParams is reconciled
   // with the installed package at first verification.
   const stream = models.stream(model, context, {
-    ...(ref.apiKey ? { apiKey: ref.apiKey } : {}),
+    // The SDK requires a truthy client key; keyless calls still carry the
+    // sentinel locally and the transport strips it from the wire.
+    apiKey: ref.apiKey ?? KEYLESS_CLIENT_API_KEY,
     fetch: fetchFn,
-    signal: opts.signal,
+    signal: AbortSignal.any([opts.signal, bound.signal]),
     maxRetries: 1,
     maxRetryDelayMs: 5_000,
     timeoutMs: ref.timeoutMs,
@@ -240,13 +271,21 @@ export async function runDiagnosticCompletion(
   let text = "";
   let stopReason = "unknown";
   let errorMessage: string | null = null;
+  let truncated = false;
   for await (const event of stream) {
     if (event.type === "text_delta" && typeof event.delta === "string") {
-      text += event.delta;
-      if (text.length > MAX_OUTPUT_CHARS) {
-        // Hard collection cap: stop appending (the call is bounded even if
-        // the server ignores the token cap); truncate to the validated size.
-        text = text.slice(0, MAX_OUTPUT_CHARS);
+      if (text.length < MAX_OUTPUT_CHARS) {
+        text += event.delta;
+        if (text.length > MAX_OUTPUT_CHARS) {
+          // Truncate to the validated size so the outcome always persists.
+          text = text.slice(0, MAX_OUTPUT_CHARS);
+        }
+      }
+      if (text.length >= MAX_OUTPUT_CHARS) {
+        // Hard collection cap: abort the wire instead of draining a stream
+        // that ignored the token bound; keep the bounded text.
+        truncated = true;
+        bound.abort();
         break;
       }
     } else if (event.type === "done" && typeof event.reason === "string") {
@@ -257,25 +296,51 @@ export async function runDiagnosticCompletion(
     }
   }
   const finalMessage = await stream.result();
-  if (
-    !errorMessage &&
-    finalMessage.errorMessage &&
-    finalMessage.stopReason === "error"
-  ) {
-    errorMessage = finalMessage.errorMessage;
-  }
-  if (
-    !errorMessage &&
-    (finalMessage.stopReason === "aborted" || stopReason === "aborted")
-  ) {
-    errorMessage = "aborted";
+  if (truncated) {
+    // The completion answered and was bounded; the wire abort was ours, not
+    // an error: report the truncation like an OpenAI length finish.
+    stopReason = "length";
+    errorMessage = null;
+  } else {
+    if (
+      !errorMessage &&
+      finalMessage.errorMessage &&
+      finalMessage.stopReason === "error"
+    ) {
+      errorMessage = finalMessage.errorMessage;
+    }
+    if (
+      !errorMessage &&
+      (finalMessage.stopReason === "aborted" || stopReason === "aborted")
+    ) {
+      errorMessage = "aborted";
+    }
   }
   const usage = finalMessage.usage;
+  // Measure token presence, never the SDK's fabricated zero usage: pi-ai
+  // initializes usage to all-zero and replaces it only when the provider
+  // actually reported a usage chunk.
+  const usageReported =
+    usage !== undefined &&
+    (usage.input ?? 0) +
+      (usage.output ?? 0) +
+      (usage.cacheRead ?? 0) +
+      (usage.cacheWrite ?? 0) >
+      0;
   const outcome: DiagnosticOutcome = {
     text,
-    inputTokens: typeof usage?.input === "number" ? usage.input : null,
-    outputTokens: typeof usage?.output === "number" ? usage.output : null,
-    costUsd: typeof usage?.cost?.total === "number" ? usage.cost.total : null,
+    inputTokens:
+      usageReported && typeof usage?.input === "number" ? usage.input : null,
+    outputTokens:
+      usageReported && typeof usage?.output === "number" ? usage.output : null,
+    // Cost stays unknown (null) unless it came from known rates on measured
+    // usage; the SDK's zero-forever cost total is never reported.
+    costUsd:
+      usageReported &&
+      typeof usage?.cost?.total === "number" &&
+      usage.cost.total > 0
+        ? usage.cost.total
+        : null,
     durationMs:
       typeof finalMessage.durationMs === "number"
         ? finalMessage.durationMs
@@ -283,25 +348,27 @@ export async function runDiagnosticCompletion(
     stopReason,
     errorMessage,
   };
-  if (stopReason === "error" || finalMessage.stopReason === "error") {
-    const errorDetail = outcome.errorMessage ?? "";
-    const isNetworkPolicy =
-      /insecure-public-http|unapproved-private|unsafe-destination|origin-change|redirect-rejected|ssl|tls|certificate|dns-error/.test(
-        errorDetail,
+  if (!truncated) {
+    if (stopReason === "error" || finalMessage.stopReason === "error") {
+      const errorDetail = outcome.errorMessage ?? "";
+      const isNetworkPolicy =
+        /insecure-public-http|unapproved-private|unsafe-destination|origin-change|redirect-rejected|ssl|tls|certificate|dns-error/.test(
+          errorDetail,
+        );
+      throw new ProviderCallError(
+        isNetworkPolicy ? "NETWORK_POLICY" : "PROVIDER_ERROR",
+        isNetworkPolicy
+          ? "The provider request was blocked by the destination network policy."
+          : "The provider request failed.",
+        errorDetail || undefined,
       );
-    throw new ProviderCallError(
-      isNetworkPolicy ? "NETWORK_POLICY" : "PROVIDER_ERROR",
-      isNetworkPolicy
-        ? "The provider request was blocked by the destination network policy."
-        : "The provider request failed.",
-      errorDetail || undefined,
-    );
-  }
-  if (stopReason === "aborted" || finalMessage.stopReason === "aborted") {
-    throw new ProviderCallError(
-      "REQUEST_ABORTED",
-      "The provider request was aborted.",
-    );
+    }
+    if (stopReason === "aborted" || finalMessage.stopReason === "aborted") {
+      throw new ProviderCallError(
+        "REQUEST_ABORTED",
+        "The provider request was aborted.",
+      );
+    }
   }
   return outcome;
 }
