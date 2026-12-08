@@ -5,8 +5,8 @@ import { useAuth } from "../auth";
 import {
   collectRendererAssetUrls,
   downloadLesson,
-  isDownloaded,
   readCachedLesson,
+  verifyDownloaded,
 } from "../offline";
 import { formatDate, shortId } from "../format";
 import { navigate } from "../router";
@@ -91,7 +91,7 @@ export function DocumentPage({ id }: { id: string }) {
         });
       });
     if (userId) {
-      isDownloaded(userId, id)
+      verifyDownloaded(userId, id)
         .then((value) => {
           if (!cancelled) setDownloaded(value);
         })

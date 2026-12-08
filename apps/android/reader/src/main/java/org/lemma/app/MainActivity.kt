@@ -32,6 +32,18 @@ import java.io.ByteArrayInputStream
  * Hardening: navigation and network requests are restricted to the configured
  * origin, TLS errors always cancel, no file access, no JavaScript bridges,
  * third-party cookies disabled, cleartext traffic disabled by the manifest.
+ *
+ * Remaining WebView security limitations (documented, not hidden):
+ *  - shouldInterceptRequest does not observe redirect hops or requests issued
+ *    by an installed service worker; the web service worker therefore
+ *    restricts itself to public same-origin shell/static GETs and never
+ *    touches /api/.
+ *  - The origin restriction is enforced per WebView instance; a compromised
+ *    page on the configured origin is still trusted to the extent the web app
+ *    trusts itself (same-origin session cookie).
+ *  - Physical-device verification (WebView version, firmware, on-device
+ *    navigation/revocation behavior) remains pending; this shell is software
+ *    qualified only.
  */
 class MainActivity : Activity() {
 
@@ -122,9 +134,10 @@ class MainActivity : Activity() {
     }
 
     private fun showConfig() {
-        configView.visibility = View.VISIBLE
         errorView.visibility = View.GONE
         webView?.visibility = View.GONE
+        configView.visibility = View.VISIBLE
+        configView.bringToFront()
         serverInput.setText(currentOrigin ?: config.getServerUrl() ?: "")
         configError.text = ""
     }
@@ -137,9 +150,15 @@ class MainActivity : Activity() {
             return
         }
         if (previous != null && previous != normalized) {
-            // Server switch: drop every trace of the previous server,
-            // including session cookies and cached private content.
-            wipeWebViewData()
+            // Server switch: complete the wipe of the previous server's data
+            // (cookies, DOM storage, caches, HTTP cache) BEFORE navigating to
+            // the new origin, so no stale private content can reappear.
+            webView?.stopLoading()
+            val wiped = wipeWebViewData()
+            if (!wiped) {
+                configError.setText(R.string.server_url_wipe_failed)
+                return
+            }
         }
         config.setServerUrl(normalized)
         loadServer(normalized)
@@ -157,6 +176,7 @@ class MainActivity : Activity() {
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
         wv.visibility = View.VISIBLE
+        wv.bringToFront()
         configView.visibility = View.GONE
         wv.loadUrl("$origin/")
     }
@@ -202,9 +222,19 @@ class MainActivity : Activity() {
     private fun onMainFrameError(description: String) {
         errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
         errorView.visibility = View.VISIBLE
+        // The WebView is added to the root after the overlays; bring the error
+        // view to the front so the retry UI is never hidden behind it.
+        errorView.bringToFront()
     }
 
-    private fun wipeWebViewData() {
+    /**
+     * Removes every trace of the previous server: web-app browser storage
+     * (localStorage, Cache API), session cookies, DOM storage, HTTP cache,
+     * history and form data. Blocks until the asynchronous cookie/storage
+     * removals report completion; returns false if they did not (fail closed:
+     * the caller must not navigate to the new origin).
+     */
+    private fun wipeWebViewData(): Boolean {
         val wv = webView
         if (wv != null) {
             // Clear browser storage owned by the web app (Cache API, localStorage).
@@ -214,13 +244,28 @@ class MainActivity : Activity() {
                 null,
             )
         }
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().removeSessionCookies(null)
-        CookieManager.getInstance().flush()
-        WebStorage.getInstance().deleteAllData()
-        wv?.clearCache(true)
-        wv?.clearHistory()
-        wv?.clearFormData()
+        val cookies = java.util.concurrent.CountDownLatch(2)
+        val cookieOk = booleanArrayOf(false, false)
+        CookieManager.getInstance().removeAllCookies { ok ->
+            cookieOk[0] = ok
+            cookies.countDown()
+        }
+        CookieManager.getInstance().removeSessionCookies {
+            cookieOk[1] = true
+            cookies.countDown()
+        }
+        return try {
+            cookies.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+            wv?.clearCache(true)
+            wv?.clearHistory()
+            wv?.clearFormData()
+            cookieOk[0] && cookieOk[1]
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
     }
 
     private class LemmaWebViewClient(

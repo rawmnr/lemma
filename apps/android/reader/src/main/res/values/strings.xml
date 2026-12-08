@@ -10,4 +10,5 @@
     <string name="retry">Retry</string>
     <string name="navigation_blocked">Blocked: outside the configured LEMMA server</string>
     <string name="load_error_format">Cannot reach %1$s (%2$s). Connect once while online; downloaded lessons remain available offline.</string>
+    <string name="server_url_wipe_failed">Could not fully clear the previous server data. Try again; the app will not connect until cleanup completes.</string>
 </resources>

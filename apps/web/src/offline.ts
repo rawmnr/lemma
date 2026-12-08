@@ -1,14 +1,23 @@
-import type { PublishedDocument } from "@lemma/contracts";
+import {
+  publishedDocumentSchema,
+  type PublishedDocument,
+} from "@lemma/contracts";
 
 /**
  * Explicit offline downloads for immutable published lessons, kept in browser
  * storage only (Cache API + localStorage manifest; no second persistence
  * stack). Storage is partitioned by server origin (browser storage is
- * origin-scoped) and by account: every lesson cache key embeds the account
- * id, and clearOfflineData() is called on logout and account switch.
+ * origin-scoped) and by account: every lesson cache key and manifest entry
+ * embeds the account id, and clearOfflineData() runs on logout, account
+ * switch and revoked sessions.
+ *
+ * Reads are owner-scoped: readCachedLesson() only ever matches the exact
+ * origin+account key. A generation counter makes downloads that race a
+ * logout/cleanup fail closed instead of repopulating a cleared cache.
  */
 export const OFFLINE_CACHE = "lemma-offline-v1";
 const MANIFEST_KEY = "lemma-offline:manifest:v1";
+const GENERATION_KEY = "lemma-offline:generation:v1";
 const OFFLINE_PREFIX = "/__lemma_offline__/";
 
 export interface OfflineEntry {
@@ -33,12 +42,30 @@ function hasCacheApi(): boolean {
   return typeof caches !== "undefined";
 }
 
+function currentGeneration(): number {
+  try {
+    const raw = window.localStorage.getItem(GENERATION_KEY);
+    const value = raw === null ? 0 : Number(raw);
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function readManifest(): OfflineEntry[] {
   try {
     const raw = window.localStorage.getItem(MANIFEST_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as OfflineEntry[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is OfflineEntry =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as OfflineEntry).docId === "string" &&
+        typeof (entry as OfflineEntry).userId === "string" &&
+        typeof (entry as OfflineEntry).revisionId === "string",
+    );
   } catch {
     return [];
   }
@@ -47,9 +74,22 @@ function readManifest(): OfflineEntry[] {
 function writeManifest(entries: OfflineEntry[]): void {
   try {
     window.localStorage.setItem(MANIFEST_KEY, JSON.stringify(entries));
-  } catch {
-    /* storage full or unavailable; the cache entries remain authoritative */
+  } catch (err) {
+    throw new Error(
+      `Offline manifest could not be stored: ${err instanceof Error ? err.message : "storage unavailable"}`,
+      { cause: err },
+    );
   }
+}
+
+/** Upsert one entry per (account, document); other entries are preserved. */
+function upsertManifestEntry(entry: OfflineEntry): void {
+  const entries = readManifest().filter(
+    (existing) =>
+      !(existing.userId === entry.userId && existing.docId === entry.docId),
+  );
+  entries.push(entry);
+  writeManifest(entries);
 }
 
 export async function listDownloads(userId: string): Promise<OfflineEntry[]> {
@@ -94,8 +134,12 @@ export function collectRendererAssetUrls(
 }
 
 /**
- * Downloads one published lesson plus the renderer assets currently in use
- * into the offline cache. Requires a live authenticated session.
+ * Downloads one published lesson plus the required renderer assets into the
+ * offline cache. Requires a live authenticated session. The stored document
+ * is validated against the published-document contract, every required asset
+ * must be stored, and the manifest write must succeed before this resolves;
+ * any failure rejects with an explicit message. A download that races a
+ * logout/cleanup (generation changed) fails closed and stores nothing.
  */
 export async function downloadLesson(
   userId: string,
@@ -104,8 +148,10 @@ export async function downloadLesson(
   revisionId: string,
   assetUrls: string[],
 ): Promise<void> {
-  if (!hasCacheApi()) throw new Error("Offline storage is unavailable");
-  const cache = await caches.open(OFFLINE_CACHE);
+  if (!hasCacheApi()) {
+    throw new Error("Offline storage is unavailable in this browser");
+  }
+  const generation = currentGeneration();
   const response = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
     credentials: "include",
   });
@@ -114,20 +160,64 @@ export async function downloadLesson(
       `Download failed (${response.status} ${response.statusText})`,
     );
   }
-  await cache.put(
-    lessonStorageKey(window.location.origin, userId, docId),
-    response,
-  );
+  let document: PublishedDocument;
+  try {
+    document = publishedDocumentSchema.parse(await response.clone().json());
+  } catch {
+    throw new Error("Downloaded lesson failed contract validation");
+  }
+  if (document.id !== docId || document.revisionId !== revisionId) {
+    throw new Error("Downloaded lesson identity does not match the request");
+  }
+
+  // Fetch all required assets first so a missing one fails the whole download.
+  const stored: { url: string; response: Response }[] = [];
+  const failures: string[] = [];
   for (const asset of assetUrls) {
     try {
       const assetResponse = await fetch(asset, { credentials: "include" });
-      if (assetResponse.ok) await cache.put(asset, assetResponse);
-    } catch {
-      /* a single missing asset must not fail the whole download */
+      if (!assetResponse.ok) throw new Error(`${assetResponse.status}`);
+      stored.push({ url: asset, response: assetResponse });
+    } catch (err) {
+      failures.push(
+        `${asset} (${err instanceof Error ? err.message : "fetch failed"})`,
+      );
     }
   }
-  const entries = readManifest().filter((entry) => entry.userId !== userId);
-  entries.push({
+  if (failures.length > 0) {
+    throw new Error(`Required renderer assets failed: ${failures.join(", ")}`);
+  }
+
+  if (currentGeneration() !== generation) {
+    throw new Error("Offline storage was cleared during the download");
+  }
+  let cache: Cache;
+  try {
+    cache = await caches.open(OFFLINE_CACHE);
+  } catch (err) {
+    throw new Error(
+      `Offline cache could not be opened: ${err instanceof Error ? err.message : "storage unavailable"}`,
+      { cause: err },
+    );
+  }
+  try {
+    await cache.put(
+      lessonStorageKey(window.location.origin, userId, docId),
+      response,
+    );
+    for (const { url, response: assetResponse } of stored) {
+      await cache.put(url, assetResponse);
+    }
+  } catch (err) {
+    throw new Error(
+      `Offline cache write failed: ${err instanceof Error ? err.message : "storage unavailable"}`,
+      { cause: err },
+    );
+  }
+  if (currentGeneration() !== generation) {
+    throw new Error("Offline storage was cleared during the download");
+  }
+  upsertManifestEntry({
     docId,
     revisionId,
     title,
@@ -135,33 +225,67 @@ export async function downloadLesson(
     downloadedAt: new Date().toISOString(),
     assets: assetUrls,
   });
-  writeManifest(entries);
 }
 
-/** Reads a downloaded lesson from the offline cache; null when absent. */
+/**
+ * Owner-scoped read of a downloaded lesson. Returns the validated document or
+ * null when absent or invalid; never falls back to another account's entry.
+ */
 export async function readCachedLesson(
   userId: string,
   docId: string,
 ): Promise<PublishedDocument | null> {
-  if (!hasCacheApi()) return null;
+  if (!hasCacheApi() || !userId) return null;
   try {
     const cache = await caches.open(OFFLINE_CACHE);
     const response = await cache.match(
       lessonStorageKey(window.location.origin, userId, docId),
     );
     if (!response) return null;
-    return (await response.json()) as PublishedDocument;
+    const parsed = publishedDocumentSchema.safeParse(await response.json());
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }
 }
 
-/** Deletes all private offline content (downloaded lessons and assets). */
+/**
+ * Verifies a download is actually usable: manifest entry plus a valid cached
+ * document and every required asset present in the cache.
+ */
+export async function verifyDownloaded(
+  userId: string,
+  docId: string,
+): Promise<boolean> {
+  const entry = (await listDownloads(userId)).find((e) => e.docId === docId);
+  if (!entry) return false;
+  const document = await readCachedLesson(userId, docId);
+  if (!document || document.revisionId !== entry.revisionId) return false;
+  if (!hasCacheApi()) return false;
+  try {
+    const cache = await caches.open(OFFLINE_CACHE);
+    for (const asset of entry.assets) {
+      if (!(await cache.match(asset))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Deletes all private offline content (downloaded lessons, assets, manifest)
+ * and bumps the generation counter so in-flight downloads fail closed.
+ */
 export async function clearOfflineData(): Promise<void> {
   try {
+    window.localStorage.setItem(
+      GENERATION_KEY,
+      String(currentGeneration() + 1),
+    );
     window.localStorage.removeItem(MANIFEST_KEY);
   } catch {
-    /* ignore */
+    /* storage unavailable; the cache deletion below still applies */
   }
   if (hasCacheApi()) {
     try {

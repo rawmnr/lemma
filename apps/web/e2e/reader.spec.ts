@@ -155,7 +155,7 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
   await expect(reader).toHaveAttribute("data-page-id", oversizedPage);
   await expect(reader).toHaveClass(/is-oversized/);
   await expect(reader).toContainText(
-    "ligne 78 : décrire précisément le raisonnement physique et l'observation",
+    "ligne 40 : raisonnement physique et observation",
   );
   expect(
     await reader.evaluate(

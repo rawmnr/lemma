@@ -3,30 +3,54 @@ import { scientificLesson } from "./fixtures/scientific-lesson";
 
 const documentId = scientificLesson.id;
 
+const meLearner = {
+  id: "offline-user",
+  name: "Learner",
+  email: "offline@lemma.test",
+  role: "learner",
+};
+
+function mockApi(context: import("@playwright/test").BrowserContext) {
+  void context.route("**/api/me", (route) =>
+    route.fulfill({ json: meLearner }),
+  );
+  void context.route(`**/api/documents/${documentId}`, (route) =>
+    route.fulfill({ json: scientificLesson }),
+  );
+  void context.route("**/api/documents", (route) =>
+    route.fulfill({ json: [scientificLesson] }),
+  );
+  void context.route("**/api/auth/sign-out", (route) =>
+    route.fulfill({ json: { success: true } }),
+  );
+}
+
+// Playwright route mocks fulfill even while the context is offline, so a
+// realistic disconnect also unrouts the API mocks: requests then fail at the
+// emulated network layer, as they would on a real disconnected device.
+async function disconnect(context: import("@playwright/test").BrowserContext) {
+  await context.setOffline(true);
+  await context.unroute("**/api/me");
+  await context.unroute(`**/api/documents/${documentId}`);
+  await context.unroute("**/api/documents");
+  await context.unroute("**/api/auth/sign-out");
+}
+
+async function storageState(page: import("@playwright/test").Page) {
+  return page.evaluate(async () => ({
+    caches: (await caches.keys()).filter((key) =>
+      key.startsWith("lemma-offline"),
+    ),
+    manifest: window.localStorage.getItem("lemma-offline:manifest:v1"),
+    account: window.localStorage.getItem("lemma:last-account:v1"),
+  }));
+}
+
 test("downloaded lesson reopens offline and private cache clears on sign-out", async ({
   page,
   context,
 }) => {
-  await context.route("**/api/me", (route) =>
-    route.fulfill({
-      json: {
-        id: "offline-user",
-        name: "Learner",
-        email: "offline@lemma.test",
-        role: "learner",
-      },
-    }),
-  );
-  await context.route(`**/api/documents/${documentId}`, (route) =>
-    route.fulfill({ json: scientificLesson }),
-  );
-  await context.route("**/api/documents", (route) =>
-    route.fulfill({ json: [scientificLesson] }),
-  );
-  await context.route("**/api/auth/sign-out", (route) =>
-    route.fulfill({ json: { success: true } }),
-  );
-
+  mockApi(context);
   await page.goto(`/#/documents/${documentId}`);
   // Wait for the offline service worker to control the origin.
   await page.evaluate(() => navigator.serviceWorker.ready);
@@ -51,7 +75,7 @@ test("downloaded lesson reopens offline and private cache clears on sign-out", a
 
   // Disconnect, force-reload: the shell, the lesson and the math renderer
   // assets must all come from browser storage.
-  await context.setOffline(true);
+  await disconnect(context);
   await page.reload();
   await expect(
     page.getByRole("status").filter({ hasText: "Offline" }).first(),
@@ -60,6 +84,10 @@ test("downloaded lesson reopens offline and private cache clears on sign-out", a
     page.getByRole("heading", { name: "La conservation de l'énergie" }),
   ).toBeVisible();
   await expect(page.locator(".reader-page .math-display .katex")).toBeVisible();
+  // The lesson came from the owner-scoped offline cache, not the network.
+  await expect(
+    page.getByRole("status").filter({ hasText: "downloaded copy" }).first(),
+  ).toBeVisible();
   const counter = page
     .getByRole("navigation", { name: "Page navigation" })
     .locator("span");
@@ -69,17 +97,110 @@ test("downloaded lesson reopens offline and private cache clears on sign-out", a
 
   // Reconnect: sign-out must clear the private offline cache and manifest.
   await context.setOffline(false);
+  mockApi(context);
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
-  const remaining = await page.evaluate(async () => {
-    const keys = await caches.keys();
-    return {
-      caches: keys.filter((key) => key.startsWith("lemma-offline")),
-      manifest: window.localStorage.getItem("lemma-offline:manifest:v1"),
-      account: window.localStorage.getItem("lemma:last-account:v1"),
-    };
-  });
+  const remaining = await storageState(page);
   expect(remaining.caches).toEqual([]);
   expect(remaining.manifest).toBeNull();
   expect(remaining.account).toBeNull();
+});
+
+test("cold offline launch at / with Android UA reaches downloaded lessons", async ({
+  browser,
+}) => {
+  const androidContext = await browser.newContext({
+    userAgent: "Mozilla/5.0 (Linux; Android 12; BOOX Go 10.3) LEMMAApp/1.0",
+    viewport: { width: 1404, height: 1872 },
+  });
+  mockApi(androidContext);
+  const page = await androidContext.newPage();
+
+  // Online cold launch at the root, then download the lesson.
+  await page.goto("/");
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  // The Android shell keeps compact navigation but drops header/footer.
+  await expect(page.locator("html")).toHaveAttribute(
+    "data-lemma-shell",
+    "android",
+  );
+  await expect(page.getByRole("button", { name: "Library" })).toBeVisible();
+  await page.goto(`/#/documents/${documentId}`);
+  await page.getByRole("button", { name: "Download for offline" }).click();
+  await expect(
+    page.getByRole("button", { name: "Downloaded for offline" }),
+  ).toBeVisible();
+
+  // Cold offline launch from the root, as the Android app does.
+  await disconnect(androidContext);
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Downloaded lessons" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Offline" }).first(),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: /La conservation de l'énergie/ })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "La conservation de l'énergie" }),
+  ).toBeVisible();
+  await expect(page.locator(".reader-page .math-display .katex")).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "downloaded copy" }).first(),
+  ).toBeVisible();
+  await androidContext.close();
+});
+
+test("revoked session on reconnect clears private cache and shows sign-in", async ({
+  page,
+  context,
+}) => {
+  mockApi(context);
+  await page.goto(`/#/documents/${documentId}`);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.getByRole("button", { name: "Download for offline" }).click();
+  await expect(
+    page.getByRole("button", { name: "Downloaded for offline" }),
+  ).toBeVisible();
+
+  // Server-side revocation: /api/me now answers 401.
+  await context.unroute("**/api/me");
+  await context.route("**/api/me", (route) =>
+    route.fulfill({ status: 401, json: { message: "revoked" } }),
+  );
+  // Reconnect/resume triggers revalidation.
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  const state = await storageState(page);
+  expect(state.caches).toEqual([]);
+  expect(state.manifest).toBeNull();
+  expect(state.account).toBeNull();
+});
+
+test("failed-network logout does not resurrect the account on cold offline start", async ({
+  page,
+  context,
+}) => {
+  mockApi(context);
+  await page.goto("/");
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+
+  // Go offline, then sign out: the server call fails, local cleanup must run.
+  await disconnect(context);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  let state = await storageState(page);
+  expect(state.account).toBeNull();
+  expect(state.manifest).toBeNull();
+
+  // Cold offline restart: the account must stay signed out.
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
+  state = await storageState(page);
+  expect(state.account).toBeNull();
+  expect(state.caches).toEqual([]);
 });

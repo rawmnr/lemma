@@ -43,11 +43,13 @@ Deliver the desktop browser reader for published lessons. Use one versioned BOOX
 
 Exit gate for this increment: the French scientific fixture passes the browser pagination, math-safety, content-coverage, geometry-stability, navigation, and reopen checks. This browser gate is met; it does not qualify the physical BOOX or the full reader MVP.
 
-### P1.1-C — BOOX reader integration (`P1_1_C_IN_PROGRESS`)
+### P1.1-C — BOOX reader integration (`P1_1_C_SOFTWARE_READY`; `BOOX_HARDWARE_PENDING`)
 
 Deliver an installable production Android app (`org.lemma.app`, Gradle module `apps/android/reader`; the Hardware Lab `:app` stays unchanged) that loads the existing web app in a hardened WebView: one persistent HTTPS server URL (Tailscale Serve compatible), same-origin Better Auth cookie sessions, navigation and network requests restricted to the configured origin, TLS never bypassed, no file access or JavaScript bridges. Offline reopen of explicitly downloaded immutable lessons reuses browser storage (Cache API + service worker shell), partitioned by server origin and account, cleared on logout/account switch and on revoked sessions. The reader shell adapts to the tablet viewport (minimal chrome, monochrome, no animation) without changing the `boox-go103-v1` layout contract.
 
-Exit gate for this increment: baseline APK builds and installs; sign-in, library, lesson reading with math and stable normalized geometry on the configured server; download → disconnect → force-stop → offline reopen; session persistence and account/cache isolation verified; on-device BOOX run recorded when hardware is available. Real-provider validation and P0-H hardware gates remain open. No ONYX, ink, Ask, voice or P1.2 scope.
+Software gate met on `p1/boox-reader`: the `:reader` APK (`org.lemma.app`) builds from the pinned toolchain; the WebView shell restricts navigation/network to the configured HTTPS origin and never bypasses TLS; the service worker covers public shell/static assets only while downloaded lessons are read through owner-scoped browser-storage keys; private cache is cleared on logout, account switch and revoked (401) sessions and survives a failed-network logout without resurrecting the account; reconnect/resume revalidates the session; downloaded lessons are reachable from a cold offline launch at `/` with compact library/sign-out navigation. Automated evidence: reader JVM tests, web vitest, Playwright offline/cold-start/revocation e2e, Android and platform CI.
+
+Pending, not claimed: physical BOOX Go 10.3 run (`BOOX_HARDWARE_PENDING` — firmware, WebView version, screenshots, on-device limitations), live-server sign-in against a deployed instance, and real-provider validation. P0-H hardware gates remain open. No ONYX, ink, Ask, voice or P1.2 scope.
 
 ### Future increments (not started)
 

@@ -668,9 +668,19 @@ h4 {
    animation, monochrome e-ink friendly. The BOOX pagination contract
    (boox-go103-v1 profile) is unchanged. */
 html[data-lemma-shell="android"] header,
-html[data-lemma-shell="android"] .nav,
 html[data-lemma-shell="android"] footer {
   display: none;
+}
+/* Compact navigation stays available in the Android shell: library and
+   sign-out must remain reachable from a cold offline launch at "/". */
+html[data-lemma-shell="android"] .nav {
+  padding: 6px 0;
+  gap: 6px;
+}
+html[data-lemma-shell="android"] .nav button {
+  min-height: 40px;
+  padding: 4px 10px;
+  font-size: 13px;
 }
 html[data-lemma-shell="android"] main {
   width: 100%;

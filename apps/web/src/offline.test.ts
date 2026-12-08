@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PublishedDocument } from "@lemma/contracts";
 
 import {
   clearOfflineData,
   collectRendererAssetUrls,
   downloadLesson,
-  isDownloaded,
   lessonStorageKey,
   listDownloads,
   OFFLINE_CACHE,
   readCachedLesson,
+  verifyDownloaded,
 } from "./offline";
 
 const ORIGIN = "https://lemma.example.org";
@@ -18,11 +19,14 @@ class FakeCache {
   async put(request: Request | string, response: Response): Promise<void> {
     this.store.set(
       typeof request === "string" ? request : request.url,
-      response,
+      response.clone(),
     );
   }
   async match(request: Request | string): Promise<Response | undefined> {
-    return this.store.get(typeof request === "string" ? request : request.url);
+    const stored = this.store.get(
+      typeof request === "string" ? request : request.url,
+    );
+    return stored?.clone();
   }
   async keys(): Promise<Request[]> {
     return [...this.store.keys()].map((url) => new Request(url));
@@ -31,7 +35,9 @@ class FakeCache {
 
 class FakeCacheStorage {
   readonly caches = new Map<string, FakeCache>();
+  failOpen = false;
   async open(name: string): Promise<FakeCache> {
+    if (this.failOpen) throw new Error("disk full");
     let cache = this.caches.get(name);
     if (!cache) {
       cache = new FakeCache();
@@ -69,33 +75,67 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const doc = {
-  id: "20000000-0000-4000-8000-000000000001",
-  revisionId: "30000000-0000-4000-8000-000000000001",
-  publishedAt: "2026-12-01T10:00:00.000Z",
-  ast: {
-    version: 1 as const,
-    title: "La conservation de l'énergie",
-    summary: "Résumé",
-    blocks: [
-      {
-        id: "10000000-0000-4000-8000-000000000001",
-        type: "paragraph" as const,
-        text: "La relation $E = mc^2$.",
-      },
-    ],
-  },
-};
+function makeDoc(
+  id: string,
+  revisionId: string,
+  title: string,
+): PublishedDocument {
+  return {
+    id,
+    revisionId,
+    publishedAt: "2026-12-01T10:00:00.000Z",
+    ast: {
+      version: 1,
+      title,
+      summary: "Résumé",
+      blocks: [
+        {
+          id: "10000000-0000-4000-8000-000000000001",
+          type: "paragraph",
+          text: "La relation $E = mc^2$.",
+        },
+      ],
+    },
+  };
+}
+
+const docA = makeDoc(
+  "20000000-0000-4000-8000-000000000001",
+  "30000000-0000-4000-8000-000000000001",
+  "Leçon A",
+);
+const docB = makeDoc(
+  "20000000-0000-4000-8000-000000000002",
+  "30000000-0000-4000-8000-000000000002",
+  "Leçon B",
+);
+
+function stubFetch(
+  docs: Record<string, PublishedDocument>,
+  assetsFail = false,
+) {
+  return vi.fn(async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    for (const [id, doc] of Object.entries(docs)) {
+      if (url.includes(`/api/documents/${id}`)) {
+        return new Response(JSON.stringify(doc), { status: 200 });
+      }
+    }
+    if (url.includes("/api/")) return new Response("no", { status: 401 });
+    if (assetsFail) return new Response("missing", { status: 404 });
+    return new Response("asset-bytes", { status: 200 });
+  });
+}
 
 describe("lessonStorageKey", () => {
   it("partitions keys by server origin and account", () => {
-    const key = lessonStorageKey(ORIGIN, "user-a", doc.id);
+    const key = lessonStorageKey(ORIGIN, "user-a", docA.id);
     expect(key).toContain(ORIGIN);
     expect(key).toContain("user-a");
-    expect(key).toContain(doc.id);
-    expect(lessonStorageKey(ORIGIN, "user-b", doc.id)).not.toBe(key);
+    expect(key).toContain(docA.id);
+    expect(lessonStorageKey(ORIGIN, "user-b", docA.id)).not.toBe(key);
     expect(
-      lessonStorageKey("https://other.example.org", "user-a", doc.id),
+      lessonStorageKey("https://other.example.org", "user-a", docA.id),
     ).not.toBe(key);
   });
 });
@@ -103,41 +143,115 @@ describe("lessonStorageKey", () => {
 describe("offline lesson download and cache", () => {
   it("stores the lesson under an account-scoped key and reads it back", async () => {
     installGlobals();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify(doc), { status: 200 })),
-    );
-    await downloadLesson("user-a", doc.id, doc.ast.title, doc.revisionId, [
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
       `${ORIGIN}/assets/KaTeX_Main-Regular.woff2`,
     ]);
-    expect(await isDownloaded("user-a", doc.id)).toBe(true);
-    expect(await isDownloaded("user-b", doc.id)).toBe(false);
-    const cached = await readCachedLesson("user-a", doc.id);
-    expect(cached?.revisionId).toBe(doc.revisionId);
-    expect(await readCachedLesson("user-b", doc.id)).toBeNull();
-    expect((await listDownloads("user-a")).map((entry) => entry.docId)).toEqual(
-      [doc.id],
-    );
+    expect(await verifyDownloaded("user-a", docA.id)).toBe(true);
+    expect(await verifyDownloaded("user-b", docA.id)).toBe(false);
+    const cached = await readCachedLesson("user-a", docA.id);
+    expect(cached?.revisionId).toBe(docA.revisionId);
+    expect(await readCachedLesson("user-b", docA.id)).toBeNull();
   });
 
-  it("caches renderer assets under their real URLs", async () => {
-    const { cacheStorage } = installGlobals();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/api/documents/")) {
-          return new Response(JSON.stringify(doc), { status: 200 });
-        }
-        return new Response("font-bytes", { status: 200 });
-      }),
+  it("keeps multiple lessons for one account in the manifest (upsert)", async () => {
+    installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
     );
+    await downloadLesson(
+      "user-a",
+      docB.id,
+      docB.ast.title,
+      docB.revisionId,
+      [],
+    );
+    const entries = await listDownloads("user-a");
+    expect(entries.map((entry) => entry.docId).sort()).toEqual(
+      [docA.id, docB.id].sort(),
+    );
+    // Re-downloading the same lesson replaces its entry instead of duplicating it.
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    const after = await listDownloads("user-a");
+    expect(after).toHaveLength(2);
+    expect(await readCachedLesson("user-a", docB.id)).toMatchObject({
+      revisionId: docB.revisionId,
+    });
+  });
+
+  it("keeps other accounts' manifest entries and isolates their content", async () => {
+    installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    await downloadLesson(
+      "user-b",
+      docB.id,
+      docB.ast.title,
+      docB.revisionId,
+      [],
+    );
+    expect((await listDownloads("user-a")).map((e) => e.docId)).toEqual([
+      docA.id,
+    ]);
+    expect((await listDownloads("user-b")).map((e) => e.docId)).toEqual([
+      docB.id,
+    ]);
+    expect(await readCachedLesson("user-b", docA.id)).toBeNull();
+    expect(await readCachedLesson("user-a", docB.id)).toBeNull();
+  });
+
+  it("caches required renderer assets under their real URLs", async () => {
+    const { cacheStorage } = installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
     const asset = `${ORIGIN}/assets/KaTeX_Main-Regular.woff2`;
-    await downloadLesson("user-a", doc.id, doc.ast.title, doc.revisionId, [
+    await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
       asset,
     ]);
     const cache = await cacheStorage.open(OFFLINE_CACHE);
     expect(await cache.match(asset)).toBeTruthy();
+  });
+
+  it("fails the whole download when a required asset is missing", async () => {
+    installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }, true));
+    await expect(
+      downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
+        `${ORIGIN}/assets/KaTeX_Main-Regular.woff2`,
+      ]),
+    ).rejects.toThrow("Required renderer assets failed");
+    expect(await listDownloads("user-a")).toEqual([]);
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
+  });
+
+  it("rejects a download whose payload fails contract validation", async () => {
+    installGlobals();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ bogus: true }), { status: 200 }),
+      ),
+    );
+    await expect(
+      downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, []),
+    ).rejects.toThrow("contract validation");
   });
 
   it("fails the download when the server rejects the request", async () => {
@@ -147,23 +261,78 @@ describe("offline lesson download and cache", () => {
       vi.fn(async () => new Response("no", { status: 401 })),
     );
     await expect(
-      downloadLesson("user-a", doc.id, doc.ast.title, doc.revisionId, []),
+      downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, []),
     ).rejects.toThrow("401");
-    expect(await isDownloaded("user-a", doc.id)).toBe(false);
+    expect(await listDownloads("user-a")).toEqual([]);
+  });
+
+  it("reports storage failures explicitly instead of reporting success", async () => {
+    const { cacheStorage } = installGlobals();
+    cacheStorage.failOpen = true;
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    await expect(
+      downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, []),
+    ).rejects.toThrow("Offline cache could not be opened");
+    expect(await listDownloads("user-a")).toEqual([]);
+  });
+
+  it("fails closed when the cache is cleared mid-download (logout race)", async () => {
+    const { cacheStorage } = installGlobals();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes(`/api/documents/${docA.id}`)) {
+          await gate; // simulate a slow download racing a logout
+          return new Response(JSON.stringify(docA), { status: 200 });
+        }
+        return new Response("asset-bytes", { status: 200 });
+      }),
+    );
+    const pending = downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    await clearOfflineData(); // logout during the in-flight download
+    release();
+    await expect(pending).rejects.toThrow("cleared during the download");
+    expect(await cacheStorage.keys()).not.toContain(OFFLINE_CACHE);
+    expect(await listDownloads("user-a")).toEqual([]);
+  });
+
+  it("rejects invalid cached payloads on read", async () => {
+    const { cacheStorage } = installGlobals();
+    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    await cache.put(
+      lessonStorageKey(ORIGIN, "user-a", docA.id),
+      new Response(JSON.stringify({ bogus: true }), { status: 200 }),
+    );
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
+    expect(await verifyDownloaded("user-a", docA.id)).toBe(false);
   });
 
   it("clearOfflineData removes the cache and the manifest", async () => {
     const { cacheStorage, local } = installGlobals();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify(doc), { status: 200 })),
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
     );
-    await downloadLesson("user-a", doc.id, doc.ast.title, doc.revisionId, []);
-    expect(local.size).toBe(1);
+    expect(local.size).toBeGreaterThan(0);
     await clearOfflineData();
     expect(await cacheStorage.keys()).not.toContain(OFFLINE_CACHE);
-    expect(local.size).toBe(0);
-    expect(await readCachedLesson("user-a", doc.id)).toBeNull();
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
+    expect(local.get("lemma-offline:manifest:v1")).toBeUndefined();
   });
 });
 

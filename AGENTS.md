@@ -10,7 +10,7 @@ Read [product vision](docs/product.md), [architecture](docs/architecture.md), [r
 
 Implement only P1.1-C in the [MVP specification](docs/mvp-spec.md): a minimal production Android shell (`org.lemma.app`, Gradle module `apps/android/reader`; the Hardware Lab `:app` stays unchanged) that loads the existing web app in a hardened WebView against one configured HTTPS server, with same-origin Better Auth sessions, origin-restricted navigation, explicit offline download/reopen of published lessons in browser storage, and the tablet-adapted reader shell. Do not start P1.2, ONYX integration, ink, Ask, voice, or the learning core.
 
-P1.1-A is software-qualified and P1.1-B is browser-qualified; real-provider validation remains pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
+P1.1-A is software-qualified, P1.1-B is browser-qualified and P1.1-C is software-ready (`P1_1_C_SOFTWARE_READY`); physical BOOX validation (`BOOX_HARDWARE_PENDING`), live-server authentication and real-provider validation remain pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
 
 ## Engineering rules
 
