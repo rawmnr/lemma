@@ -291,8 +291,12 @@ export function AskPanel({
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
     detail?.conversation.state === "inconsistent";
+  // Only the open conversation's own in-flight submission blocks the form;
+  // another conversation's turn keeps running in the background.
   const pendingActive =
-    pendingTurn !== null && !isTerminal(pendingTurn.run.status);
+    pendingTurn !== null &&
+    pendingTurn.conversationId === activeConversationId &&
+    !isTerminal(pendingTurn.run.status);
 
   async function startNewConversation() {
     if (submitting || offline) return;

@@ -261,7 +261,16 @@ test(
     await expect(convBlock).toBeVisible();
     await convBlock.click();
     const resumedPanel = page.getByTestId("ask-panel");
-    await resumedPanel.getByTestId("ask-conversation-item").click();
+    // After reload the panel auto-opens the conversation when it still has an
+    // active turn; otherwise open the newest one from the list.
+    if (
+      (await resumedPanel.getByTestId("ask-conversation-open").count()) === 0
+    ) {
+      await resumedPanel.getByTestId("ask-conversation-item").first().click();
+    }
+    await expect(
+      resumedPanel.getByTestId("ask-conversation-open"),
+    ).toBeVisible();
     await expect(resumedPanel.getByTestId("ask-turn")).toHaveCount(2);
     await expect(
       resumedPanel.getByTestId("ask-turn-question").first(),
