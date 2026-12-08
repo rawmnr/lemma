@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LEMMA</string>
+    <string name="menu_server_settings">Server settings</string>
+    <string name="server_url_title">Connect to your LEMMA server</string>
+    <string name="server_url_hint">Enter the HTTPS address of your LEMMA server, for example a Tailscale Serve URL. Only HTTPS is accepted.</string>
+    <string name="server_url_field_hint">https://lemma.example.org</string>
+    <string name="server_url_invalid">Enter a valid HTTPS server address, e.g. https://lemma.tailnet.ts.net</string>
+    <string name="save_connect">Save and connect</string>
+    <string name="retry">Retry</string>
+    <string name="navigation_blocked">Blocked: outside the configured LEMMA server</string>
+    <string name="load_error_format">Cannot reach %1$s (%2$s). Connect once while online; downloaded lessons remain available offline.</string>
+</resources>

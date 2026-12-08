@@ -6,11 +6,11 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P1.1-B — Scientific Reader
+## Current phase: P1.1-C — BOOX Reader Integration
 
-Implement only the browser reader for immutable published lessons in the [MVP specification](docs/mvp-spec.md). Extend `DocumentView`; keep layout data derived from published revisions. Do not start P1.1-C, production Android, annotations, offline caching, or the future physical BOOX increment.
+Implement only P1.1-C in the [MVP specification](docs/mvp-spec.md): a minimal production Android shell (`org.lemma.app`, Gradle module `apps/android/reader`; the Hardware Lab `:app` stays unchanged) that loads the existing web app in a hardened WebView against one configured HTTPS server, with same-origin Better Auth sessions, origin-restricted navigation, explicit offline download/reopen of published lessons in browser storage, and the tablet-adapted reader shell. Do not start P1.2, ONYX integration, ink, Ask, voice, or the learning core.
 
-P1.1-A is software-qualified; real-provider validation remains pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
+P1.1-A is software-qualified and P1.1-B is browser-qualified; real-provider validation remains pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
 
 ## Engineering rules
 

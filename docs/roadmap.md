@@ -37,15 +37,21 @@ Generate a structured scientific lesson through Pi Durable. Review the private d
 
 Software qualification passed for valid and invalid output, owner isolation, replay-safe publication, immutable revisions, and the browser generate/preview/publish/reopen flow. Real-provider validation remains pending. P1.1-A does not complete global P0 or the full P1.1 exit gate.
 
-### P1.1-B — Scientific reader (`P1_1_B_IN_PROGRESS`)
+### P1.1-B — Scientific reader (`P1_1_B_BROWSER_QUALIFIED`)
 
 Deliver the desktop browser reader for published lessons. Use one versioned BOOX-oriented viewport profile, fixed measured pagination, safe local math rendering, semantic block IDs, page geometry, navigation, and local position recovery.
 
-Exit gate for this increment: the French scientific fixture passes the browser pagination, math-safety, content-coverage, geometry-stability, navigation, and reopen checks. This browser gate does not qualify the physical BOOX or the full reader MVP.
+Exit gate for this increment: the French scientific fixture passes the browser pagination, math-safety, content-coverage, geometry-stability, navigation, and reopen checks. This browser gate is met; it does not qualify the physical BOOX or the full reader MVP.
 
-### Future BOOX reader increment (not started)
+### P1.1-C — BOOX reader integration (`P1_1_C_IN_PROGRESS`)
 
-Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Add offline caching and native ink only in an authorized later increment. P0 hardware limitations remain open.
+Deliver an installable production Android app (`org.lemma.app`, Gradle module `apps/android/reader`; the Hardware Lab `:app` stays unchanged) that loads the existing web app in a hardened WebView: one persistent HTTPS server URL (Tailscale Serve compatible), same-origin Better Auth cookie sessions, navigation and network requests restricted to the configured origin, TLS never bypassed, no file access or JavaScript bridges. Offline reopen of explicitly downloaded immutable lessons reuses browser storage (Cache API + service worker shell), partitioned by server origin and account, cleared on logout/account switch and on revoked sessions. The reader shell adapts to the tablet viewport (minimal chrome, monochrome, no animation) without changing the `boox-go103-v1` layout contract.
+
+Exit gate for this increment: baseline APK builds and installs; sign-in, library, lesson reading with math and stable normalized geometry on the configured server; download → disconnect → force-stop → offline reopen; session persistence and account/cache isolation verified; on-device BOOX run recorded when hardware is available. Real-provider validation and P0-H hardware gates remain open. No ONYX, ink, Ask, voice or P1.2 scope.
+
+### Future increments (not started)
+
+Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync and Ask are authorized only in a later increment. P0 hardware limitations remain open.
 
 ## P2 — Learning core (not started)
 

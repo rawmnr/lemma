@@ -1,0 +1,259 @@
+package org.lemma.app
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.os.Bundle
+import android.util.Log
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.TextView
+import android.widget.Toast
+import androidx.webkit.WebViewFeature
+import java.io.ByteArrayInputStream
+
+/**
+ * Production reader shell: one persistent HTTPS server URL, one WebView that
+ * loads the LEMMA web app same-origin. Better Auth session cookies live in
+ * the shared CookieManager; all offline content stays in WebView browser
+ * storage partitioned by the web app per server origin and account.
+ *
+ * Hardening: navigation and network requests are restricted to the configured
+ * origin, TLS errors always cancel, no file access, no JavaScript bridges,
+ * third-party cookies disabled, cleartext traffic disabled by the manifest.
+ */
+class MainActivity : Activity() {
+
+    companion object {
+        private const val TAG = "LemmaReader"
+        private const val MENU_SERVER_SETTINGS = 1
+        private const val PREFS_NAME = "lemma_reader"
+        private const val KEY_SERVER_URL = "server_url"
+        /** User-agent token the web app uses to detect the tablet shell. */
+        private const val UA_TOKEN = "LEMMAApp/1.0"
+    }
+
+    private lateinit var config: ServerConfig
+    private lateinit var configView: View
+    private lateinit var serverInput: EditText
+    private lateinit var configError: TextView
+    private lateinit var errorView: View
+    private lateinit var errorText: TextView
+    private var webView: WebView? = null
+    private var currentOrigin: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        config = ServerConfig(
+            object : StringStore {
+                private val prefs get() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                override fun get(): String? = prefs.getString(KEY_SERVER_URL, null)
+                override fun put(value: String?) {
+                    prefs.edit().let { if (value == null) it.remove(KEY_SERVER_URL) else it.putString(KEY_SERVER_URL, value) }.apply()
+                }
+            }
+        )
+
+        configView = findViewById(R.id.config_view)
+        serverInput = findViewById(R.id.server_input)
+        configError = findViewById(R.id.config_error)
+        errorView = findViewById(R.id.error_view)
+        errorText = findViewById(R.id.error_text)
+        findViewById<Button>(R.id.save_button).setOnClickListener { saveAndConnect() }
+        findViewById<Button>(R.id.retry_button).setOnClickListener { currentOrigin?.let { loadServer(it) } }
+
+        val origin = config.getServerUrl()
+        if (origin == null) showConfig() else showWeb(origin)
+    }
+
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menu.add(0, MENU_SERVER_SETTINGS, 0, R.string.menu_server_settings)
+            .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        if (item.itemId == MENU_SERVER_SETTINGS) {
+            showConfig()
+            return true
+        }
+        return super.onOptionsItemSelected(item)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView?.onResume()
+    }
+
+    override fun onPause() {
+        webView?.onPause()
+        // Persist session cookies so sign-in survives process death.
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        webView?.destroy()
+        webView = null
+        super.onDestroy()
+    }
+
+    @Deprecated("Deprecated in API 33; back handling for minSdk 26 shell.")
+    override fun onBackPressed() {
+        val wv = webView
+        if (configView.visibility != View.VISIBLE && wv != null && wv.canGoBack()) {
+            wv.goBack()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    private fun showConfig() {
+        configView.visibility = View.VISIBLE
+        errorView.visibility = View.GONE
+        webView?.visibility = View.GONE
+        serverInput.setText(currentOrigin ?: config.getServerUrl() ?: "")
+        configError.text = ""
+    }
+
+    private fun saveAndConnect() {
+        val previous = config.getServerUrl()
+        val normalized = OriginGuard.normalizeServerUrl(serverInput.text.toString())
+        if (normalized == null) {
+            configError.setText(R.string.server_url_invalid)
+            return
+        }
+        if (previous != null && previous != normalized) {
+            // Server switch: drop every trace of the previous server,
+            // including session cookies and cached private content.
+            wipeWebViewData()
+        }
+        config.setServerUrl(normalized)
+        loadServer(normalized)
+    }
+
+    private fun showWeb(origin: String) {
+        configView.visibility = View.GONE
+        errorView.visibility = View.GONE
+        ensureWebView(origin).visibility = View.VISIBLE
+        loadServer(origin)
+    }
+
+    private fun loadServer(origin: String) {
+        currentOrigin = origin
+        errorView.visibility = View.GONE
+        val wv = ensureWebView(origin)
+        wv.visibility = View.VISIBLE
+        configView.visibility = View.GONE
+        wv.loadUrl("$origin/")
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun ensureWebView(origin: String): WebView {
+        webView?.let { return it }
+        val wv = WebView(this)
+        (findViewById<View>(R.id.root_view) as android.view.ViewGroup).addView(wv)
+        wv.settings.apply {
+            javaScriptEnabled = true // required by the React app; no bridges are exposed
+            domStorageEnabled = true // session-independent reading state + offline manifest
+            databaseEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            userAgentString = "$userAgentString $UA_TOKEN"
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+        wv.webViewClient = LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError)
+        wv.webChromeClient = WebChromeClient()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+            Log.i(TAG, "WebView service worker support present; offline shell enabled")
+        } else {
+            Log.w(TAG, "WebView lacks service worker support; offline reopen unavailable")
+        }
+        webView = wv
+        return wv
+    }
+
+    private fun onBlockedNavigation(url: String) {
+        Log.w(TAG, "Blocked navigation outside configured origin: $url")
+        Toast.makeText(this, R.string.navigation_blocked, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun onMainFrameError(description: String) {
+        errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
+        errorView.visibility = View.VISIBLE
+    }
+
+    private fun wipeWebViewData() {
+        val wv = webView
+        if (wv != null) {
+            // Clear browser storage owned by the web app (Cache API, localStorage).
+            wv.evaluateJavascript(
+                "(async () => { try { localStorage.clear(); } catch (e) {} " +
+                    "try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch (e) {} })()",
+                null,
+            )
+        }
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().removeSessionCookies(null)
+        CookieManager.getInstance().flush()
+        WebStorage.getInstance().deleteAllData()
+        wv?.clearCache(true)
+        wv?.clearHistory()
+        wv?.clearFormData()
+    }
+
+    private class LemmaWebViewClient(
+        private val origin: () -> String,
+        private val onBlocked: (String) -> Unit,
+        private val onMainFrameError: (String) -> Unit,
+    ) : WebViewClient() {
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val url = request.url.toString()
+            if (OriginGuard.isSameOrigin(origin(), url)) return false
+            onBlocked(url)
+            return true
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val url = request.url.toString()
+            if (OriginGuard.isBlockedNetworkRequest(origin(), url)) {
+                Log.w(TAG, "Blocked cross-origin request: $url")
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            }
+            return super.shouldInterceptRequest(view, request)
+        }
+
+        override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: android.net.http.SslError) {
+            // Never bypass TLS validation.
+            handler.cancel()
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+            if (request.isForMainFrame) {
+                onMainFrameError(error.description?.toString() ?: "error ${error.errorCode}")
+            }
+        }
+    }
+}

@@ -54,3 +54,31 @@ jobs:
           else
             bash ./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest
           fi
+
+  reader:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Gradle wrapper integrity
+        run: |
+          echo "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  apps/android/gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Pin Android SDK packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Run reader JVM tests and build the production APK
+        working-directory: apps/android
+        run: |
+          bash ./gradlew :reader:testDebugUnitTest :reader:assembleDebug
