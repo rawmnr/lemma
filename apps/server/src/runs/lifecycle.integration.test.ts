@@ -970,7 +970,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
           `SELECT 1 FROM pg_stat_activity
            WHERE datname = $1 AND pid <> pg_backend_pid()
              AND application_name = 'lemma-test-app'
-             AND wait_event_type = 'Lock' AND wait_event = 'Advisory'`,
+             AND wait_event_type = 'Lock' AND wait_event = 'advisory'`,
           [dbName],
         );
         if (waiting.rows.length > 0) {
@@ -992,7 +992,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
           `SELECT 1 FROM pg_stat_activity
            WHERE datname = $1 AND pid <> pg_backend_pid()
              AND application_name = 'lemma-test-app'
-             AND wait_event_type = 'Lock' AND wait_event <> 'Advisory'`,
+             AND wait_event_type = 'Lock' AND wait_event <> 'advisory'`,
           [dbName],
         );
         if (waiting.rows.length > 0) {
