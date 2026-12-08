@@ -627,6 +627,7 @@ h4 {
   min-height: 44px;
 }
 .reader-page {
+  display: flow-root;
   width: 676px;
   height: 962px;
   margin: 0 auto;
@@ -652,11 +653,13 @@ h4 {
   pointer-events: none;
 }
 .reader-flow {
+  display: flow-root;
   width: 100%;
 }
-.reader-flow > [data-block-id] {
+.reader-flow > [data-layout-item] {
   width: 100%;
 }
 .reader-page-block {
+  display: flow-root;
   overflow-wrap: anywhere;
 }

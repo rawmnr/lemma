@@ -109,6 +109,20 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
         expect(box.bottom).toBeLessThanOrEqual(1);
         expect(box.right).toBeGreaterThan(box.left);
         expect(box.bottom).toBeGreaterThan(box.top);
+        const actual = await block.evaluate((element) => {
+          const page = element.closest(".reader-page")!;
+          const rect = element.getBoundingClientRect();
+          const pageRect = page.getBoundingClientRect();
+          return {
+            left: (rect.left - pageRect.left) / pageRect.width,
+            top: (rect.top - pageRect.top) / pageRect.height,
+            right: (rect.right - pageRect.left) / pageRect.width,
+            bottom: (rect.bottom - pageRect.top) / pageRect.height,
+          };
+        });
+        for (const key of ["left", "top", "right", "bottom"] as const) {
+          expect(Math.abs(actual[key] - box[key])).toBeLessThanOrEqual(0.001);
+        }
       }
       seen.set(id!, { pageId: pageId!, geometry: geometry! });
     }
@@ -120,6 +134,19 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
   expect([...seen.keys()].sort()).toEqual(
     scientificLesson.ast.blocks.map(({ id }) => id).sort(),
   );
+  const nearCapacityBlocks = scientificLesson.ast.blocks.filter(
+    (block) => block.type === "code" && block.code.startsWith("near-capacity"),
+  );
+  expect(nearCapacityBlocks).toHaveLength(2);
+  expect(seen.get(nearCapacityBlocks[0].id)!.pageId).not.toBe(
+    seen.get(nearCapacityBlocks[1].id)!.pageId,
+  );
+  const unbrokenBlock = scientificLesson.ast.blocks.find(
+    (block) =>
+      block.type === "paragraph" &&
+      block.text.startsWith("antidisestablishmentarianism"),
+  )!;
+  expect(seen.get(unbrokenBlock.id)!.geometry).toBe("null");
   expect(oversizedPage).toBeTruthy();
   await expect(
     controls.getByRole("button", { name: "Next page" }),
@@ -183,5 +210,74 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
     await next.click();
   }
   expect(repeated.size).toBe(seen.size);
+  while (!(await counter.innerText()).startsWith("Page 2 of ")) {
+    await controls.getByRole("button", { name: "Previous page" }).click();
+  }
+  const recoveredPage = await reader.getAttribute("data-page-id");
+  const firstParagraphId = "10000000-0000-4000-8000-000000000002";
+  const originalGeometry = seen.get(firstParagraphId)!.geometry;
+  await page.addInitScript(() => {
+    if (localStorage.getItem("reader-test-font-size") !== "large") return;
+    const installStyle = () => {
+      if (!document.head) return false;
+      const style = document.createElement("style");
+      style.textContent =
+        ".reader-page, .reader-flow { font-size: 22px !important; }";
+      document.head.append(style);
+      return true;
+    };
+    if (!installStyle()) {
+      const observer = new MutationObserver(() => {
+        if (installStyle()) observer.disconnect();
+      });
+      observer.observe(document, { childList: true, subtree: true });
+    }
+  });
+  await page.evaluate(() =>
+    localStorage.setItem("reader-test-font-size", "large"),
+  );
+  await page.reload();
+  await expect(reader).toHaveAttribute("data-layout-id", /.+/);
+  const changedLayoutIdentity = await reader.getAttribute("data-layout-id");
+  expect(changedLayoutIdentity).not.toBe(layoutIdentity);
+  let changedGeometry: string | null = null;
+  while (changedGeometry === null) {
+    changedGeometry = await reader
+      .locator(`[data-block-id="${firstParagraphId}"]`)
+      .getAttribute("data-geometry");
+    if (changedGeometry !== null) break;
+    const next = controls.getByRole("button", { name: "Next page" });
+    if (await next.isDisabled()) break;
+    await next.click();
+  }
+  expect(changedGeometry).toBeTruthy();
+  expect(changedGeometry).not.toBe(originalGeometry);
+  await page.evaluate(() => localStorage.removeItem("reader-test-font-size"));
+  await page.reload();
+  await expect(reader).toHaveAttribute("data-layout-id", layoutIdentity);
+  await expect(reader).toHaveAttribute("data-page-id", recoveredPage!);
+  await expect(counter).toHaveText(`Page 2 of ${pageCount}`);
+
+  const missingId = "40000000-0000-4000-8000-000000000001";
+  let releaseMissingRequest!: () => void;
+  const missingRequest = new Promise<void>((resolve) => {
+    releaseMissingRequest = resolve;
+  });
+  await page.route(`**/api/documents/${missingId}`, async (route) => {
+    await missingRequest;
+    await route.fulfill({
+      status: 404,
+      contentType: "application/json",
+      body: JSON.stringify({ message: "Missing lesson" }),
+    });
+  });
+  await page.evaluate((id) => {
+    window.location.hash = `#/documents/${id}`;
+  }, missingId);
+  await expect(page.getByText("Loading lesson…")).toBeVisible();
+  await expect(reader).toHaveCount(0);
+  releaseMissingRequest();
+  await expect(page.getByRole("alert")).toHaveText("Missing lesson");
+  await expect(reader).toHaveCount(0);
   expect(blockedRequests).toEqual([]);
 });

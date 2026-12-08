@@ -59,6 +59,29 @@ export const scientificLesson: PublishedDocument = {
         type: "code",
         language: "text",
         code: Array.from(
+          { length: 20 },
+          (_, index) => `near-capacity first block line ${index + 1}`,
+        ).join("\n"),
+      },
+      {
+        id: blockId(19),
+        type: "code",
+        language: "text",
+        code: Array.from(
+          { length: 18 },
+          (_, index) => `near-capacity second block line ${index + 1}`,
+        ).join("\n"),
+      },
+      {
+        id: blockId(20),
+        type: "paragraph",
+        text: "antidisestablishmentarianism".repeat(128),
+      },
+      {
+        id: blockId(21),
+        type: "code",
+        language: "text",
+        code: Array.from(
           { length: 78 },
           (_, index) =>
             `ligne ${index + 1} : décrire précisément le raisonnement physique et l'observation`,

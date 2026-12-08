@@ -4,7 +4,6 @@ import katex from "katex";
 import katexCss from "katex/dist/katex.min.css?inline";
 import {
   BOOX_VIEWPORT,
-  layoutId,
   measureLayout,
   type ReaderLayout,
 } from "./readerLayout";
@@ -111,9 +110,21 @@ function Reader({
   byline?: string;
 }) {
   const flow = useRef<HTMLDivElement>(null);
-  const [layout, setLayout] = useState<ReaderLayout | null>(null);
-  const [page, setPage] = useState(0);
-  const readingKey = `lemma-reading:${layoutId(revisionId, BOOX_VIEWPORT)}`;
+  const [measurement, setMeasurement] = useState<{
+    ast: DocumentAst;
+    revisionId: string;
+    byline?: string;
+    layout: ReaderLayout;
+  } | null>(null);
+  const layout =
+    measurement?.ast === ast &&
+    measurement.revisionId === revisionId &&
+    measurement.byline === byline
+      ? measurement.layout
+      : null;
+  const [position, setPosition] = useState({ layoutId: "", page: 0 });
+  const page = layout && position.layoutId === layout.id ? position.page : 0;
+  const readingKey = layout ? `lemma-reading:${layout.id}` : "";
   const items = [
     ...(byline
       ? [
@@ -150,40 +161,54 @@ function Reader({
     void document.fonts.ready.then(() => {
       if (cancelled) return;
       frame = requestAnimationFrame(() => {
-        if (!cancelled && flow.current)
-          setLayout(measureLayout(flow.current, revisionId, BOOX_VIEWPORT));
+        if (!cancelled && flow.current) {
+          setMeasurement({
+            ast,
+            revisionId,
+            ...(byline === undefined ? {} : { byline }),
+            layout: measureLayout(flow.current, revisionId, BOOX_VIEWPORT),
+          });
+        }
       });
     });
     return () => {
       cancelled = true;
       cancelAnimationFrame(frame);
     };
-  }, [ast, revisionId]);
-
-  useEffect(() => {
-    setLayout(null);
-    setPage(0);
-    try {
-      const saved = Number(window.localStorage.getItem(readingKey));
-      if (Number.isSafeInteger(saved) && saved >= 0) setPage(saved);
-    } catch {
-      /* Reading does not depend on browser storage. */
-    }
-  }, [readingKey]);
+  }, [ast, byline, revisionId]);
 
   useEffect(() => {
     if (!layout) return;
+    const resolvedKey = `lemma-reading:${layout.id}`;
+    const previousKey = `lemma-reading:${layout.baseId}`;
+    try {
+      const saved = window.localStorage.getItem(resolvedKey);
+      const previous =
+        saved === null ? window.localStorage.getItem(previousKey) : null;
+      const stored = saved ?? previous;
+      const value = stored === null ? 0 : Number(stored);
+      const restored =
+        Number.isSafeInteger(value) && value >= 0
+          ? Math.min(value, Math.max(0, layout.pages.length - 1))
+          : 0;
+      setPosition({ layoutId: layout.id, page: restored });
+      if (saved === null && previous !== null && restored === value) {
+        window.localStorage.setItem(resolvedKey, String(restored));
+        window.localStorage.removeItem(previousKey);
+      }
+    } catch {
+      setPosition({ layoutId: layout.id, page: 0 });
+    }
+  }, [layout]);
+
+  useEffect(() => {
+    if (!layout || position.layoutId !== layout.id) return;
     try {
       window.localStorage.setItem(readingKey, String(page));
     } catch {
       /* Keep the current position in memory. */
     }
-  }, [layout, page, readingKey]);
-
-  useEffect(() => {
-    if (layout && page >= layout.pages.length)
-      setPage(Math.max(0, layout.pages.length - 1));
-  }, [layout, page]);
+  }, [layout, page, position.layoutId, readingKey]);
 
   const current = layout?.pages[page];
   const visible = current ? items.slice(current.start, current.end) : [];
@@ -197,7 +222,10 @@ function Reader({
       >
         <button
           className="secondary"
-          onClick={() => setPage((value) => Math.max(0, value - 1))}
+          onClick={() =>
+            layout &&
+            setPosition({ layoutId: layout.id, page: Math.max(0, page - 1) })
+          }
           disabled={!layout || page === 0}
         >
           Previous page
@@ -208,9 +236,11 @@ function Reader({
         <button
           className="secondary"
           onClick={() =>
-            setPage((value) =>
-              Math.min(layout ? layout.pages.length - 1 : value, value + 1),
-            )
+            layout &&
+            setPosition({
+              layoutId: layout.id,
+              page: Math.min(layout.pages.length - 1, page + 1),
+            })
           }
           disabled={!layout || page >= layout.pages.length - 1}
         >
@@ -221,7 +251,9 @@ function Reader({
         <div className="reader-flow document" ref={flow}>
           {items.map(({ id, element, heading, key }) => (
             <div
+              className="reader-page-block"
               data-block-id={id ?? undefined}
+              data-layout-item={key}
               data-heading={heading || undefined}
               key={key}
             >
@@ -236,12 +268,13 @@ function Reader({
         data-page-id={current?.id}
         aria-label={`Page ${page + 1} of ${layout?.pages.length ?? "…"}`}
       >
-        {visible.map(({ id, element }, index) => (
+        {visible.map(({ id, element, key }) => (
           <div
             className="reader-page-block"
             data-block-id={id ?? undefined}
+            data-layout-item={key}
             data-geometry={id ? JSON.stringify(current?.blocks[id]) : undefined}
-            key={id ?? `heading-${index}`}
+            key={key}
           >
             {element}
           </div>
