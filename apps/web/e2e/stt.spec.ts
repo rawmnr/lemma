@@ -237,7 +237,7 @@ test("dictate fills the editable question, never auto-submits; editing changes w
     context,
     () => ({
       status: 200,
-      json: { text: TRANSCRIPTION, model: "fake-whisper", durationMs: 42 },
+      json: { text: TRANSCRIPTION, model: "fake-whisper", latencyMs: 42 },
     }),
     sttCalls,
   );
@@ -303,7 +303,7 @@ test("a stale transcription is discarded when the conversation switches mid-flig
     await gate;
     await route.fulfill({
       status: 200,
-      json: { text: TRANSCRIPTION, model: "fake-whisper", durationMs: 1 },
+      json: { text: TRANSCRIPTION, model: "fake-whisper", latencyMs: 1 },
     });
   });
   await stubMediaDevices(page);
@@ -343,7 +343,7 @@ test("dictated follow-up inside an open conversation submits with the conversati
   sttStatusRoute(context, true);
   sttTranscribeRoute(context, () => ({
     status: 200,
-    json: { text: "And at sunset?", model: "fake-whisper", durationMs: 7 },
+    json: { text: "And at sunset?", model: "fake-whisper", latencyMs: 7 },
   }));
   await stubMediaDevices(page);
 
@@ -434,4 +434,101 @@ test("cancelling a recording sends no transcription request", async ({
   await expect(panel.getByTestId("ask-voice-toggle")).toBeEnabled();
   await expect(panel.getByLabel("Your question")).toHaveValue("");
   expect(sttCalls).toHaveLength(0);
+});
+
+test("cancel then re-record in the same conversation: the stale response is discarded", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context, { list: [conversation()] });
+  sttStatusRoute(context, true);
+  // First transcription is gated; the second answers immediately.
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let call = 0;
+  const responses = ["STALE first dictation", "Second dictation"];
+  context.route("**/api/stt/transcribe**", async (route) => {
+    const index = call++;
+    if (index === 0) await gate;
+    await route.fulfill({
+      status: 200,
+      json: {
+        text: responses[Math.min(index, responses.length - 1)]!,
+        model: "fake-whisper",
+        latencyMs: 1,
+      },
+    });
+  });
+  await stubMediaDevices(page);
+
+  const panel = await openAskPanel(page);
+  await panel.getByTestId("ask-conversation-item").click();
+  const textarea = panel.getByLabel("Follow-up question");
+
+  // First dictation: cancel while its transcription is in flight.
+  await panel.getByTestId("ask-voice-toggle").click();
+  await expect(panel.getByTestId("ask-voice-recording")).toBeVisible();
+  await panel.getByTestId("ask-voice-stop").click();
+  await expect(panel.getByTestId("ask-voice-toggle")).toBeDisabled(); // transcribing
+  await panel.getByTestId("ask-voice-cancel").click();
+  releaseFirst(); // the stale response lands after cancel
+  await expect(textarea).toHaveValue("");
+
+  // Re-record in the same conversation; only the new result may land.
+  await panel.getByTestId("ask-voice-toggle").click();
+  await panel.getByTestId("ask-voice-stop").click();
+  await expect(textarea).toHaveValue("Second dictation");
+  await expect(panel.getByTestId("ask-transcription-note")).toContainText(
+    "review and edit",
+  );
+});
+
+test("silence preserves typed text and says so explicitly", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  sttStatusRoute(context, true);
+  sttTranscribeRoute(context, () => ({
+    status: 200,
+    json: { text: "", model: "fake-whisper", latencyMs: 3 },
+  }));
+  await stubMediaDevices(page);
+
+  const panel = await openAskPanel(page);
+  const textarea = panel.getByLabel("Your question");
+  await textarea.fill("Typed by hand");
+  await panel.getByTestId("ask-voice-toggle").click();
+  await panel.getByTestId("ask-voice-stop").click();
+  await expect(panel.getByTestId("ask-transcription-note")).toContainText(
+    "No speech was recognized",
+  );
+  // The typed question survives an empty transcription.
+  await expect(textarea).toHaveValue("Typed by hand");
+});
+
+test("the configured transcription provider is named before upload", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  sttStatusRoute(context, true);
+  sttTranscribeRoute(context, () => ({ status: 200, json: {} }));
+  await stubMediaDevices(page);
+
+  const panel = await openAskPanel(page);
+  await expect(panel.getByTestId("ask-voice-provider")).toContainText(
+    "Fake STT",
+  );
 });

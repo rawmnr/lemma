@@ -2,10 +2,12 @@
  * P1.3-A speech-to-text audio validation. Guards the transcription endpoint:
  * content type must be one of the formats a Whisper-compatible provider
  * accepts, the leading magic bytes must match the declared type (a renamed
- * or mislabeled payload is rejected), the payload is size-capped, and the
- * recording duration is bounded when it can be determined from the container
- * (exact for WAV, best-effort for Matroska/WebM). Raw audio is never
- * persisted — validation works on the in-memory request body only.
+ * or mislabeled payload is rejected), and the payload is size-capped. Duration
+ * metadata is checked best-effort (exact for WAV, Matroska ticks for WebM)
+ * and only enforced when it is actually present and valid; the hard limits are
+ * the byte cap, upload deadline, execution timeout, admission limits and the
+ * browser-side recording cap. Raw audio is never persisted — validation works
+ * on the in-memory request body only.
  */
 
 export type SttAudioFormat = "webm" | "ogg" | "mp4" | "wav" | "mpeg" | "flac";
@@ -114,57 +116,95 @@ function readFloat(bytes: Uint8Array, offset: number, length: number): number {
   return Number.NaN;
 }
 
+/** Reads an EBML unsigned integer (TimestampScale), big-endian, up to 8 bytes. */
+function readUint(bytes: Uint8Array, offset: number, length: number): number {
+  if (length < 1 || length > 8 || offset + length > bytes.length) {
+    return Number.NaN;
+  }
+  let value = 0;
+  for (let i = 0; i < length; i++) {
+    value = value * 256 + bytes[offset + i]!;
+  }
+  return value;
+}
+
+/** Default Matroska TimestampScale: 1 tick = 1 ms = 1_000_000 ns. */
+export const DEFAULT_TIMESTAMP_SCALE_NS = 1_000_000;
+
+const EBML_ID = 0x1a45dfa3;
+const SEGMENT_ID = 0x18538067;
+const SEGMENT_INFO_ID = 0x1549a966;
+const TIMESTAMP_SCALE_ID = 0x2ad7b1;
+const DURATION_ID = 0x4489;
+
+export type WebmDuration =
+  { kind: "ok"; seconds: number } | { kind: "unknown" } | { kind: "invalid" };
+
 /**
- * Best-effort duration of a Matroska/WebM stream from the Segment Info
- * Duration element. Chrome's MediaRecorder writes it when the blob is
- * finalized; when absent, null means "unknown" (still bounded by payload
- * size and the execution timeout).
+ * Best-effort duration of a Matroska/WebM stream. Per the Matroska spec,
+ * SegmentInfo/Duration is expressed in segment ticks, NOT seconds:
+ * seconds = Duration * TimestampScale / 1e9, with TimestampScale defaulting
+ * to 1_000_000 ns when absent. Both fields are read regardless of their order
+ * inside SegmentInfo. Chrome's MediaRecorder writes them when the blob is
+ * finalized; when Duration is absent the duration is genuinely unknown.
+ *
+ * This is metadata inspection only, not a verified decode. The hard bounds
+ * on a recording are the byte cap, upload deadline, execution timeout and
+ * admission limits, plus the browser-side recording cap.
  */
-export function webmDurationSeconds(bytes: Uint8Array): number | null {
-  // EBML header, then the Segment element (0x18538067).
+export function webmDuration(bytes: Uint8Array): WebmDuration {
+  // EBML header, then the Segment element.
   let offset = 0;
   for (let depth = 0; depth < 2; depth++) {
     const id = readVint(bytes, offset, false);
-    if (!id) return null;
+    if (!id) return { kind: "unknown" };
     const size = readVint(bytes, offset + id.length);
-    if (!size) return null;
-    const idValue = id.value;
-    if (depth === 0 && idValue !== 0x1a45dfa3) return null; // not EBML
-    if (idValue === 0x18538067) {
-      // Segment: scan its children for SegmentInfo (0x1549A966).
+    if (!size) return { kind: "unknown" };
+    if (depth === 0 && id.value !== EBML_ID) return { kind: "unknown" }; // not EBML
+    if (id.value === SEGMENT_ID) {
+      // Segment: scan its children for SegmentInfo.
       let inner = offset + id.length + size.length;
       const end = Math.min(bytes.length, inner + size.value);
       while (inner < end) {
         const childId = readVint(bytes, inner, false);
-        if (!childId) return null;
+        if (!childId) return { kind: "unknown" };
         const childSize = readVint(bytes, inner + childId.length);
-        if (!childSize) return null;
+        if (!childSize) return { kind: "unknown" };
         const childStart = inner + childId.length + childSize.length;
-        if (childId.value === 0x1549a966) {
-          // SegmentInfo: scan for Duration (0x4489).
+        if (childId.value === SEGMENT_INFO_ID) {
+          // SegmentInfo: collect TimestampScale and Duration in any order.
+          let scaleNs: number | null = null;
+          let durationTicks: number | null = null;
           let info = childStart;
           const infoEnd = Math.min(bytes.length, childStart + childSize.value);
           while (info < infoEnd) {
             const elId = readVint(bytes, info, false);
-            if (!elId) return null;
+            if (!elId) return { kind: "unknown" };
             const elSize = readVint(bytes, info + elId.length);
-            if (!elSize) return null;
+            if (!elSize) return { kind: "unknown" };
             const elStart = info + elId.length + elSize.length;
-            if (elId.value === 0x4489) {
-              const seconds = readFloat(bytes, elStart, elSize.value);
-              return Number.isFinite(seconds) ? seconds : null;
+            if (elId.value === TIMESTAMP_SCALE_ID) {
+              scaleNs = readUint(bytes, elStart, elSize.value);
+            } else if (elId.value === DURATION_ID) {
+              durationTicks = readFloat(bytes, elStart, elSize.value);
             }
             info = elStart + elSize.value;
           }
-          return null;
+          if (durationTicks === null) return { kind: "unknown" };
+          if (!Number.isFinite(durationTicks) || durationTicks < 0) {
+            return { kind: "invalid" };
+          }
+          const scale = scaleNs ?? DEFAULT_TIMESTAMP_SCALE_NS;
+          if (!Number.isFinite(scale) || scale <= 0) return { kind: "invalid" };
+          return { kind: "ok", seconds: (durationTicks * scale) / 1e9 };
         }
         inner = childStart + childSize.value;
       }
-      return null;
+      return { kind: "unknown" };
     }
     offset = offset + id.length + size.length + size.value;
   }
-  return null;
+  return { kind: "unknown" };
 }
 
 /** Exact duration of a PCM WAV from its fmt + data chunks. */
@@ -206,14 +246,30 @@ export function wavDurationSeconds(bytes: Uint8Array): number | null {
   return null;
 }
 
-/** Duration in seconds when determinable from the container, else null. */
+/**
+ * Duration in seconds when verifiable from the container metadata, else null.
+ * WAV is exact; WebM/Matroska is best-effort (see webmDuration); other accepted
+ * containers carry no metadata we parse, so their duration is unknown and the
+ * hard byte/time/admission limits apply instead.
+ */
 export function audioDurationSeconds(
   bytes: Uint8Array,
   format: SttAudioFormat,
 ): number | null {
   if (format === "wav") return wavDurationSeconds(bytes);
-  if (format === "webm") return webmDurationSeconds(bytes);
+  if (format === "webm") {
+    const duration = webmDuration(bytes);
+    return duration.kind === "ok" ? duration.seconds : null;
+  }
   return null;
+}
+
+/** True when the container carries duration metadata that fails validation. */
+export function hasInvalidDurationMetadata(
+  bytes: Uint8Array,
+  format: SttAudioFormat,
+): boolean {
+  return format === "webm" && webmDuration(bytes).kind === "invalid";
 }
 
 /**
@@ -253,6 +309,13 @@ export function validateAudio(
       ok: false,
       code: "AUDIO_CONTENT_MISMATCH",
       message: "The audio content does not match its declared format.",
+    };
+  }
+  if (hasInvalidDurationMetadata(bytes, format)) {
+    return {
+      ok: false,
+      code: "AUDIO_INVALID_METADATA",
+      message: "The recording carries malformed duration metadata.",
     };
   }
   const durationSeconds = audioDurationSeconds(bytes, format);

@@ -583,17 +583,21 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
   const isImplementedRole = (role: CapabilityRole): boolean =>
     IMPLEMENTED_ROLES.has(role);
   /** Input modalities each role requires from a routed model. */
-  const ROLE_MODALITIES: Record<CapabilityRole, readonly ("text" | "image")[]> =
-    {
-      general_reasoning: ["text"],
-      document_generation: ["text"],
-      margin_tutoring: ["text"],
-      socratic_tutoring: ["text"],
-      structured_assessment: ["text"],
-      vision: ["text", "image"],
-      speech_to_text: ["text"],
-      ocr: ["text", "image"],
-    };
+  const ROLE_MODALITIES: Record<
+    CapabilityRole,
+    readonly ("text" | "image" | "audio")[]
+  > = {
+    general_reasoning: ["text"],
+    document_generation: ["text"],
+    margin_tutoring: ["text"],
+    socratic_tutoring: ["text"],
+    structured_assessment: ["text"],
+    vision: ["text", "image"],
+    // Speech-to-text needs an explicit audio-capable model; a plain text
+    // model is never implied to be a transcriber.
+    speech_to_text: ["audio"],
+    ocr: ["text", "image"],
+  };
 
   app.get("/routes", async (c) => {
     const adminPrincipal = adminPrincipalOf(c);

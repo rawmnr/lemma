@@ -70,7 +70,12 @@ function startFakeSttProvider(mode: {
       contentType: req.headers["content-type"] ?? null,
       body: Buffer.concat(chunks),
     });
-    if (mode.current === "hang") return; // never respond
+    if (mode.current === "hang") {
+      // Never respond; destroy the socket when the client gives up so no
+      // half-open connection lingers past the test.
+      req.on("close", () => res.destroy());
+      return;
+    }
     if (mode.current === "fail") {
       res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "boom" }));
@@ -167,7 +172,7 @@ describe.skipIf(!superUrl)(
         [id, `${id}@lemma.test`],
       );
 
-    function stubAuth(userId: string | null): Auth {
+    function stubAuth(userId: string | null, banned = false): Auth {
       return {
         handler: async () =>
           new Response(JSON.stringify({ error: "not-found" }), { status: 404 }),
@@ -181,7 +186,7 @@ describe.skipIf(!superUrl)(
                     name: "Learner",
                     email: `${userId}@lemma.test`,
                     role: "learner",
-                    banned: false,
+                    banned,
                     createdAt: new Date(),
                   },
                 },
@@ -189,16 +194,21 @@ describe.skipIf(!superUrl)(
       } as unknown as Auth;
     }
 
-    function buildApp(userId: string | null): ReturnType<typeof createApp> {
+    function buildApp(
+      userId: string | null,
+      env: Record<string, string> = {},
+      banned = false,
+    ): ReturnType<typeof createApp> {
       const config = loadConfig({
         DATABASE_URL: appUrl,
         BETTER_AUTH_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef",
+        ...env,
       });
       const ctx: AppContext = {
         config,
         db: createDb(appPool),
         pool: appPool,
-        auth: stubAuth(userId),
+        auth: stubAuth(userId, banned),
         boss: null,
         envelope,
         repo: { db: createDb(appPool), boss: null as never },
@@ -375,6 +385,7 @@ describe.skipIf(!superUrl)(
             image: false,
             tools: false,
             structured: false,
+            audio: true,
           }),
         ],
       );
@@ -528,5 +539,103 @@ describe.skipIf(!superUrl)(
         fakeMode.current = "ok";
       }
     }, 20_000);
+
+    it("rejects an oversized upload whose Content-Length lies (streamed cap is authoritative)", async () => {
+      const smallCapApp = buildApp(ownerId, {
+        LEMMA_STT_MAX_AUDIO_BYTES: "1024",
+      });
+      // Declared length is under the cap, but the actual streamed body is
+      // 5000 bytes: the incremental byte-bounded read must trip, not the
+      // header pre-check.
+      const response = await smallCapApp.request(transcribeUrl(), {
+        method: "POST",
+        headers: {
+          "content-type": "audio/webm",
+          "content-length": "5",
+          origin: "http://localhost:3000",
+        },
+        body: new Uint8Array(5_000).fill(7) as BodyInit,
+      });
+      expect(response.status).toBe(413);
+      expect(((await response.json()) as { error: string }).error).toBe(
+        "AUDIO_TOO_LARGE",
+      );
+    });
+
+    it("rejects a disabled account before reading any audio", async () => {
+      const bannedApp = buildApp(ownerId, {}, true);
+      const response = await postAudio(bannedApp);
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { error: string }).error).toBe(
+        "ACCOUNT_DISABLED",
+      );
+      // The provider was never called.
+      const before = fake.requests().length;
+      await postAudio(bannedApp);
+      expect(fake.requests().length).toBe(before);
+    });
+
+    it("reports unconfigured status when the routed provider has no credential", async () => {
+      const providerRows = (await asAdmin(
+        `SELECT id FROM app.provider_connections WHERE name = 'CI fake STT'`,
+      )) as { id: string }[];
+      const providerId = providerRows[0]!.id;
+      await asAdmin(
+        `DELETE FROM app.encrypted_secrets WHERE provider_connection_id = $1`,
+        [providerId],
+      );
+      try {
+        const status = await sttApp.request("/api/stt/status", {
+          headers: { origin: "http://localhost:3000" },
+        });
+        expect(await status.json()).toMatchObject({
+          configured: false,
+          providerName: "CI fake STT",
+        });
+        const response = await postAudio(sttApp);
+        expect(response.status).toBe(503);
+        expect(((await response.json()) as { error: string }).error).toBe(
+          "STT_MISSING_CREDENTIAL",
+        );
+      } finally {
+        await asAdmin(
+          `INSERT INTO app.encrypted_secrets (provider_connection_id, kind, key_identifier, payload)
+         VALUES ($1, 'api_key', $2, $3)`,
+          [
+            providerId,
+            envelope.keyId,
+            envelope.seal("test-stt-key", providerSecretContext(providerId)),
+          ],
+        );
+      }
+    });
+
+    it("bounds concurrent admissions per owner and releases slots after settlement", async () => {
+      // Fresh app instance: fresh in-memory admission counters.
+      const concurrentApp = buildApp(ownerId);
+      fakeMode.current = "hang";
+      try {
+        // Per-owner in-flight cap is 2: two hanging requests are admitted,
+        // the third is rejected with 429 before any provider call.
+        const hanging = [postAudio(concurrentApp), postAudio(concurrentApp)];
+        const third = await postAudio(concurrentApp);
+        expect(third.status).toBe(429);
+        expect(((await third.json()) as { error: string }).error).toBe(
+          "STT_TOO_MANY_INFLIGHT",
+        );
+        const results = await Promise.all(hanging);
+        // Both were admitted and settled (as timeouts), proving the cap is on
+        // in-flight work, not on total requests.
+        expect(results.every((r) => r.status === 504)).toBe(true);
+      } finally {
+        fakeMode.current = "ok";
+      }
+      // Slots were released on the timeout path: a fresh request succeeds.
+      const after = await postAudio(concurrentApp);
+      expect(after.status).toBe(200);
+      expect(((await after.json()) as { text: string }).text).toBe(
+        "Why is the sky blue?",
+      );
+    }, 30_000);
   },
 );

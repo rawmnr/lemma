@@ -23,7 +23,8 @@ export const sttAnchorSchema = z.strictObject({
 export const transcriptionResultSchema = z.strictObject({
   text: z.string().max(4_000),
   model: z.string().max(200).nullable(),
-  durationMs: z.number().int().nonnegative(),
+  /** Server-side processing latency of the transcription call, not audio length. */
+  latencyMs: z.number().int().nonnegative(),
 });
 
 /**

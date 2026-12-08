@@ -31,7 +31,12 @@ export interface SttServiceDeps {
 
 const OPENAI_WHISPER_BASE_URL = "https://api.openai.com/v1";
 
-/** Whether the instance has a usable speech_to_text route (read-only). */
+/**
+ * Whether the instance has a usable speech_to_text route (read-only). A route
+ * counts as configured only when the model and provider are enabled AND the
+ * provider can actually authenticate (an explicit keyless flag or a stored
+ * credential) — otherwise the first dictation would fail after upload.
+ */
 export async function getSttStatus(deps: SttServiceDeps): Promise<SttStatus> {
   const resolution = await resolveRoutedModel(deps.db, "speech_to_text");
   if (resolution.kind !== "ok") {
@@ -42,8 +47,9 @@ export async function getSttStatus(deps: SttServiceDeps): Promise<SttStatus> {
       modelName: null,
     };
   }
-  const { model, provider } = resolution.config;
-  const configured = model.enabled && provider.enabled;
+  const { model, provider, secret } = resolution.config;
+  const hasCredential = provider.keyless === true || secret !== null;
+  const configured = model.enabled && provider.enabled && hasCredential;
   return {
     implemented: true,
     configured,
@@ -186,7 +192,7 @@ export async function transcribeForAnchor(
     return {
       text: outcome.text,
       model: ref.modelId,
-      durationMs: outcome.durationMs,
+      latencyMs: outcome.latencyMs,
     };
   } catch (err) {
     if (err instanceof TranscriptionError) {

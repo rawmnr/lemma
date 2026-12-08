@@ -76,6 +76,12 @@ export const providerCapabilitiesSchema = z
     image: z.boolean(),
     tools: z.boolean(),
     structured: z.boolean(),
+    /**
+     * Audio input (e.g. speech-to-text). Optional with a `false` default so
+     * rows and clients written before P1.3-A remain valid and are simply not
+     * eligible for audio-capability routes such as `speech_to_text`.
+     */
+    audio: z.boolean().default(false),
   })
   .strict();
 const httpUrlSchema = z

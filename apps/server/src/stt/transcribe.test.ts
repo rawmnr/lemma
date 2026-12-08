@@ -19,7 +19,6 @@ const REF: SttModelRef = {
 const AUDIO = {
   bytes: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3]),
   format: "webm" as const,
-  contentType: "audio/webm",
 };
 
 function fetchReturning(
@@ -67,7 +66,7 @@ describe("transcribeAudio", () => {
       fetchFn,
     });
     expect(result.text).toBe("why is the sky blue");
-    expect(result.durationMs).toBeGreaterThanOrEqual(0);
+    expect(result.latencyMs).toBeGreaterThanOrEqual(0);
     expect(captured.url).toBe("/v1/audio/transcriptions");
     const headers = new Headers(captured.init?.headers);
     expect(headers.get("authorization")).toBe("Bearer test-key");
@@ -164,5 +163,51 @@ describe("transcribeAudio", () => {
       fetchFn,
     });
     expect(result.text).toBe("");
+  });
+
+  it("rejects an oversized provider response even with a short text field", async () => {
+    // ~300 KB of padding around a valid-looking JSON body: the byte cap must
+    // trip during the streamed read, before Zod ever sees the text.
+    const padding = "x".repeat(300 * 1024);
+    const bigBody = `{"text": "hi", "padding": "${padding}"}`;
+    const fetchFn = fetchReturning(
+      new Response(bigBody, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(
+      transcribeAudio(REF, AUDIO, {
+        signal: new AbortController().signal,
+        fetchFn,
+      }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "PROVIDER_RESPONSE_TOO_LARGE",
+    });
+  });
+
+  it("forwards only the canonical MIME type, not client-supplied parameters", async () => {
+    const captured: { url: string | null; init: RequestInit | null } = {
+      url: null,
+      init: null,
+    };
+    const fetchFn = fetchReturning(
+      new Response(JSON.stringify({ text: "ok" }), { status: 200 }),
+      captured,
+    );
+    await transcribeAudio(
+      REF,
+      { bytes: AUDIO.bytes, format: "webm" },
+      {
+        signal: new AbortController().signal,
+        fetchFn,
+      },
+    );
+    const body = Buffer.from(captured.init?.body as Uint8Array).toString(
+      "latin1",
+    );
+    expect(body).toContain("Content-Type: audio/webm\r\n");
+    expect(body).not.toContain("codecs");
   });
 });

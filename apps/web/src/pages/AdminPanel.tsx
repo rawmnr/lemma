@@ -72,6 +72,7 @@ const capabilitySummary = (c: ModelSummary["capabilities"]) =>
     c.image && "image",
     c.tools && "tools",
     c.structured && "structured",
+    c.audio && "audio",
   ]
     .filter(Boolean)
     .join(", ") || "none";
@@ -778,6 +779,7 @@ interface Caps {
   image: boolean;
   tools: boolean;
   structured: boolean;
+  audio: boolean;
 }
 
 function ModelCreate({ onCreated }: { onCreated: () => void }) {
@@ -790,6 +792,7 @@ function ModelCreate({ onCreated }: { onCreated: () => void }) {
     image: false,
     tools: false,
     structured: false,
+    audio: false,
   });
   const [contextLimit, setContextLimit] = useState("");
   const [outputLimit, setOutputLimit] = useState("");

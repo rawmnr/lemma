@@ -28,6 +28,8 @@ export interface ProviderCapabilitiesShape {
   image: boolean;
   tools: boolean;
   structured: boolean;
+  /** Audio input (speech-to-text); absent in rows written before P1.3-A. */
+  audio?: boolean;
 }
 
 export const providerConnections = app.table("provider_connections", {

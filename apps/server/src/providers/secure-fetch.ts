@@ -463,6 +463,37 @@ async function toUndiciBody(
   return body;
 }
 
+/**
+ * Adapts a Node response Readable to a web ReadableStream without the
+ * `Readable.toWeb` adapter's enqueue-after-close crash: when a request is
+ * aborted mid-response, the adapter can still receive data after the
+ * controller closed, which throws an uncaught ERR_INVALID_STATE. This pump
+ * tolerates that race and always terminates the stream.
+ */
+function guardedWebStream(source: Readable): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        for await (const chunk of source) {
+          controller.enqueue(
+            chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
+          );
+        }
+        controller.close();
+      } catch (err) {
+        try {
+          controller.error(err);
+        } catch {
+          // Controller already closed (abort race); nothing more to do.
+        }
+      }
+    },
+    cancel() {
+      source.destroy();
+    },
+  });
+}
+
 const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
   const dispatcher = init.dispatcher as ProviderDispatcher | undefined;
   const { statusCode, headers, body } = await undiciRequest(url, {
@@ -472,6 +503,8 @@ const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
     signal: init.signal,
     dispatcher: init.dispatcher as Dispatcher | undefined,
   } as Parameters<typeof undiciRequest>[1]);
+  // Never let a destroyed response body surface as an unhandled 'error' event.
+  body.on("error", () => undefined);
 
   // undici's `request` never follows redirects: a 3xx is delivered as-is.
   if (statusCode >= 300 && statusCode <= 399) {
@@ -493,7 +526,7 @@ const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
     statusCode === 204 || statusCode === 205 || statusCode === 304;
   const responseBody: BodyInit | null = noBodyStatus
     ? null
-    : (Readable.toWeb(body) as unknown as BodyInit);
+    : (guardedWebStream(body) as unknown as BodyInit);
   return new Response(responseBody, {
     status: statusCode,
     headers: toPlainHeaders(headers),

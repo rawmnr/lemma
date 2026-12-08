@@ -20,6 +20,9 @@ class FakeMediaStream {
   }
 }
 
+let recorderConstructorCalls = 0;
+let constructorThrows = false;
+
 class FakeMediaRecorder {
   static supported: string[] = ["audio/webm;codecs=opus", "audio/webm"];
   static isTypeSupported(type: string): boolean {
@@ -34,6 +37,8 @@ class FakeMediaRecorder {
     public stream: unknown,
     opts: { mimeType: string },
   ) {
+    recorderConstructorCalls += 1;
+    if (constructorThrows) throw new Error("constructor boom");
     this.mimeType = opts.mimeType;
   }
   start() {
@@ -48,15 +53,21 @@ class FakeMediaRecorder {
   }
 }
 
-function stubMedia(opts: { error?: Error } = {}) {
+function stubMedia(
+  opts: { error?: Error; getUserMedia?: () => Promise<unknown> } = {},
+) {
   const stream = new FakeMediaStream();
+  recorderConstructorCalls = 0;
+  constructorThrows = false;
   vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
   vi.stubGlobal("navigator", {
     mediaDevices: {
-      getUserMedia: async () => {
-        if (opts.error) throw opts.error;
-        return stream;
-      },
+      getUserMedia:
+        opts.getUserMedia ??
+        (async () => {
+          if (opts.error) throw opts.error;
+          return stream;
+        }),
     },
   });
   return stream;
@@ -86,13 +97,15 @@ describe("supportedMimeType", () => {
   });
 });
 
-describe("PushToTalkRecorder", () => {
-  it("records, stops and releases the microphone", async () => {
+describe("PushToTalkRecorder lifecycle", () => {
+  it("records, stops manually and releases the microphone", async () => {
     const stream = stubMedia();
     const recorder = new PushToTalkRecorder();
     await recorder.start();
     expect(recorder.state).toBe("recording");
-    const recording = await recorder.stop();
+    recorder.requestStop();
+    const recording = await recorder.resultPromise;
+    expect(recording.reason).toBe("manual");
     expect(recorder.state).toBe("idle");
     expect(recording.mimeType).toBe("audio/webm;codecs=opus");
     expect(await recording.blob.text()).toBe("fake-audio-bytes");
@@ -100,14 +113,84 @@ describe("PushToTalkRecorder", () => {
     expect(stream.tracks[0]!.stopped).toBe(true);
   });
 
-  it("cancel discards the audio and releases the microphone", async () => {
+  it("auto-stop at the cap finalizes with reason auto through the same path", async () => {
+    vi.useFakeTimers();
+    stubMedia();
+    const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
+    await recorder.start();
+    expect(recorder.state).toBe("recording");
+    await vi.advanceTimersByTimeAsync(MAX_RECORDING_MS + 1);
+    const recording = await result;
+    expect(recording.reason).toBe("auto");
+    expect(recorder.state).toBe("idle");
+    expect(await recording.blob.text()).toBe("fake-audio-bytes");
+  });
+
+  it("cancel during recording discards audio and releases the microphone", async () => {
     const stream = stubMedia();
     const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
     await recorder.start();
+    expect(recorder.state).toBe("recording");
     recorder.cancel();
+    await expect(result).rejects.toMatchObject({
+      name: "VoiceRecorderError",
+      code: "cancelled",
+    });
     expect(recorder.state).toBe("idle");
     expect(stream.tracks[0]!.stopped).toBe(true);
-    await expect(recorder.stop()).rejects.toBeInstanceOf(VoiceRecorderError);
+  });
+
+  it("a permission grant landing after cancel never starts an orphan mic", async () => {
+    let grantPermission!: (stream: unknown) => void;
+    const gate = new Promise<unknown>((resolve) => {
+      grantPermission = resolve;
+    });
+    const stream = stubMedia({ getUserMedia: () => gate });
+    const recorder = new PushToTalkRecorder();
+    const started = recorder.start();
+    const result = recorder.resultPromise;
+    expect(recorder.state).toBe("pending");
+    recorder.cancel();
+    await expect(result).rejects.toMatchObject({ code: "cancelled" });
+    // The permission prompt resolves AFTER cancel: the stream must be
+    // released and no MediaRecorder constructed.
+    grantPermission(stream);
+    await expect(started).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(recorderConstructorCalls).toBe(0);
+    expect(recorder.state).toBe("idle");
+    expect(stream.tracks[0]!.stopped).toBe(true);
+  });
+
+  it("releases tracks when the recorder constructor fails after stream acquisition", async () => {
+    const stream = stubMedia();
+    constructorThrows = true;
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
+    await expect(recorder.start()).rejects.toMatchObject({
+      name: "VoiceRecorderError",
+      code: "failed",
+    });
+    await expect(result).rejects.toMatchObject({ code: "failed" });
+    expect(recorder.state).toBe("idle");
+    expect(stream.tracks[0]!.stopped).toBe(true);
+  });
+
+  it("rejects a double start and ignores a stop while idle", async () => {
+    stubMedia();
+    const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
+    await recorder.start();
+    await expect(recorder.start()).rejects.toBeInstanceOf(VoiceRecorderError);
+    expect(recorder.state).toBe("recording");
+    recorder.requestStop();
+    const recording = await result;
+    expect(recording.reason).toBe("manual");
+    recorder.requestStop(); // already idle: no-op, must not throw
+    expect(recorder.state).toBe("idle");
   });
 
   it("maps microphone denial to an explicit error", async () => {
@@ -119,6 +202,7 @@ describe("PushToTalkRecorder", () => {
       name: "VoiceRecorderError",
       code: "denied",
     });
+    expect(recorder.state).toBe("idle");
   });
 
   it("maps a missing microphone to an explicit error", async () => {
@@ -147,16 +231,5 @@ describe("PushToTalkRecorder", () => {
     await expect(recorder.start()).rejects.toMatchObject({
       code: "unsupported",
     });
-  });
-
-  it("auto-stops at the maximum recording duration", async () => {
-    vi.useFakeTimers();
-    stubMedia();
-    const recorder = new PushToTalkRecorder();
-    const started = recorder.start();
-    await started;
-    expect(recorder.state).toBe("recording");
-    await vi.advanceTimersByTimeAsync(MAX_RECORDING_MS + 1);
-    expect(recorder.state).toBe("idle");
   });
 });

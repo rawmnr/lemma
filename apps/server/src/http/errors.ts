@@ -4,7 +4,7 @@ import { apiErrorSchema } from "@lemma/contracts";
 
 /** Statuses the public API emits (Hono's c.json needs literal status types). */
 export type HttpStatus =
-  400 | 401 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504;
+  400 | 401 | 403 | 404 | 408 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504;
 
 export class ApiError extends Error {
   constructor(

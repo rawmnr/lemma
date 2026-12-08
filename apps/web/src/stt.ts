@@ -1,13 +1,14 @@
 /**
  * P1.3-A push-to-talk recording for the Ask panel. Native browser APIs only
- * (getUserMedia + MediaRecorder): explicit start, stop, cancel, then a bounded
- * server-side transcription. The recorder releases its microphone tracks and
- * discards audio buffers on stop/cancel — raw audio is never stored. The
- * resulting text is only ever placed into the editable question input; it is
- * never submitted automatically.
+ * (getUserMedia + MediaRecorder). One cancellable capture lifecycle per
+ * recorder instance: start() returns a promise that settles exactly once —
+ * with the Recording on manual stop or auto-stop at the cap (both finalize
+ * through the same path), or with an error on cancel/failure. A generation
+ * counter fences asynchronous continuations so a permission grant or stop
+ * that lands after cancel() can never start an orphan microphone or settle
+ * a stale capture. All microphone tracks and audio buffers are released on
+ * every path — raw audio is never stored.
  */
-
-export type VoiceState = "idle" | "recording" | "transcribing";
 
 /** Hard recording cap; the server independently bounds size and duration. */
 export const MAX_RECORDING_MS = 120_000;
@@ -22,7 +23,10 @@ export const MIME_CANDIDATES: readonly string[] = [
   "audio/wav",
 ];
 
-export type VoiceErrorCode = "denied" | "no_device" | "unsupported" | "failed";
+export type RecorderState = "idle" | "pending" | "recording";
+
+export type VoiceErrorCode =
+  "denied" | "no_device" | "unsupported" | "cancelled" | "failed";
 
 export class VoiceRecorderError extends Error {
   readonly code: VoiceErrorCode;
@@ -55,131 +59,83 @@ export interface Recording {
   blob: Blob;
   mimeType: string;
   durationMs: number;
+  /** "manual" stop button or "auto" stop at the recording cap. */
+  reason: "manual" | "auto";
+}
+
+function releaseStream(stream: MediaStream | null): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) track.stop();
 }
 
 /**
- * One push-to-talk session. States: idle -> recording -> (stop) idle with a
- * Recording, or (cancel) idle with nothing. All microphone resources are
- * released as soon as recording ends, in every path.
+ * One push-to-talk capture. Lifecycle: idle -> pending (permission +
+ * recorder setup) -> recording -> idle, with the start() promise settling
+ * exactly once. cancel() invalidates the in-flight operation and releases all
+ * resources; a late permission grant is discarded, never started.
  */
 export class PushToTalkRecorder {
+  state: RecorderState = "idle";
+  private generation = 0;
   private stream: MediaStream | null = null;
   private recorder: MediaRecorder | null = null;
   private chunks: Blob[] = [];
   private startedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  state: "idle" | "recording" = "idle";
+  private readonly result: Promise<Recording>;
+  private settle!: (recording: Recording) => void;
+  private reject!: (err: Error) => void;
 
+  constructor() {
+    this.result = new Promise<Recording>((resolve, reject) => {
+      this.settle = resolve;
+      this.reject = reject;
+    });
+    // A recorder that is never started or is cancelled must not leave an
+    // unhandled rejection behind.
+    this.result.catch(() => undefined);
+  }
+
+  /**
+   * Starts capture; resolves once the microphone is live and recording, and
+   * rejects on permission/recorder failure. The separate `result` promise
+   * settles when the capture ends (requestStop() or the auto-stop cap) with
+   * the Recording, or rejects on cancel/error.
+   */
   async start(): Promise<void> {
-    if (this.state === "recording") return;
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== "function"
-    ) {
-      throw new VoiceRecorderError(
-        "unsupported",
-        "This browser or WebView does not support microphone capture.",
-      );
-    }
-    const mimeType = supportedMimeType();
-    if (!mimeType) {
-      throw new VoiceRecorderError(
-        "unsupported",
-        "This browser or WebView cannot record audio in a supported format.",
-      );
-    }
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (err) {
-      const name = err instanceof Error ? err.name : "";
-      if (name === "NotAllowedError" || name === "SecurityError") {
-        throw new VoiceRecorderError(
-          "denied",
-          "Microphone access was denied. Allow microphone access for this site and try again.",
-        );
-      }
-      if (name === "NotFoundError" || name === "OverconstrainedError") {
-        throw new VoiceRecorderError(
-          "no_device",
-          "No microphone is available on this device.",
-        );
-      }
+    if (this.state !== "idle") {
       throw new VoiceRecorderError(
         "failed",
-        "The microphone could not be started.",
+        "A recording is already in progress.",
       );
     }
-    const recorder = new MediaRecorder(stream, { mimeType });
-    this.stream = stream;
-    this.recorder = recorder;
-    this.chunks = [];
-    recorder.ondataavailable = (event: BlobEvent) => {
-      if (event.data.size > 0) this.chunks.push(event.data);
-    };
-    recorder.start(250);
-    this.startedAt = Date.now();
-    this.state = "recording";
-    // Auto-stop at the cap so a forgotten recording cannot grow unbounded.
-    this.timer = setTimeout(() => {
-      void this.stop().catch(() => undefined);
-    }, MAX_RECORDING_MS);
+    const generation = ++this.generation;
+    this.state = "pending";
+    await this.capture(generation);
   }
 
-  /** Stops recording and resolves with the captured audio (then releases the mic). */
-  stop(): Promise<Recording> {
-    return new Promise((resolve, reject) => {
-      const recorder = this.recorder;
-      if (!recorder || this.state !== "recording") {
-        reject(new VoiceRecorderError("failed", "No recording is active."));
-        return;
-      }
-      if (this.timer !== null) {
-        clearTimeout(this.timer);
-        this.timer = null;
-      }
-      recorder.onstop = () => {
-        const mimeType = recorder.mimeType || "audio/webm";
-        const blob = new Blob(this.chunks, { type: mimeType });
-        const durationMs = Date.now() - this.startedAt;
-        this.chunks = [];
-        this.recorder = null;
-        this.state = "idle";
-        this.releaseStream();
-        resolve({ blob, mimeType, durationMs });
-      };
-      recorder.onerror = () => {
-        this.chunks = [];
-        this.recorder = null;
-        this.state = "idle";
-        this.releaseStream();
-        reject(new VoiceRecorderError("failed", "Recording failed."));
-      };
-      try {
-        recorder.stop();
-      } catch {
-        this.chunks = [];
-        this.recorder = null;
-        this.state = "idle";
-        this.releaseStream();
-        reject(
-          new VoiceRecorderError("failed", "Recording could not be stopped."),
-        );
-      }
-    });
+  /** Settles exactly once when the capture ends or is cancelled. */
+  get resultPromise(): Promise<Recording> {
+    return this.result;
   }
 
-  /** Cancels recording and discards the audio without producing a result. */
+  /** Manual stop; a no-op unless currently recording (double-stop safe). */
+  requestStop(): void {
+    if (this.state === "recording") this.finish("manual");
+  }
+
+  /**
+   * Cancels the capture and discards any audio. Pending permission grants are
+   * fenced by the generation counter and released when they land.
+   */
   cancel(): void {
+    this.generation += 1;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     this.chunks = [];
     const recorder = this.recorder;
-    this.recorder = null;
-    this.state = "idle";
     if (recorder && recorder.state !== "inactive") {
       recorder.onstop = null;
       recorder.onerror = null;
@@ -187,16 +143,165 @@ export class PushToTalkRecorder {
       try {
         recorder.stop();
       } catch {
-        // Already stopped; tracks are released below regardless.
+        // Already stopped; tracks are released in teardown regardless.
       }
     }
-    this.releaseStream();
-  }
-
-  private releaseStream(): void {
-    if (this.stream) {
-      for (const track of this.stream.getTracks()) track.stop();
-      this.stream = null;
+    const wasActive = this.state !== "idle";
+    this.teardown();
+    if (wasActive) {
+      this.reject(new VoiceRecorderError("cancelled", "Recording cancelled."));
     }
   }
+
+  private async capture(generation: number): Promise<void> {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== "function"
+    ) {
+      throw this.fail(
+        generation,
+        new VoiceRecorderError(
+          "unsupported",
+          "This browser or WebView does not support microphone capture.",
+        ),
+      );
+    }
+    const mimeType = supportedMimeType();
+    if (!mimeType) {
+      throw this.fail(
+        generation,
+        new VoiceRecorderError(
+          "unsupported",
+          "This browser or WebView cannot record audio in a supported format.",
+        ),
+      );
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      throw this.fail(generation, mapGetUserMediaError(err));
+    }
+    // Cancelled (or switched) while the permission prompt was pending: never
+    // start an orphan microphone.
+    if (generation !== this.generation || this.state !== "pending") {
+      releaseStream(stream);
+      return;
+    }
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType });
+    } catch {
+      releaseStream(stream);
+      throw this.fail(
+        generation,
+        new VoiceRecorderError("failed", "The recorder could not be started."),
+      );
+    }
+    this.stream = stream;
+    this.recorder = recorder;
+    this.chunks = [];
+    recorder.ondataavailable = (event: BlobEvent) => {
+      if (event.data.size > 0) this.chunks.push(event.data);
+    };
+    recorder.onerror = () => {
+      this.fail(
+        generation,
+        new VoiceRecorderError("failed", "Recording failed."),
+      );
+    };
+    try {
+      recorder.start(250);
+    } catch {
+      throw this.fail(
+        generation,
+        new VoiceRecorderError("failed", "Recording could not be started."),
+      );
+    }
+    this.startedAt = Date.now();
+    this.state = "recording";
+    // Auto-stop at the cap; finalizes through the same path as a manual stop.
+    this.timer = setTimeout(() => this.finish("auto"), MAX_RECORDING_MS);
+  }
+
+  /** Ends the capture, resolving the result promise with the recording. */
+  private finish(reason: "manual" | "auto"): void {
+    const recorder = this.recorder;
+    if (!recorder || this.state !== "recording") return;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const generation = this.generation;
+    recorder.onstop = () => {
+      if (generation !== this.generation) return; // cancelled meanwhile
+      const mimeType = recorder.mimeType || "audio/webm";
+      const recording: Recording = {
+        blob: new Blob(this.chunks, { type: mimeType }),
+        mimeType,
+        durationMs: Date.now() - this.startedAt,
+        reason,
+      };
+      this.chunks = [];
+      this.teardown();
+      this.settle(recording);
+    };
+    recorder.onerror = () => {
+      this.fail(
+        generation,
+        new VoiceRecorderError("failed", "Recording failed."),
+      );
+    };
+    try {
+      recorder.stop();
+    } catch {
+      this.fail(
+        generation,
+        new VoiceRecorderError("failed", "Recording could not be stopped."),
+      );
+    }
+  }
+
+  private fail(
+    generation: number,
+    err: VoiceRecorderError,
+  ): VoiceRecorderError {
+    if (generation !== this.generation) return err; // fenced by a newer operation
+    this.chunks = [];
+    this.teardown();
+    this.reject(err);
+    return err;
+  }
+
+  private teardown(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.recorder = null;
+    releaseStream(this.stream);
+    this.stream = null;
+    this.state = "idle";
+  }
+}
+
+function mapGetUserMediaError(err: unknown): VoiceRecorderError {
+  const name = err instanceof Error ? err.name : "";
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    return new VoiceRecorderError(
+      "denied",
+      "Microphone access was denied. Allow microphone access for this site and try again.",
+    );
+  }
+  if (name === "NotFoundError" || name === "OverconstrainedError") {
+    return new VoiceRecorderError(
+      "no_device",
+      "No microphone is available on this device.",
+    );
+  }
+  return new VoiceRecorderError(
+    "failed",
+    "The microphone could not be started.",
+  );
 }

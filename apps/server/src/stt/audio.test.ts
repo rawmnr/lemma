@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   audioDurationSeconds,
+  DEFAULT_TIMESTAMP_SCALE_NS,
   hasMatchingMagic,
   validateAudio,
   wavDurationSeconds,
-  webmDurationSeconds,
+  webmDuration,
 } from "./audio.js";
 
 const LIMITS = { maxAudioBytes: 1_000_000, maxDurationSeconds: 120 };
@@ -33,18 +34,43 @@ function wavBytes(byteRate: number, dataSize: number): Uint8Array {
   return buffer;
 }
 
-/** Builds a WebM-like EBML stream carrying a SegmentInfo Duration element. */
-function webmWithDuration(seconds: number): Uint8Array {
+/**
+ * Builds a realistic WebM/Matroska-like EBML stream: EBML header + Segment +
+ * SegmentInfo carrying TimestampScale (0x2AD7B1, uint) and Duration (0x4489,
+ * float64, in segment ticks). Per the Matroska spec, seconds =
+ * ticks * scale / 1e9; the default scale is 1_000_000 ns (1 ms per tick).
+ */
+function webmWithInfo(opts: {
+  ticks: number;
+  scale?: number;
+  scaleFirst?: boolean;
+  omitScale?: boolean;
+}): Uint8Array {
   const duration = new Uint8Array(8);
-  new DataView(duration.buffer).setFloat64(0, seconds);
+  new DataView(duration.buffer).setFloat64(0, opts.ticks);
   const durationElement = new Uint8Array([0x44, 0x89, 0x88, ...duration]);
+  const scaleElement = (() => {
+    const scale = opts.scale ?? DEFAULT_TIMESTAMP_SCALE_NS;
+    const bytes: number[] = [];
+    let value = scale;
+    while (value > 0) {
+      bytes.unshift(value % 256);
+      value = Math.floor(value / 256);
+    }
+    return new Uint8Array([0x2a, 0xd7, 0xb1, 0x80 | bytes.length, ...bytes]);
+  })();
+  const scalePart = opts.omitScale ? [] : [...scaleElement];
+  const durationPart = [...durationElement];
+  const children = opts.scaleFirst
+    ? [...durationPart, ...scalePart]
+    : [...scalePart, ...durationPart];
   const info = new Uint8Array([
     0x15,
     0x49,
     0xa9,
     0x66,
-    0x80 | durationElement.length,
-    ...durationElement,
+    0x80 | children.length,
+    ...children,
   ]);
   const segment = new Uint8Array([
     0x18,
@@ -85,11 +111,7 @@ describe("stt audio validation", () => {
 
   it("accepts webm by magic bytes, ignoring codec parameters", () => {
     const result = validateAudio(webmBytes(), "audio/webm;codecs=opus", LIMITS);
-    expect(result).toEqual({
-      ok: true,
-      format: "webm",
-      durationSeconds: null,
-    });
+    expect(result).toEqual({ ok: true, format: "webm", durationSeconds: null });
   });
 
   it("rejects bytes whose magic does not match the declared type", () => {
@@ -144,17 +166,65 @@ describe("stt audio validation", () => {
     expect(result).toMatchObject({ ok: false, code: "AUDIO_TOO_LONG" });
   });
 
-  it("reads WebM duration from the SegmentInfo and enforces the cap", () => {
-    expect(webmDurationSeconds(webmWithDuration(5))).toBeCloseTo(5);
+  it("converts WebM Duration ticks with the default TimestampScale (1 ms)", () => {
+    // A realistic 5-second Chrome recording: Duration=5000 ticks at 1 ms/tick.
+    const fiveSeconds = webmWithInfo({ ticks: 5000 });
+    expect(webmDuration(fiveSeconds)).toEqual({ kind: "ok", seconds: 5 });
+    expect(validateAudio(fiveSeconds, "audio/webm", LIMITS)).toMatchObject({
+      ok: true,
+      format: "webm",
+      durationSeconds: 5,
+    });
+    // 200 s at the default scale is over the cap.
     expect(
-      validateAudio(webmWithDuration(5), "audio/webm", LIMITS),
-    ).toMatchObject({ ok: true, format: "webm", durationSeconds: 5 });
-    expect(
-      validateAudio(webmWithDuration(200), "audio/webm", LIMITS),
+      validateAudio(webmWithInfo({ ticks: 200_000 }), "audio/webm", LIMITS),
     ).toMatchObject({ ok: false, code: "AUDIO_TOO_LONG" });
   });
 
-  it("treats an undeterminable duration as unknown, not as over-limit", () => {
+  it("converts WebM Duration with a nondefault TimestampScale", () => {
+    // 1 tick = 0.5 ms: 10000 ticks = 5 s.
+    expect(
+      webmDuration(webmWithInfo({ ticks: 10_000, scale: 500_000 })),
+    ).toEqual({
+      kind: "ok",
+      seconds: 5,
+    });
+    // 1 tick = 1 s: 5 ticks = 5 s.
+    expect(webmDuration(webmWithInfo({ ticks: 5, scale: 1e9 }))).toEqual({
+      kind: "ok",
+      seconds: 5,
+    });
+  });
+
+  it("reads TimestampScale and Duration regardless of field order", () => {
+    const durationFirst = webmWithInfo({
+      ticks: 10_000,
+      scale: 500_000,
+      scaleFirst: true,
+    });
+    expect(webmDuration(durationFirst)).toEqual({ kind: "ok", seconds: 5 });
+  });
+
+  it("uses the default scale when TimestampScale is absent", () => {
+    expect(
+      webmDuration(webmWithInfo({ ticks: 5000, omitScale: true })),
+    ).toEqual({
+      kind: "ok",
+      seconds: 5,
+    });
+  });
+
+  it("rejects malformed, nonfinite or negative duration metadata", () => {
+    const negative = webmWithInfo({ ticks: -5 });
+    expect(webmDuration(negative)).toEqual({ kind: "invalid" });
+    expect(validateAudio(negative, "audio/webm", LIMITS)).toMatchObject({
+      ok: false,
+      code: "AUDIO_INVALID_METADATA",
+    });
+  });
+
+  it("treats an absent Duration as unknown, not as over-limit", () => {
+    expect(webmDuration(webmBytes())).toEqual({ kind: "unknown" });
     expect(audioDurationSeconds(webmBytes(), "webm")).toBeNull();
     expect(validateAudio(webmBytes(), "audio/webm", LIMITS)).toMatchObject({
       ok: true,
