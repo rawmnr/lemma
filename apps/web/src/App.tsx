@@ -4,6 +4,9 @@ import { LoginPage } from "./pages/LoginPage";
 import { HomePage } from "./pages/HomePage";
 import { DiagnosticPage } from "./pages/DiagnosticPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
+import { LibraryPage } from "./pages/LibraryPage";
+import { DraftPage } from "./pages/DraftPage";
+import { DocumentPage } from "./pages/DocumentPage";
 import { AdminPanel } from "./pages/AdminPanel";
 import { navigate, useRoute } from "./router";
 import { Card } from "./ui";
@@ -16,12 +19,13 @@ function Shell({ children }: { children: ReactNode }) {
       <header>
         <span className="mark">L</span>
         <span>LEMMA</span>
-        <span className="phase">P1.0 · PLATFORM FOUNDATION</span>
+        <span className="phase">P1.1-A · DOCUMENT GENERATION</span>
       </header>
       <nav className="nav" aria-label="Primary">
         <button onClick={() => navigate("/")}>Home</button>
         <button onClick={() => navigate("/diagnose")}>Diagnose</button>
         <button onClick={() => navigate("/history")}>History</button>
+        <button onClick={() => navigate("/documents")}>Library</button>
         {me.role === "admin" && (
           <button onClick={() => navigate("/admin")}>Admin</button>
         )}
@@ -78,6 +82,14 @@ export function App() {
     page = <DiagnosticPage />;
   } else if (first === "runs" && segments[1]) {
     page = <RunDetailPage runId={segments[1]} />;
+  } else if (first === "documents") {
+    if (segments[1] === "drafts") {
+      page = segments[2] ? <DraftPage runId={segments[2]} /> : <LibraryPage />;
+    } else if (segments[1]) {
+      page = <DocumentPage id={segments[1]} />;
+    } else {
+      page = <LibraryPage />;
+    }
   } else {
     page = <HomePage />;
   }

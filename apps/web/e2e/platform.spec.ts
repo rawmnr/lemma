@@ -20,6 +20,41 @@ async function signIn(page: Page, email: string, password: string) {
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }
 
+async function restartAppAndWorker(page: Page) {
+  const repoRoot = resolve(process.cwd(), "../..");
+  execFileSync(
+    "docker",
+    [
+      "compose",
+      "--env-file",
+      ".env",
+      "-f",
+      "deploy/compose.yaml",
+      "-f",
+      "deploy/compose.test.yaml",
+      "restart",
+      "lemma-app",
+      "lemma-worker",
+    ],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
+  await expect
+    .poll(
+      async () =>
+        (
+          await fetch(
+            new URL(
+              "/api/health/ready",
+              process.env["LEMMA_E2E_BASE_URL"] ?? "http://127.0.0.1:3000",
+            ),
+          ).catch(() => null)
+        )?.status ?? 0,
+      { timeout: 60_000 },
+    )
+    .toBe(200);
+  await page.reload();
+}
+
 test("admin configures a provider, learners run privately, and task results are recoverable", async ({
   page,
 }) => {
@@ -93,6 +128,14 @@ test("admin configures a provider, learners run privately, and task results are 
   await routeRow.locator("select").selectOption({ label: modelName });
   await routeRow.getByRole("button", { name: "Save" }).click();
   await expect(routeRow.getByText(`currently ${modelName}`)).toBeVisible();
+  const documentRouteRow = page
+    .locator(".row")
+    .filter({ hasText: "Document generation" });
+  await documentRouteRow.locator("select").selectOption({ label: modelName });
+  await documentRouteRow.getByRole("button", { name: "Save" }).click();
+  await expect(
+    documentRouteRow.getByText(`currently ${modelName}`),
+  ).toBeVisible();
 
   await page.getByRole("button", { name: "Sign out" }).click();
   await signIn(page, learnerA, learnerPassword);
@@ -108,43 +151,41 @@ test("admin configures a provider, learners run privately, and task results are 
   await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
 
   if (process.env["LEMMA_E2E_RESTART_AFTER_RUN"] === "1") {
-    const repoRoot = resolve(process.cwd(), "../..");
-    execFileSync(
-      "docker",
-      [
-        "compose",
-        "--env-file",
-        ".env",
-        "-f",
-        "deploy/compose.yaml",
-        "-f",
-        "deploy/compose.test.yaml",
-        "restart",
-        "lemma-app",
-        "lemma-worker",
-      ],
-      { cwd: repoRoot, stdio: "inherit" },
-    );
-    await expect
-      .poll(
-        async () =>
-          (
-            await fetch(
-              new URL(
-                "/api/health/ready",
-                process.env["LEMMA_E2E_BASE_URL"] ?? "http://127.0.0.1:3000",
-              ),
-            ).catch(() => null)
-          )?.status ?? 0,
-        { timeout: 60_000 },
-      )
-      .toBe(200);
-    await page.reload();
+    await restartAppAndWorker(page);
     await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
   }
 
+  await page.getByRole("button", { name: "Library" }).click();
+  await page
+    .getByLabel("Learning prompt")
+    .fill("Explain energy conservation with one example and an exercise.");
+  await page.getByRole("button", { name: "Generate lesson" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Energy conservation" }),
+  ).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId("publish-draft")).toBeVisible();
+  if (process.env["LEMMA_E2E_RESTART_AFTER_RUN"] === "1") {
+    await restartAppAndWorker(page);
+    await expect(
+      page.getByRole("heading", { name: "Energy conservation" }),
+    ).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("publish-draft")).toBeVisible();
+  }
+  await page.getByTestId("publish-draft").click();
+  await expect(
+    page.getByText("This draft is already published."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Back to library" }).click();
+  await page.getByRole("button", { name: /Energy conservation/ }).click();
+  await expect(
+    page.getByRole("heading", { name: "Energy conservation" }),
+  ).toBeVisible();
+  await expect(page.getByText(/AI-generated lesson · published/)).toBeVisible();
+  const documentUrl = page.url();
   await page.getByRole("button", { name: "Sign out" }).click();
   await signIn(page, learnerB, resetLearnerPassword);
+  await page.goto(documentUrl);
+  await expect(page.getByText(/Document not found/i)).toBeVisible();
   await page.goto(`/#/runs/${runId}`);
   await expect(page.getByText(/not found|Run not found/i)).toBeVisible();
   await page.getByRole("button", { name: "History", exact: true }).click();

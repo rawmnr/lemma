@@ -1,10 +1,10 @@
 # Pedagogical skills
 
-Planned skills, intentionally not implemented during P0:
+P1.1-A implements the `document-author` skill for private lesson drafts. The later reader and tutor skills remain planned.
 
 | Skill | Phase | Responsibility |
 | --- | --- | --- |
-| document-author | P1 | Publish validated, level-appropriate learning documents with sources and stable semantic structure. |
+| document-author | P1.1-A | Return validated semantic lesson content; the server assigns block IDs and controls publication. |
 | margin-tutor | P1 | Answer a learner's explicit annotation question using relevant document context. |
 | socratic-tutor | P2 | Diagnose and teach one question at a time; collect independent mastery evidence. |
 

@@ -594,7 +594,8 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           role,
           modelId: row ? row.route.modelId : null,
           modelName: row ? row.modelName : null,
-          implemented: role === "general_reasoning",
+          implemented:
+            role === "general_reasoning" || role === "document_generation",
         });
       });
     });
@@ -682,7 +683,9 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         role: role.data,
         modelId: rows ? rows.route.modelId : null,
         modelName: rows ? rows.modelName : null,
-        implemented: role.data === "general_reasoning",
+        implemented:
+          role.data === "general_reasoning" ||
+          role.data === "document_generation",
       }),
     );
   });

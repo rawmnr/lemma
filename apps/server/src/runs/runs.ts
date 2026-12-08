@@ -1,9 +1,11 @@
 import { Hono } from "hono";
 import {
   diagnosticRequestSchema,
+  documentGenerationRequestSchema,
   runDetailSchema,
   runStatusSchema,
   runSummarySchema,
+  runTypeSchema,
 } from "@lemma/contracts";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
@@ -11,6 +13,7 @@ import { httpError, parseBody } from "../http/errors.js";
 import { makeRequireUser } from "../http/middleware.js";
 import {
   createDiagnosticRun,
+  createDocumentGenerationRun,
   getRun,
   listRuns,
   requestCancelRun,
@@ -25,6 +28,11 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
 
   app.get("/", async (c) => {
     const user = c.get("user");
+    const typeParam = c.req.query("type");
+    const parsedType = typeParam ? runTypeSchema.safeParse(typeParam) : null;
+    if (parsedType && !parsedType.success)
+      return httpError(c, 400, "VALIDATION_ERROR", "Unknown run type filter.");
+    const type = parsedType?.success ? parsedType.data : undefined;
     const statusParam = c.req.query("status");
     let status: (typeof runStatusSchema.options)[number] | undefined;
     if (statusParam) {
@@ -38,7 +46,7 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
         );
       status = parsed.data;
     }
-    const rows = await listRuns(ctx.repo, principalOf(user), status);
+    const rows = await listRuns(ctx.repo, principalOf(user), status, type);
     return c.json(rows.map((r) => runSummarySchema.parse(toRunSummary(r))));
   });
 
@@ -58,6 +66,22 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
     return c.json(runDetailSchema.parse(toRunDetail(run)), created ? 201 : 200);
   });
 
+  app.post("/document-generation", async (c) => {
+    const body = await parseBody(c, documentGenerationRequestSchema);
+    if (!body.ok) return body.response;
+    const user = c.get("user");
+    const { run, created } = await createDocumentGenerationRun(
+      ctx.repo,
+      principalOf(user),
+      body.value.idempotencyKey,
+      body.value.prompt,
+      ctx.config.maxRunSeconds,
+      ctx.config.maxActiveRunsPerOwner,
+      ctx.config.maxGlobalQueuedRuns,
+      ctx.config.maxRunSubmissionsPerMinute,
+    );
+    return c.json(runDetailSchema.parse(toRunDetail(run)), created ? 201 : 200);
+  });
   app.get("/:id", async (c) => {
     const user = c.get("user");
     const run = await getRun(ctx.repo, principalOf(user), c.req.param("id"));

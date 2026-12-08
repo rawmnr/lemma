@@ -3,6 +3,7 @@ import {
   withAbortSignal,
 } from "@earendil-works/chord/context";
 import { mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   AssistantEntry,
@@ -13,12 +14,17 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
+  generatedDocumentSchema,
+  type GeneratedDocument,
+} from "@lemma/contracts";
+import {
   ProviderCallError,
   diagnosticAnswer,
   diagnosticModel,
   DIAGNOSTIC_SYSTEM_PROMPT,
+  type DiagnosticModelRef,
+  type DiagnosticOutcome,
 } from "./pi.js";
-import type { DiagnosticModelRef, DiagnosticOutcome } from "./pi.js";
 
 const output = defineTool({
   name: "diagnostic_acknowledgement",
@@ -37,6 +43,11 @@ const output = defineTool({
 const diagnostic = defineExtension({
   name: "lemma_diagnostic",
   tools: [output],
+});
+
+const documentAuthor = defineExtension({
+  name: "lemma_document_author",
+  tools: [],
 });
 
 export async function runDurableDiagnostic(
@@ -105,6 +116,92 @@ export async function runDurableDiagnostic(
       throw new ProviderCallError(
         "REQUEST_ABORTED",
         "The diagnostic run was interrupted.",
+      );
+    }
+    throw error;
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+export async function runDurableDocument(
+  ref: DiagnosticModelRef,
+  runId: string,
+  databasePath: string,
+  prompt: string,
+  signal: AbortSignal,
+): Promise<DiagnosticOutcome & { document: GeneratedDocument }> {
+  await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
+  const instructions = await readFile(
+    new URL("../../../../skills/document-author/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  const { models, model } = diagnosticModel(ref);
+  const registry = createRegistry();
+  registry.install(documentAuthor);
+  const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  const harness = await Harness.open(
+    await openNodeSqliteStorage(databasePath),
+    {
+      models,
+      registry,
+      settings: {
+        afterFailedRun: "withdraw",
+        retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 },
+        restartLimit: 2,
+        stream: { maxRetries: 0, timeoutMs: ref.timeoutMs, transport: "sse" },
+      },
+    },
+    context,
+  );
+  try {
+    const root = await harness.root(context, {
+      agent: {
+        model: { provider: model.provider, modelId: model.id },
+        extensions: [documentAuthor],
+        instructions,
+      },
+    });
+    const settled = await root
+      .submit(
+        {
+          type: "input",
+          content:
+            "Learner's requested learning goal: " +
+            prompt +
+            "\nReturn only the JSON object described in your instructions.",
+          requestId: runId,
+        },
+        context,
+      )
+      .then((submission) => submission.wait(context));
+    if (settled.status !== "done" || settled.type !== "input") {
+      throw new ProviderCallError(
+        "PROVIDER_ERROR",
+        "The document provider request failed.",
+      );
+    }
+    const answer = await root.commit(
+      (tx) => tx.entry(AssistantEntry, settled.answer),
+      context,
+    );
+    const message = answer?.model?.find((entry) => entry.role === "assistant");
+    if (!message || message.role !== "assistant")
+      throw new Error("INVALID_OUTPUT");
+    let value: unknown;
+    try {
+      value = JSON.parse(diagnosticAnswer(message).text);
+    } catch {
+      throw new Error("INVALID_OUTPUT");
+    }
+    const result = generatedDocumentSchema.safeParse(value);
+    if (!result.success) throw new Error("INVALID_OUTPUT");
+    return { document: result.data, ...diagnosticAnswer(message) };
+  } catch (error) {
+    if (signal.aborted) {
+      throw new ProviderCallError(
+        "REQUEST_ABORTED",
+        "The document run was interrupted.",
       );
     }
     throw error;

@@ -6,11 +6,11 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P1.0 — Self-hosted platform foundation
+## Current phase: P1.1-A — Document Generation
 
-Implement only the P1.0 increment in the [MVP specification](docs/mvp-spec.md): PostgreSQL, local accounts, provider administration, durable diagnostic agent runs, minimal web UI and self-hosted deployment. Do not start the production Android client, document generation, the reader, or the learning core.
+Implement only P1.1-A in the [MVP specification](docs/mvp-spec.md): generate, review, publish and retrieve private scientific lessons through the existing Pi Durable and PostgreSQL platform. Do not start P1.1-B, the reader, production Android, or the learning core.
 
-The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) sets `P0_SOFTWARE_READY`, `P0_HARDWARE_CONDITIONAL` and `P1_0_IN_PROGRESS`. Preserve the standalone Hardware Lab and its CI; this decision does not permit ONYX redistribution or waive production Android qualification.
+The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 exit-gate limitations remain open as recorded in the [roadmap](docs/roadmap.md); P1.1-A does not complete P1.0 or qualify production Android.
 
 ## Engineering rules
 

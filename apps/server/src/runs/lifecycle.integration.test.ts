@@ -28,20 +28,13 @@ import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
+import { discardDocument, publishDocument } from "../documents/documents.js";
 import {
   createDiagnosticRun,
+  createDocumentGenerationRun,
   requestCancelRun,
   type RunRepo,
 } from "./runs-service.js";
-
-/**
- * S3/S4 durable lifecycle integration suite (real PostgreSQL, isolated).
- * Gated on TEST_DATABASE_URL (a superuser URL; see the platform CI env).
- * Creates a throwaway database + randomly named roles, applies the REAL
- * migrations through 0006 with role names substituted, installs pg-boss
- * against it, and drives the actual runs-service / worker / reconciler code —
- * including a local OpenAI-compatible completion stub for the success path.
- */
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -64,10 +57,6 @@ function connString(
   return u.toString();
 }
 
-/**
- * OpenAI-compatible fake provider. It calls the fixed deterministic tool
- * before returning the final diagnostic answer.
- */
 function startCompletionStub(
   options: {
     text?: string;
@@ -102,6 +91,43 @@ function startCompletionStub(
     const toolResult = payload.messages?.some(
       (message: { role?: string }) => message.role === "tool",
     );
+    const documentRequest = payload.messages.some(
+      (message: { role?: string; content?: string }) =>
+        message.role === "system" &&
+        typeof message.content === "string" &&
+        message.content.includes("Write a focused scientific lesson"),
+    );
+    const invalidDocumentRequest = payload.messages.some(
+      (message: { role?: string; content?: string }) =>
+        message.role === "user" && message.content?.includes("INVALID_TEST"),
+    );
+    const responseText = documentRequest
+      ? invalidDocumentRequest
+        ? "not JSON"
+        : JSON.stringify({
+            version: 1,
+            title: "Energy conservation",
+            summary: "Energy is conserved as it changes form.",
+            blocks: [
+              { type: "heading", level: 2, text: "The principle" },
+              {
+                type: "paragraph",
+                text: "Total energy remains constant in a closed system.",
+              },
+              { type: "equation", latex: "E_{total}=constant" },
+              { type: "code", language: "text", code: "potential -> kinetic" },
+              {
+                type: "example",
+                title: "A falling ball",
+                text: "Potential energy becomes kinetic energy.",
+              },
+              {
+                type: "exercise",
+                prompt: "Describe the energy transfer as a ball falls.",
+              },
+            ],
+          })
+      : text;
     const chunks =
       toolCall && !toolResult
         ? [
@@ -157,7 +183,7 @@ function startCompletionStub(
                 {
                   index: 0,
                   delta: {
-                    content: text,
+                    content: responseText,
                   },
                   finish_reason: null,
                 },
@@ -470,6 +496,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       "0004_lifecycle.sql",
       "0005_provider_keyless.sql",
       "0006_reconcile_pending.sql",
+      "0007_documents.sql",
     ];
     for (const file of applyList) {
       await apply(file);
@@ -477,6 +504,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     // Idempotency: a plain re-run of the additive lifecycle migrations must not fail.
     await apply("0004_lifecycle.sql");
     await apply("0006_reconcile_pending.sql");
+    await apply("0007_documents.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
@@ -581,6 +609,10 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       `INSERT INTO app.role_routes (role, model_id)
        VALUES ('general_reasoning', '${fast.modelId}')`,
     );
+    await asAdmin(
+      `INSERT INTO app.role_routes (role, model_id)
+       VALUES ('document_generation', '${fast.modelId}')`,
+    );
 
     workerCtx = {
       db,
@@ -635,6 +667,137 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     }
   });
 
+  it("generates, privately stores, publishes once, and rejects revision mutation", async () => {
+    const owner = ownerId();
+    const otherOwner = ownerId();
+    await createUser(owner);
+    await createUser(otherOwner);
+    const idempotencyKey = randomUUID();
+    const { run } = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      idempotencyKey,
+      "Explain energy conservation",
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const replay = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      idempotencyKey,
+      "Explain energy conservation",
+      MAX_RUN_SECONDS,
+      2,
+    );
+    expect(replay.created).toBe(false);
+    expect(replay.run.id).toBe(run.id);
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const completed = await readRun(run.id, owner);
+    expect(completed.status).toBe("succeeded");
+    expect(completed.output).toBeNull();
+    const draftRows = await asApp(
+      `SELECT draft_ast FROM app.documents WHERE id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    expect(draftRows).toHaveLength(1);
+    const draft = draftRows[0] as { draft_ast: { blocks: { id: string }[] } };
+    expect(new Set(draft.draft_ast.blocks.map((block) => block.id)).size).toBe(
+      6,
+    );
+    const hiddenFromOther = await asApp(
+      `SELECT id FROM app.documents WHERE id = '${run.id}'`,
+      { "app.principal_id": otherOwner },
+    );
+    expect(hiddenFromOther).toEqual([]);
+    const published = await publishDocument(repo, principalOf(owner), run.id);
+    expect(published.kind).toBe("published");
+    if (published.kind !== "published")
+      throw new Error("Document was not published.");
+    const retried = await publishDocument(repo, principalOf(owner), run.id);
+    expect(retried.kind).toBe("published");
+    if (retried.kind !== "published")
+      throw new Error("Publication retry failed.");
+    expect(retried.document.revisionId).toBe(published.document.revisionId);
+    await expect(
+      asApp(
+        `UPDATE app.document_revisions SET ast = '{}' WHERE document_id = '${run.id}'`,
+        { "app.principal_id": owner },
+      ),
+    ).rejects.toThrow();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const revisions = await asApp(
+      `SELECT id FROM app.document_revisions WHERE document_id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    expect(revisions).toHaveLength(1);
+  });
+
+  it("fails malformed document output explicitly without creating a draft", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      "INVALID_TEST",
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const result = await readRun(run.id, owner);
+    expect(result.status).toBe("failed");
+    expect(result.errorCode).toBe("INVALID_OUTPUT");
+    const drafts = await asApp(
+      `SELECT id FROM app.documents WHERE id = '${run.id}'`,
+      { "app.principal_id": owner },
+    );
+    expect(drafts).toEqual([]);
+  });
+
+  it("makes draft discard terminal and idempotent", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      "Explain energy transfer",
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect(await discardDocument(repo, principalOf(owner), run.id)).toEqual({
+      kind: "discarded",
+    });
+    expect(await discardDocument(repo, principalOf(owner), run.id)).toEqual({
+      kind: "discarded",
+    });
+    expect(await publishDocument(repo, principalOf(owner), run.id)).toEqual({
+      kind: "conflict",
+    });
+  });
   it("enforces owner, global-queue, and per-owner submission budgets", async () => {
     const owner = ownerId();
     await createUser(owner);

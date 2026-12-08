@@ -62,6 +62,36 @@ const server = createServer(async (request, response) => {
       .end(JSON.stringify({ error: { message: "invalid JSON" } }));
     return;
   }
+  const documentOutput = payload.messages?.some(
+    (message) =>
+      message.role === "system" &&
+      typeof message.content === "string" &&
+      message.content.includes("Write a focused scientific lesson"),
+  );
+  const content = documentOutput
+    ? JSON.stringify({
+        version: 1,
+        title: "Energy conservation",
+        summary: "Energy changes form but is conserved in a closed system.",
+        blocks: [
+          { type: "heading", level: 2, text: "The principle" },
+          {
+            type: "paragraph",
+            text: "Energy transfers between forms while the total remains constant.",
+          },
+          { type: "equation", latex: "E_{total} = constant" },
+          {
+            type: "example",
+            title: "A falling object",
+            text: "Gravitational potential energy becomes kinetic energy.",
+          },
+          {
+            type: "exercise",
+            prompt: "Describe the energy transfer as a ball falls.",
+          },
+        ],
+      })
+    : answer;
 
   const toolCall = payload.tools?.some(
     (tool) => tool.function?.name === "diagnostic_acknowledgement",
@@ -76,7 +106,7 @@ const server = createServer(async (request, response) => {
         id: "lemma-ci-completion",
         object: "text_completion",
         model: "lemma-fake-model",
-        choices: [{ index: 0, text: answer, finish_reason: "stop" }],
+        choices: [{ index: 0, text: content, finish_reason: "stop" }],
         usage: { prompt_tokens: 32, completion_tokens: 38, total_tokens: 70 },
       }),
     );
@@ -104,7 +134,7 @@ const server = createServer(async (request, response) => {
       `data: ${JSON.stringify(chunk({}, "tool_calls", { prompt_tokens: 32, completion_tokens: 4, total_tokens: 36 }))}\n\n`,
     );
   } else {
-    response.write(`data: ${JSON.stringify(chunk({ content: answer }))}\n\n`);
+    response.write(`data: ${JSON.stringify(chunk({ content }))}\n\n`);
     response.write(
       `data: ${JSON.stringify(chunk({}, "stop", { prompt_tokens: 32, completion_tokens: 8, total_tokens: 40 }))}\n\n`,
     );

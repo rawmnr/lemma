@@ -14,6 +14,7 @@ import { makeRequireUser, originGuard } from "./http/middleware.js";
 import { toAccountSummary } from "./admin/users.js";
 import { runsApi } from "./runs/runs.js";
 import type { RunRepo } from "./runs/runs-service.js";
+import { documentsApi } from "./documents/documents.js";
 
 export interface AppContext {
   config: AppConfig;
@@ -74,6 +75,7 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
   });
 
   app.route("/api/runs", runsApi(ctx));
+  app.route("/api/documents", documentsApi(ctx));
   app.route("/api/admin", adminApi(ctx));
   app.get("/api/*", (c) => httpError(c, 404, "NOT_FOUND", "Not found."));
   const webRoot = fileURLToPath(new URL("../../web/dist/", import.meta.url));
