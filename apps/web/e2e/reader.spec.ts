@@ -40,6 +40,9 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
   await expect(
     page.getByRole("heading", { name: "La conservation de l'énergie" }),
   ).toBeVisible();
+  await expect(
+    reader.getByText(/AI-generated lesson · published/),
+  ).toBeVisible();
   await expect(reader.locator(".math-display .katex")).toBeVisible();
   await expect(reader.locator(".math-inline .katex").first()).toBeVisible();
   expect(

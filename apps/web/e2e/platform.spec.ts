@@ -180,7 +180,9 @@ test("admin configures a provider, learners run privately, and task results are 
   await expect(
     page.getByRole("heading", { name: "Energy conservation" }),
   ).toBeVisible();
-  await expect(page.getByText(/AI-generated lesson · published/)).toBeVisible();
+  await expect(
+    page.locator(".reader-page").getByText(/AI-generated lesson · published/),
+  ).toBeVisible();
   const documentUrl = page.url();
   await page.getByRole("button", { name: "Sign out" }).click();
   await signIn(page, learnerB, resetLearnerPassword);
