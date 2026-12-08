@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS app.documents (
   owner_id    text NOT NULL,
   draft_ast   jsonb,                       -- nullable validated AST; NULL + revision = published, NULL alone = discarded
   created_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT documents_id_owner_unique UNIQUE (id, owner_id),
   CONSTRAINT documents_run_owner_fk
     FOREIGN KEY (id, owner_id) REFERENCES app.agent_runs(id, owner_id) ON DELETE CASCADE
 );
