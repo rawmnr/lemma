@@ -95,9 +95,12 @@ test("downloaded lesson reopens offline and private cache clears on sign-out", a
   await page.getByRole("button", { name: "Next page" }).click();
   await expect(counter).toHaveText(/^Page 2 of \d+$/);
 
-  // Reconnect: sign-out must clear the private offline cache and manifest.
-  await context.setOffline(false);
+  // Reconnect: re-register API mocks before going back online so the
+  // revalidation request does not hit the real (unauthenticated) server,
+  // then sign out: private cache and manifest must be cleared.
   mockApi(context);
+  await context.setOffline(false);
+  await expect(page.locator(".offline-flag")).toHaveCount(0);
   await page.getByRole("button", { name: "Sign out" }).click();
   await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
   const remaining = await storageState(page);
