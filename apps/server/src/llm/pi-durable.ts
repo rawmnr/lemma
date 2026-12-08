@@ -100,8 +100,11 @@ export async function runDurableConversationTurn(
   const registry = createRegistry();
   registry.install(marginTutor);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  // The storage handle is kept for native submission/entry lookups by exact
+  // request id and answer entry id (single-writer: no concurrent harness).
+  const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
-    await openNodeSqliteStorage(databasePath),
+    storage,
     {
       models,
       registry,
@@ -125,13 +128,17 @@ export async function runDurableConversationTurn(
         instructions,
       },
     });
-    const extract = (message: unknown): DiagnosticOutcome => {
-      if (
-        !message ||
-        typeof message !== "object" ||
-        (message as { role?: string }).role !== "assistant"
-      )
-        throw new Error("INVALID_OUTPUT");
+    const inconsistent = (): ProviderCallError =>
+      new ProviderCallError(
+        "SESSION_INCONSISTENT",
+        "The durable session does not match the committed conversation turns.",
+      );
+    // Extract the answer that belongs to one specific submission's answer
+    // entry — never an arbitrary last assistant message.
+    const extractFromEntry = async (answerId: unknown) => {
+      const record = await storage.entry(answerId as never, context);
+      const message = record?.entry.model?.find((m) => m.role === "assistant");
+      if (!message) throw new Error("INVALID_OUTPUT");
       const outcome = diagnosticAnswer(message as AssistantMessage);
       if (!outcome.text || outcome.text.length > 12_000) {
         throw new Error("INVALID_OUTPUT");
@@ -139,58 +146,32 @@ export async function runDurableConversationTurn(
       return outcome;
     };
 
-    // Session lineage: the model-visible transcript is verified against the
-    // committed PostgreSQL answers before anything is submitted. An admitted
-    // question row alone proves nothing — only committed session entries do.
-    // Exactly three shapes are valid: fresh (no entry for this turn yet), a
-    // placed-but-unfinished turn from a crashed worker (one extra user
-    // message, resumed natively), and a durably completed turn whose SQL
-    // success never happened (one extra Q&A pair, recovered natively).
+    // Session lineage is verified against the committed PostgreSQL answers
+    // (worker-passed `committedAnswers`) AND the exact native submission with
+    // requestId === runId. Message counts or question text alone never
+    // establish run identity — two turns may carry identical question text.
     const view = await conversation.context(context);
     const userCount = view.messages.filter((m) => m.role === "user").length;
     const assistantCount = view.messages.filter(
       (m) => m.role === "assistant",
     ).length;
     const committed = input.committedAnswers;
+    const prior = await storage.submissionByRequest(
+      conversation.id,
+      runId,
+      context,
+    );
+    const fresh = userCount === committed && assistantCount === committed;
+    const placedShape =
+      userCount === committed + 1 && assistantCount === committed;
+    const recoveredShape =
+      userCount === committed + 1 && assistantCount === committed + 1;
+
     // The first turn (no committed answers yet) always carries the authorized
     // anchor as its opening message: an empty session is (re)initialized from
     // it, and a session whose first turn was cancelled before execution is too.
     // Later turns send the plain question; the transcript carries the anchor.
     const firstTurn = committed === 0;
-    const expectedContent = firstTurn
-      ? JSON.stringify({
-          question: input.question,
-          documentTitle: input.documentTitle,
-          block: input.block,
-        })
-      : input.question;
-    const messageText = (message: (typeof view.messages)[number]): string =>
-      typeof message.content === "string"
-        ? message.content
-        : message.content
-            .map((part) => ("text" in part ? String(part.text) : ""))
-            .join("");
-    const lastUser = [...view.messages]
-      .reverse()
-      .find((m) => m.role === "user");
-    // An extra entry beyond the committed turns is only valid when it is
-    // exactly this run's submission (same request content); anything else is
-    // an uncommitted leftover from a different turn.
-    const ownExtra =
-      lastUser !== undefined && messageText(lastUser) === expectedContent;
-    const fresh = userCount === committed && assistantCount === committed;
-    const placed =
-      userCount === committed + 1 && assistantCount === committed && ownExtra;
-    const recovered =
-      userCount === committed + 1 &&
-      assistantCount === committed + 1 &&
-      ownExtra;
-    if (!fresh && !placed && !recovered) {
-      throw new ProviderCallError(
-        "SESSION_INCONSISTENT",
-        "The durable session does not match the committed conversation turns.",
-      );
-    }
     if (!firstTurn) {
       // Route/model compatibility: the persisted agent model must match the
       // currently routed model, otherwise continuation is refused rather than
@@ -207,57 +188,71 @@ export async function runDurableConversationTurn(
         );
       }
     }
-    const draft = {
-      type: "input" as const,
-      content: firstTurn
-        ? JSON.stringify({
-            question: input.question,
-            documentTitle: input.documentTitle,
-            block: input.block,
-          })
-        : input.question,
-      requestId: runId,
-      // Turns are serialized at admission; a busy conversation here means
-      // a stale/duplicate dispatch, which must fail rather than queue.
-      whenBusy: "reject" as const,
-    };
-    let settled;
-    if (placed) {
-      // The crashed worker's submission is still placed; the reopened harness
-      // resumes its run and the same request id reacquires it.
-      const existing = (await harness.inspect(context)).submissions.find(
-        (record) => record.requestId === runId,
-      );
-      const submission = existing
-        ? await harness.submission(existing.id, context)
-        : undefined;
-      if (!submission) throw new Error("SESSION_INCONSISTENT");
-      settled = await submission.wait(context);
-    } else {
-      // Fresh turn, or a durably completed one: admission dedupes by request
-      // id, so resubmitting a completed turn returns its existing submission
-      // without writing anything or calling the provider again.
-      settled = await conversation
-        .submit(draft, context)
-        .then((submission) => submission.wait(context));
+
+    // Single-writer contract: turn admission locks the conversation row FOR
+    // UPDATE and refuses a second active run (CONVERSATION_BUSY), so at most
+    // one worker executes this conversation at a time.
+    if (prior?.type === "input" && prior.status === "done") {
+      // Native recovery: this exact runId already completed in the durable
+      // session (worker crash between Pi commit and the SQL fence). Replay
+      // its committed answer — no new provider call, no new submission.
+      if (!recoveredShape) throw inconsistent();
+      return extractFromEntry(prior.answer);
     }
+    if (prior) {
+      // A placed/queued submission from a crashed worker: the reopened
+      // harness resumes its run and the exact request id reacquires it.
+      if (!placedShape) throw inconsistent();
+      const submission = await harness.submission(prior.id, context);
+      if (!submission) throw inconsistent();
+      const settled = await submission.wait(context);
+      if (settled.status !== "done" || settled.type !== "input") {
+        throw new ProviderCallError(
+          "PROVIDER_ERROR",
+          "The conversation turn failed.",
+        );
+      }
+      await conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        context,
+      );
+      return extractFromEntry(settled.answer);
+    }
+    // No prior submission for this runId: only a fresh lineage may submit a
+    // new request. A non-fresh transcript without this run's submission is a
+    // divergent session (e.g. another turn completed durably but was
+    // cancelled in PG) — fail closed, never submit on it.
+    if (!fresh) throw inconsistent();
+    const settled = await conversation
+      .submit(
+        {
+          type: "input",
+          content: firstTurn
+            ? JSON.stringify({
+                question: input.question,
+                documentTitle: input.documentTitle,
+                block: input.block,
+              })
+            : input.question,
+          requestId: runId,
+          // Turns are serialized at admission; a busy conversation here means
+          // a stale/duplicate dispatch, which must fail rather than queue.
+          whenBusy: "reject",
+        },
+        context,
+      )
+      .then((submission) => submission.wait(context));
     if (settled.status !== "done" || settled.type !== "input") {
       throw new ProviderCallError(
         "PROVIDER_ERROR",
         "The conversation turn failed.",
       );
     }
-    if (!recovered) {
-      await conversation.commit(
-        (tx) => tx.entry(AssistantEntry, settled.answer),
-        context,
-      );
-    }
-    const after = await conversation.context(context);
-    const lastAssistant = [...after.messages]
-      .reverse()
-      .find((m) => m.role === "assistant");
-    return extract(lastAssistant);
+    await conversation.commit(
+      (tx) => tx.entry(AssistantEntry, settled.answer),
+      context,
+    );
+    return extractFromEntry(settled.answer);
   } catch (error) {
     if (signal.aborted) {
       throw new ProviderCallError(

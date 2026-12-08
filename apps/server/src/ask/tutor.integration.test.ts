@@ -981,6 +981,12 @@ describe.skipIf(!superUrl)(
       expect(wire).toContain("Third?");
     });
 
+    // NOTE on crash evidence: the recovery/divergence tests below simulate
+    // the crash boundary by executing the durable turn directly and then
+    // handling the still-pending pg-boss job (redelivery), not by an actual
+    // process kill. An actual process-termination recovery test exists for
+    // run-local Pi sessions ("resumes a committed Pi tool result after process
+    // termination"); the same storage machinery backs both.
     it("fails closed when a turn completed durably but was cancelled before SQL success", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -1012,16 +1018,18 @@ describe.skipIf(!superUrl)(
         (await requestCancelRun(repo, principalOf(owner), turn1.run.id)).status,
       ).toBe("cancelled");
 
-      // The next turn detects the lineage mismatch, fails with
-      // SESSION_INCONSISTENT and never reaches the provider.
+      // The next turn asks the IDENTICAL question text with a different
+      // runId. Text/count equality must not classify it as a replay of turn 1:
+      // it fails closed with SESSION_INCONSISTENT, no provider call, no answer.
       const bodiesBefore = marginBodies().length;
       const turn2 = await askTurn(
         owner,
         document,
         block.id,
-        "Follow after divergence?",
+        "Will diverge?",
         conversation.id,
       );
+      expect(turn2.run.id).not.toBe(turn1.run.id);
       await handleOwn(turn2.run.id);
       const failed = await readRun(turn2.run.id, owner);
       expect(failed.status).toBe("failed");
