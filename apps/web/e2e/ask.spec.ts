@@ -458,7 +458,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   const turn2Run = "40000000-0000-4000-8000-000000000011";
   const answer1 = "First answer: $E_{total}$ stays constant.";
   const answer2 =
-    "Follow-up: kinetic energy converts. $$E_k = \frac{1}{2}mv^2$$";
+    "Follow-up: kinetic energy converts. $$E_k = \\frac{1}{2}mv^2$$";
   const conversation = {
     id: convId,
     documentId,
