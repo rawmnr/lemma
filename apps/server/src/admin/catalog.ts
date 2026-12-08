@@ -31,6 +31,7 @@ import {
   type DiagnosticModelRef,
 } from "../llm/pi.js";
 import { ProviderSecurityError } from "../providers/secure-fetch.js";
+import { providerSecretContext } from "../providers/secrets.js";
 
 const PROBE_ERROR_MESSAGES: Record<string, string> = {
   MISSING_CREDENTIAL: "No API key is configured for this provider.",
@@ -47,8 +48,7 @@ function safeProbeMessage(errorCode: string): string {
   return PROBE_ERROR_MESSAGES[errorCode] ?? "The provider test failed.";
 }
 
-const SECRET_CONTEXT = (providerId: string) =>
-  `lemma:v1:provider-secret:${providerId}:api_key`;
+const SECRET_CONTEXT = providerSecretContext;
 
 export interface CatalogDeps {
   db: AppDb;
@@ -578,6 +578,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     "general_reasoning",
     "document_generation",
     "margin_tutoring",
+    "speech_to_text",
   ]);
   const isImplementedRole = (role: CapabilityRole): boolean =>
     IMPLEMENTED_ROLES.has(role);

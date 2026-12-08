@@ -270,3 +270,4 @@ export type AccountCreateInput = z.input<typeof accountCreateSchema>;
 export type PasswordResetInput = z.input<typeof passwordResetSchema>;
 export * from "./documents.js";
 export * from "./ask.js";
+export * from "./stt.js";

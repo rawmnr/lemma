@@ -63,9 +63,15 @@ Extend independent contextual Ask interactions into persistent multi-turn tutori
 
 Software gate: fake-provider integration tests cover multi-turn continuity (the provider transcript contains earlier Q&A), conversation independence on the same block, per-conversation turn serialization, anchor-mismatch and cross-account rejection, idempotent retries, and no answer committed for failed/cancelled turns; browser e2e covers new conversation → ask → follow-up → reload → resume in both mocked and real-stack runs. Real-provider validation and physical BOOX qualification remain pending (`BOOX_HARDWARE_PENDING`).
 
+### P1.3-A — Speech-to-Text (`P1_3_A_IN_PROGRESS` on `p1/speech-to-text`)
+
+Add push-to-talk dictation to the existing Ask panel (browser `getUserMedia` + `MediaRecorder`, explicit record/stop/cancel states) and a bounded server-side transcription endpoint (`POST /api/stt/transcribe`) that validates audio format, magic bytes, payload size, duration and anchor ownership, resolves the `speech_to_text` capability route through the existing admin routing table, and calls a configured Whisper-compatible provider over the same SSRF-hardened pinned transport with encrypted stored credentials — no ambient keys, no silent fallback. Raw audio is never persisted and temporary resources are released after transcription; the run is independent of Pi Durable and the reasoning model. The raw transcription is placed into the editable question input and kept distinguishable from the learner-edited text; it never submits by itself — submission stays an explicit Ask action with the same anchor and conversation identity, and stale transcriptions are discarded on conversation/block switches. Missing configuration, microphone denial, unsupported formats, offline mode and provider failure are explicit client states.
+
+Software gate: deterministic fake Whisper-compatible provider in CI covers transcribe → edit → submit → tutor answer, dictated follow-ups in an existing conversation, no inference without explicit submission, stale-result discard on conversation switch, rejection of unauthorized/malformed/oversized audio, timeout/cancellation, missing STT configuration and provider failure; unit tests cover audio validation and the recorder state machine; existing Ask, conversation, reader and offline tests stay green. Real microphone, real STT provider and physical BOOX WebView microphone qualification remain pending (`BOOX_HARDWARE_PENDING`).
+
 ### Future increments (not started)
 
-Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync, voice and richer tutoring are authorized only in later increments. P0 hardware limitations remain open.
+Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync and richer tutoring are authorized only in later increments. P0 hardware limitations remain open.
 
 ## P2 — Learning core (not started)
 
