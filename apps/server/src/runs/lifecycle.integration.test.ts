@@ -34,7 +34,7 @@ import {
  * S3/S4 durable lifecycle integration suite (real PostgreSQL, isolated).
  * Gated on TEST_DATABASE_URL (a superuser URL; see the platform CI env).
  * Creates a throwaway database + randomly named roles, applies the REAL
- * migrations (0001, 0002, 0004 with role names substituted), installs pg-boss
+ * migrations through 0006 with role names substituted, installs pg-boss
  * against it, and drives the actual runs-service / worker / reconciler code —
  * including a local OpenAI-compatible completion stub for the success path.
  */
@@ -396,12 +396,14 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       "0003_account_lifecycle.sql",
       "0004_lifecycle.sql",
       "0005_provider_keyless.sql",
+      "0006_reconcile_pending.sql",
     ];
     for (const file of applyList) {
       await apply(file);
     }
-    // Idempotency: a plain re-run of the lifecycle migration must not fail.
+    // Idempotency: a plain re-run of the additive lifecycle migrations must not fail.
     await apply("0004_lifecycle.sql");
+    await apply("0006_reconcile_pending.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
@@ -1059,5 +1061,109 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     const afterB = await readRun(second.run.id, owner);
     expect(afterB.status).toBe("failed");
     expect(afterB.errorCode).toBe("RUN_UNSETTLED");
+  });
+  it("advances terminal reconciliation past over 25 already-settled jobs", async () => {
+    const staleCount = 26;
+    for (let index = 0; index < staleCount; index++) {
+      const owner = ownerId();
+      await createUser(owner);
+      const { run } = await createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        2,
+      );
+      await handleOwn(run.id);
+      const settled = await readRun(run.id, owner);
+      expect(settled.status).toBe("succeeded");
+      expect(settled.jobId).not.toBeNull();
+      await appClient.query(
+        `UPDATE app.run_ownership
+         SET reconciliation_pending = true WHERE run_id = $1`,
+        [run.id],
+      );
+      await appClient.query(
+        `UPDATE pgboss.job SET completed_on = now() - interval '1 minute'
+         WHERE id = $1`,
+        [settled.jobId],
+      );
+    }
+
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    expect(run.jobId).not.toBeNull();
+    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, run.jobId!, null);
+
+    const first = await reconcileRuns(workerCtx);
+    expect(first.terminal).toBe(25);
+    expect((await readRun(run.id, owner)).status).toBe("queued");
+
+    await reconcileRuns(workerCtx);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.errorCode).toBe("RUN_UNSETTLED");
+  });
+
+  it("advances disabled-owner reconciliation past over 25 settled runs", async () => {
+    for (let index = 0; index < 26; index++) {
+      const owner = ownerId();
+      await createUser(owner);
+      const { run } = await createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        2,
+      );
+      await handleOwn(run.id);
+      const settled = await readRun(run.id, owner);
+      expect(settled.status).toBe("succeeded");
+      expect(settled.jobId).not.toBeNull();
+      await appClient.query(
+        `UPDATE app.run_ownership
+         SET reconciliation_pending = true WHERE run_id = $1`,
+        [run.id],
+      );
+      await appClient.query(
+        `UPDATE pgboss.job SET created_on = now() - interval '1 minute'
+         WHERE id = $1`,
+        [settled.jobId],
+      );
+      await banUser(owner);
+    }
+
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    expect(run.jobId).not.toBeNull();
+    await appClient.query(
+      `UPDATE pgboss.job SET created_on = now() + interval '1 minute'
+       WHERE id = $1`,
+      [run.jobId!],
+    );
+    await banUser(owner);
+
+    const first = await reconcileRuns(workerCtx);
+    expect(first.disabled).toBe(25);
+    expect((await readRun(run.id, owner)).status).toBe("queued");
+
+    await reconcileRuns(workerCtx);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("cancelled");
+    expect(await jobState(String(after.jobId))).toBe("cancelled");
   });
 });

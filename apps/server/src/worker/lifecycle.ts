@@ -171,7 +171,13 @@ export async function finalizeRun(
       AND attempt = ${run.attempt}
     RETURNING id
   `);
-  return updated.rows.length > 0;
+  if (updated.rows.length === 0) return false;
+  await tx.execute(sql`
+    UPDATE app.run_ownership
+    SET reconciliation_pending = false
+    WHERE run_id = ${runId}
+  `);
+  return true;
 }
 
 /**

@@ -70,6 +70,20 @@ async function finalizeUnderOwner(
         status === "cancelled" ? "cancel" : "complete",
       );
     }
+    if (
+      !["queued", "running", "cancellation_requested"].includes(
+        run.status ?? "",
+      )
+    ) {
+      // Migration 0006 starts legacy ownership rows as pending. Retire a
+      // settled row so it cannot consume every bounded sweep forever.
+      await tx.execute(sql`
+        UPDATE app.run_ownership
+        SET reconciliation_pending = false
+        WHERE run_id = ${runId} AND owner_id = ${ownerId}
+      `);
+      return;
+    }
     await finalizeRun(ctx, tx, runId, status, errorCode, {
       // Exact-job fence against the run's own recorded job id.
       jobId: run.jobId ?? settleJobId,
@@ -89,8 +103,9 @@ async function reconcileDisabled(ctx: ReconcileContext): Promise<number> {
     LEFT JOIN pgboss.job j
       ON j.name = ${DIAGNOSTIC_QUEUE}
      AND j.data->>'runId' = o.run_id::text
-     AND j.state < 'completed'
-    WHERE u.banned = true OR u.id IS NULL
+    WHERE o.reconciliation_pending
+      AND (u.banned = true OR u.id IS NULL)
+    ORDER BY j.created_on ASC NULLS LAST, o.run_id
     LIMIT ${RECONCILE_BATCH}
   `);
   for (const row of result.rows) {
@@ -146,7 +161,8 @@ async function reconcileTerminal(ctx: ReconcileContext): Promise<number> {
     JOIN app.run_ownership o ON j.data->>'runId' = o.run_id::text
     WHERE j.name = ${DIAGNOSTIC_QUEUE}
       AND j.state IN ('completed','cancelled','failed')
-    ORDER BY j.completed_on DESC NULLS LAST
+      AND o.reconciliation_pending
+    ORDER BY j.completed_on ASC NULLS LAST, j.id
     LIMIT ${RECONCILE_BATCH}
   `);
   let count = 0;
