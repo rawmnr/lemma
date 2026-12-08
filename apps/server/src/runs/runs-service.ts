@@ -31,6 +31,7 @@ export type RunRequestPayload =
       revisionId: string;
       blockId: string;
       question: string;
+      conversationId?: string;
     };
 
 export interface RunRow {
@@ -63,6 +64,7 @@ export type RunRequest =
       revisionId: string;
       blockId: string;
       question: string;
+      conversationId?: string;
     };
 
 function assertMatchingIdempotencyRequest(
@@ -80,7 +82,9 @@ function assertMatchingIdempotencyRequest(
         askStored.documentId === request.documentId &&
         askStored.revisionId === request.revisionId &&
         askStored.blockId === request.blockId &&
-        askStored.question === request.question));
+        askStored.question === request.question &&
+        (askStored.conversationId ?? null) ===
+          (request.conversationId ?? null)));
   if (!matches) {
     throw new ApiError(
       409,
@@ -293,6 +297,9 @@ export async function createRun(
                   revisionId: normalizedRequest.revisionId,
                   blockId: normalizedRequest.blockId,
                   question: normalizedRequest.question,
+                  ...(normalizedRequest.conversationId === undefined
+                    ? {}
+                    : { conversationId: normalizedRequest.conversationId }),
                 }
               : { idempotencyKey },
       })

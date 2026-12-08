@@ -1,10 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   askInteractionSchema,
   documentAstSchema,
+  startConversationRequestSchema,
+  tutorConversationDetailSchema,
+  tutorConversationListSchema,
+  tutorConversationSchema,
   type AskInteraction,
   type ContextualAskRequest,
   type DocumentAst,
+  type StartConversationRequest,
+  type TutorConversation,
+  type TutorConversationDetail,
 } from "@lemma/contracts";
 import type { AppDb } from "../db/pool.js";
 import {
@@ -98,12 +106,198 @@ export function toAskInteraction(run: RunRow): AskInteraction {
   });
 }
 
+/** Turns of one conversation that are still occupying a worker slot. */
+const ACTIVE_TURN_STATUSES = sql.raw(
+  "'queued','running','cancellation_requested'",
+);
+
+/**
+ * Explicit context bound for a tutor conversation (no summarization engine):
+ * at most this many committed question turns are admitted per conversation.
+ */
+export const MAX_CONVERSATION_TURNS = 100;
+
+/**
+ * Run error codes that mark a conversation inconsistent: the durable Pi
+ * session could not be verified against the committed PostgreSQL turns (or
+ * the route/model changed under it), so the conversation stays readable but
+ * admits no new turns.
+ */
+const INCONSISTENT_ERROR_CODES = sql.raw(
+  "'SESSION_INCONSISTENT','SESSION_MODEL_MISMATCH'",
+);
+
+/**
+ * Whether a conversation has a committed turn whose durable session lineage
+ * could not be verified. Computed from committed run error codes so the
+ * conversations table itself never needs an update beyond updated_at.
+ */
+const INCONSISTENT_EXISTS = sql`
+  EXISTS (
+    SELECT 1
+    FROM app.tutor_messages q
+    JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
+    WHERE q.conversation_id = app.tutor_conversations.id
+      AND r.error_code IN (${INCONSISTENT_ERROR_CODES})
+  )
+`;
+
+function toConversation(row: Record<string, unknown>) {
+  return tutorConversationSchema.parse({
+    id: String(row["id"]),
+    documentId: String(row["document_id"]),
+    revisionId: String(row["revision_id"]),
+    blockId: String(row["block_id"]),
+    state: row["inconsistent"] ? "inconsistent" : "active",
+    createdAt: toIso(row["created_at"]),
+    updatedAt: toIso(row["updated_at"]),
+  });
+}
+
+/**
+ * Explicitly starts a new tutor conversation anchored to a semantic block.
+ * The document/revision/block triple is authorized against the immutable
+ * revision before the row is created.
+ */
+export async function startConversation(
+  repo: AskRepo,
+  principal: Principal,
+  rawInput: StartConversationRequest,
+): Promise<TutorConversation> {
+  const input = startConversationRequestSchema.parse(rawInput);
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const resolved = await resolveAuthorizedBlockTx(
+      tx,
+      principal.id,
+      input.documentId,
+      input.revisionId,
+      input.blockId,
+    );
+    if (resolved.kind === "missing") {
+      throw new ApiError(
+        404,
+        "DOCUMENT_NOT_FOUND",
+        "Document or revision not found.",
+      );
+    }
+    if (resolved.kind === "block_missing") {
+      throw new ApiError(
+        404,
+        "BLOCK_NOT_FOUND",
+        "Block not found in this document revision.",
+      );
+    }
+    const id = randomUUID();
+    const inserted = await tx.execute(sql`
+      INSERT INTO app.tutor_conversations
+        (id, owner_id, document_id, revision_id, block_id)
+      VALUES (
+        ${id},
+        ${principal.id},
+        ${input.documentId},
+        ${input.revisionId},
+        ${input.blockId}
+      )
+      RETURNING id, document_id, revision_id, block_id,
+                false AS inconsistent,
+                created_at, updated_at
+    `);
+    return toConversation(inserted.rows[0]!);
+  });
+}
+
+/** Lists a block's conversations for the signed-in owner, newest first. */
+export async function listConversations(
+  repo: AskRepo,
+  principal: Principal,
+  documentId: string,
+  blockId: string,
+  revisionId?: string,
+  limit = 50,
+): Promise<TutorConversation[]> {
+  const bounded = Math.min(Math.max(limit, 1), 100);
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const result = await tx.execute(sql`
+      SELECT id, document_id, revision_id, block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at
+      FROM app.tutor_conversations
+      WHERE document_id = ${documentId}
+        AND block_id = ${blockId}
+        AND (${revisionId ?? null}::uuid IS NULL OR revision_id = ${revisionId ?? null}::uuid)
+      ORDER BY created_at DESC
+      LIMIT ${bounded}
+    `);
+    return tutorConversationListSchema.parse(result.rows.map(toConversation));
+  });
+}
+
+/**
+ * Conversation detail with its committed turns in chronological order. The
+ * answer is present only for turns whose run succeeded AND whose answer
+ * message was committed; failed/cancelled/stale turns never expose one.
+ */
+export async function getConversationDetail(
+  repo: AskRepo,
+  principal: Principal,
+  conversationId: string,
+): Promise<TutorConversationDetail | null> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const conv = await tx.execute(sql`
+      SELECT id, document_id, revision_id, block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at
+      FROM app.tutor_conversations
+      WHERE id = ${conversationId}
+      LIMIT 1
+    `);
+    const convRow = conv.rows[0];
+    if (!convRow) return null;
+    const messages = await tx.execute(sql`
+      SELECT q.run_id, q.text AS question, q.created_at AS question_at,
+             r.status, r.error_code, r.finished_at,
+             a.text AS answer_text
+      FROM app.tutor_messages q
+      JOIN app.agent_runs r
+        ON r.id = q.run_id AND r.owner_id = q.owner_id
+      LEFT JOIN app.tutor_messages a
+        ON a.run_id = q.run_id AND a.role = 'answer' AND a.owner_id = q.owner_id
+      WHERE q.role = 'question'
+        AND q.conversation_id = ${conversationId}
+      ORDER BY q.created_at, q.id
+    `);
+    return tutorConversationDetailSchema.parse({
+      conversation: toConversation(convRow),
+      turns: messages.rows.map((row) => ({
+        runId: String(row["run_id"]),
+        question: String(row["question"]),
+        answer:
+          row["status"] === "succeeded" && row["answer_text"]
+            ? { text: String(row["answer_text"]) }
+            : null,
+        status: String(row["status"]),
+        errorCode: row["error_code"] == null ? null : String(row["error_code"]),
+        createdAt: toIso(row["question_at"]),
+        completedAt:
+          row["finished_at"] == null ? null : toIso(row["finished_at"]),
+      })),
+    });
+  });
+}
+
 /**
  * Admits a contextual Ask: authorizes the document/revision/block against the
  * immutable revision, inserts the interaction anchor and the run in one
  * transaction, and enqueues the durable job. The unique (owner, idempotency
  * key) run constraint plus the anchor primary key make retries converge on
  * the original interaction without duplicating it.
+ *
+ * With `conversationId` the ask is one turn of a persistent conversation:
+ * the conversation row is locked FOR UPDATE, its anchors must match the
+ * request, at most one turn may be active per conversation (409
+ * CONVERSATION_BUSY otherwise), and the question message is committed in the
+ * same transaction. Without it, the standalone interaction anchor is used
+ * exactly as before.
  */
 export async function createContextualAsk(
   repo: RunRepo,
@@ -128,6 +322,9 @@ export async function createContextualAsk(
       revisionId: input.revisionId,
       blockId: input.blockId,
       question: input.question,
+      ...(input.conversationId === undefined
+        ? {}
+        : { conversationId: input.conversationId }),
     },
     async (tx, runId) => {
       const resolved = await resolveAuthorizedBlockTx(
@@ -151,6 +348,92 @@ export async function createContextualAsk(
           "Block not found in this document revision.",
         );
       }
+      if (input.conversationId !== undefined) {
+        const conv = await tx.execute(sql`
+          SELECT id, document_id, revision_id, block_id,
+                 ${INCONSISTENT_EXISTS} AS inconsistent
+          FROM app.tutor_conversations
+          WHERE id = ${input.conversationId}
+          FOR UPDATE
+        `);
+        const convRow = conv.rows[0];
+        if (!convRow) {
+          throw new ApiError(
+            404,
+            "CONVERSATION_NOT_FOUND",
+            "Conversation not found.",
+          );
+        }
+        if (
+          String(convRow["document_id"]) !== input.documentId ||
+          String(convRow["revision_id"]) !== input.revisionId ||
+          String(convRow["block_id"]) !== input.blockId
+        ) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_ANCHOR_MISMATCH",
+            "Conversation anchors do not match the submitted document, revision and block.",
+          );
+        }
+        // Fail closed: a conversation whose durable session could not be
+        // verified against committed turns stays readable but admits no new
+        // turns; the learner starts a new conversation instead.
+        if (convRow["inconsistent"]) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_INCONSISTENT",
+            "This conversation can no longer be continued; start a new one.",
+          );
+        }
+        // Explicit context bound: cap the committed turns per conversation.
+        const turns = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.tutor_messages
+          WHERE conversation_id = ${input.conversationId}
+            AND role = 'question'
+        `);
+        if (Number(turns.rows[0]?.["n"] ?? 0) >= MAX_CONVERSATION_TURNS) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_LIMIT_REACHED",
+            "This conversation reached its turn limit; start a new one.",
+          );
+        }
+        // Serialize turns within the conversation: at most one active turn.
+        const active = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.agent_runs
+          WHERE owner_id = ${principal.id}
+            AND id <> ${runId}
+            AND status IN (${ACTIVE_TURN_STATUSES})
+            AND request->>'conversationId' = ${input.conversationId}
+        `);
+        if (Number(active.rows[0]?.["n"] ?? 0) > 0) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_BUSY",
+            "This conversation already has an active turn; wait for it to finish.",
+          );
+        }
+        await tx.execute(sql`
+          INSERT INTO app.tutor_messages
+            (conversation_id, owner_id, run_id, role, text)
+          VALUES (
+            ${input.conversationId},
+            ${principal.id},
+            ${runId},
+            'question',
+            ${input.question.trim()}
+          )
+          ON CONFLICT DO NOTHING
+        `);
+        await tx.execute(sql`
+          UPDATE app.tutor_conversations
+          SET updated_at = now()
+          WHERE id = ${input.conversationId}
+        `);
+        return;
+      }
       await tx.execute(sql`
         INSERT INTO app.ask_interactions
           (run_id, owner_id, document_id, revision_id, block_id, question)
@@ -166,6 +449,27 @@ export async function createContextualAsk(
       `);
     },
   );
+}
+
+/**
+ * Commits the answer message of a conversation turn. Called only from the
+ * worker's fenced success transition; the partial unique index on
+ * (run_id, role='answer') makes a replayed or stale attempt a no-op, so a
+ * committed answer can never be duplicated.
+ */
+export async function storeAnswerMessage(
+  tx: DbExecutor,
+  runId: string,
+  ownerId: string,
+  conversationId: string,
+  text: string,
+): Promise<void> {
+  await tx.execute(sql`
+    INSERT INTO app.tutor_messages
+      (conversation_id, owner_id, run_id, role, text)
+    VALUES (${conversationId}, ${ownerId}, ${runId}, 'answer', ${text})
+    ON CONFLICT DO NOTHING
+  `);
 }
 
 /**

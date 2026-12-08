@@ -5,6 +5,7 @@ import {
 import { mkdir } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   Harness,
@@ -61,6 +62,208 @@ export interface AskRunInput {
   question: string;
   documentTitle: string;
   block: DocumentAst["blocks"][number];
+}
+
+/**
+ * One turn of a persistent tutor conversation (P1.2-B). The SQLite database
+ * is per conversation (`<conversationId>.sqlite`): the root conversation is
+ * created with the margin-tutor instructions on the first turn and resumed
+ * on every later turn, so the provider sees the full committed transcript
+ * without the server reconstructing the prompt. `runId` is the submission
+ * request id, so pg-boss redelivery after a worker crash reattaches to the
+ * same submission instead of duplicating it.
+ *
+ * Consistency with authoritative PostgreSQL (review P1.2-B #1/#2): before
+ * submitting, the worker-passed `committedAnswers` (answer rows in
+ * app.tutor_messages) is verified against the model-visible transcript —
+ * every committed answer must have exactly one assistant message and every
+ * assistant message exactly one user message. A durably completed turn whose
+ * SQL success never happened (crash between Pi commit and the PG fence) is
+ * recovered natively via `submissionByRequest` without a new provider call.
+ * When no safe recovery exists, the turn throws SESSION_INCONSISTENT and the
+ * conversation becomes read-only; a persisted agent model that no longer
+ * matches the current route throws SESSION_MODEL_MISMATCH.
+ */
+export async function runDurableConversationTurn(
+  ref: DiagnosticModelRef,
+  runId: string,
+  databasePath: string,
+  input: AskRunInput & { committedAnswers: number },
+  signal: AbortSignal,
+): Promise<DiagnosticOutcome> {
+  await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
+  const instructions = await readFile(
+    new URL("../../../../skills/margin-tutor/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  const { models, model } = diagnosticModel(ref);
+  const registry = createRegistry();
+  registry.install(marginTutor);
+  const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  // The storage handle is kept for native submission/entry lookups by exact
+  // request id and answer entry id (single-writer: no concurrent harness).
+  const storage = await openNodeSqliteStorage(databasePath);
+  const harness = await Harness.open(
+    storage,
+    {
+      models,
+      registry,
+      settings: {
+        afterFailedRun: "withdraw",
+        retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 },
+        restartLimit: 2,
+        stream: { maxRetries: 0, timeoutMs: ref.timeoutMs, transport: "sse" },
+      },
+    },
+    context,
+  );
+  try {
+    // root() creates the conversation with the agent config when absent and
+    // returns the existing one untouched otherwise (verified in pi-durable
+    // 1.8.0 harness.js #create), which is exactly the resume semantics needed.
+    const conversation = await harness.root(context, {
+      agent: {
+        model: { provider: model.provider, modelId: model.id },
+        extensions: [marginTutor],
+        instructions,
+      },
+    });
+    const inconsistent = (): ProviderCallError =>
+      new ProviderCallError(
+        "SESSION_INCONSISTENT",
+        "The durable session does not match the committed conversation turns.",
+      );
+    // Extract the answer that belongs to one specific submission's answer
+    // entry — never an arbitrary last assistant message.
+    const extractFromEntry = async (answerId: unknown) => {
+      const record = await storage.entry(answerId as never, context);
+      const message = record?.entry.model?.find((m) => m.role === "assistant");
+      if (!message) throw new Error("INVALID_OUTPUT");
+      const outcome = diagnosticAnswer(message as AssistantMessage);
+      if (!outcome.text || outcome.text.length > 12_000) {
+        throw new Error("INVALID_OUTPUT");
+      }
+      return outcome;
+    };
+
+    // Session lineage is verified against the committed PostgreSQL answers
+    // (worker-passed `committedAnswers`) AND the exact native submission with
+    // requestId === runId. Message counts or question text alone never
+    // establish run identity — two turns may carry identical question text.
+    const view = await conversation.context(context);
+    const userCount = view.messages.filter((m) => m.role === "user").length;
+    const assistantCount = view.messages.filter(
+      (m) => m.role === "assistant",
+    ).length;
+    const committed = input.committedAnswers;
+    const prior = await storage.submissionByRequest(
+      conversation.id,
+      runId,
+      context,
+    );
+    const fresh = userCount === committed && assistantCount === committed;
+    const placedShape =
+      userCount === committed + 1 && assistantCount === committed;
+    const recoveredShape =
+      userCount === committed + 1 && assistantCount === committed + 1;
+
+    // The first turn (no committed answers yet) always carries the authorized
+    // anchor as its opening message: an empty session is (re)initialized from
+    // it, and a session whose first turn was cancelled before execution is too.
+    // Later turns send the plain question; the transcript carries the anchor.
+    const firstTurn = committed === 0;
+    if (!firstTurn) {
+      // Route/model compatibility: the persisted agent model must match the
+      // currently routed model, otherwise continuation is refused rather than
+      // silently re-routed.
+      const agent = await conversation.agent(context);
+      if (
+        !agent.model ||
+        agent.model.provider !== model.provider ||
+        agent.model.modelId !== model.id
+      ) {
+        throw new ProviderCallError(
+          "SESSION_MODEL_MISMATCH",
+          "The conversation was created with a different model route.",
+        );
+      }
+    }
+
+    // Single-writer contract: turn admission locks the conversation row FOR
+    // UPDATE and refuses a second active run (CONVERSATION_BUSY), so at most
+    // one worker executes this conversation at a time.
+    if (prior?.type === "input" && prior.status === "done") {
+      // Native recovery: this exact runId already completed in the durable
+      // session (worker crash between Pi commit and the SQL fence). Replay
+      // its committed answer — no new provider call, no new submission.
+      if (!recoveredShape) throw inconsistent();
+      return extractFromEntry(prior.answer);
+    }
+    if (prior) {
+      // A placed/queued submission from a crashed worker: the reopened
+      // harness resumes its run and the exact request id reacquires it.
+      if (!placedShape) throw inconsistent();
+      const submission = await harness.submission(prior.id, context);
+      if (!submission) throw inconsistent();
+      const settled = await submission.wait(context);
+      if (settled.status !== "done" || settled.type !== "input") {
+        throw new ProviderCallError(
+          "PROVIDER_ERROR",
+          "The conversation turn failed.",
+        );
+      }
+      await conversation.commit(
+        (tx) => tx.entry(AssistantEntry, settled.answer),
+        context,
+      );
+      return extractFromEntry(settled.answer);
+    }
+    // No prior submission for this runId: only a fresh lineage may submit a
+    // new request. A non-fresh transcript without this run's submission is a
+    // divergent session (e.g. another turn completed durably but was
+    // cancelled in PG) — fail closed, never submit on it.
+    if (!fresh) throw inconsistent();
+    const settled = await conversation
+      .submit(
+        {
+          type: "input",
+          content: firstTurn
+            ? JSON.stringify({
+                question: input.question,
+                documentTitle: input.documentTitle,
+                block: input.block,
+              })
+            : input.question,
+          requestId: runId,
+          // Turns are serialized at admission; a busy conversation here means
+          // a stale/duplicate dispatch, which must fail rather than queue.
+          whenBusy: "reject",
+        },
+        context,
+      )
+      .then((submission) => submission.wait(context));
+    if (settled.status !== "done" || settled.type !== "input") {
+      throw new ProviderCallError(
+        "PROVIDER_ERROR",
+        "The conversation turn failed.",
+      );
+    }
+    await conversation.commit(
+      (tx) => tx.entry(AssistantEntry, settled.answer),
+      context,
+    );
+    return extractFromEntry(settled.answer);
+  } catch (error) {
+    if (signal.aborted) {
+      throw new ProviderCallError(
+        "REQUEST_ABORTED",
+        "The conversation turn was interrupted.",
+      );
+    }
+    throw error;
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
 }
 
 export async function runDurableDiagnostic(

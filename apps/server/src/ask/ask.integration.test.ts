@@ -339,7 +339,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       `GRANT CREATE ON DATABASE ${dbName} TO ${roles.pgboss}`,
     );
     await superClient.query(
-      `DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'lemma_app') THEN CREATE ROLE lemma_app; END IF; END $$`,
+      `DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'lemma_app') THEN BEGIN CREATE ROLE lemma_app; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF; END $$`,
     );
     const adminDb = new Client({
       connectionString: connString(parsed, dbName),
@@ -375,11 +375,13 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0006_reconcile_pending.sql",
       "0007_documents.sql",
       "0008_ask.sql",
+      "0009_tutor_conversations.sql",
     ]) {
       await apply(file);
     }
     // Idempotent re-run of the additive ask migration.
     await apply("0008_ask.sql");
+    await apply("0009_tutor_conversations.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();

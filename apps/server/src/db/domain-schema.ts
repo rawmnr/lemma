@@ -136,6 +136,7 @@ export const agentRuns = app.table(
             revisionId: string;
             blockId: string;
             question: string;
+            conversationId?: string;
           }
       >()
       .notNull(),

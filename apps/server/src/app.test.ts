@@ -54,6 +54,14 @@ describe("server surface", () => {
     expect((await app.request("/api/runs")).status).toBe(401);
     expect((await app.request("/api/ask")).status).toBe(401);
     expect((await app.request("/api/ask/interactions")).status).toBe(401);
+    expect((await app.request("/api/ask/conversations")).status).toBe(401);
+    expect(
+      (
+        await app.request(
+          "/api/ask/conversations/00000000-0000-0000-0000-000000000000",
+        )
+      ).status,
+    ).toBe(401);
     expect(
       (
         await app.request("/api/runs", {
