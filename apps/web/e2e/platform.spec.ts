@@ -175,7 +175,11 @@ test("admin probes an explicit keyless provider without any API key", async ({
   await providerForm.getByRole("button", { name: "Add provider" }).click();
   const providerRow = page.locator(".row").filter({ hasText: providerName });
   await expect(providerRow).toBeVisible();
-  await expect(providerRow.getByText("Keyless", { exact: true })).toBeVisible();
+  await expect(
+    providerRow
+      .locator(".row-main .muted.small")
+      .filter({ hasText: "Enabled" }),
+  ).toContainText("Keyless");
 
   // A probe needs an enabled model to be meaningful.
   await page.getByRole("button", { name: "Models" }).click();
