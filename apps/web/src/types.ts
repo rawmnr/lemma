@@ -52,6 +52,7 @@ export interface HealthStatus {
 export const CAPABILITY_LABELS: Record<CapabilityRole, string> = {
   general_reasoning: "General reasoning",
   document_generation: "Document generation",
+  margin_tutoring: "Margin tutoring",
   socratic_tutoring: "Socratic tutoring",
   structured_assessment: "Structured assessment",
   vision: "Vision",

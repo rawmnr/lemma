@@ -10,7 +10,7 @@ RUN pnpm install --frozen-lockfile
 COPY apps/server apps/server
 COPY apps/web apps/web
 COPY packages/contracts packages/contracts
-COPY skills/document-author/SKILL.md skills/document-author/SKILL.md
+COPY skills skills
 RUN pnpm --filter @lemma/contracts build \
  && pnpm --filter @lemma/server build \
  && pnpm --filter @lemma/web build
@@ -28,7 +28,7 @@ COPY --from=build --chown=node:node /workspace/apps/server/dist apps/server/dist
 COPY --from=build --chown=node:node /workspace/apps/server/migrations apps/server/migrations
 COPY --from=build --chown=node:node /workspace/apps/web/dist apps/web/dist
 COPY --from=build --chown=node:node /workspace/packages/contracts/dist packages/contracts/dist
-COPY --from=build --chown=node:node /workspace/skills/document-author/SKILL.md skills/document-author/SKILL.md
+COPY --from=build --chown=node:node /workspace/skills skills
 RUN mkdir -p /var/lib/lemma/agent-runs \
  && chown node:node /var/lib/lemma/agent-runs \
  && chmod 0700 /var/lib/lemma/agent-runs

@@ -51,9 +51,15 @@ Software gate met on `p1/boox-reader`: the `:reader` APK (`org.lemma.app`) build
 
 Pending, not claimed: physical BOOX Go 10.3 run (`BOOX_HARDWARE_PENDING` — firmware, WebView version, screenshots, on-device limitations), live-server sign-in against a deployed instance, and real-provider validation. P0-H hardware gates remain open. No ONYX, ink, Ask, voice or P1.2 scope.
 
+### P1.2-A — Contextual Ask (`P1_2_A_SOFTWARE_READY` on `p1/contextual-ask`)
+
+Select a semantic block in a published lesson, ask a question, receive a contextual answer through Pi Durable and reopen the interaction later. The web reader adds block selection (visual state only — pagination, layout identity and block geometry are untouched) and a separate Ask panel with context preview, question input, safe math rendering of the answer and per-block interaction history. Submission carries document ID, revision ID, block ID, question and an idempotency key; the server resolves and authorizes the source content from the immutable revision at admission and again in the worker, then runs the `margin-tutor` skill through the existing pg-boss queue, provider routing (`margin_tutoring` role), execution budgets and run lifecycle. Questions, semantic anchors and answers persist in PostgreSQL (`app.ask_interactions` plus the run row; answers are exposed only for succeeded runs). The interaction contract is independent of input modality: handwriting, vision and voice reuse the same path later. Single independent questions only — no multi-turn conversations.
+
+Software gate: fake-provider integration tests cover select → ask → answer → reopen, authorized-context delivery to the provider, rejection of invalid revision/block combinations and cross-account requests, idempotent retries, and failed/cancelled/stale runs never publishing answers; browser e2e covers the reader flow and layout stability; existing reader/offline tests stay green. Real-provider validation and physical BOOX qualification remain pending (`BOOX_HARDWARE_PENDING`).
+
 ### Future increments (not started)
 
-Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync and Ask are authorized only in a later increment. P0 hardware limitations remain open.
+Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync, multi-turn Ask and voice are authorized only in later increments. P0 hardware limitations remain open.
 
 ## P2 — Learning core (not started)
 

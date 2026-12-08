@@ -1,6 +1,8 @@
 import type {
   AccountCreateInput,
+  AskInteraction,
   CapabilityRole,
+  ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
   ModelInput,
@@ -160,6 +162,18 @@ export const documentsApi = {
     request<void>(`/api/documents/drafts/${runId}/discard`, {
       method: "POST",
     }),
+};
+
+export const askApi = {
+  submit: (body: ContextualAskRequest) =>
+    request<AskInteraction>("/api/ask", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  interactions: (documentId: string, revisionId: string, blockId: string) =>
+    request<AskInteraction[]>(
+      `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
+    ),
 };
 
 export const adminApi = {

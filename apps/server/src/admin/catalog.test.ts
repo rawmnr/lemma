@@ -206,6 +206,9 @@ describe.skipIf(!superUrl)(
         "0003_account_lifecycle.sql",
         "0004_lifecycle.sql",
         "0005_provider_keyless.sql",
+        "0006_reconcile_pending.sql",
+        "0007_documents.sql",
+        "0008_ask.sql",
       ];
       for (const file of files) {
         const migrator = new Client({ connectionString: migratorUrl });
@@ -488,6 +491,52 @@ describe.skipIf(!superUrl)(
       expect(((await stale.json()) as { error: string }).error).toBe(
         "PROVIDER_DISABLED",
       );
+    });
+
+    it("reports margin_tutoring as implemented and routes it via GET and PUT", async () => {
+      const { id: providerId } = await createCompatProvider({ keyless: true });
+      const textModel = await addModel(providerId, { text: true });
+
+      const list = await adminApp(db).request("/routes");
+      expect(list.status).toBe(200);
+      const routes = (await list.json()) as Array<{
+        role: string;
+        implemented: boolean;
+      }>;
+      expect(
+        routes.find((r) => r.role === "margin_tutoring")?.implemented,
+      ).toBe(true);
+      expect(
+        routes.find((r) => r.role === "general_reasoning")?.implemented,
+      ).toBe(true);
+      // Unimplemented roles stay flagged so the admin UI keeps them disabled.
+      expect(routes.find((r) => r.role === "vision")?.implemented).toBe(false);
+
+      const put = await adminApp(db).request("/routes/margin_tutoring", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ modelId: textModel.id }),
+      });
+      expect(put.status).toBe(200);
+      const saved = (await put.json()) as {
+        role: string;
+        implemented: boolean;
+        modelId: string | null;
+      };
+      expect(saved.role).toBe("margin_tutoring");
+      expect(saved.implemented).toBe(true);
+      expect(saved.modelId).toBe(textModel.id);
+
+      const reread = await adminApp(db).request("/routes");
+      const after = (await reread.json()) as Array<{
+        role: string;
+        implemented: boolean;
+        modelId: string | null;
+      }>;
+      expect(after.find((r) => r.role === "margin_tutoring")).toMatchObject({
+        implemented: true,
+        modelId: textModel.id,
+      });
     });
 
     it("persists keyless intent and clears secrets end to end", async () => {

@@ -29,7 +29,12 @@ import {
   type DiagnosticModelRef,
   type DiagnosticOutcome,
 } from "../llm/pi.js";
-import { runDurableDiagnostic, runDurableDocument } from "../llm/pi-durable.js";
+import {
+  runDurableAsk,
+  runDurableDiagnostic,
+  runDurableDocument,
+} from "../llm/pi-durable.js";
+import { resolveAuthorizedBlockTx } from "../ask/ask-service.js";
 import {
   claimRun,
   finalizeRun,
@@ -125,10 +130,49 @@ export async function handleDiagnosticJob(
   });
   if (!execution) return;
   const documentRun = execution.runType === "document_generation";
-  const prompt = documentRun ? execution.request.prompt : undefined;
+  const askRun = execution.runType === "contextual_ask";
+  const prompt =
+    documentRun && "prompt" in execution.request
+      ? execution.request.prompt
+      : undefined;
   if (documentRun && !prompt) {
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
+  }
+  const askRequest =
+    askRun && "documentId" in execution.request ? execution.request : null;
+  if (askRun && !askRequest) {
+    await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
+    return;
+  }
+
+  // Defense in depth: re-resolve and authorize the selected block server-side
+  // from the immutable revision before any provider call. Admission already
+  // validated the same triple; revisions are immutable so this cannot drift.
+  let askContext: {
+    question: string;
+    documentTitle: string;
+    block: DocumentAst["blocks"][number];
+  } | null = null;
+  if (askRun && askRequest) {
+    const resolved = await withPrincipal(ctx.db, owner, async (tx) =>
+      resolveAuthorizedBlockTx(
+        tx,
+        ownerId,
+        askRequest.documentId,
+        askRequest.revisionId,
+        askRequest.blockId,
+      ),
+    );
+    if (resolved.kind !== "ok") {
+      await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
+      return;
+    }
+    askContext = {
+      question: askRequest.question,
+      documentTitle: resolved.title,
+      block: resolved.block,
+    };
   }
 
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
@@ -138,7 +182,11 @@ export async function handleDiagnosticJob(
       .where(
         eq(
           roleRoutes.role,
-          documentRun ? "document_generation" : "general_reasoning",
+          askRun
+            ? "margin_tutoring"
+            : documentRun
+              ? "document_generation"
+              : "general_reasoning",
         ),
       )
       .limit(1);
@@ -234,7 +282,18 @@ export async function handleDiagnosticJob(
   try {
     let outcome: DiagnosticOutcome;
     let documentAst: DocumentAst | null = null;
-    if (documentRun) {
+    if (askRun && askContext) {
+      outcome = await runDurableAsk(
+        ref,
+        runId,
+        join(ctx.piDurableDir, `${runId}.sqlite`),
+        askContext,
+        AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(ref.timeoutMs + 10_000),
+        ]),
+      );
+    } else if (documentRun) {
       const result = await runDurableDocument(
         ref,
         runId,

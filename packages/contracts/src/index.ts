@@ -9,10 +9,15 @@ export const runStatusSchema = z.enum([
   "cancellation_requested",
   "cancelled",
 ]);
-export const runTypeSchema = z.enum(["diagnostic", "document_generation"]);
+export const runTypeSchema = z.enum([
+  "diagnostic",
+  "document_generation",
+  "contextual_ask",
+]);
 export const capabilityRoleSchema = z.enum([
   "general_reasoning",
   "document_generation",
+  "margin_tutoring",
   "socratic_tutoring",
   "structured_assessment",
   "vision",
@@ -264,3 +269,4 @@ export type ProviderTestResult = z.infer<typeof providerTestResultSchema>;
 export type AccountCreateInput = z.input<typeof accountCreateSchema>;
 export type PasswordResetInput = z.input<typeof passwordResetSchema>;
 export * from "./documents.js";
+export * from "./ask.js";

@@ -1,0 +1,421 @@
+import { expect, test } from "@playwright/test";
+
+import { scientificLesson } from "./fixtures/scientific-lesson";
+
+const documentId = scientificLesson.id;
+const revisionId = scientificLesson.revisionId;
+const blockA = "10000000-0000-4000-8000-000000000002"; // paragraph with $E = mc^2$
+const blockB = "10000000-0000-4000-8000-000000000003"; // display equation
+const runId = "40000000-0000-4000-8000-000000000009";
+
+const displayAnswer =
+  "First line of the answer.\n$$E_{total} = constant$$\nInline $E=mc^2$ follows.";
+
+function meRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route("**/api/me", (route) =>
+    route.fulfill({
+      json: {
+        id: "reader",
+        name: "Learner",
+        email: "reader@lemma.test",
+        role: "learner",
+      },
+    }),
+  );
+}
+
+function documentRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route(`**/api/documents/${documentId}`, (route) =>
+    route.fulfill({ json: scientificLesson }),
+  );
+}
+
+function interactionsRoute(
+  context: import("@playwright/test").BrowserContext,
+  byBlock: Map<string, unknown[]>,
+) {
+  return context.route("**/api/ask/interactions**", (route) => {
+    const url = new URL(route.request().url());
+    const blockId = url.searchParams.get("blockId") ?? "";
+    return route.fulfill({ json: byBlock.get(blockId) ?? [] });
+  });
+}
+
+function askSubmitRoute(
+  context: import("@playwright/test").BrowserContext,
+  handler: (
+    body: Record<string, unknown>,
+    calls: Record<string, unknown>[],
+  ) => {
+    status: number;
+    json: unknown;
+  },
+  calls: Record<string, unknown>[] = [],
+) {
+  return context.route("**/api/ask", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = JSON.parse(route.request().postData() ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    calls.push(body);
+    const result = handler(body, calls);
+    return route.fulfill({ status: result.status, json: result.json });
+  });
+}
+
+function runDetailRoute(
+  context: import("@playwright/test").BrowserContext,
+  id: string,
+  statuses: Array<{ status: number; json: unknown }>,
+  counter = { n: 0 },
+) {
+  return context.route(`**/api/runs/${id}`, (route) => {
+    const entry = statuses[Math.min(counter.n, statuses.length - 1)]!;
+    counter.n += 1;
+    return route.fulfill({ status: entry.status, json: entry.json });
+  });
+}
+
+function succeededRun(text: string) {
+  return {
+    id: runId,
+    status: "succeeded",
+    runType: "contextual_ask",
+    createdAt: "2026-12-08T10:00:00.000Z",
+    providerName: "fake",
+    modelName: "lemma-fake-model",
+    startedAt: "2026-12-08T10:00:01.000Z",
+    completedAt: "2026-12-08T10:00:05.000Z",
+    result: { text },
+    errorCode: null,
+    usage: null,
+  };
+}
+
+function interaction(overrides: Record<string, unknown> = {}) {
+  return {
+    id: runId,
+    documentId,
+    revisionId,
+    blockId: blockA,
+    question: "Why does the total energy stay constant?",
+    status: "succeeded",
+    answer: { text: displayAnswer },
+    errorCode: null,
+    createdAt: "2026-12-08T10:00:00.000Z",
+    completedAt: "2026-12-08T10:00:05.000Z",
+    ...overrides,
+  };
+}
+
+test("select, ask, display+inline math answer, reload and reopen; geometry untouched", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  askSubmitRoute(context, () => ({
+    status: 201,
+    json: interaction({ status: "queued", answer: null }),
+  }));
+  runDetailRoute(context, runId, [
+    { status: 200, json: succeededRun(displayAnswer) },
+  ]);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const layoutBefore = await reader.getAttribute("data-layout-id");
+  const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  await expect(block).toBeVisible();
+  const geometryBefore = await block.getAttribute("data-geometry");
+  const rectBefore = await block.boundingBox();
+
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByTestId("ask-preview")).toContainText("E = mc");
+
+  // Opening Ask must not change layout identity, block geometry attributes or
+  // the actual visible rectangle of the block.
+  expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
+  expect(await block.getAttribute("data-geometry")).toBe(geometryBefore);
+  expect(await block.boundingBox()).toEqual(rectBefore);
+  expect(await block.getAttribute("class")).toContain("is-selected");
+
+  await panel
+    .getByLabel("Your question")
+    .fill("Why does the total energy stay constant?");
+  await panel.getByTestId("ask-submit").click();
+  const answer = panel.getByTestId("ask-answer-text");
+  await expect(answer).toContainText("First line of the answer.");
+  // Safe rendering of both display and inline math in the answer.
+  await expect(answer.locator(".math-display .katex")).toBeVisible();
+  await expect(answer.locator(".math-inline .katex")).toBeVisible();
+  await expect(panel.locator("a[href]")).toHaveCount(0);
+  // Line breaks are preserved (pre-wrap), no markdown engine involved.
+  await expect(answer).toHaveCSS("white-space", "pre-wrap");
+
+  expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
+  expect(await block.getAttribute("data-geometry")).toBe(geometryBefore);
+  expect(await block.boundingBox()).toEqual(rectBefore);
+
+  // Reload: the committed interaction reopens from the persisted history.
+  interactionsRoute(context, new Map([[blockA, [interaction()]]]));
+  await page.reload();
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
+  const reloadedBlock = reader.locator(
+    `.reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(reloadedBlock).toBeVisible();
+  await reloadedBlock.click();
+  const reopenedPanel = page.getByTestId("ask-panel");
+  await expect(reopenedPanel).toBeVisible();
+  await reopenedPanel.getByTestId("ask-history-item").click();
+  const historyAnswer = reopenedPanel.getByTestId("ask-history-answer");
+  await expect(historyAnswer).toContainText("First line of the answer.");
+  await expect(historyAnswer.locator(".math-display .katex")).toBeVisible();
+});
+
+test("switching blocks isolates Ask state per anchor", async ({
+  page,
+  context,
+}) => {
+  const activeA = interaction({
+    status: "queued",
+    answer: null,
+    completedAt: null,
+  });
+  meRoute(context);
+  documentRoute(context);
+  const history = new Map<string, unknown[]>([[blockA, [activeA]]]);
+  interactionsRoute(context, history);
+  askSubmitRoute(context, () => ({
+    status: 201,
+    json: activeA,
+  }));
+  runDetailRoute(context, runId, [
+    { status: 200, json: succeededRun(displayAnswer) },
+  ]);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const blockAEl = reader.locator(
+    `.reader-page-block[data-block-id="${blockA}"]`,
+  );
+  const blockBEl = reader.locator(
+    `.reader-page-block[data-block-id="${blockB}"]`,
+  );
+  await expect(blockAEl).toBeVisible();
+  await expect(blockBEl).toBeVisible();
+
+  // Start a submission on block A (stays queued for now).
+  await blockAEl.click();
+  let panel = page.getByTestId("ask-panel");
+  await expect(panel).toHaveAttribute("data-block-id", blockA);
+  await panel.getByLabel("Your question").fill("Question about A?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer")).toContainText("Queued");
+
+  // Switch to block B: the panel is re-keyed, so no state from A leaks in.
+  await blockBEl.click();
+  panel = page.getByTestId("ask-panel");
+  await expect(panel).toHaveAttribute("data-block-id", blockB);
+  await expect(panel.getByTestId("ask-preview")).toContainText("x^2");
+  await expect(panel.getByLabel("Your question")).toHaveValue("");
+  await expect(panel.locator(".ask-answer")).toHaveCount(0);
+  await expect(panel.locator(".ask-history-item")).toHaveCount(0);
+
+  // Switch back to A: the submitted run is recovered from history and polled
+  // to completion in the background (never cancelled by the switch).
+  await blockAEl.click();
+  panel = page.getByTestId("ask-panel");
+  await expect(panel).toHaveAttribute("data-block-id", blockA);
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "First line of the answer.",
+  );
+  await expect(panel.getByTestId("ask-history-open")).toBeVisible();
+});
+
+test("lost submission response retries with the same idempotency key", async ({
+  page,
+  context,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  askSubmitRoute(
+    context,
+    (_body, all) =>
+      all.length === 1
+        ? { status: 500, json: { error: "INTERNAL_ERROR", message: "boom" } }
+        : {
+            status: 201,
+            json: interaction({ status: "queued", answer: null }),
+          },
+    calls,
+  );
+  runDetailRoute(context, runId, [
+    { status: 200, json: succeededRun(displayAnswer) },
+  ]);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(block).toBeVisible();
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await panel
+    .getByLabel("Your question")
+    .fill("Will the POST response get lost?");
+  await panel.getByTestId("ask-submit").click();
+  // The failed attempt keeps the question and shows an explicit error.
+  await expect(panel.getByRole("alert")).toContainText(
+    "press Ask again to retry the same submission",
+  );
+  await expect(panel.getByLabel("Your question")).toHaveValue(
+    "Will the POST response get lost?",
+  );
+
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "First line of the answer.",
+  );
+  // Both attempts carried the same idempotency key: no duplicate Ask.
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!["idempotencyKey"]).toBeTruthy();
+  expect(calls[1]!["idempotencyKey"]).toBe(calls[0]!["idempotencyKey"]);
+});
+
+test("transient polling failures recover automatically, then pause with manual retry", async ({
+  page,
+  context,
+}) => {
+  const counter = { n: 0 };
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  askSubmitRoute(context, () => ({
+    status: 201,
+    json: interaction({ status: "queued", answer: null }),
+  }));
+  context.route(`**/api/runs/${runId}`, (route) => {
+    counter.n += 1;
+    if (counter.n <= 2) {
+      return route.fulfill({
+        status: 500,
+        json: { error: "INTERNAL_ERROR", message: "boom" },
+      });
+    }
+    if (counter.n === 3) {
+      // Third consecutive failure: polling pauses with a visible retry.
+      return route.fulfill({
+        status: 500,
+        json: { error: "INTERNAL_ERROR", message: "boom" },
+      });
+    }
+    return route.fulfill({ status: 200, json: succeededRun(displayAnswer) });
+  });
+
+  await page.goto(`/#/documents/${documentId}`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(block).toBeVisible();
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await panel.getByLabel("Your question").fill("Does polling recover?");
+  await panel.getByTestId("ask-submit").click();
+  // Two transient failures: still auto-retrying, no terminal error.
+  await expect(page.getByTestId("ask-poll-status")).toContainText(
+    "Connection issue — retrying…",
+  );
+  // Third failure pauses polling with an explicit error and manual retry.
+  await expect(page.getByTestId("ask-poll-status")).toContainText(
+    "Lost connection to the server",
+  );
+  await expect(panel.getByTestId("ask-poll-retry")).toBeVisible();
+  await panel.getByTestId("ask-poll-retry").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "First line of the answer.",
+  );
+});
+
+test("reopening the panel recovers an active run from history", async ({
+  page,
+  context,
+}) => {
+  const active = interaction({
+    status: "running",
+    answer: null,
+    completedAt: null,
+  });
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map([[blockA, [active]]]));
+  const counter = { n: 0 };
+  context.route(`**/api/runs/${runId}`, (route) => {
+    counter.n += 1;
+    return route.fulfill({
+      status: 200,
+      json:
+        counter.n === 1
+          ? {
+              ...succeededRun(displayAnswer),
+              status: "running",
+              result: null,
+              completedAt: null,
+            }
+          : succeededRun(displayAnswer),
+    });
+  });
+
+  await page.goto(`/#/documents/${documentId}`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(block).toBeVisible();
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  // No submission in this session, yet the active run is recovered and polled.
+  await expect(panel.getByTestId("ask-answer")).toContainText("Running");
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "First line of the answer.",
+    { timeout: 20_000 },
+  );
+});
+
+test("submission is disabled offline with an explicit explanation", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context, new Map());
+  let askCalled = false;
+  context.route("**/api/ask", (route) => {
+    askCalled = true;
+    return route.fallback();
+  });
+
+  await page.goto(`/#/documents/${documentId}`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
+  await expect(block).toBeVisible();
+  await block.click();
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+  await panel.getByLabel("Your question").fill("Offline question?");
+  // Emulate the reader going offline (event listener flips the page state).
+  await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+  await expect(page.getByTestId("ask-offline-note")).toBeVisible();
+  await expect(panel.getByTestId("ask-submit")).toBeDisabled();
+  expect(askCalled).toBe(false);
+});
