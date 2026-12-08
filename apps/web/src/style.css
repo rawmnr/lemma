@@ -663,3 +663,51 @@ h4 {
   display: flow-root;
   overflow-wrap: anywhere;
 }
+
+/* Android reader shell (WebView UA token LEMMAApp/): minimal chrome, no
+   animation, monochrome e-ink friendly. The BOOX pagination contract
+   (boox-go103-v1 profile) is unchanged. */
+html[data-lemma-shell="android"] header,
+html[data-lemma-shell="android"] footer {
+  display: none;
+}
+/* Compact navigation stays available in the Android shell: library and
+   sign-out must remain reachable from a cold offline launch at "/". */
+html[data-lemma-shell="android"] .nav {
+  padding: 6px 0;
+  gap: 6px;
+}
+html[data-lemma-shell="android"] .nav button {
+  min-height: 40px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+html[data-lemma-shell="android"] main {
+  width: 100%;
+  min-height: 100vh;
+}
+html[data-lemma-shell="android"] .content {
+  padding: 12px;
+}
+html[data-lemma-shell="android"] * {
+  animation: none !important;
+  transition: none !important;
+}
+html[data-lemma-shell="android"] .reader-page {
+  box-shadow: none;
+}
+.offline-flag {
+  border: 1px solid var(--border);
+  padding: 2px 8px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.offline-banner {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  padding: 8px 12px;
+  font-size: 13px;
+  margin: 0 0 12px;
+}

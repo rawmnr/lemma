@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DocumentSummary, RunSummary } from "@lemma/contracts";
 import { documentsApi, runsApi } from "../api";
+import { useAuth } from "../auth";
+import { listDownloads, type OfflineEntry } from "../offline";
 import { formatDate, plural, shortId } from "../format";
 import { navigate } from "../router";
 import { Card, EmptyState, ErrorBox, RunStatusBadge, Spinner } from "../ui";
@@ -9,6 +11,7 @@ import { Card, EmptyState, ErrorBox, RunStatusBadge, Spinner } from "../ui";
 const MAX_DRAFT_RUNS = 10;
 
 export function LibraryPage() {
+  const { me, offline } = useAuth();
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
@@ -16,6 +19,7 @@ export function LibraryPage() {
   const [documentsError, setDocumentsError] = useState("");
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [runsError, setRunsError] = useState("");
+  const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
 
   const loadLibrary = useCallback(async () => {
     try {
@@ -42,7 +46,12 @@ export function LibraryPage() {
   useEffect(() => {
     void loadLibrary();
     void loadRuns();
-  }, [loadLibrary, loadRuns]);
+    if (me) {
+      listDownloads(me.id)
+        .then(setDownloads)
+        .catch(() => setDownloads([]));
+    }
+  }, [loadLibrary, loadRuns, me]);
 
   async function generate() {
     if (submitting) return;
@@ -84,10 +93,15 @@ export function LibraryPage() {
           placeholder="e.g. Explain the product rule for derivatives, with worked examples and an exercise."
         />
         <div className="actions">
-          <button onClick={generate} disabled={submitting}>
+          <button onClick={generate} disabled={submitting || offline}>
             {submitting ? "Starting…" : "Generate lesson"}
           </button>
         </div>
+        {offline && (
+          <p className="muted small">
+            Offline — lesson generation needs a connection.
+          </p>
+        )}
         <ErrorBox message={submitError} />
       </Card>
 
@@ -116,6 +130,43 @@ export function LibraryPage() {
                     <span>{doc.title}</span>
                     <span className="muted small">
                       Published {formatDate(doc.publishedAt)}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+
+      <Card
+        title="Downloaded for offline"
+        actions={
+          <span className="muted small">
+            {downloads ? plural(downloads.length, "lesson") : ""}
+          </span>
+        }
+      >
+        <p className="muted small">
+          Lessons stored on this device for offline reading. Cleared on sign out
+          or account switch.
+        </p>
+        {downloads === null ? (
+          <Spinner label="Checking downloads…" />
+        ) : downloads.length === 0 ? (
+          <EmptyState message="No downloads yet — open a lesson and choose “Download for offline”." />
+        ) : (
+          <ul className="list">
+            {downloads.map((entry) => (
+              <li key={entry.docId}>
+                <button
+                  className="row-link"
+                  onClick={() => navigate(`/documents/${entry.docId}`)}
+                >
+                  <span className="row-main">
+                    <span>{entry.title}</span>
+                    <span className="muted small">
+                      Downloaded {formatDate(entry.downloadedAt)}
                     </span>
                   </span>
                 </button>

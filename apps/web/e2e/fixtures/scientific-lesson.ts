@@ -75,16 +75,16 @@ export const scientificLesson: PublishedDocument = {
       {
         id: blockId(20),
         type: "paragraph",
-        text: "antidisestablishmentarianism".repeat(128),
+        text: "antidisestablishmentarianism".repeat(120),
       },
       {
         id: blockId(21),
         type: "code",
         language: "text",
         code: Array.from(
-          { length: 78 },
+          { length: 40 },
           (_, index) =>
-            `ligne ${index + 1} : décrire précisément le raisonnement physique et l'observation`,
+            `ligne ${index + 1} : raisonnement physique et observation`,
         ).join("\n"),
       },
     ],

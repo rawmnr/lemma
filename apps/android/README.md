@@ -1,6 +1,11 @@
-# LEMMA Hardware Lab
+# LEMMA Android
 
-Standalone Android hardware-qualification prototype; not the production client. The baseline uses Android APIs only, remains offline, and requests no Android system permissions. ONYX support is an opt-in experimental build. Do not redistribute the ONYX APK.
+Two Gradle modules share the pinned toolchain (Gradle Wrapper 8.11.1, AGP 8.9.2, Kotlin 2.1.21, JDK 17, compile SDK/build tools 35/35.0.0, target SDK 34, min SDK 26, AndroidX WebKit 1.16.0):
+
+- `:app` — the **Hardware Lab** (`org.lemma.hardwarelab`), the P0 standalone hardware-qualification prototype described below. Not the production client. The baseline uses Android APIs only, remains offline, and requests no Android system permissions. ONYX support is an opt-in experimental build. Do not redistribute the ONYX APK.
+- `:reader` — the **production reader shell** (`org.lemma.app`, P1.1-C). One persistent HTTPS server URL setting (Tailscale Serve compatible), one WebView loading the deployed web app same-origin with Better Auth cookie sessions, navigation and network restricted to the configured origin, TLS never bypassed, no file access or JavaScript bridges, third-party cookies off. Offline lessons live only in WebView browser storage (Cache API + service worker), partitioned by server origin and account, cleared on logout/account switch and revoked sessions. Remaining WebView limitations (redirect/SW traffic not covered by `shouldInterceptRequest`, same-origin page trust, physical-device verification pending) are documented in `reader/src/main/java/org/lemma/app/MainActivity.kt`. Build: `bash ./gradlew :reader:testDebugUnitTest :reader:assembleDebug`; APK at `reader/build/outputs/apk/debug/reader-debug.apk`.
+
+## Hardware Lab
 
 **Current gates:** `P0_SOFTWARE_READY` — baseline and ONYX builds, JVM tests, synthetic Android instrumentation, and hosted CI pass. `P0_HARDWARE_CONDITIONAL` — see the [qualification report](../../docs/p0-result-template.md) for positive physical observations and outstanding evidence. The [conditional P1.0 transition](../../docs/adr/0001-conditional-p1-0-transition.md) does not approve production Android or change this lab.
 

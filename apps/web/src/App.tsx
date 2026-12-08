@@ -12,7 +12,7 @@ import { navigate, useRoute } from "./router";
 import { Card } from "./ui";
 
 function Shell({ children }: { children: ReactNode }) {
-  const { me, signOut } = useAuth();
+  const { me, offline, signOut } = useAuth();
   if (!me) return null;
   return (
     <main>
@@ -28,6 +28,11 @@ function Shell({ children }: { children: ReactNode }) {
         <button onClick={() => navigate("/documents")}>Library</button>
         {me.role === "admin" && (
           <button onClick={() => navigate("/admin")}>Admin</button>
+        )}
+        {offline && (
+          <span className="offline-flag" role="status">
+            Offline
+          </span>
         )}
         <span className="nav-user">
           {me.name} · {me.role}

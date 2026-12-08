@@ -32,3 +32,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "lemma-hardware-lab"
 include(":app")
+include(":reader")

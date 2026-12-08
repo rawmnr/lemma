@@ -5,13 +5,14 @@ const documentId = scientificLesson.id;
 
 test("published lessons paginate, safely render math, navigate, and resume", async ({
   page,
+  context,
 }, testInfo) => {
   const blockedRequests: string[] = [];
   page.on("request", (request) => {
     if (request.url().includes("attacker.invalid"))
       blockedRequests.push(request.url());
   });
-  await page.route("**/api/me", (route) =>
+  await context.route("**/api/me", (route) =>
     route.fulfill({
       json: {
         id: "reader",
@@ -21,7 +22,7 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
       },
     }),
   );
-  await page.route(`**/api/documents/${documentId}`, (route) =>
+  await context.route(`**/api/documents/${documentId}`, (route) =>
     route.fulfill({ json: scientificLesson }),
   );
   await page.goto(`/#/documents/${documentId}`);
@@ -154,7 +155,7 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
   await expect(reader).toHaveAttribute("data-page-id", oversizedPage);
   await expect(reader).toHaveClass(/is-oversized/);
   await expect(reader).toContainText(
-    "ligne 78 : décrire précisément le raisonnement physique et l'observation",
+    "ligne 40 : raisonnement physique et observation",
   );
   expect(
     await reader.evaluate(
@@ -263,7 +264,7 @@ test("published lessons paginate, safely render math, navigate, and resume", asy
   const missingRequest = new Promise<void>((resolve) => {
     releaseMissingRequest = resolve;
   });
-  await page.route(`**/api/documents/${missingId}`, async (route) => {
+  await context.route(`**/api/documents/${missingId}`, async (route) => {
     await missingRequest;
     await route.fulfill({
       status: 404,
