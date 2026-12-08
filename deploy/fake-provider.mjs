@@ -104,9 +104,7 @@ const server = createServer(async (request, response) => {
       `data: ${JSON.stringify(chunk({}, "tool_calls", { prompt_tokens: 32, completion_tokens: 4, total_tokens: 36 }))}\n\n`,
     );
   } else {
-    response.write(
-      `data: ${JSON.stringify(chunk({ content: toolResult ? "READY DIAGNOSTIC_TOOL_OK." : answer }))}\n\n`,
-    );
+    response.write(`data: ${JSON.stringify(chunk({ content: answer }))}\n\n`);
     response.write(
       `data: ${JSON.stringify(chunk({}, "stop", { prompt_tokens: 32, completion_tokens: 8, total_tokens: 40 }))}\n\n`,
     );

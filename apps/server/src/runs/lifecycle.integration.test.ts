@@ -157,7 +157,7 @@ function startCompletionStub(
                 {
                   index: 0,
                   delta: {
-                    content: toolResult ? "READY DIAGNOSTIC_TOOL_OK." : text,
+                    content: text,
                   },
                   finish_reason: null,
                 },
@@ -235,7 +235,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
   let stubFast: { url: string; requests(): number; close(): Promise<void> };
   let stubDelayed: { url: string; requests(): number; close(): Promise<void> };
   let firstRequestSeen: Promise<void>;
-  let onDelayedRequest = (_count: number) => {};
+  let onDelayedRequest: (count: number) => void = () => {};
   let seeded: {
     fastModelId: string;
     delayedModelId: string;
@@ -953,9 +953,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     expect(after.errorCode).toBeNull();
     expect(after.startedAt).toBeTruthy();
     expect(after.finishedAt).toBeTruthy();
-    expect((after.output as { text: string }).text).toBe(
-      "READY DIAGNOSTIC_TOOL_OK.",
-    );
+    expect((after.output as { text: string }).text).toBe("Probe is ready.");
     const durable = new DatabaseSync(
       join(workerCtx.piDurableDir, `${run.id}.sqlite`),
       { readOnly: true },
