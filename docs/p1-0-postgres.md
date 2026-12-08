@@ -15,7 +15,8 @@ Status: **core PASS** against a genuine isolated PostgreSQL 18.6 on Windows. Wor
 | Retry / cancel / recovery / backup | PASS | retries w/ backoff; cancel both paths; crash+redo; dump/restore drill |
 | pg-boss table/publish in existing tx (pg client, Drizzle adapter) | PASS | commit→job there, rollback→gone; adapter atomic with app writes |
 | pg-boss separated schema ownership | PASS | owner-install + `migrate:false` runtime role; DDL/bam denied |
-| CI (Testcontainers) | NOT COVERED | Docker Linux engine offline on this host; see Limits |
+| CI (Testcontainers) | NOT USED | CI instead exercised PostgreSQL 18.6 service containers and the Compose deployment/restore path. |
+| CI (PostgreSQL service + Compose deployment/restore) | PASS | GitHub Actions run [47948917922](https://github.com/rawmnr/lemma/actions/runs/47948917922): real PostgreSQL 18.6 service tests; production image, Compose initialization, restart/E2E and clean logical restore passed. |
 
 Pinned versions verified together on Node 24.13.0: **PostgreSQL 18.6** (EDB `postgresql-18.6-1-windows-x64-binaries.zip`), **pg 8.23.1**, **pg-boss 12.41.0** (requires Node ≥ 22.12; PG ≥ 13), **drizzle-orm 0.45.4**, **drizzle-kit 0.31.11**.
 
@@ -134,11 +135,11 @@ API details that bit during the spike (v12.41): the queue option is **`deadLette
 - The mvp-spec RLS model (transaction-local principal GUC + FORCE RLS + non-BYPASSRLS pooled app role, separate migration/admin and pg-boss roles, adversarial cross-account tests) is implementable as specified and holds under the tested attacks. Keep the `-c app.learner_id=` placeholder in the server config so `SET LOCAL` works from pooled sessions; prefer the custom GUC over `SET ROLE` for pooled connections (no per-learner roles needed).
 - Reviewed-SQL migrations and Drizzle-generated migrations are both viable; Drizzle output matched the hand-written pattern and is the lower-friction default if the team keeps Drizzle — but keep `app.schema_migrations`-style bookkeeping or the drizzle runner for ordering/rollback decisions.
 - Job publishing for the mvp (graph/evidence update → enqueue follow-up work) should use `fromDrizzle(tx, sql)` inside the same Drizzle transaction; for the worker side, keep non-transactional workers with idempotent handlers (ON CONFLICT / unique keys) unless the docs’ `transactional` worker is specifically needed.
-- Backup default validated: `pg_dump -Fc` + `pg_restore` drill. Add a restore-test step to CI/ops; consider `pg_basebackup` when the data volume grows (not qualified here).
+- Backup default validated: `pg_dump -Fc` + `pg_restore` drill; the P1.0 PostgreSQL 18.6 Compose restore test also passed in CI. Keep a scheduled operational restore drill; consider `pg_basebackup` when the data volume grows (not qualified here).
 
 ## Limits
 
-- **No CI/testcontainers run**: Docker Linux engine was offline the whole session; integration tests against a real PG were run on the scratch Windows instance only. CI wiring needs a job/container service install step (EDB zip + initdb works in a plain Windows job, or the repo’s normal Linux Docker service in CI).
+- **Testcontainers was not used.** The committed CI suite ran against a real PostgreSQL 18.6 service container and exercised the Compose production image, deployment and clean backup/restore. Local Windows Docker Hub pulls returned `EOF`, so the Compose run was demonstrated on the GitHub Linux runner, not this Windows Docker Desktop host.
 - Not exercised: physical backup (`pg_basebackup`) and recovery from it; LISTEN/NOTIFY low-latency dispatch (`useListenNotify`); multi-instance/supervise coordination and `deleteQueue` on partitioned queues; worker `transactional` completion; backup under live write load; pool reconnect mid-process after a server restart (server restarts happened while pools were idle); Windows service persistence is scratch-only and the host-kill durability note above applies to this harness, not to a managed deployment.
 - Latency numbers above are local-session observations on a single-user scratch instance, not benchmarks.
 
