@@ -3,8 +3,8 @@
 ## Status
 
 - **P0-S: `P0_SOFTWARE_READY`.** Both variants build, deterministic JVM tests pass, synthetic Android instrumentation passes, and GitHub Actions passed its baseline and ONYX jobs.
-- **P0-H: `P0_HARDWARE_PENDING`.** The maintainer chose ONYX after finding the standalone baseline app too slow and explicitly waived the native-eraser test for this PR. Eraser behavior is not qualified; objective latency measurement remains unavailable. Do not infer global P0 completion.
-- **Global P0: incomplete. P1: not started.** The two gate statuses are independent and do not imply global P0 completion.
+- **P0-H: `P0_HARDWARE_CONDITIONAL`.** The maintainer chose ONYX after finding the standalone Android baseline too slow. The native eraser was waived for the Hardware Lab PR, not qualified; objective latency measurement remains unavailable.
+- **Global P0: incomplete. `P1_0_IN_PROGRESS`** for backend and web only under the [conditional decision](adr/0001-conditional-p1-0-transition.md).
 
 ## Tested revisions and environment
 
@@ -96,7 +96,7 @@ The standalone **LEMMA BASELINE** APK (SHA-256 `58273bd33196add5da183258b5103f18
 
 ## P0-H status and remaining evidence
 
-P0-H remains pending. Outstanding evidence:
+The conditional authorization is not physical qualification. Outstanding evidence:
 
 - Native eraser: waived by the maintainer for this PR; this is not a pass and no support is claimed.
 - Objective latency comparison, only if recording equipment becomes available. Current ONYX-versus-Notes result is subjective.

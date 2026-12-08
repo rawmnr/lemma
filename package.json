@@ -1,0 +1,29 @@
+{
+  "name": "lemma",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=24.23.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm --filter @lemma/contracts build && pnpm --parallel --filter @lemma/server --filter @lemma/web dev",
+    "dev:worker": "pnpm --filter @lemma/contracts build && pnpm --filter @lemma/server worker:dev",
+    "db:migrate": "pnpm --filter @lemma/server migrate:dev",
+    "db:migrate:jobs": "pnpm --filter @lemma/server migrate:jobs:dev",
+    "test:e2e": "pnpm --filter @lemma/web test:e2e",
+    "format": "prettier --write \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
+    "format:check": "prettier --check \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
+    "lint": "eslint .",
+    "typecheck": "pnpm --filter @lemma/contracts build && pnpm -r typecheck",
+    "test": "pnpm -r build && pnpm -r test"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "eslint": "10.16.0",
+    "prettier": "3.10.2",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

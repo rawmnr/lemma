@@ -2,7 +2,7 @@
 
 **Decision:** retain the WebView reader with a native vector overlay, Android `MotionEvent` as the independent baseline, and ONYX TouchHelper/EPD APIs in an opt-in experimental build. This is the P0 qualification architecture, not a production client decision.
 
-**Qualification gates:** P0-S software qualification is `P0_SOFTWARE_READY` on verified revision `9d76856515f04b02d92c30b88f27992e34b107ab`; P0-H physical qualification remains `P0_HARDWARE_PENDING`. The gates are independent; neither implies global P0 completion. P1 remains out of scope.
+**Qualification gates:** P0-S is `P0_SOFTWARE_READY`. P0-H is `P0_HARDWARE_CONDITIONAL` under the [subsequent phase decision](../adr/0001-conditional-p1-0-transition.md), which authorizes only P1.0 backend and web work. Neither gate implies global P0 completion.
 
 ## Decision and tradeoffs
 
@@ -34,4 +34,4 @@
 
 ## Physical gate still required
 
-On the original Go103, validate the exact final APK hashes listed in the qualification report: raw ONYX callbacks and live ink during motion; pen-to-visible-ink latency against stock BOOX Notes with external video; GU/GC panel-visible refresh and ghosting; fresh physical annotation anchoring; native eraser and palm rejection; at least ten minutes of reading/writing; and airplane-mode operation. Synthetic Android tests do not satisfy these requirements. See [P0 protocol](../p0-hardware.md) and [qualification report](../p0-result-template.md).
+The [qualification report](../p0-result-template.md) records the maintainer's final-APK observations on the original Go103 and their provenance. Objective pen-to-visible-ink latency against stock BOOX Notes, final-session callback counts, explicit GU/GC panel observations and native eraser behavior remain unqualified. Synthetic tests do not substitute for physical evidence. See the [P0 protocol](../p0-hardware.md).

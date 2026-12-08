@@ -1,0 +1,259 @@
+name: ${COMPOSE_PROJECT_NAME:-lemma}
+
+x-lemma-app: &lemma-app
+  image: rawmnr/lemma-platform:local
+  build:
+    context: ..
+    dockerfile: Dockerfile
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lemma}
+      POSTGRES_USER: ${POSTGRES_USER:-lemma_bootstrap}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_bootstrap_password
+    secrets:
+      - postgres_bootstrap_password
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - backend
+    command:
+      ["postgres", "-c", "app.principal_id=", "-c", "app.principal_role="]
+    mem_limit: ${LEMMA_POSTGRES_MEMORY:-1g}
+    cpus: ${LEMMA_POSTGRES_CPUS:-2.0}
+    healthcheck:
+      test:
+        ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+  db-provision:
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export PGPASSWORD="$$(cat /run/secrets/postgres_bootstrap_password)"
+        export LEMMA_MIGRATOR_PASSWORD="$$(cat /run/secrets/migrator_password)"
+        export LEMMA_APP_PASSWORD="$$(cat /run/secrets/app_password)"
+        export LEMMA_PGBOSS_PASSWORD="$$(cat /run/secrets/pgboss_password)"
+        exec psql -h "$${POSTGRES_HOST}" -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -v ON_ERROR_STOP=1 -v dbname="$${POSTGRES_DB}" -f /provision.sql
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lemma}
+      POSTGRES_USER: ${POSTGRES_USER:-lemma_bootstrap}
+      POSTGRES_HOST: postgres
+    secrets:
+      - postgres_bootstrap_password
+      - migrator_password
+      - app_password
+      - pgboss_password
+    volumes:
+      - ../apps/server/migrations/provision.sql:/provision.sql:ro
+    networks:
+      - backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  db-migrate:
+    <<: *lemma-app
+    command: ["node", "apps/server/dist/db/migrate.js"]
+    environment:
+      DATABASE_MIGRATOR_URL_FILE: /run/secrets/migrator_database_url
+    secrets:
+      - migrator_database_url
+    networks:
+      - backend
+    depends_on:
+      db-provision:
+        condition: service_completed_successfully
+    restart: "no"
+
+  pgboss-migrate:
+    <<: *lemma-app
+    command: ["node", "apps/server/dist/db/pgboss-migrate.js"]
+    environment:
+      DATABASE_URL_FILE: /run/secrets/app_database_url
+      DATABASE_PGBOSS_URL_FILE: /run/secrets/pgboss_database_url
+    secrets:
+      - app_database_url
+      - pgboss_database_url
+    networks:
+      - backend
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  lemma-worker:
+    <<: *lemma-app
+    command: ["node", "apps/server/dist/worker.js"]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_FILE: /run/secrets/app_database_url
+      DATABASE_PGBOSS_URL_FILE: /run/secrets/pgboss_database_url
+      BETTER_AUTH_SECRET_FILE: /run/secrets/better_auth_secret
+      BETTER_AUTH_URL: ${LEMMA_BASE_URL:?Set LEMMA_BASE_URL in .env}
+      LEMMA_TRUSTED_ORIGINS: ${LEMMA_TRUSTED_ORIGINS:-}
+      LEMMA_MAX_RUN_SECONDS: ${LEMMA_MAX_RUN_SECONDS:-900}
+      LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: ${LEMMA_MAX_ACTIVE_RUNS_PER_OWNER:-2}
+      LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: ${LEMMA_RUN_RECONCILE_INTERVAL_SECONDS:-30}
+      LEMMA_SECRET_KEY_FILE: /run/secrets/provider_master_key
+      LEMMA_SECRET_KEY_ID: ${LEMMA_SECRET_KEY_ID:-primary}
+      LEMMA_WORKER_READY_FILE: /tmp/lemma-worker-ready
+    secrets:
+      - app_database_url
+      - pgboss_database_url
+      - better_auth_secret
+      - provider_master_key
+    networks:
+      - backend
+      - egress
+    mem_limit: ${LEMMA_WORKER_MEMORY:-1g}
+    cpus: ${LEMMA_WORKER_CPUS:-1.0}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/lemma-worker-ready"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      pgboss-migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  lemma-app:
+    <<: *lemma-app
+    command: ["node", "apps/server/dist/index.js"]
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL_FILE: /run/secrets/app_database_url
+      BETTER_AUTH_SECRET_FILE: /run/secrets/better_auth_secret
+      BETTER_AUTH_URL: ${LEMMA_BASE_URL:?Set LEMMA_BASE_URL in .env}
+      LEMMA_TRUSTED_ORIGINS: ${LEMMA_TRUSTED_ORIGINS:-}
+      LEMMA_TRUSTED_PROXIES: ${LEMMA_TRUSTED_PROXIES:-}
+      LEMMA_MAX_RUN_SECONDS: ${LEMMA_MAX_RUN_SECONDS:-900}
+      LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: ${LEMMA_MAX_ACTIVE_RUNS_PER_OWNER:-2}
+      LEMMA_MAX_GLOBAL_QUEUED_RUNS: ${LEMMA_MAX_GLOBAL_QUEUED_RUNS:-100}
+      LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE: ${LEMMA_MAX_RUN_SUBMISSIONS_PER_MINUTE:-10}
+      LEMMA_SECRET_KEY_FILE: /run/secrets/provider_master_key
+      LEMMA_SECRET_KEY_ID: ${LEMMA_SECRET_KEY_ID:-primary}
+    secrets:
+      - app_database_url
+      - better_auth_secret
+      - provider_master_key
+    ports:
+      - "127.0.0.1:${LEMMA_PORT:-3000}:3000"
+    networks:
+      - backend
+      - egress
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      lemma-worker:
+        condition: service_healthy
+      pgboss-migrate:
+        condition: service_completed_successfully
+    mem_limit: ${LEMMA_APP_MEMORY:-1g}
+    cpus: ${LEMMA_APP_CPUS:-1.0}
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  lemma-bootstrap:
+    <<: *lemma-app
+    entrypoint: ["node", "apps/server/dist/cli/admin-cli.js"]
+    profiles: [setup]
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_FILE: /run/secrets/app_database_url
+      BETTER_AUTH_SECRET_FILE: /run/secrets/better_auth_secret
+      BETTER_AUTH_URL: ${LEMMA_BASE_URL:?Set LEMMA_BASE_URL in .env}
+      LEMMA_SECRET_KEY_FILE: /run/secrets/provider_master_key
+      LEMMA_SECRET_KEY_ID: ${LEMMA_SECRET_KEY_ID:-primary}
+    secrets:
+      - app_database_url
+      - better_auth_secret
+      - provider_master_key
+      - first_admin_password
+    networks:
+      - backend
+    depends_on:
+      pgboss-migrate:
+        condition: service_completed_successfully
+    restart: "no"
+  postgres-restore:
+    image: ${POSTGRES_IMAGE:?Set POSTGRES_IMAGE in .env}
+    profiles: [restore]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lemma}
+      POSTGRES_USER: ${POSTGRES_USER:-lemma_bootstrap}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_bootstrap_password
+    secrets:
+      - postgres_bootstrap_password
+    tmpfs:
+      - /var/lib/postgresql:rw,noexec,nosuid,size=1g
+    networks:
+      - backend
+    healthcheck:
+      test:
+        ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+networks:
+  backend:
+    internal: true
+  egress: {}
+
+volumes:
+  postgres_data:
+
+secrets:
+  postgres_bootstrap_password:
+    file: ${POSTGRES_BOOTSTRAP_PASSWORD_FILE:?Set POSTGRES_BOOTSTRAP_PASSWORD_FILE in .env}
+  migrator_password:
+    file: ${LEMMA_MIGRATOR_PASSWORD_FILE:?Set LEMMA_MIGRATOR_PASSWORD_FILE in .env}
+  app_password:
+    file: ${LEMMA_APP_PASSWORD_FILE:?Set LEMMA_APP_PASSWORD_FILE in .env}
+  pgboss_password:
+    file: ${LEMMA_PGBOSS_PASSWORD_FILE:?Set LEMMA_PGBOSS_PASSWORD_FILE in .env}
+  migrator_database_url:
+    file: ${LEMMA_MIGRATOR_DATABASE_URL_FILE:?Set LEMMA_MIGRATOR_DATABASE_URL_FILE in .env}
+  app_database_url:
+    file: ${LEMMA_APP_DATABASE_URL_FILE:?Set LEMMA_APP_DATABASE_URL_FILE in .env}
+  pgboss_database_url:
+    file: ${LEMMA_PGBOSS_DATABASE_URL_FILE:?Set LEMMA_PGBOSS_DATABASE_URL_FILE in .env}
+  better_auth_secret:
+    file: ${LEMMA_BETTER_AUTH_SECRET_FILE:?Set LEMMA_BETTER_AUTH_SECRET_FILE in .env}
+  provider_master_key:
+    file: ${LEMMA_PROVIDER_MASTER_KEY_FILE:?Set LEMMA_PROVIDER_MASTER_KEY_FILE in .env}
+  first_admin_password:
+    file: ${LEMMA_BOOTSTRAP_PASSWORD_FILE:?Set LEMMA_BOOTSTRAP_PASSWORD_FILE in .env}

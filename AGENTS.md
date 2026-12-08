@@ -6,9 +6,11 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P0
+## Current phase: P1.0 — Self-hosted platform foundation
 
-Only implement the smallest standalone Android hardware qualification prototype defined in [P0](docs/p0-hardware.md). Do not build the learning server, agent runtime, authentication, production frontend or knowledge graph during P0. A canned answer is sufficient to prove the interaction.
+Implement only the P1.0 increment in the [MVP specification](docs/mvp-spec.md): PostgreSQL, local accounts, provider administration, durable diagnostic agent runs, minimal web UI and self-hosted deployment. Do not start the production Android client, document generation, the reader, or the learning core.
+
+The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) sets `P0_SOFTWARE_READY`, `P0_HARDWARE_CONDITIONAL` and `P1_0_IN_PROGRESS`. Preserve the standalone Hardware Lab and its CI; this decision does not permit ONYX redistribution or waive production Android qualification.
 
 ## Engineering rules
 

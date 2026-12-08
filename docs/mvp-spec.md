@@ -1,10 +1,10 @@
 # LEMMA — MVP product specification and feature roadmap
 
 **Version:** 0.1 · 2026-12-07  
-**Status:** Proposed product and architecture baseline, pending maintainer review.  
-**Scope:** Post-P0 product design; not authorization to begin implementation.
+**Status:** Accepted product baseline; only P1.0 implementation is authorized.  
+**Scope:** MVP product design; later increments require explicit authorization.
 
-This document extends [product vision](product.md), [architecture](architecture.md) and [roadmap](roadmap.md). On acceptance it supersedes their provisional server-side SQLite assumption and elaborates P1/P2, without changing P0's physical qualification gate. Reconcile those documents and the README after approval. Keep the hardware lab separate. PR #1 and its current qualification report remain the authority for hardware status. No hardware capability is newly asserted here.
+This specification extends the [product vision](product.md), [architecture](architecture.md) and [roadmap](roadmap.md). PostgreSQL supersedes the earlier provisional server-side SQLite assumption. The [conditional transition](adr/0001-conditional-p1-0-transition.md) keeps the Hardware Lab separate and does not change the remaining production Android qualification requirements.
 
 ## 1. Product intent
 
@@ -212,7 +212,7 @@ Data volumes: PostgreSQL data and private assets, plus encrypted configuration/m
 
 ## 7. Delivery sequence and exit gates
 
-P0 remains a prerequisite for physical BOOX product acceptance. Product planning is permitted now; implementation beyond P0 requires explicit maintainer approval. Do not infer authorization from a roadmap item.
+P0 remains a prerequisite for physical BOOX product acceptance. The maintainer has authorized only P1.0 backend and web implementation under the [conditional transition](adr/0001-conditional-p1-0-transition.md). Do not infer further authorization from this roadmap.
 
 | Increment | Feature slice | Exit gate |
 | --- | --- | --- |

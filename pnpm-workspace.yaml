@@ -1,0 +1,20 @@
+packages:
+  - apps/*
+  - packages/*
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true
+minimumReleaseAgeExclude:
+  - "@better-auth/core@1.7.30"
+  - "@better-auth/drizzle-adapter@1.7.30"
+  - "@better-auth/kysely-adapter@1.7.30"
+  - "@better-auth/memory-adapter@1.7.30"
+  - "@better-auth/mongo-adapter@1.7.30"
+  - "@better-auth/prisma-adapter@1.7.30"
+  - "@better-auth/telemetry@1.7.30"
+  - better-auth@1.7.30
+# esbuild installs its platform binary; protobufjs only emits a version warning.
+allowBuilds:
+  "esbuild@0.18.20": true
+  "esbuild@0.25.12": true
+  "esbuild@0.28.2": true
+  "protobufjs@7.6.6": false
