@@ -6,11 +6,11 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P1.1-A — Document Generation
+## Current phase: P1.1-B — Scientific Reader
 
-Implement only P1.1-A in the [MVP specification](docs/mvp-spec.md): generate, review, publish and retrieve private scientific lessons through the existing Pi Durable and PostgreSQL platform. Do not start P1.1-B, the reader, production Android, or the learning core.
+Implement only the browser reader for immutable published lessons in the [MVP specification](docs/mvp-spec.md). Extend `DocumentView`; keep layout data derived from published revisions. Do not start P1.1-C, production Android, annotations, offline caching, or the future physical BOOX increment.
 
-The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 exit-gate limitations remain open as recorded in the [roadmap](docs/roadmap.md); P1.1-A does not complete P1.0 or qualify production Android.
+P1.1-A is software-qualified; real-provider validation remains pending. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
 
 ## Engineering rules
 

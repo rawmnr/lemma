@@ -19,7 +19,7 @@ function Shell({ children }: { children: ReactNode }) {
       <header>
         <span className="mark">L</span>
         <span>LEMMA</span>
-        <span className="phase">P1.1-A · DOCUMENT GENERATION</span>
+        <span className="phase">P1.1-B · SCIENTIFIC READER</span>
       </header>
       <nav className="nav" aria-label="Primary">
         <button onClick={() => navigate("/")}>Home</button>

@@ -6,20 +6,34 @@ import { navigate } from "../router";
 import { DocumentView } from "../DocumentView";
 import { Card, ErrorBox, Spinner } from "../ui";
 
+type DocumentState =
+  | { id: string; status: "loading" }
+  | { id: string; status: "ready"; document: PublishedDocument }
+  | { id: string; status: "error"; message: string };
+
 export function DocumentPage({ id }: { id: string }) {
-  const [doc, setDoc] = useState<PublishedDocument | null>(null);
-  const [error, setError] = useState("");
+  const [result, setResult] = useState<DocumentState>({
+    id,
+    status: "loading",
+  });
+  const current =
+    result.id === id ? result : { id, status: "loading" as const };
 
   useEffect(() => {
     let cancelled = false;
+    setResult({ id, status: "loading" });
     documentsApi
       .get(id)
-      .then((next) => {
-        if (!cancelled) setDoc(next);
+      .then((document) => {
+        if (!cancelled) setResult({ id, status: "ready", document });
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Failed to load lesson");
+        setResult({
+          id,
+          status: "error",
+          message: err instanceof Error ? err.message : "Failed to load lesson",
+        });
       });
     return () => {
       cancelled = true;
@@ -29,12 +43,13 @@ export function DocumentPage({ id }: { id: string }) {
   return (
     <div className="stack">
       <Card>
-        {error && <ErrorBox message={error} />}
-        {!doc && !error && <Spinner label="Loading lesson…" />}
-        {doc && (
+        {current.status === "error" && <ErrorBox message={current.message} />}
+        {current.status === "loading" && <Spinner label="Loading lesson…" />}
+        {current.status === "ready" && (
           <DocumentView
-            ast={doc.ast}
-            byline={`AI-generated lesson · published ${formatDate(doc.publishedAt)} · revision ${shortId(doc.revisionId)}`}
+            ast={current.document.ast}
+            revisionId={current.document.revisionId}
+            byline={`AI-generated lesson · published ${formatDate(current.document.publishedAt)} · revision ${shortId(current.document.revisionId)}`}
           />
         )}
       </Card>

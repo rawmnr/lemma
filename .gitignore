@@ -36,3 +36,6 @@ local.properties
 .DS_Store
 Thumbs.db
 *.log
+
+# Playwright output
+apps/web/test-results/
