@@ -52,10 +52,14 @@ Better Auth: `/api/auth/*` (sign-in/session; admin plugin routes).
 
 Learner (authenticated):
 - `GET /api/me` — current account summary
-- `GET /api/runs` — own runs, newest first (`?status=` filter)
+- `GET /api/runs` — own runs, newest first (`?status=` and `?type=` filters)
 - `POST /api/runs` — body `{ "idempotencyKey": "<uuid>" }`; durable diagnostic run; replays return the existing run
-- `GET /api/runs/:id` — run detail (safe output/usage; no transcripts or credentials)
+- `POST /api/runs/document-generation` — body `{ "idempotencyKey": "<uuid>", "prompt": "..." }`; durable lesson draft
+- `GET /api/runs/:id` — run detail (safe output, status and usage; no transcripts or credentials)
 - `POST /api/runs/:id/cancel` — cooperative cancellation
+- `GET /api/documents` and `GET /api/documents/:id` — own published library and revision
+- `GET /api/documents/drafts/:runId` — own draft state
+- `POST /api/documents/drafts/:runId/publish|discard` — publish once or discard a draft
 
 Admin (role `admin`):
 - `GET|POST /api/admin/users`, `POST /api/admin/users/:id/disable`, `POST /api/admin/users/:id/reset-password` (wrapped Better Auth admin plugin)
@@ -74,14 +78,13 @@ Request bodies and public response shapes are validated/serialized through the s
 - **Credentials**: provider API keys are sealed with AES-256-GCM under an external master key (env or mounted file), key id recorded for rotation; never logged, never returned (summaries expose `hasApiKey` only).
 - **Provider egress**: per-call `options.fetch` from `providers/secure-fetch.ts` — exact-origin binding, DNS resolution + connection pinning, redirects rejected, private ranges require explicit `allowPrivateNetwork` approval, cleartext HTTP to public destinations blocked. Per-call credentials via `options.apiKey`; nothing ambient.
 - **Diagnostic runs**: fixed harmless prompts, no tools/files/shell; bounded by output-token cap, provider timeout, wall-clock lifecycle cap and a hard character cap at collection. Persisted output is only `{text}` plus usage; provider text never touches the DB and error codes are bounded.
+- **Document generation**: the server treats provider output as untrusted JSON, validates the versioned AST, assigns block IDs, and stores the private draft in the same fenced transaction as run success. The agent cannot publish. FORCE RLS protects documents and revisions; the runtime role cannot update or delete a published revision. A positive model output limit is used when configured. Otherwise generation uses `LEMMA_DIAGNOSTIC_MAX_OUTPUT_TOKENS` (default 512). Pi caps output at 4,096 tokens and collected text at 12,000 characters. These limits are shared with diagnostics. There is no separate generation-budget setting.
 
 ## Capabilities
 
-`Get /api/admin/routes` reports `implemented: true` only for `general_reasoning` (the diagnostic executor). `document_generation`, `socratic_tutoring`, `structured_assessment`, `vision`, `speech_to_text` and `ocr` are **not implemented**: route bindings may be stored for future work but nothing executes them, and the flag is explicit. `pi_native` providers identify Pi provider id `openai` (SDK default endpoint `https://api.openai.com/v1`, fixed by the server); `openai_compatible` providers take a validated base URL and network policy. The diagnostic run resolves `general_reasoning` at execution time; with no route/model configured the run fails with `ROUTE_NOT_CONFIGURED` — there is no hardcoded mandatory provider.
+`GET /api/admin/routes` reports `implemented: true` for `general_reasoning` and `document_generation`. Document generation uses the same Pi Durable runtime and PostgreSQL-fenced worker lifecycle. The other capabilities are not executed. `pi_native` providers identify Pi provider id `openai` (SDK default endpoint `https://api.openai.com/v1`, fixed by the server); `openai_compatible` providers take a validated base URL and network policy. Each run resolves its capability route at execution time; a missing route or model fails explicitly.
 
 ## Tests
 
 - Unit: `src/crypto/envelope.test.ts`, `src/llm/transport.test.ts`, `src/app.test.ts` (no database).
-- PG integration: `src/db/integration.test.ts` — gated on `TEST_DATABASE_URL` (superuser); creates a throwaway database and isolated roles, applies the real migrations with substituted role names, and asserts deny-by-default, per-owner isolation, idempotency uniqueness, worker reauthorization, FORCE RLS and admin-only configuration.
-
-The full suite is exercised after the root workspace install (parent-owned); nothing in this increment was run against a full CI environment.
+- PG integration: `src/db/integration.test.ts` and `src/runs/lifecycle.integration.test.ts` — gated on `TEST_DATABASE_URL` (superuser); use throwaway databases and roles to test migrations, worker durability, owner isolation, publication replay, and immutable revisions.

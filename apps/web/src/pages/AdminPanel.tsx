@@ -76,8 +76,6 @@ const capabilitySummary = (c: ModelSummary["capabilities"]) =>
     .filter(Boolean)
     .join(", ") || "none";
 
-/* ---- Accounts ---- */
-
 function UsersTab() {
   const { data: users, error, loading, refresh } = useLoad(adminApi.listUsers);
   return (
@@ -319,8 +317,6 @@ function UserCreate({ onCreated }: { onCreated: () => void }) {
     </form>
   );
 }
-
-/* ---- Providers ---- */
 
 function ProvidersTab() {
   const {
@@ -733,8 +729,6 @@ function ProviderCreate({ onCreated }: { onCreated: () => void }) {
   );
 }
 
-/* ---- Models ---- */
-
 function ModelsTab() {
   const {
     data: models,
@@ -893,8 +887,6 @@ function ModelCreate({ onCreated }: { onCreated: () => void }) {
   );
 }
 
-/* ---- Routing ---- */
-
 function RoutesTab() {
   const {
     data: routes,
@@ -1000,8 +992,6 @@ function RouteRow({
     </div>
   );
 }
-
-/* ---- Health ---- */
 
 function HealthTab() {
   const { data: health, error, loading, refresh } = useLoad(adminApi.health);

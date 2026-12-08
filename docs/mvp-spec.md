@@ -212,7 +212,7 @@ Data volumes: PostgreSQL data and private assets, plus encrypted configuration/m
 
 ## 7. Delivery sequence and exit gates
 
-P0 remains a prerequisite for physical BOOX product acceptance. The maintainer has authorized only P1.0 backend and web implementation under the [conditional transition](adr/0001-conditional-p1-0-transition.md). Do not infer further authorization from this roadmap.
+P0 remains a prerequisite for physical BOOX product acceptance. The [conditional transition](adr/0001-conditional-p1-0-transition.md) authorizes P1.0 backend and web implementation. P1.1-A is separately authorized for private structured lesson generation, review, publication, and desktop retrieval only. It does not authorize P1.1-B, Android changes, or a claim that the P1.1 reader exit gate is complete.
 
 | Increment | Feature slice | Exit gate |
 | --- | --- | --- |

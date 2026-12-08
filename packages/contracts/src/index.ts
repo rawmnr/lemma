@@ -9,6 +9,7 @@ export const runStatusSchema = z.enum([
   "cancellation_requested",
   "cancelled",
 ]);
+export const runTypeSchema = z.enum(["diagnostic", "document_generation"]);
 export const capabilityRoleSchema = z.enum([
   "general_reasoning",
   "document_generation",
@@ -216,6 +217,7 @@ export const runSummarySchema = z
   .object({
     id: z.string().uuid(),
     status: runStatusSchema,
+    runType: runTypeSchema,
     createdAt: z.string().datetime(),
     providerName: z.string().nullable(),
     modelName: z.string().nullable(),
@@ -240,6 +242,7 @@ export const apiErrorSchema = z
 
 export type Role = z.infer<typeof roleSchema>;
 export type RunStatus = z.infer<typeof runStatusSchema>;
+export type RunType = z.infer<typeof runTypeSchema>;
 export type CapabilityRole = z.infer<typeof capabilityRoleSchema>;
 export type ProviderInput = z.input<typeof providerInputSchema>;
 export type ProviderSummary = z.infer<typeof providerSummarySchema>;
@@ -260,3 +263,4 @@ export type ProviderPatch = z.input<typeof providerPatchSchema>;
 export type ProviderTestResult = z.infer<typeof providerTestResultSchema>;
 export type AccountCreateInput = z.input<typeof accountCreateSchema>;
 export type PasswordResetInput = z.input<typeof passwordResetSchema>;
+export * from "./documents.js";

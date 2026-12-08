@@ -21,6 +21,11 @@ export function plural(
   return `${n} ${form}`;
 }
 
+/** Truncates long identifiers for compact list rows. */
+export function shortId(id: string): string {
+  return id.length > 12 ? `${id.slice(0, 12)}…` : id;
+}
+
 /** Coerces a diagnostic run result (object or string) to display text. */
 export function resultText(
   result: { text?: string } | string | undefined,

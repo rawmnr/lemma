@@ -29,9 +29,17 @@ Ship a Docker Compose deployment with PostgreSQL migrations, local account isola
 Exit gate: fresh install, two learner accounts isolated from each other and from ordinary admin access, authorized provider execution, durable runs across restart, tested backup/restore, and an Android authentication compatibility assessment. Record mock and real-provider evidence separately.
 P1.0 provisions, disables and resets accounts but does not delete/export account-owned learning data. Track deletion and portable export as explicit account-lifecycle requirements; do not claim the full MVP lifecycle until both are delivered.
 
-## P1.1–P1.3 — Agentic reader (not started)
+## P1.1 — Agentic reader
 
-Publish a document, read it on BOOX and desktop, annotate and ask about it, then resume with the original ink, geometry and reply intact. Follow the [MVP increment gates](mvp-spec.md#7-delivery-sequence-and-exit-gates). Production BOOX acceptance still requires its physical evidence.
+### P1.1-A — Document generation (`P1_1_A_IN_PROGRESS`)
+
+Generate a structured scientific lesson through Pi Durable. Review the private draft, publish one immutable revision, and reopen it in the private desktop library. Use the existing provider route and durable worker. Fake-provider evidence is automated evidence, not provider qualification.
+
+Exit gate for P1.1-A: valid and invalid output behavior, owner isolation, replay-safe publication, immutable revisions, and the browser generate/preview/publish/reopen flow pass. Real-provider status remains pending unless a configured authorized provider is exercised.
+
+### P1.1-B — Reader and BOOX (not started)
+
+Deliver fixed pagination, offline reading, annotations, contextual Ask, and physical BOOX acceptance. P1.0 hardware qualification limitations still apply. P1.1-A does not complete the P1.1 exit gate.
 
 ## P2 — Learning core (not started)
 

@@ -1,9 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Job } from "pg-boss";
 import { eq, sql } from "drizzle-orm";
-import { diagnosticResultSchema } from "@lemma/contracts";
+import {
+  diagnosticResultSchema,
+  documentAstSchema,
+  type DocumentAst,
+} from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
 import {
+  agentRuns,
   encryptedSecrets,
   models as modelsTable,
   providerConnections,
@@ -11,14 +17,19 @@ import {
   runOwnership,
   usageEvents,
 } from "../db/domain-schema.js";
+import { storeDocumentDraft } from "../documents/documents.js";
 import type { AppDb } from "../db/pool.js";
 import {
   SYSTEM_ADMIN,
   withPrincipal,
   type Principal,
 } from "../db/principal.js";
-import { ProviderCallError, type DiagnosticModelRef } from "../llm/pi.js";
-import { runDurableDiagnostic } from "../llm/pi-durable.js";
+import {
+  ProviderCallError,
+  type DiagnosticModelRef,
+  type DiagnosticOutcome,
+} from "../llm/pi.js";
+import { runDurableDiagnostic, runDurableDocument } from "../llm/pi-durable.js";
 import {
   claimRun,
   finalizeRun,
@@ -52,12 +63,6 @@ async function isCancellationRequested(
   });
 }
 
-/**
- * Terminal finalize for a failure that happens after the claim: the auth
- * owner row is re-checked under lock (a racing admin disable wins over
- * failure too), the pg-boss job is settled fenced to this attempt, and the
- * run write is fenced to the exact job and attempt.
- */
 async function finalizePostClaim(
   ctx: WorkerContext,
   job: Job<unknown>,
@@ -83,18 +88,6 @@ async function finalizePostClaim(
   });
 }
 
-/**
- * Durable diagnostic job handler. Reauthorizes from the run row (never from
- * job/client input): the owner id is derived through the SECURITY DEFINER
- * bridge, and every domain write happens under that owner's transaction-local
- * principal after locking the auth owner row (S4 admission/claim) or re-
- * checking it (success/failure finalization), so a racing admin disable
- * always wins. Routing resolves the configured general_reasoning model;
- * execution is a fixed, harmless Pi Durable conversation with a bounded
- * deterministic tool, per-call credentials, and the pinned fetch. Cancellation
- * is cooperative. Pi retries provider attempts; pg-boss retries worker loss.
- * PostgreSQL alone commits the validated diagnostic result and usage.
- */
 export async function handleDiagnosticJob(
   ctx: WorkerContext,
   job: Job<{ runId?: unknown }>,
@@ -108,30 +101,46 @@ export async function handleDiagnosticJob(
   if (!runId)
     throw new Error("invalid job payload: runId missing or malformed");
 
-  // 1. Worker reauthorization: owner derived from the DB ownership directory
-  //    (written transactionally with the run; never from job/client input).
   const ownerResult = await ctx.db
     .select({ ownerId: runOwnership.ownerId })
     .from(runOwnership)
     .where(eq(runOwnership.runId, runId))
     .limit(1);
   const ownerId: unknown = ownerResult[0]?.ownerId;
-  if (typeof ownerId !== "string") return; // run gone (tenant deleted): nothing to authorize
+  if (typeof ownerId !== "string") return;
   const owner: Principal = { id: ownerId, role: "learner" };
 
-  // 2. Fenced claim: user row lock (S4), terminal/deadline/budget branches,
-  //    then the queued->running transition recording job id + attempt.
   const claimOutcome = await withPrincipal(ctx.db, owner, async (tx) =>
     claimRun(ctx, tx, job, runId, ownerId),
   );
   if (claimOutcome !== "claimed") return;
 
-  // 3. Routing + provider config (trusted worker reads under system admin).
+  const execution = await withPrincipal(ctx.db, owner, async (tx) => {
+    const rows = await tx
+      .select({ runType: agentRuns.runType, request: agentRuns.request })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .limit(1);
+    return rows[0] ?? null;
+  });
+  if (!execution) return;
+  const documentRun = execution.runType === "document_generation";
+  const prompt = documentRun ? execution.request.prompt : undefined;
+  if (documentRun && !prompt) {
+    await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
+    return;
+  }
+
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
     const routes = await tx
       .select()
       .from(roleRoutes)
-      .where(eq(roleRoutes.role, "general_reasoning"))
+      .where(
+        eq(
+          roleRoutes.role,
+          documentRun ? "document_generation" : "general_reasoning",
+        ),
+      )
       .limit(1);
     const modelId = routes[0]?.modelId ?? null;
     if (!modelId) return null;
@@ -176,9 +185,6 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "PROVIDER_DISABLED");
     return;
   }
-  // S5: an explicitly keyless connection needs no credential — pass apiKey
-  // null so pi-ai sends no credential header. Otherwise a stored secret must
-  // exist, be decryptable and match the mounted key (stable codes only).
   let apiKey: string | null = null;
   if (provider.keyless !== true) {
     if (!secret) {
@@ -210,7 +216,6 @@ export async function handleDiagnosticJob(
         : ctx.diagnosticMaxOutputTokens,
   };
 
-  // 4. Execute with cooperative cancellation + process-shutdown abort.
   const controller = new AbortController();
   const onShutdown = () => controller.abort();
   shutdownSignal.addEventListener("abort", onShutdown, { once: true });
@@ -219,9 +224,7 @@ export async function handleDiagnosticJob(
       .then((requested) => {
         if (requested) controller.abort();
       })
-      .catch(() => {
-        // transient DB error: poll again on the next tick
-      });
+      .catch(() => undefined);
   }, 2_000);
   const cleanup = () => {
     clearInterval(cancelPoll);
@@ -229,18 +232,38 @@ export async function handleDiagnosticJob(
   };
 
   try {
-    const outcome = await runDurableDiagnostic(
-      ref,
-      runId,
-      join(ctx.piDurableDir, `${runId}.sqlite`),
-      AbortSignal.any([
-        controller.signal,
-        AbortSignal.timeout(ref.timeoutMs + 10_000),
-      ]),
-    );
-    // 5. Atomic success: lock the auth owner row first (a disable that
-    //    committed wins), settle the job fenced to this attempt, then write
-    //    output + usage + usage event in the same transaction.
+    let outcome: DiagnosticOutcome;
+    let documentAst: DocumentAst | null = null;
+    if (documentRun) {
+      const result = await runDurableDocument(
+        ref,
+        runId,
+        join(ctx.piDurableDir, `${runId}.sqlite`),
+        prompt!,
+        AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(ref.timeoutMs + 10_000),
+        ]),
+      );
+      outcome = result;
+      documentAst = documentAstSchema.parse({
+        ...result.document,
+        blocks: result.document.blocks.map((block) => ({
+          ...block,
+          id: randomUUID(),
+        })),
+      });
+    } else {
+      outcome = await runDurableDiagnostic(
+        ref,
+        runId,
+        join(ctx.piDurableDir, `${runId}.sqlite`),
+        AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(ref.timeoutMs + 10_000),
+        ]),
+      );
+    }
     await withPrincipal(ctx.db, owner, async (tx) => {
       const banned = await lockUserBanned(tx, ownerId);
       const run = await readRun(tx, runId);
@@ -250,7 +273,6 @@ export async function handleDiagnosticJob(
         run.status === "failed" ||
         run.status === "succeeded"
       ) {
-        // Terminal (e.g. an admin cancel landed): settle the job, keep state.
         await settleDiagnosticJob(
           ctx,
           tx,
@@ -269,15 +291,13 @@ export async function handleDiagnosticJob(
         return;
       }
       if (run.attempt !== job.retryCount) {
-        // A newer attempt owns the run (only reachable in exotic race
-        // states); settle this attempt's job — fenced to it — and leave the
-        // run to the owner.
         await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
         return;
       }
-      const text = outcome.text.trim();
-      const validated = diagnosticResultSchema.safeParse({ text });
-      if (!validated.success) {
+      const validated = documentAst
+        ? null
+        : diagnosticResultSchema.safeParse({ text: outcome.text.trim() });
+      if (!documentAst && !validated?.success) {
         await finalizeRun(ctx, tx, runId, "failed", "INVALID_OUTPUT", {
           jobId: job.id,
           jobRetryCount: job.retryCount,
@@ -285,14 +305,23 @@ export async function handleDiagnosticJob(
         });
         return;
       }
-      const outputJson = JSON.stringify({ text: validated.data.text });
+      const outputJson = validated?.success
+        ? JSON.stringify({ text: validated.data.text })
+        : null;
       const usageJson = JSON.stringify({
         inputTokens: outcome.inputTokens,
         outputTokens: outcome.outputTokens,
         costUsd: outcome.costUsd,
       });
-      // Settle the job first (job-before-run order); fenced to this attempt.
-      await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+      // Preserve the job-before-run lock order shared with cancellation.
+      const settled = await settleDiagnosticJob(
+        ctx,
+        tx,
+        job.id,
+        job.retryCount,
+        "complete",
+      );
+      if (!settled) return;
       const updated = await tx.execute(sql`
         UPDATE app.agent_runs
         SET status = 'succeeded',
@@ -303,31 +332,51 @@ export async function handleDiagnosticJob(
             finished_at = now(),
             updated_at = now()
         WHERE id = ${runId}
-          AND status IN ('queued','running','cancellation_requested')
-          AND job_id = ${run.jobId}
+          AND status IN ('queued','running')
+          AND job_id = ${job.id}
           AND attempt = ${job.retryCount}
         RETURNING id
       `);
-      if (updated.rows.length > 0) {
-        await tx
-          .insert(usageEvents)
-          .values({
-            runId,
-            ownerId,
-            providerConnectionId: provider.id,
-            modelId: model.id,
-            inputTokens: outcome.inputTokens,
-            outputTokens: outcome.outputTokens,
-            costUsd: outcome.costUsd === null ? null : String(outcome.costUsd),
-            durationMs: outcome.durationMs,
-          })
-          .onConflictDoNothing();
+      if (updated.rows.length === 0) {
+        const latest = await readRun(tx, runId);
+        if (
+          latest?.status === "cancellation_requested" &&
+          latest.jobId === job.id &&
+          latest.attempt === job.retryCount
+        ) {
+          await finalizeRun(ctx, tx, runId, "cancelled", null, {
+            jobId: job.id,
+            jobRetryCount: job.retryCount,
+            requireClaim: true,
+          });
+        }
+        return;
       }
+      // Only a won fenced success transition may create a publishable draft.
+      if (documentAst)
+        await storeDocumentDraft(tx, runId, ownerId, documentAst);
+      await tx
+        .insert(usageEvents)
+        .values({
+          runId,
+          ownerId,
+          providerConnectionId: provider.id,
+          modelId: model.id,
+          inputTokens: outcome.inputTokens,
+          outputTokens: outcome.outputTokens,
+          costUsd: outcome.costUsd === null ? null : String(outcome.costUsd),
+          durationMs: outcome.durationMs,
+        })
+        .onConflictDoNothing();
     });
     cleanup();
   } catch (err) {
     const code =
-      err instanceof ProviderCallError ? err.code : "PROVIDER_FAILED";
+      err instanceof ProviderCallError
+        ? err.code
+        : err instanceof Error && err.message === "INVALID_OUTPUT"
+          ? "INVALID_OUTPUT"
+          : "PROVIDER_FAILED";
     if (shutdownSignal.aborted && code === "REQUEST_ABORTED") {
       cleanup();
       throw err;

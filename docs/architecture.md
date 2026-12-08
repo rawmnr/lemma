@@ -1,22 +1,20 @@
 # Architecture and boundaries
 
-**Status:** `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_0_IN_PROGRESS`. The [conditional decision](adr/0001-conditional-p1-0-transition.md) authorizes backend and web work only. It does not complete global P0 or qualify production Android.
+**Status:** `P0_SOFTWARE_READY` · `P0_HARDWARE_CONDITIONAL` · `P1_1_A_IN_PROGRESS`. The [conditional P1.0 transition](adr/0001-conditional-p1-0-transition.md) remains in force. P1.1-A authorizes private scientific lesson generation, review, publication, and desktop retrieval. It does not complete global P0 or qualify production Android.
 
 ## Modules
 
 - **apps/android:** standalone Hardware Lab today; a future Kotlin/WebView client can use SQLite for local cache and pending operations.
-- **apps/web:** React/TypeScript/Vite, initially local accounts, instance administration and diagnostic runs. Future shared reader rendering is out of this increment.
+- **apps/web:** React/TypeScript/Vite, local accounts, administration, diagnostic runs, and the private lesson library.
 - **apps/server:** Node.js/TypeScript/Hono modular monolith, deployed as an app and separate worker from the same image.
 - **packages/contracts:** browser-safe cross-boundary schemas, independent of server storage and credentials.
 - **skills:** portable instructions for later pedagogical workflows.
 
 PostgreSQL is authoritative for server state and durable jobs. Use reviewed versioned migrations, separate migration and application roles, workspace ownership and PostgreSQL RLS. Deploy with Docker Compose on a Linux VM, including Proxmox; no separate graph store, queue server or production frontend service.
 
-## Document pipeline (later)
+## Document pipeline
 
-Agent-authored Markdown with math and controlled extensions -> validated document model -> trusted renderer -> stable paginated HTML.
-
-The document model contains semantic blocks (paragraph, heading, equation, figure, example, exercise), stable block IDs and source references. Each publication creates an immutable document revision. The renderer owns typography, layout, sanitization and supported interactions. Disable arbitrary scripts, remote active content and unrestricted SVG. Use a restrictive content security policy.
+P1.1-A generates a versioned semantic AST with title, summary, and validated blocks. The server assigns stable block IDs. PostgreSQL stores private drafts and immutable published revisions. The trusted renderer emits semantic HTML from text nodes only. No arbitrary HTML, scripts, remote active content, or executed code is accepted. Fixed pagination, math rendering, source metadata, imports, and reading/annotation behavior remain later P1.1 work.
 
 ## Annotation contract (conceptual)
 

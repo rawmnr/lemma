@@ -127,7 +127,9 @@ export const agentRuns = app.table(
     runType: text("run_type").notNull().default("diagnostic"),
     status: text("status").notNull().default("queued"),
     idempotencyKey: uuid("idempotency_key").notNull(),
-    request: jsonb("request").$type<{ idempotencyKey: string }>().notNull(),
+    request: jsonb("request")
+      .$type<{ idempotencyKey: string; prompt?: string }>()
+      .notNull(),
     output: jsonb("output").$type<{ text: string } | null>(),
     usage: jsonb("usage").$type<RunUsageShape | null>(),
     errorCode: text("error_code"),

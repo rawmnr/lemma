@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
-import type { RunDetail, RunSummary, RunStatus } from "@lemma/contracts";
+import type {
+  RunDetail,
+  RunStatus,
+  RunSummary,
+  RunType,
+} from "@lemma/contracts";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
@@ -18,8 +23,9 @@ export interface RunRow {
   id: string;
   ownerId: string;
   status: RunStatus;
+  runType: RunType;
   jobId: string | null;
-  request: { idempotencyKey: string };
+  request: { idempotencyKey: string; prompt?: string };
   output: { text: string } | null;
   usage: {
     inputTokens: number | null;
@@ -34,6 +40,27 @@ export interface RunRow {
   finishedAt: Date | null;
 }
 
+type RunRequest =
+  | { runType: "diagnostic"; prompt?: never }
+  | { runType: "document_generation"; prompt: string };
+
+function assertMatchingIdempotencyRequest(
+  run: RunRow,
+  request: RunRequest,
+): void {
+  if (
+    run.runType !== request.runType ||
+    (request.runType === "document_generation" &&
+      run.request.prompt !== request.prompt)
+  ) {
+    throw new ApiError(
+      409,
+      "IDEMPOTENCY_KEY_REUSED",
+      "Idempotency key was already used with a different run request.",
+    );
+  }
+}
+
 const ACTIVE_STATUSES: RunStatus[] = ["queued", "running"];
 
 function iso(d: Date | null): string | null {
@@ -44,6 +71,7 @@ export function toRunSummary(run: RunRow): RunSummary {
   return {
     id: run.id,
     status: run.status,
+    runType: run.runType,
     createdAt: new Date(run.createdAt).toISOString(),
     providerName: run.providerName,
     modelName: run.modelName,
@@ -54,6 +82,7 @@ export function toRunDetail(run: RunRow): RunDetail {
   return {
     id: run.id,
     status: run.status,
+    runType: run.runType,
     createdAt: new Date(run.createdAt).toISOString(),
     providerName: run.providerName,
     modelName: run.modelName,
@@ -65,12 +94,6 @@ export function toRunDetail(run: RunRow): RunDetail {
   };
 }
 
-/**
- * S4 admission lock: locks the auth owner row (FOR SHARE, first in the
- * transaction — the same user-before-domain lock order admin disable uses
- * with FOR UPDATE) and serializes per-owner admission on a transaction-scoped
- * advisory lock. A banned/deleted account cannot create or race a new run.
- */
 async function lockAccountForAdmission(
   tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
   principal: Principal,
@@ -91,7 +114,6 @@ async function lockAccountForAdmission(
   );
 }
 
-/** S4 budget: counts the owner's active runs (queued/running/cancellation_requested). */
 async function assertRunBudget(
   tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
   principal: Principal,
@@ -119,7 +141,6 @@ async function assertRunBudget(
     );
   }
 }
-/** S4 per-owner submission rate; idempotency is checked before this budget. */
 async function assertSubmissionRate(
   tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
   principal: Principal,
@@ -143,7 +164,6 @@ async function assertSubmissionRate(
   }
 }
 
-/** S4 instance queue cap. The pg-boss table is shared queue metadata, not learner content. */
 async function assertGlobalQueueBudget(
   tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
   maxGlobalQueuedRuns: number,
@@ -166,25 +186,22 @@ async function assertGlobalQueueBudget(
   }
 }
 
-/**
- * Creates a run and durably publishes the diagnostic job in the same
- * transaction (pg-boss `fromDrizzle` adapter, qualified in docs/p1-0-postgres.md).
- * Replays return the existing run (idempotency scoped per owner).
- *
- * S3: the lifecycle deadline is persisted on the run row (deadline_at) and on
- * the pg-boss job (expire_seconds) at publication, so a deadline survives
- * process restarts and config changes.
- */
-export async function createDiagnosticRun(
+async function createRun(
   repo: RunRepo,
   principal: Principal,
   idempotencyKey: string,
   maxRunSeconds: number,
   maxActiveRunsPerOwner: number,
-  maxGlobalQueuedRuns = 100,
-  maxSubmissionsPerMinute = 10,
+  maxGlobalQueuedRuns: number,
+  maxSubmissionsPerMinute: number,
+  request: RunRequest,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
+  const normalizedRequest: RunRequest =
+    request.runType === "document_generation"
+      ? { runType: "document_generation", prompt: request.prompt.trim() }
+      : request;
+
   if (!boss) {
     throw new ApiError(
       503,
@@ -204,7 +221,12 @@ export async function createDiagnosticRun(
         ),
       )
       .limit(1);
-    if (existing[0]) return { run: existing[0] as RunRow, created: false };
+    if (existing[0]) {
+      const run = existing[0] as RunRow;
+      assertMatchingIdempotencyRequest(run, normalizedRequest);
+      return { run, created: false };
+    }
+
     await assertRunBudget(tx, principal, maxActiveRunsPerOwner);
     await assertSubmissionRate(tx, principal, maxSubmissionsPerMinute);
     await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
@@ -215,10 +237,16 @@ export async function createDiagnosticRun(
       .values({
         id,
         ownerId: principal.id,
-        runType: "diagnostic",
+        runType: normalizedRequest.runType,
         status: "queued",
         idempotencyKey,
-        request: { idempotencyKey },
+        request:
+          normalizedRequest.runType === "document_generation"
+            ? {
+                idempotencyKey,
+                prompt: normalizedRequest.prompt,
+              }
+            : { idempotencyKey },
       })
       .onConflictDoNothing({
         target: [agentRuns.ownerId, agentRuns.idempotencyKey],
@@ -230,8 +258,6 @@ export async function createDiagnosticRun(
         { runId: id },
         { db: fromDrizzle(tx, sql), ...diagnosticSendOptions(maxRunSeconds) },
       );
-      // Persisted lifecycle: job id fence + durable deadline for the worker
-      // and reconciler (raw columns; see migration 0004).
       await tx.execute(
         sql`UPDATE app.agent_runs SET
               job_id = ${String(jobId)},
@@ -239,7 +265,6 @@ export async function createDiagnosticRun(
               updated_at = now()
             WHERE id = ${id}`,
       );
-      // Ownership directory for the worker's reauthorization (same tx).
       await tx
         .insert(runOwnership)
         .values({ runId: id, ownerId: principal.id })
@@ -256,21 +281,68 @@ export async function createDiagnosticRun(
         ),
       )
       .limit(1);
-    return { run: raced[0] as RunRow, created: false };
+    const run = raced[0] as RunRow;
+    assertMatchingIdempotencyRequest(run, normalizedRequest);
+    return { run, created: false };
   });
+}
+export function createDiagnosticRun(
+  repo: RunRepo,
+  principal: Principal,
+  idempotencyKey: string,
+  maxRunSeconds: number,
+  maxActiveRunsPerOwner: number,
+  maxGlobalQueuedRuns = 100,
+  maxSubmissionsPerMinute = 10,
+): Promise<{ run: RunRow; created: boolean }> {
+  return createRun(
+    repo,
+    principal,
+    idempotencyKey,
+    maxRunSeconds,
+    maxActiveRunsPerOwner,
+    maxGlobalQueuedRuns,
+    maxSubmissionsPerMinute,
+    { runType: "diagnostic" },
+  );
+}
+
+export async function createDocumentGenerationRun(
+  repo: RunRepo,
+  principal: Principal,
+  idempotencyKey: string,
+  prompt: string,
+  maxRunSeconds: number,
+  maxActiveRunsPerOwner: number,
+  maxGlobalQueuedRuns = 100,
+  maxSubmissionsPerMinute = 10,
+): Promise<{ run: RunRow; created: boolean }> {
+  return createRun(
+    repo,
+    principal,
+    idempotencyKey,
+    maxRunSeconds,
+    maxActiveRunsPerOwner,
+    maxGlobalQueuedRuns,
+    maxSubmissionsPerMinute,
+    { runType: "document_generation", prompt },
+  );
 }
 
 export async function listRuns(
   repo: RunRepo,
   principal: Principal,
   status: RunStatus | undefined,
+  runType?: RunType,
   limit = 50,
 ): Promise<RunRow[]> {
   const bounded = Math.min(Math.max(limit, 1), 100);
   return withPrincipal(repo.db, principal, async (tx) => {
-    const where = status
-      ? and(eq(agentRuns.ownerId, principal.id), eq(agentRuns.status, status))
-      : eq(agentRuns.ownerId, principal.id);
+    const where = and(
+      eq(agentRuns.ownerId, principal.id),
+      ...(status ? [eq(agentRuns.status, status)] : []),
+      ...(runType ? [eq(agentRuns.runType, runType)] : []),
+    );
     return tx
       .select()
       .from(agentRuns)

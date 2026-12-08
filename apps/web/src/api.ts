@@ -1,10 +1,13 @@
 import type {
   AccountCreateInput,
   CapabilityRole,
+  DocumentDraft,
+  DocumentSummary,
   ModelInput,
   ModelSummary,
   PasswordResetInput,
   ProviderSummary,
+  PublishedDocument,
   RouteInput,
   RunDetail,
   RunStatus,
@@ -62,8 +65,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await res.json()) as T;
 }
 
-/* ---- Run status helpers (pure, unit-testable) ---- */
-
 const TERMINAL_STATUSES: Partial<Record<RunStatus, true>> = {
   succeeded: true,
   failed: true,
@@ -110,8 +111,6 @@ export function isCancelable(status: RunStatus): boolean {
   return status === "queued" || status === "running";
 }
 
-/* ---- Auth ---- */
-
 export const authApi = {
   getSession: () => request<unknown>("/api/auth/get-session"),
   signInEmail: (email: string, password: string) =>
@@ -126,21 +125,42 @@ export const meApi = {
   get: () => request<Me>("/api/me"),
 };
 
-/* ---- Runs ---- */
+export type RunType = RunSummary["runType"];
 
 export const runsApi = {
-  list: () => request<RunSummary[]>("/api/runs"),
+  list: (opts?: { type?: RunType }) => {
+    const query = opts?.type ? `?type=${encodeURIComponent(opts.type)}` : "";
+    return request<RunSummary[]>(`/api/runs${query}`);
+  },
   submit: (idempotencyKey: string) =>
     request<RunSummary>("/api/runs", {
       method: "POST",
       body: JSON.stringify({ idempotencyKey }),
+    }),
+  submitDocumentGeneration: (idempotencyKey: string, prompt: string) =>
+    request<RunDetail>("/api/runs/document-generation", {
+      method: "POST",
+      body: JSON.stringify({ idempotencyKey, prompt }),
     }),
   detail: (id: string) => request<RunDetail>(`/api/runs/${id}`),
   cancel: (id: string) =>
     request<RunDetail>(`/api/runs/${id}/cancel`, { method: "POST" }),
 };
 
-/* ---- Admin ---- */
+export const documentsApi = {
+  list: () => request<DocumentSummary[]>("/api/documents"),
+  get: (id: string) => request<PublishedDocument>(`/api/documents/${id}`),
+  draft: (runId: string) =>
+    request<DocumentDraft>(`/api/documents/drafts/${runId}`),
+  publish: (runId: string) =>
+    request<PublishedDocument>(`/api/documents/drafts/${runId}/publish`, {
+      method: "POST",
+    }),
+  discard: (runId: string) =>
+    request<void>(`/api/documents/drafts/${runId}/discard`, {
+      method: "POST",
+    }),
+};
 
 export const adminApi = {
   listUsers: () => request<AdminUser[]>("/api/admin/users"),

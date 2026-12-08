@@ -99,6 +99,7 @@ export type JobSettleAction = "complete" | "cancel";
  * (id || ':' || retry_count)` (plans.attemptFence), so only the attempt that
  * was fetched can settle; with `null` the settle is by id alone and applies
  * to any state below completed (reconciler / operator paths).
+ * Returns false when that exact job attempt was not settled.
  */
 export async function settleDiagnosticJob(
   ctx: LifecycleContext,
@@ -106,15 +107,15 @@ export async function settleDiagnosticJob(
   jobId: string,
   retryCount: number | null,
   action: JobSettleAction,
-): Promise<void> {
-  if (!ctx.boss) return;
+): Promise<boolean> {
+  if (!ctx.boss) return false;
   const id = retryCount === null ? jobId : { id: jobId, retryCount };
   const options = { db: fromDrizzle(tx, sql) };
-  if (action === "cancel") {
-    await ctx.boss.cancel(DIAGNOSTIC_QUEUE, id, options);
-  } else {
-    await ctx.boss.complete(DIAGNOSTIC_QUEUE, id, null, options);
-  }
+  const response =
+    action === "cancel"
+      ? await ctx.boss.cancel(DIAGNOSTIC_QUEUE, id, options)
+      : await ctx.boss.complete(DIAGNOSTIC_QUEUE, id, null, options);
+  return response.affected > 0;
 }
 
 export interface FinalizeOptions {

@@ -15,7 +15,7 @@ export function DiagnosticPage() {
 
   const loadHistory = useCallback(async () => {
     try {
-      const data = await runsApi.list();
+      const data = await runsApi.list({ type: "diagnostic" });
       setRuns(data);
       setLoadError("");
     } catch (err) {
