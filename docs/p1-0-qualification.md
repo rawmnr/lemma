@@ -1,6 +1,6 @@
 # P1.0 technical qualification
 
-**Current status:** `P1_0_SOFTWARE_READY_PROVIDER_PENDING`. Corrective code and E2E tests are at `31d865cd150671c2600da6d2a26f30ff7f1aac5b`; full platform and Android CI passed on documentation revision `ebe43b8a159811795d0c71a0bfb980b7471940c3`. The reviewed baseline `979b053cbe1bc5cde18f4ed51d56a49791f70a41` and its CI are historical only.
+**Current status:** `P1_0_SOFTWARE_READY_PROVIDER_PENDING`. Reconciliation correction and regression tests are at `0deafa3045f9716197201788fafbeeb6ca815181`; platform CI [48013264039](https://github.com/rawmnr/lemma/actions/runs/48013264039) and Android CI [48013263851](https://github.com/rawmnr/lemma/actions/runs/48013263851) passed on this revision. The reviewed baseline `979b053cbe1bc5cde18f4ed51d56a49791f70a41` and its CI are historical only.
 
 The PR #3 security/reliability findings were addressed and the corrective implementation passed real-PostgreSQL, browser, deployment, backup/restore and Android CI gates recorded below. No authorized real provider endpoint or credentials were available; physical Android and ONYX licensing limits remain unchanged.
 
@@ -59,6 +59,12 @@ The corrected code and E2E tests were tested at `31d865cd150671c2600da6d2a26f30f
 Post-stabilization [platform CI run 48007623841](https://github.com/rawmnr/lemma/actions/runs/48007623841) passed checks and the clean Docker Compose/browser workflow, including PostgreSQL migrations, bootstrap, account/provider workflows, diagnostic execution, service restart recovery and backup/restore. [Android run 48007623821](https://github.com/rawmnr/lemma/actions/runs/48007623821) passed both baseline and ONYX build variants. Earlier post-stabilization run 48005859005 exposed two E2E test assumptions (probing before an enabled model existed and an ambiguous keyless locator); commits `fdc560ae0fb5d7ba6273c165277d016f68fb334b` and `31d865cd150671c2600da6d2a26f30ff7f1aac5b` corrected them, and the final run above passed.
 
 No authorized real inference endpoint or credentials were available; provider execution remains deterministic fake-provider evidence only. No physical Android/WebView authentication test was performed; the protocol-level assessment is documented above. Local Windows Compose could not pull Docker Hub images (`EOF`); deployment evidence is from the clean GitHub Linux workflow. Learner export and complete account deletion remain deferred, with reachable deletion endpoints blocked and MVP-002 tracked. These changes do not alter `P0_SOFTWARE_READY`, `P0_HARDWARE_CONDITIONAL` or the unresolved ONYX redistribution restriction.
+
+## Reconciliation starvation correction
+
+Migration `0006_reconcile_pending.sql` adds a non-RLS eligibility marker to the ownership directory. Existing rows default to pending so legacy settled rows drain through bounded sweeps; new terminal writes clear the marker in the same transaction after the existing run/job/attempt fence succeeds. The disabled-owner and terminal sweeps filter pending rows, process oldest-first, and clear the marker for already-settled legacy rows under the owner principal. This preserves RLS and lets later unresolved records advance instead of being selected behind settled records forever.
+
+The real-PostgreSQL lifecycle suite adds regressions with 26 settled records preceding an unresolved run for both sweeps. All 16 lifecycle integration tests passed in platform CI run [48013264039](https://github.com/rawmnr/lemma/actions/runs/48013264039); clean Compose/browser/backup-restore and baseline/ONYX Android checks passed in the same qualification. Local lint, typecheck and formatting passed. The local targeted test invocation skipped all 16 integration cases because `TEST_DATABASE_URL` was unset; the pinned PostgreSQL Docker image pull failed with CloudFront `EOF`. CI supplied the real PostgreSQL 18.6 execution environment.
 
 ## Readiness
 
