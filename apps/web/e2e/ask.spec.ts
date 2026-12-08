@@ -467,21 +467,23 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
     createdAt: "2026-12-08T10:00:00.000Z",
     updatedAt: "2026-12-08T10:00:00.000Z",
   };
-  // Mutable detail: grows as turns complete.
-  const detail = { conversation, turns: [] as unknown[] };
-  const turn = (
-    runId: string,
-    question: string,
-    answer: string | null,
-    status: string,
-  ) => ({
-    runId,
-    question,
-    answer: answer === null ? null : { text: answer },
-    status,
-    errorCode: null,
-    createdAt: "2026-12-08T10:00:00.000Z",
-    completedAt: status === "succeeded" ? "2026-12-08T10:00:05.000Z" : null,
+  // Live turn state: the POST handler queues a turn, the run mock settles it,
+  // and the detail mock renders whatever is current — no manual syncing.
+  const turnState = new Map<
+    string,
+    { question: string; answer: string | null; status: string }
+  >();
+  const detail = () => ({
+    conversation,
+    turns: [...turnState.entries()].map(([runId, t]) => ({
+      runId,
+      question: t.question,
+      answer: t.answer === null ? null : { text: t.answer },
+      status: t.status,
+      errorCode: null,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      completedAt: t.status === "succeeded" ? "2026-12-08T10:00:05.000Z" : null,
+    })),
   });
 
   meRoute(context);
@@ -491,7 +493,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   let started = false;
   conversationsRoute(context, {
     list: () => (started ? [conversation] : []),
-    detail: (id) => (id === convId ? detail : null),
+    detail: (id) => (id === convId ? detail() : null),
   });
   // Registered after the helper so it wins for POST /api/ask/conversations.
   context.route("**/api/ask/conversations", (route) => {
@@ -516,6 +518,13 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
           ? turn1Run
           : turn2Run
         : "40000000-0000-4000-8000-000000000009";
+    if (body.conversationId === convId) {
+      turnState.set(runId, {
+        question: String(body.question),
+        answer: null,
+        status: "queued",
+      });
+    }
     return route.fulfill({
       status: 201,
       json: interaction({
@@ -540,12 +549,22 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
     errorCode: null,
     usage: null,
   });
-  context.route(`**/api/runs/${turn1Run}`, (route) =>
-    route.fulfill({ status: 200, json: runAnswer(turn1Run, answer1) }),
-  );
-  context.route(`**/api/runs/${turn2Run}`, (route) =>
-    route.fulfill({ status: 200, json: runAnswer(turn2Run, answer2) }),
-  );
+  context.route(`**/api/runs/${turn1Run}`, (route) => {
+    const t = turnState.get(turn1Run);
+    if (t) {
+      t.status = "succeeded";
+      t.answer = answer1;
+    }
+    return route.fulfill({ status: 200, json: runAnswer(turn1Run, answer1) });
+  });
+  context.route(`**/api/runs/${turn2Run}`, (route) => {
+    const t = turnState.get(turn2Run);
+    if (t) {
+      t.status = "succeeded";
+      t.answer = answer2;
+    }
+    return route.fulfill({ status: 200, json: runAnswer(turn2Run, answer2) });
+  });
 
   await page.goto(`/#/documents/${documentId}`);
   const reader = page.locator(".reader-page");
@@ -566,9 +585,6 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
     "First answer",
   );
   expect(askCalls[0]!["conversationId"]).toBe(convId);
-  detail.turns.push(
-    turn(turn1Run, "Why is energy conserved?", answer1, "succeeded"),
-  );
 
   // Follow-up referencing the previous answer; chronological rendering.
   await panel.getByLabel("Follow-up question").fill("And kinetic energy?");
@@ -581,9 +597,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   expect(askCalls[1]!["idempotencyKey"]).not.toBe(
     askCalls[0]!["idempotencyKey"],
   );
-  detail.turns.push(
-    turn(turn2Run, "And kinetic energy?", answer2, "succeeded"),
-  );
+  await expect(panel.getByTestId("ask-turn")).toHaveCount(2);
   await expect(
     panel.getByTestId("ask-turn").nth(1).getByTestId("ask-turn-answer"),
   ).toContainText("Follow-up");
