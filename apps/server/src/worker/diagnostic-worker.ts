@@ -305,8 +305,6 @@ export async function handleDiagnosticJob(
         });
         return;
       }
-      if (documentAst)
-        await storeDocumentDraft(tx, runId, ownerId, documentAst);
       const outputJson = validated?.success
         ? JSON.stringify({ text: validated.data.text })
         : null;
@@ -315,7 +313,15 @@ export async function handleDiagnosticJob(
         outputTokens: outcome.outputTokens,
         costUsd: outcome.costUsd,
       });
-      await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+      // Preserve the job-before-run lock order shared with cancellation.
+      const settled = await settleDiagnosticJob(
+        ctx,
+        tx,
+        job.id,
+        job.retryCount,
+        "complete",
+      );
+      if (!settled) return;
       const updated = await tx.execute(sql`
         UPDATE app.agent_runs
         SET status = 'succeeded',
@@ -326,26 +332,42 @@ export async function handleDiagnosticJob(
             finished_at = now(),
             updated_at = now()
         WHERE id = ${runId}
-          AND status IN ('queued','running','cancellation_requested')
-          AND job_id = ${run.jobId}
+          AND status IN ('queued','running')
+          AND job_id = ${job.id}
           AND attempt = ${job.retryCount}
         RETURNING id
       `);
-      if (updated.rows.length > 0) {
-        await tx
-          .insert(usageEvents)
-          .values({
-            runId,
-            ownerId,
-            providerConnectionId: provider.id,
-            modelId: model.id,
-            inputTokens: outcome.inputTokens,
-            outputTokens: outcome.outputTokens,
-            costUsd: outcome.costUsd === null ? null : String(outcome.costUsd),
-            durationMs: outcome.durationMs,
-          })
-          .onConflictDoNothing();
+      if (updated.rows.length === 0) {
+        const latest = await readRun(tx, runId);
+        if (
+          latest?.status === "cancellation_requested" &&
+          latest.jobId === job.id &&
+          latest.attempt === job.retryCount
+        ) {
+          await finalizeRun(ctx, tx, runId, "cancelled", null, {
+            jobId: job.id,
+            jobRetryCount: job.retryCount,
+            requireClaim: true,
+          });
+        }
+        return;
       }
+      // Only a won fenced success transition may create a publishable draft.
+      if (documentAst)
+        await storeDocumentDraft(tx, runId, ownerId, documentAst);
+      await tx
+        .insert(usageEvents)
+        .values({
+          runId,
+          ownerId,
+          providerConnectionId: provider.id,
+          modelId: model.id,
+          inputTokens: outcome.inputTokens,
+          outputTokens: outcome.outputTokens,
+          costUsd: outcome.costUsd === null ? null : String(outcome.costUsd),
+          durationMs: outcome.durationMs,
+        })
+        .onConflictDoNothing();
     });
     cleanup();
   } catch (err) {

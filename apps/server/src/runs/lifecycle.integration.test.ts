@@ -422,6 +422,16 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       [modelId],
     );
   };
+
+  const setDocumentRoute = async (modelId: string) => {
+    await asApp(
+      `UPDATE app.role_routes SET model_id = $1, updated_at = now()
+       WHERE role = 'document_generation'`,
+      { "app.principal_id": "system", "app.principal_role": "admin" },
+      [modelId],
+    );
+  };
+
   const asAdmin = async (text: string) =>
     asApp(text, {
       "app.principal_id": "system",
@@ -742,6 +752,306 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     expect(revisions).toHaveLength(1);
   });
 
+  it("rejects mismatched idempotency requests but normalizes prompt whitespace", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const idempotencyKey = randomUUID();
+    const first = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      idempotencyKey,
+      "  Explain energy conservation \n",
+      MAX_RUN_SECONDS,
+      1,
+      1,
+      1,
+    );
+    const replay = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      idempotencyKey,
+      "Explain energy conservation",
+      MAX_RUN_SECONDS,
+      1,
+      1,
+      1,
+    );
+    expect(replay.created).toBe(false);
+    expect(replay.run.id).toBe(first.run.id);
+    await expect(
+      createDocumentGenerationRun(
+        repo,
+        principalOf(owner),
+        idempotencyKey,
+        "Explain thermodynamics",
+        MAX_RUN_SECONDS,
+        1,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "IDEMPOTENCY_KEY_REUSED",
+    });
+    await expect(
+      createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        idempotencyKey,
+        MAX_RUN_SECONDS,
+        1,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "IDEMPOTENCY_KEY_REUSED",
+    });
+    expect(
+      (await requestCancelRun(repo, principalOf(owner), first.run.id)).status,
+    ).toBe("cancelled");
+  });
+
+  it("does not create a draft when cancellation wins during generation", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setDocumentRoute(seeded.delayedModelId);
+    const requestCount = stubDelayed.requests() + 1;
+    const requestSeen = new Promise<void>((resolve) => {
+      onDelayedRequest = (count) => {
+        if (count === requestCount) resolve();
+      };
+    });
+    try {
+      const { run } = await createDocumentGenerationRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        "Explain energy conservation",
+        MAX_RUN_SECONDS,
+        2,
+      );
+      const job = await fetchOwnJob(run.id);
+      expect(job).not.toBeNull();
+      const handling = handleDiagnosticJob(
+        workerCtx,
+        pseudoJob(job!),
+        new AbortController().signal,
+      );
+      await requestSeen;
+      const cancellation = await requestCancelRun(
+        repo,
+        principalOf(owner),
+        run.id,
+      );
+      expect(["cancelled", "cancellation_requested"]).toContain(
+        cancellation.status,
+      );
+      await handling;
+      expect((await readRun(run.id, owner)).status).toBe("cancelled");
+      const drafts = await asApp(
+        `SELECT id FROM app.documents WHERE id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      const revisions = await asApp(
+        `SELECT id FROM app.document_revisions WHERE document_id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      expect(drafts).toEqual([]);
+      expect(revisions).toEqual([]);
+    } finally {
+      onDelayedRequest = () => {};
+      await setDocumentRoute(seeded.fastModelId);
+    }
+  });
+
+  it("does not persist a draft from a stale document-generation attempt", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setDocumentRoute(seeded.delayedModelId);
+    const requestCount = stubDelayed.requests() + 1;
+    const requestSeen = new Promise<void>((resolve) => {
+      onDelayedRequest = (count) => {
+        if (count === requestCount) resolve();
+      };
+    });
+    try {
+      const { run } = await createDocumentGenerationRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        "Explain energy conservation",
+        MAX_RUN_SECONDS,
+        2,
+      );
+      const job = await fetchOwnJob(run.id);
+      expect(job).not.toBeNull();
+      const handling = handleDiagnosticJob(
+        workerCtx,
+        pseudoJob(job!),
+        new AbortController().signal,
+      );
+      await requestSeen;
+      await asApp(
+        `UPDATE app.agent_runs SET attempt = attempt + 1 WHERE id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      await handling;
+      expect((await readRun(run.id, owner)).status).toBe("running");
+      const drafts = await asApp(
+        `SELECT id FROM app.documents WHERE id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      const revisions = await asApp(
+        `SELECT id FROM app.document_revisions WHERE document_id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      expect(drafts).toEqual([]);
+      expect(revisions).toEqual([]);
+      await asApp(
+        `UPDATE app.agent_runs
+         SET status = 'failed', error_code = 'STALE_TEST_ATTEMPT', finished_at = now()
+         WHERE id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+    } finally {
+      onDelayedRequest = () => {};
+      await setDocumentRoute(seeded.fastModelId);
+    }
+  });
+
+  it("lets a fenced success beat concurrent cancellation before draft insertion", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setDocumentRoute(seeded.fastModelId);
+    const { run } = await createDocumentGenerationRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      "Explain energy conservation",
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    const adminUrl = new URL(superUrl!);
+    adminUrl.pathname = `/${dbName}`;
+    const gateClient = new Client({ connectionString: adminUrl.toString() });
+    const gateKey = "718294031";
+    let lockHeld = false;
+    let triggerInstalled = false;
+    let handling: Promise<void> | undefined;
+    let cancellation: Promise<{ status: string }> | undefined;
+    await gateClient.connect();
+    try {
+      // Pause insertion so cancellation races the fenced success transaction.
+      await gateClient.query(`
+        CREATE FUNCTION public.lemma_document_insert_gate()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(${gateKey}::bigint);
+          RETURN NEW;
+        END;
+        $$;
+      `);
+      await gateClient.query(`
+        CREATE TRIGGER lemma_document_insert_gate
+        BEFORE INSERT ON app.documents
+        FOR EACH ROW EXECUTE FUNCTION public.lemma_document_insert_gate()
+      `);
+      triggerInstalled = true;
+      await gateClient.query("SELECT pg_advisory_lock($1::bigint)", [gateKey]);
+      lockHeld = true;
+
+      handling = handleDiagnosticJob(
+        workerCtx,
+        pseudoJob(job!),
+        new AbortController().signal,
+      );
+      let draftInsertWaiting = false;
+      for (let attempt = 0; attempt < 300; attempt++) {
+        const waiting = await gateClient.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE datname = $1 AND pid <> pg_backend_pid()
+             AND application_name = 'lemma-test-app'
+             AND wait_event_type = 'Lock' AND wait_event = 'Advisory'`,
+          [dbName],
+        );
+        if (waiting.rows.length > 0) {
+          draftInsertWaiting = true;
+          break;
+        }
+      }
+      expect(draftInsertWaiting).toBe(true);
+
+      cancellation = requestCancelRun(repo, principalOf(owner), run.id);
+      let cancellationWonBeforeRelease = false;
+      let cancellationBlockedBySuccess = false;
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if ((await readRun(run.id, owner)).status !== "running") {
+          cancellationWonBeforeRelease = true;
+          break;
+        }
+        const waiting = await gateClient.query(
+          `SELECT 1 FROM pg_stat_activity
+           WHERE datname = $1 AND pid <> pg_backend_pid()
+             AND application_name = 'lemma-test-app'
+             AND wait_event_type = 'Lock' AND wait_event <> 'Advisory'`,
+          [dbName],
+        );
+        if (waiting.rows.length > 0) {
+          cancellationBlockedBySuccess = true;
+          break;
+        }
+      }
+      expect(cancellationWonBeforeRelease || cancellationBlockedBySuccess).toBe(
+        true,
+      );
+
+      await gateClient.query("SELECT pg_advisory_unlock($1::bigint)", [
+        gateKey,
+      ]);
+      lockHeld = false;
+      if (!handling || !cancellation)
+        throw new Error("Race worker did not start.");
+      await handling;
+      const cancellationResult = await cancellation;
+      const after = await readRun(run.id, owner);
+      const drafts = await asApp(
+        `SELECT id FROM app.documents WHERE id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      const revisions = await asApp(
+        `SELECT id FROM app.document_revisions WHERE document_id = '${run.id}'`,
+        { "app.principal_id": owner },
+      );
+      if (cancellationWonBeforeRelease) {
+        expect(after.status).toBe("cancelled");
+        expect(drafts).toEqual([]);
+        expect(revisions).toEqual([]);
+      } else {
+        expect(cancellationResult.status).toBe("succeeded");
+        expect(after.status).toBe("succeeded");
+        expect(drafts).toHaveLength(1);
+        expect(revisions).toEqual([]);
+      }
+    } finally {
+      if (lockHeld) {
+        await gateClient
+          .query("SELECT pg_advisory_unlock($1::bigint)", [gateKey])
+          .catch(() => undefined);
+      }
+      if (triggerInstalled) {
+        await gateClient
+          .query(
+            "DROP TRIGGER IF EXISTS lemma_document_insert_gate ON app.documents",
+          )
+          .catch(() => undefined);
+      }
+      await gateClient
+        .query("DROP FUNCTION IF EXISTS public.lemma_document_insert_gate()")
+        .catch(() => undefined);
+      await handling?.catch(() => undefined);
+      await cancellation?.catch(() => undefined);
+      await gateClient.end();
+    }
+  }, 30_000);
   it("fails malformed document output explicitly without creating a draft", async () => {
     const owner = ownerId();
     await createUser(owner);

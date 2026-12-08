@@ -44,6 +44,23 @@ type RunRequest =
   | { runType: "diagnostic"; prompt?: never }
   | { runType: "document_generation"; prompt: string };
 
+function assertMatchingIdempotencyRequest(
+  run: RunRow,
+  request: RunRequest,
+): void {
+  if (
+    run.runType !== request.runType ||
+    (request.runType === "document_generation" &&
+      run.request.prompt !== request.prompt)
+  ) {
+    throw new ApiError(
+      409,
+      "IDEMPOTENCY_KEY_REUSED",
+      "Idempotency key was already used with a different run request.",
+    );
+  }
+}
+
 const ACTIVE_STATUSES: RunStatus[] = ["queued", "running"];
 
 function iso(d: Date | null): string | null {
@@ -180,6 +197,11 @@ async function createRun(
   request: RunRequest,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
+  const normalizedRequest: RunRequest =
+    request.runType === "document_generation"
+      ? { runType: "document_generation", prompt: request.prompt.trim() }
+      : request;
+
   if (!boss) {
     throw new ApiError(
       503,
@@ -199,7 +221,12 @@ async function createRun(
         ),
       )
       .limit(1);
-    if (existing[0]) return { run: existing[0] as RunRow, created: false };
+    if (existing[0]) {
+      const run = existing[0] as RunRow;
+      assertMatchingIdempotencyRequest(run, normalizedRequest);
+      return { run, created: false };
+    }
+
     await assertRunBudget(tx, principal, maxActiveRunsPerOwner);
     await assertSubmissionRate(tx, principal, maxSubmissionsPerMinute);
     await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
@@ -210,12 +237,15 @@ async function createRun(
       .values({
         id,
         ownerId: principal.id,
-        runType: request.runType,
+        runType: normalizedRequest.runType,
         status: "queued",
         idempotencyKey,
         request:
-          request.runType === "document_generation"
-            ? { idempotencyKey, prompt: request.prompt }
+          normalizedRequest.runType === "document_generation"
+            ? {
+                idempotencyKey,
+                prompt: normalizedRequest.prompt,
+              }
             : { idempotencyKey },
       })
       .onConflictDoNothing({
@@ -251,7 +281,9 @@ async function createRun(
         ),
       )
       .limit(1);
-    return { run: raced[0] as RunRow, created: false };
+    const run = raced[0] as RunRow;
+    assertMatchingIdempotencyRequest(run, normalizedRequest);
+    return { run, created: false };
   });
 }
 export function createDiagnosticRun(

@@ -73,8 +73,8 @@ export function LibraryPage() {
       <Card title="New lesson">
         <p className="lede">
           Describe a learning goal and Lemma will draft a lesson with a
-          configured writing model. The draft stays private until you publish
-          it.
+          configured writing model. Publishing adds the lesson to your private
+          library.
         </p>
         <label htmlFor="learning-prompt">Learning prompt</label>
         <textarea
