@@ -15,6 +15,16 @@ Use same-origin `HttpOnly`, `SameSite=Lax` session cookies and `Secure` on HTTPS
 
 Android 12 system-browser/WebView cookie compatibility is assessed at protocol/documentation level only. Physical WebView and device authentication are not qualified. Native Android sign-in requires a separately reviewed token or PKCE flow; it is not part of this P1.0 web authentication decision.
 
+## P1.0 stabilization security contract
+
+The Better Auth admin plugin is retained for its account schema and role metadata, but the `admin` role has no plugin permissions. LEMMA exposes only session lookup, email/password sign-in, sign-out and authenticated self-service password change from the `/api/auth/*` HTTP surface. Account listing, provisioning, disable and reset use LEMMA's domain API; no routine impersonation or direct Better Auth user-delete/reset endpoint is exposed.
+
+The pinned Better Auth `1.7.30` `setUserPassword` operation updates the credential but does not revoke sessions. LEMMA's administrative reset therefore re-authenticates the acting administrator, updates the password and removes the target's database sessions in one PostgreSQL transaction; account disable and session revocation are likewise atomic. Both operations append an audit record. The runtime role cannot delete auth users. `agent_runs.owner_id` references `public.user(id)` with `ON DELETE RESTRICT`, retaining historical ownership.
+
+P1.0 does not implement learner-data export or complete account deletion. All reachable Better Auth and LEMMA deletion routes are blocked; the runtime database role lacks `DELETE` on `public.user`. This remains an explicit MVP-002 requirement, tracked in the roadmap. A host/infrastructure administrator with database, filesystem or process control can inspect learner data and application memory; LEMMA does not promise privacy from the instance owner.
+
+Rate limiting and cookies remain Better Auth-owned. The deployment must use a stable HTTPS `BETTER_AUTH_URL`, exact trusted origins and host-only `HttpOnly; SameSite=Lax; Secure` cookies. Custom state-changing LEMMA routes require a trusted `Origin`. Forwarded client IPs are trusted only from explicitly configured reverse-proxy addresses; that proxy must replace, not append to, client-supplied forwarding headers. Keep the application port loopback-bound unless a documented network boundary is provided.
+
 ## Evidence
 
 `docs/p1-0-auth.md` records 133/133 deterministic checks, including Better Auth 1.7.30 + Hono 4.13.23 + Drizzle 0.45.4 on a live PostgreSQL 18.6 instance. The Drizzle adapter requires its `schema` option. The report also documents the `Origin: null` rejection, rate-limit/proxy requirements, and session revocation behavior. This qualifies the library seam, not the LEMMA application implementation or a physical Android device.

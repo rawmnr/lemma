@@ -18,7 +18,14 @@ export function adminApi(ctx: AppContext): Hono<AppEnv> {
     await next();
   });
 
-  app.route("/users", adminUsersApi({ auth: ctx.auth }));
+  app.route(
+    "/users",
+    adminUsersApi({
+      auth: ctx.auth,
+      db: ctx.db,
+      baseUrl: ctx.config.baseUrl,
+    }),
+  );
   app.route(
     "/health",
     adminHealthApi({ pool: ctx.pool, boss: ctx.boss, envelope: ctx.envelope }),

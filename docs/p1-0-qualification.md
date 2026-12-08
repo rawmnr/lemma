@@ -1,6 +1,8 @@
 # P1.0 technical qualification
 
-**Status:** `P1_0_SOFTWARE_READY_PROVIDER_PENDING`. Software readiness was verified by CI deployment, browser, isolation and restore checks; live provider execution remains pending. This is not `P1_0_READY` or full MVP readiness.
+**Current status:** `P1_0_NOT_READY`. This qualification report contains evidence for the pre-stabilization reviewed revision `979b053cbe1bc5cde18f4ed51d56a49791f70a41` only. None of those prior CI results qualify the stabilization changes until rerun on the changed code.
+
+The PR #3 security/reliability review identified blockers in Better Auth route exposure, account ownership, durable-run recovery, admission control and provider correctness. The corrective work is being qualified against real PostgreSQL and the deterministic provider. No real provider credentials were authorized or used; physical Android and ONYX licensing limits remain unchanged.
 
 ## Phase and hardware evidence
 
@@ -42,9 +44,9 @@ The Windows Docker Desktop configuration check passed. Local image pulls failed 
 - Better Auth + Hono + Drizzle: [auth qualification](p1-0-auth.md), 133/133 automated checks passed across protocol, mode, PostgreSQL 18.6 raw-pool and Drizzle-adapter suites. This qualifies the library seam, not the LEMMA account implementation. Same-origin Android 12 authentication is assessed at protocol level; physical WebView/device validation is explicitly unknown.
 - [PostgreSQL / Drizzle / pg-boss qualification](p1-0-postgres.md) includes genuine PG 18.6 tests, RLS with a pooled non-BYPASSRLS role, transactional pg-boss publication, retries, restart recovery and `pg_dump`/`pg_restore`. GitHub Actions also passed the PostgreSQL 18.6 service-container suite and Docker Compose deployment/restore; Testcontainers specifically was not used.
 
-## Implementation verification evidence
+## Historical implementation evidence (pre-stabilization revision only)
 
-- GitHub Actions [platform run 47948917922](https://github.com/rawmnr/lemma/actions/runs/47948917922) passed lint, typecheck, production builds, unit/integration tests and the deployment job. The Vitest checks covered 7 contracts, 12 web unit tests and 81 server tests against real PostgreSQL 18.6. [Android run 47948917863](https://github.com/rawmnr/lemma/actions/runs/47948917863) passed both baseline and ONYX build variants.
+- Historical baseline evidence only: GitHub Actions [platform run 47948917922](https://github.com/rawmnr/lemma/actions/runs/47948917922) and [Android run 47948917863](https://github.com/rawmnr/lemma/actions/runs/47948917863) passed on the pre-stabilization revision. They must not be cited as validation of the corrective commits.
 - The Compose deployment used a deterministic fake OpenAI-compatible provider. Playwright passed first-admin sign-in, creation and sign-in of two learners, provider/model/routing setup, provider test, diagnostic execution, history recovery and cross-learner run denial.
 - The Compose E2E restarted the app and worker and recovered the same persisted learner result. Host API/worker restart recovery also passed.
 - CI backed up PostgreSQL and restored it into a clean PG 18.6 Compose service; assertions confirmed 3 public user rows, 1 CI provider, 1 encrypted secret and at least 1 succeeded run. Separately, a host restore started a new API/worker, decrypted the backed-up provider credential, tested the fake provider and recovered the same learner run; that restored database had 7 users/accounts, 3 providers/secrets/models, 1 route, 3 runs and 3 pg-boss jobs.
@@ -52,4 +54,4 @@ The Windows Docker Desktop configuration check passed. Local image pulls failed 
 
 ## Readiness
 
-`P1_0_SOFTWARE_READY_PROVIDER_PENDING`. Deterministic software, tenant isolation, PostgreSQL 18.6 deployment, durable execution/restart recovery and clean backup/restore passed on CI; real provider execution remains pending, so `P1_0_READY` is not claimed. Physical Android/WebView qualification and ONYX redistribution clearance remain outside this software readiness claim.
+`P1_0_NOT_READY`. The review-blocking corrective changes have not yet passed the required post-change regression, deployment, backup/restore and Android CI gates. No real provider endpoint has been called; use `P1_0_SOFTWARE_READY_PROVIDER_PENDING` only after all software/deployment gates pass, and `P1_0_READY` only after real provider execution and all essential qualification gates pass.

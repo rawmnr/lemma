@@ -151,10 +151,10 @@ export const adminApi = {
     }),
   disableUser: (id: string) =>
     request<unknown>(`/api/admin/users/${id}/disable`, { method: "POST" }),
-  resetPassword: (id: string, password: PasswordResetInput["password"]) =>
+  resetPassword: (id: string, body: PasswordResetInput) =>
     request<unknown>(`/api/admin/users/${id}/reset-password`, {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify(body),
     }),
 
   listProviders: () => request<ProviderSummary[]>("/api/admin/providers"),

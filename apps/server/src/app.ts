@@ -10,7 +10,7 @@ import type { Envelope } from "./crypto/envelope.js";
 import type { AppDb } from "./db/pool.js";
 import type { AppEnv } from "./http/env.js";
 import { defaultErrorHandler, httpError } from "./http/errors.js";
-import { makeRequireUser } from "./http/middleware.js";
+import { makeRequireUser, originGuard } from "./http/middleware.js";
 import { toAccountSummary } from "./admin/users.js";
 import { runsApi } from "./runs/runs.js";
 import type { RunRepo } from "./runs/runs-service.js";
@@ -29,8 +29,21 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   app.onError(defaultErrorHandler);
 
-  // Better Auth owns /api/auth/* (sign-in, session, admin plugin routes).
-  app.all("/api/auth/*", (c) => ctx.auth.handler(c.req.raw));
+  // Keep the HTTP surface to ordinary sign-in/session operations. Privileged
+  // account changes go through LEMMA's audited administration API.
+  app.all("/api/auth/*", (c) => {
+    const path = c.req.path.slice("/api/auth".length);
+    const allowed =
+      (c.req.method === "GET" && path === "/get-session") ||
+      (c.req.method === "POST" &&
+        ["/sign-in/email", "/sign-out", "/change-password"].includes(path));
+    if (!allowed) return httpError(c, 404, "NOT_FOUND", "Not found.");
+    if (c.req.method === "POST") {
+      const originFailure = originGuard(c, ctx.config);
+      if (originFailure) return originFailure;
+    }
+    return ctx.auth.handler(c.req.raw);
+  });
 
   app.get("/api/health/live", (c) => c.json({ status: "ok" }));
   app.get("/api/health/ready", async (c) => {

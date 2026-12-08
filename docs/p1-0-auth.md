@@ -240,3 +240,13 @@ Observed failure modes during the run are all documented above (undici `Origin: 
 - `1.8.0-beta` line and newer features not evaluated; stay pinned on `1.7.30` until the stable line advances.
 - Duplicate-sign-up `422` and rate-limit `429` were verified from source/live; combined brute-force mitigation (rate limit + lockout) beyond the defaults was not stress-tested.
 - Licensing/redistribution of the ONYX SDK is unrelated to this document and remains per the P0 report.
+
+## LEMMA application hardening (PR #3 stabilization)
+
+The tables above qualify the pinned library, not the set of endpoints LEMMA chooses to expose. The application keeps the Better Auth admin plugin for its account schema only and assigns the application `admin` role no plugin permissions. Its `/api/auth/*` HTTP allow-list is limited to session lookup, password sign-in, sign-out and authenticated self-service password change. Sign-up, password-reset routes, user deletion, impersonation, user listing, bans and administrative password/session operations are not exposed through Better Auth's raw HTTP handler. LEMMA provisions, disables and resets accounts through its own authorization layer.
+
+The exact pinned `1.7.30` `setUserPassword` implementation updates the credential but does not revoke sessions. LEMMA's reset path therefore requires the acting administrator's current password and transactionally updates the target credential, deletes target sessions and records an audit event. Disable similarly updates the banned state and deletes sessions in one transaction. PostgreSQL rejects application-role user deletion, while a restrictive ownership FK prevents deleting an identity with historical runs. Export and full learner-account deletion are not implemented in P1.0; reachable delete routes are blocked and MVP-002 remains open.
+
+Custom state-changing API routes require a configured trusted `Origin`; Better Auth continues to enforce its own origin/CSRF checks. Session cookies remain host-only, `HttpOnly`, `SameSite=Lax`, and secure when the configured public auth URL is HTTPS. Production authentication rate limiting is Better Auth's default; administrator password confirmation uses a custom 5-attempt/60-second rule through Better Auth's handler. Per-client attribution behind a proxy is valid only when explicitly configured trusted proxy addresses are supplied and the proxy replaces forwarded headers. This deployment policy does not provide privacy from an infrastructure administrator who controls the host or database.
+
+The application-level behavior is tested separately against the real PostgreSQL integration fixture; do not treat the preceding 133 library qualification checks as proof of the LEMMA route policy.

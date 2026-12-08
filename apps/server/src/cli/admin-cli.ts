@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { hashPassword } from "better-auth/crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { provisionAccount } from "../auth/provisioning.js";
 import { createAuth } from "../auth/auth.js";
 import { loadConfig } from "../config.js";
@@ -11,10 +11,8 @@ import { createDb, createPool } from "../db/pool.js";
 /**
  * First-run admin bootstrap and account management (no public setup route).
  *
- * Delegates password hashing to Better Auth's public `hashPassword` API and
- * self-verifies creation/reset through a real Better Auth sign-in. A mismatch
- * removes a failed create instead of reporting an unusable account.
- * Disabling revokes all sessions (same semantics as the admin ban path).
+ * Better Auth owns password hashing and session token issuance. Administrative
+ * account mutations revoke sessions and write their audit event transactionally.
  *
  * Usage: node dist/cli/admin-cli.js <command> [--email=.. --password-file=.. --id=..]
  * Passwords are read from a protected file, never command-line arguments.
@@ -157,15 +155,37 @@ async function main(): Promise<void> {
     if (command === "disable-user" || command === "enable-user") {
       const id = await findUserId(db, opts);
       const banned = command === "disable-user";
-      await db
-        .update(user)
-        .set({
-          banned,
-          banReason: banned ? (opts["reason"] ?? "disabled by admin") : null,
-          updatedAt: new Date(),
-        })
-        .where(eq(user.id, id));
-      await db.delete(session).where(eq(session.userId, id));
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(1279618381, 1)`);
+        const [target] = await tx
+          .select()
+          .from(user)
+          .where(eq(user.id, id))
+          .for("update")
+          .limit(1);
+        if (!target) throw new Error("No such user.");
+        if (banned && target.role === "admin" && !target.banned) {
+          const admins = await tx
+            .select({ id: user.id })
+            .from(user)
+            .where(and(eq(user.role, "admin"), eq(user.banned, false)));
+          if (admins.length <= 1)
+            throw new Error("Cannot disable the last active administrator.");
+        }
+        await tx
+          .update(user)
+          .set({
+            banned,
+            banReason: banned ? (opts["reason"] ?? "disabled by admin") : null,
+            updatedAt: new Date(),
+          })
+          .where(eq(user.id, id));
+        await tx.delete(session).where(eq(session.userId, id));
+        await tx.execute(sql`
+          INSERT INTO app.account_audit (actor_id, target_id, action)
+          VALUES (NULL, ${id}, ${banned ? "disabled" : "enabled"})
+        `);
+      });
       console.log(JSON.stringify({ id, disabled: banned }));
       return;
     }
@@ -175,42 +195,46 @@ async function main(): Promise<void> {
       const password = requirePassword(opts, command);
       if (password.length < 12 || password.length > 128)
         throw new Error("Password must be 12-128 characters.");
-      const emailRow = await db
-        .select({ email: user.email })
-        .from(user)
-        .where(eq(user.id, id))
-        .limit(1);
-      if (!emailRow[0]) throw new Error("No such user.");
       const newHash = await hashPassword(password);
-      const credentialRow = await db
-        .select({ id: account.id })
-        .from(account)
-        .where(eq(account.userId, id))
-        .limit(1);
-      if (credentialRow[0]) {
-        await db
-          .update(account)
-          .set({ password: newHash, updatedAt: new Date() })
-          .where(eq(account.id, credentialRow[0].id));
-      } else {
-        await db.insert(account).values({
-          id: randomUUID(),
-          accountId: id,
-          providerId: "credential",
-          userId: id,
-          password: newHash,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-      }
-      if (!(await verifySignIn(auth, emailRow[0].email, password))) {
-        throw new Error(
-          "Self-verification sign-in failed: the new credential hash did not authenticate. Active sessions retained; re-run to retry.",
-        );
-      }
-      // Revoke existing sessions (matched admin reset semantics for a disabled
-      // or compromised account).
-      await db.delete(session).where(eq(session.userId, id));
+      await db.transaction(async (tx) => {
+        const [target] = await tx
+          .select({ id: user.id })
+          .from(user)
+          .where(eq(user.id, id))
+          .for("update")
+          .limit(1);
+        if (!target) throw new Error("No such user.");
+        const [credential] = await tx
+          .select({ id: account.id })
+          .from(account)
+          .where(
+            and(eq(account.userId, id), eq(account.providerId, "credential")),
+          )
+          .limit(1);
+        const now = new Date();
+        if (credential) {
+          await tx
+            .update(account)
+            .set({ password: newHash, updatedAt: now })
+            .where(eq(account.id, credential.id));
+        } else {
+          await tx.insert(account).values({
+            id: randomUUID(),
+            accountId: id,
+            providerId: "credential",
+            userId: id,
+            password: newHash,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        await tx.update(user).set({ updatedAt: now }).where(eq(user.id, id));
+        await tx.delete(session).where(eq(session.userId, id));
+        await tx.execute(sql`
+          INSERT INTO app.account_audit (actor_id, target_id, action)
+          VALUES (NULL, ${id}, 'password_reset')
+        `);
+      });
       console.log(JSON.stringify({ id, reset: true, sessionsRevoked: true }));
       return;
     }

@@ -1,10 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDb, createPool } from "./pool.js";
 import { provisionAccount } from "../auth/provisioning.js";
+import { createAuth } from "../auth/auth.js";
+import { loadConfig } from "../config.js";
+import { createApp } from "../app.js";
 import { Client } from "pg";
 
 /**
@@ -53,7 +56,9 @@ describe.skipIf(!superUrl)("P1.0 platform invariants on PostgreSQL", () => {
   let superClient: Client;
   let appClient: Client | null = null;
   let ownerClient: Client | null = null;
-
+  let authPool: ReturnType<typeof createPool> | null = null;
+  let testApp: ReturnType<typeof createApp> | null = null;
+  let testUserIds: string[] = [];
   /** Runs one statement as the app role, returning its rows. */
   const asApp = async (
     text: string,
@@ -142,29 +147,93 @@ describe.skipIf(!superUrl)("P1.0 platform invariants on PostgreSQL", () => {
         .replaceAll("lemma_app", roles.app)
         .replaceAll("lemma_pgboss", roles.pgboss);
     const apply = async (file: string) => {
-      const sql = substitute(readFileSync(join(MIGRATIONS_DIR, file), "utf8"));
+      const migration = substitute(
+        readFileSync(join(MIGRATIONS_DIR, file), "utf8"),
+      );
       const migrator = new Client({ connectionString: migratorUrl });
       await migrator.connect();
       try {
-        await migrator.query(sql);
+        await migrator.query(migration);
       } finally {
         await migrator.end();
       }
     };
+    const migrations = readdirSync(MIGRATIONS_DIR)
+      .filter((name) => /^\d+_.+\.sql$/.test(name))
+      .sort();
     await apply("0001_platform.sql");
     await apply("0002_auth.sql");
-    // Idempotency: plain re-run must not fail.
-    await apply("0001_platform.sql");
+    // Seed legacy identities and a committed run before applying the account
+    // FK migration; applying it must preserve valid history.
+    ownerClient = new Client({ connectionString: migratorUrl });
+    await ownerClient.connect();
+    const fixtureIds = [
+      "some-user",
+      "user-a",
+      "user-b",
+      "user-worker",
+      "usage-owner",
+      "other-owner",
+      "someone-else",
+      "owner-role",
+      "claim-owner",
+    ];
+    for (const id of fixtureIds) {
+      await ownerClient.query(
+        `INSERT INTO public."user" (id, name, email, created_at, updated_at)
+         VALUES ($1, $1, $2, now(), now())`,
+        [id, `${id}@example.invalid`],
+      );
+    }
+    await ownerClient.query("BEGIN");
+    await ownerClient.query(
+      "SELECT set_config('app.principal_id', 'user-a', true)",
+    );
+    await ownerClient.query(
+      `INSERT INTO app.agent_runs (id, owner_id, status, idempotency_key, request, run_type)
+       VALUES ($1, 'user-a', 'succeeded', $2, '{}'::jsonb, 'diagnostic')`,
+      [randomUUID(), randomUUID()],
+    );
+    await ownerClient.query("COMMIT");
+    for (const migration of migrations.filter((name) => name > "0002_auth.sql"))
+      await apply(migration);
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
-    ownerClient = new Client({ connectionString: migratorUrl });
-    await ownerClient.connect();
+    // Idempotency: plain re-run of the first migration must not fail.
+    await apply("0001_platform.sql");
+    authPool = createPool(appUrl, "lemma-auth-integration");
+    const db = createDb(authPool);
+    const config = loadConfig({
+      DATABASE_URL: appUrl,
+      BETTER_AUTH_SECRET: "integration-only-secret-with-sufficient-length",
+      BETTER_AUTH_URL: "https://lemma.example",
+    });
+    const auth = createAuth(db, config);
+    testApp = createApp({
+      config,
+      db,
+      pool: authPool,
+      auth,
+      boss: null,
+      envelope: null,
+      repo: { db, boss: null } as never,
+    });
     // Ensure the workers' GUC placeholders are settable.
     await appClient.query(`SELECT set_config('app.principal_id', '', true)`);
   }, 60_000);
 
   afterAll(async () => {
+    try {
+      if (testUserIds.length > 0)
+        await ownerClient?.query(
+          `DELETE FROM public."user" WHERE id = ANY($1::text[])`,
+          [testUserIds],
+        );
+      await authPool?.end();
+    } catch {
+      /* best effort */
+    }
     try {
       await appClient?.end();
     } catch {
@@ -185,6 +254,231 @@ describe.skipIf(!superUrl)("P1.0 platform invariants on PostgreSQL", () => {
     } finally {
       await superClient.end().catch(() => undefined);
     }
+  });
+  it("restricts raw auth administration and atomically revokes disabled/reset sessions", async () => {
+    const app = testApp!;
+    const adminId = await provisionAccount(createDb(authPool!), {
+      name: "Integration admin",
+      email: `admin-${suffix}@example.invalid`,
+      password: "admin-integration-password",
+      role: "admin",
+    });
+    testUserIds.push(adminId);
+    const signIn = async (email: string, password: string) => {
+      const response = await app.request("/api/auth/sign-in/email", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://lemma.example",
+        },
+        body: JSON.stringify({ email, password }),
+      });
+      const setCookie = response.headers.get("set-cookie") ?? "";
+      return {
+        response,
+        setCookie,
+        cookie: setCookie.split(";")[0] ?? "",
+      };
+    };
+    const adminLogin = await signIn(
+      `admin-${suffix}@example.invalid`,
+      "admin-integration-password",
+    );
+    expect(adminLogin.response.status).toBe(200);
+    expect(adminLogin.cookie).toContain("=");
+    expect(adminLogin.setCookie).toMatch(/;\s*HttpOnly/i);
+    expect(adminLogin.setCookie).toMatch(/;\s*Secure/i);
+    expect(adminLogin.setCookie).toMatch(/;\s*SameSite=Lax/i);
+
+    const createLearner = async (tag: string) => {
+      const response = await app.request("/api/admin/users", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://lemma.example",
+          cookie: adminLogin.cookie,
+        },
+        body: JSON.stringify({
+          name: `Learner ${tag}`,
+          email: `learner-${tag}-${suffix}@example.invalid`,
+          password: "learner-integration-password",
+          role: "learner",
+        }),
+      });
+      expect(response.status).toBe(201);
+      const account = (await response.json()) as { id: string };
+      testUserIds.push(account.id);
+      return account.id;
+    };
+    const learnerA = await createLearner("a");
+    const learnerB = await createLearner("b");
+    const learnerALogin = await signIn(
+      `learner-a-${suffix}@example.invalid`,
+      "learner-integration-password",
+    );
+    const learnerBLogin = await signIn(
+      `learner-b-${suffix}@example.invalid`,
+      "learner-integration-password",
+    );
+    expect(learnerALogin.response.status).toBe(200);
+    expect(learnerBLogin.response.status).toBe(200);
+
+    const forbiddenAdminRead = await app.request("/api/admin/users", {
+      headers: { cookie: learnerALogin.cookie },
+    });
+    expect(forbiddenAdminRead.status).toBe(403);
+    const badOrigin = await app.request("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://attacker.example",
+      },
+      body: JSON.stringify({
+        email: `learner-b-${suffix}@example.invalid`,
+        password: "learner-integration-password",
+      }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    for (const [path, method] of [
+      ["/api/auth/admin/impersonate-user", "POST"],
+      ["/api/auth/admin/remove-user", "POST"],
+      ["/api/auth/admin/set-user-password", "POST"],
+      ["/api/auth/admin/revoke-user-sessions", "POST"],
+      ["/api/auth/delete-user", "POST"],
+      ["/api/auth/sign-up/email", "POST"],
+      ["/api/auth/reset-password", "POST"],
+    ] as const) {
+      const response = await app.request(path, {
+        method,
+        headers: { cookie: adminLogin.cookie },
+      });
+      expect(response.status).toBe(404);
+    }
+
+    const resetRequest = {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://lemma.example",
+        cookie: adminLogin.cookie,
+      },
+    } as const;
+    const noOriginReset = await app.request(
+      `/api/admin/users/${learnerA}/reset-password`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: adminLogin.cookie,
+        },
+        body: JSON.stringify({
+          currentPassword: "admin-integration-password",
+          password: "new-learner-integration-password",
+        }),
+      },
+    );
+    expect(noOriginReset.status).toBe(403);
+    const wrongPassword = await app.request(
+      `/api/admin/users/${learnerA}/reset-password`,
+      {
+        ...resetRequest,
+        body: JSON.stringify({
+          currentPassword: "incorrect-admin-password",
+          password: "new-learner-integration-password",
+        }),
+      },
+    );
+    expect(wrongPassword.status).toBe(403);
+    const reset = await app.request(
+      `/api/admin/users/${learnerA}/reset-password`,
+      {
+        ...resetRequest,
+        body: JSON.stringify({
+          currentPassword: "admin-integration-password",
+          password: "new-learner-integration-password",
+        }),
+      },
+    );
+    expect(reset.status).toBe(200);
+    const revokedByReset = await app.request("/api/auth/get-session", {
+      headers: { cookie: learnerALogin.cookie },
+    });
+    expect(await revokedByReset.json()).toBeNull();
+    const resetCredentialLogin = await signIn(
+      `learner-a-${suffix}@example.invalid`,
+      "new-learner-integration-password",
+    );
+    expect(resetCredentialLogin.response.status).toBe(200);
+    const disabled = await app.request(`/api/admin/users/${learnerB}/disable`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://lemma.example",
+        cookie: adminLogin.cookie,
+      },
+      body: JSON.stringify({ reason: "integration test" }),
+    });
+    expect(disabled.status).toBe(200);
+    const revokedByDisable = await app.request("/api/me", {
+      headers: { cookie: learnerBLogin.cookie },
+    });
+    expect(revokedByDisable.status).toBe(401);
+    const selfDisable = await app.request(
+      `/api/admin/users/${adminId}/disable`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "https://lemma.example",
+          cookie: adminLogin.cookie,
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(selfDisable.status).toBe(409);
+    const deletion = await app.request(`/api/admin/users/${learnerA}`, {
+      method: "DELETE",
+      headers: { cookie: adminLogin.cookie, origin: "https://lemma.example" },
+    });
+    expect(deletion.status).toBe(404);
+    const audit = await ownerClient!.query(
+      `SELECT target_id, action FROM app.account_audit WHERE target_id = ANY($1::text[])`,
+      [[learnerA, learnerB]],
+    );
+    expect(audit.rows).toEqual(
+      expect.arrayContaining([
+        { target_id: learnerA, action: "password_reset" },
+        { target_id: learnerB, action: "disabled" },
+      ]),
+    );
+    const temporaryUsers = [adminId, learnerA, learnerB];
+    await ownerClient!.query(
+      `DELETE FROM public."user" WHERE id = ANY($1::text[])`,
+      [temporaryUsers],
+    );
+    testUserIds = testUserIds.filter((id) => !temporaryUsers.includes(id));
+  });
+  it("preserves historical runs and rejects missing or deleted owners", async () => {
+    const historical = await asApp(
+      `SELECT count(*)::int AS n FROM app.agent_runs WHERE owner_id = 'user-a'`,
+      { "app.principal_id": "user-a" },
+    );
+    expect((historical[0] as { n: number }).n).toBeGreaterThan(0);
+    const ghost = `ghost-${randomUUID()}`;
+    await expect(
+      asApp(
+        `INSERT INTO app.agent_runs (id, owner_id, status, idempotency_key, request, run_type)
+         VALUES ('${randomUUID()}', '${ghost}', 'queued', '${randomUUID()}', '{}'::jsonb, 'diagnostic')`,
+        { "app.principal_id": ghost },
+      ),
+    ).rejects.toThrow(/foreign key constraint/i);
+    await expect(
+      ownerClient!.query(`DELETE FROM public."user" WHERE id = 'user-a'`),
+    ).rejects.toThrow(/foreign key constraint/i);
+    await expect(
+      asApp(`DELETE FROM public."user" WHERE id = 'user-a'`),
+    ).rejects.toThrow(/permission denied/i);
   });
 
   it("denies everything by default (no principal)", async () => {

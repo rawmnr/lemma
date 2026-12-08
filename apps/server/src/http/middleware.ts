@@ -11,16 +11,17 @@ export function normalizeRole(
 }
 
 /**
- * Cookie-origin gate for state-changing requests on our own routes (Better
- * Auth validates its own /api/auth/* routes). Non-browser clients omit
- * Origin entirely; a present Origin must be trusted.
+ * Same-origin gate for state-changing LEMMA API requests. This P1.0 surface
+ * has no cookie-authenticated non-browser client, so mutations require an
+ * explicit trusted Origin rather than relying only on SameSite cookies.
  */
 export function originGuard(c: Context, cfg: AppConfig): Response | null {
   const method = c.req.method;
   if (method === "GET" || method === "HEAD" || method === "OPTIONS")
     return null;
   const origin = c.req.header("origin");
-  if (!origin) return null;
+  if (!origin)
+    return httpError(c, 403, "ORIGIN_REQUIRED", "Origin header is required.");
   const trusted = new Set(cfg.trustedOrigins.map((o) => o.replace(/\/$/, "")));
   if (!trusted.has(origin.replace(/\/$/, ""))) {
     return httpError(

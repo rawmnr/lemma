@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { apiErrorSchema } from "@lemma/contracts";
 
 /** Statuses the public API emits (Hono's c.json needs literal status types). */
-export type HttpStatus = 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503;
+export type HttpStatus = 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500 | 503;
 
 export class ApiError extends Error {
   constructor(

@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { admin } from "better-auth/plugins";
+import { defaultAc, userAc } from "better-auth/plugins/admin/access";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import * as authSchema from "../db/auth-schema.js";
 import type { AppDb } from "../db/pool.js";
@@ -14,6 +15,7 @@ import type { AppConfig } from "../config.js";
  * alternative first-admin bootstrap when the CLI config file is present.
  */
 export function createAuth(db: AppDb, cfg: AppConfig) {
+  const useSecureCookies = new URL(cfg.baseUrl).protocol === "https:";
   return betterAuth({
     appName: "lemma",
     secret: cfg.authSecret,
@@ -23,8 +25,35 @@ export function createAuth(db: AppDb, cfg: AppConfig) {
       enabled: true,
       disableSignUp: true,
     },
+    advanced: {
+      useSecureCookies,
+      defaultCookieAttributes: {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: useSecureCookies,
+      },
+      ipAddress: { trustedProxies: cfg.trustedProxies },
+    },
     trustedOrigins: cfg.trustedOrigins,
-    plugins: [admin({ defaultRole: "learner" })],
+    rateLimit: {
+      customRules: {
+        // Multiple learners often share a Tailscale or reverse-proxy address.
+        // Keep brute-force resistance without locking out a household or class.
+        "/sign-in/email": { window: 60, max: 10 },
+        "/verify-password": { window: 60, max: 5 },
+      },
+    },
+    plugins: [
+      admin({
+        defaultRole: "learner",
+        adminRoles: ["admin"],
+        roles: {
+          learner: userAc,
+          // Privileged changes go through LEMMA's audited administration API.
+          admin: defaultAc.newRole({}),
+        },
+      }),
+    ],
   });
 }
 
