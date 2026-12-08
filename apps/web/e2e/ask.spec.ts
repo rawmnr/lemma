@@ -265,7 +265,9 @@ test("lost submission response retries with the same idempotency key", async ({
   ]);
 
   await page.goto(`/#/documents/${documentId}`);
-  const block = page.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
   await expect(block).toBeVisible();
   await block.click();
   const panel = page.getByTestId("ask-panel");
@@ -322,7 +324,9 @@ test("transient polling failures recover automatically, then pause with manual r
   });
 
   await page.goto(`/#/documents/${documentId}`);
-  const block = page.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
   await expect(block).toBeVisible();
   await block.click();
   const panel = page.getByTestId("ask-panel");
@@ -373,7 +377,9 @@ test("reopening the panel recovers an active run from history", async ({
   });
 
   await page.goto(`/#/documents/${documentId}`);
-  const block = page.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
   await expect(block).toBeVisible();
   await block.click();
   const panel = page.getByTestId("ask-panel");
@@ -399,7 +405,9 @@ test("submission is disabled offline with an explicit explanation", async ({
   });
 
   await page.goto(`/#/documents/${documentId}`);
-  const block = page.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  const block = page.locator(
+    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+  );
   await expect(block).toBeVisible();
   await block.click();
   const panel = page.getByTestId("ask-panel");
