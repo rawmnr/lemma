@@ -1108,8 +1108,9 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       MAX_RUN_SECONDS,
       2,
     );
-    const jobId = await jobIdForRun(run.id);
-    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, jobId, null);
+    const unresolvedJob = await fetchOwnJob(run.id);
+    expect(unresolvedJob).not.toBeNull();
+    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, unresolvedJob!.id, null);
 
     const first = await reconcileRuns(workerCtx);
     expect(first.terminal).toBe(25);
