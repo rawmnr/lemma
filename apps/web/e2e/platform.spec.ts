@@ -232,6 +232,8 @@ test(
       "Margin tutor answer",
       { timeout: 60_000 },
     );
+    await reopenedPanel.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByTestId("ask-panel")).toHaveCount(0);
     const documentUrl = page.url();
     await page.getByRole("button", { name: "Sign out" }).click();
     await signIn(page, learnerB, resetLearnerPassword);
