@@ -67,10 +67,6 @@ test("admin configures a provider, learners run privately, and task results are 
   await providerForm.getByRole("button", { name: "Add provider" }).click();
   const providerRow = page.locator(".row").filter({ hasText: providerName });
   await expect(providerRow).toBeVisible();
-  await providerRow.getByRole("button", { name: "Test" }).click();
-  await expect(
-    providerRow.getByText("Provider reached and answered the probe."),
-  ).toBeVisible({ timeout: 60_000 });
 
   await page.getByRole("button", { name: "Models" }).click();
   const modelForm = page
@@ -84,6 +80,11 @@ test("admin configures a provider, learners run privately, and task results are 
   await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
   await modelForm.getByRole("button", { name: "Register model" }).click();
   await expect(page.getByText(modelName)).toBeVisible();
+  await page.getByRole("button", { name: "Providers" }).click();
+  await providerRow.getByRole("button", { name: "Test" }).click();
+  await expect(
+    providerRow.getByText("Provider reached and answered the probe."),
+  ).toBeVisible({ timeout: 60_000 });
 
   await page.getByRole("button", { name: "Routing" }).click();
   const routeRow = page
@@ -174,7 +175,7 @@ test("admin probes an explicit keyless provider without any API key", async ({
   await providerForm.getByRole("button", { name: "Add provider" }).click();
   const providerRow = page.locator(".row").filter({ hasText: providerName });
   await expect(providerRow).toBeVisible();
-  await expect(providerRow.getByText("Keyless")).toBeVisible();
+  await expect(providerRow.getByText("Keyless", { exact: true })).toBeVisible();
 
   // A probe needs an enabled model to be meaningful.
   await page.getByRole("button", { name: "Models" }).click();
