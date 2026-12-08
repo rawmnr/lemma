@@ -219,6 +219,8 @@ export function AskPanel({
     watchId,
     watchTerminal,
     pollFailures,
+    pending,
+    activeTurn,
     pendingId,
     anchorKey,
     refreshDetail,

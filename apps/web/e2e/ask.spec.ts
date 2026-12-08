@@ -544,9 +544,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   await page.goto(`/#/documents/${documentId}`);
   const reader = page.locator(".reader-page");
   await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
-  const block = reader.locator(
-    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
-  );
+  const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
   await expect(block).toBeVisible();
   const layoutBefore = await reader.getAttribute("data-layout-id");
   await block.click();
@@ -597,7 +595,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   await page.reload();
   await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
   const reloadedBlock = reader.locator(
-    `.reader-page .reader-page-block[data-block-id="${blockA}"]`,
+    `.reader-page-block[data-block-id="${blockA}"]`,
   );
   await expect(reloadedBlock).toBeVisible();
   await reloadedBlock.click();
