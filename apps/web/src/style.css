@@ -825,3 +825,27 @@ html[data-lemma-shell="android"] .reader-page {
   font-size: 13px;
   margin: 0 0 12px;
 }
+
+/* P1.2-C ink-driven Ask (Android shell): ambiguity chooser and status note. */
+.ink-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  padding: 8px 10px;
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.ink-note {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px dashed var(--border);
+  padding: 6px 10px;
+  margin: 0 0 10px;
+  font-size: 13px;
+}

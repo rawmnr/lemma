@@ -27,6 +27,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
+import org.lemma.hardwarelab.InkView
+import org.lemma.hardwarelab.LabLog
 
 /**
  * Production reader shell: one persistent HTTPS server URL, one WebView that
@@ -35,8 +37,12 @@ import java.io.ByteArrayInputStream
  * storage partitioned by the web app per server origin and account.
  *
  * Hardening: navigation and network requests are restricted to the configured
- * origin, TLS errors always cancel, no file access, no JavaScript bridges,
- * third-party cookies disabled, cleartext traffic disabled by the manifest.
+ * origin, TLS errors always cancel, no file access, no unrestricted
+ * JavaScript bridges, third-party cookies disabled, cleartext traffic
+ * disabled by the manifest. The only page→native channel is the
+ * origin-restricted typed ink port (P1.2-C, experimental ink overlay):
+ * one WebMessageListener injected solely for the configured origin, with
+ * every envelope validated by InkMessages — no callable native methods.
  *
  * Remaining WebView security limitations (documented, not hidden):
  *  - shouldInterceptRequest does not observe redirect hops or requests issued
@@ -77,6 +83,15 @@ class MainActivity : Activity() {
     private lateinit var errorText: TextView
     private var webView: WebView? = null
     private var currentOrigin: String? = null
+
+    /** Native ink overlay stage (P1.2-C, experimental): WebView + ink view. */
+    private var stage: InkStage? = null
+
+    /** Typed, origin-restricted ink channel to the same-origin web app. */
+    private var inkBridge: InkBridge? = null
+
+    private var readerInk: ReaderInk? = null
+    private val inkLog = LabLog()
 
     /** Outstanding WebView audio permission request awaiting the runtime grant. */
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -147,9 +162,11 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         webView?.onResume()
+        readerInk?.onResume()
     }
 
     override fun onPause() {
+        readerInk?.onPause()
         webView?.onPause()
         // Lifecycle-safe permission cancellation: never leave a WebView grant
         // pending while the activity is not in the foreground.
@@ -161,9 +178,16 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelPendingPermissionRequest()
+        readerInk?.onDestroy()
+        inkBridge?.detach()
         webView?.destroy()
         webView = null
         super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        readerInk?.onWindowFocus(hasFocus)
     }
 
     override fun onRequestPermissionsResult(
@@ -259,7 +283,8 @@ class MainActivity : Activity() {
 
     private fun showConfig() {
         errorView.visibility = View.GONE
-        webView?.visibility = View.GONE
+        stage?.visibility = View.GONE
+        readerInk?.setUiActive(false)
         configView.visibility = View.VISIBLE
         configView.bringToFront()
         serverInput.setText(currentOrigin ?: config.getServerUrl() ?: "")
@@ -296,7 +321,8 @@ class MainActivity : Activity() {
     private fun showWeb(origin: String) {
         configView.visibility = View.GONE
         errorView.visibility = View.GONE
-        ensureWebView(origin).visibility = View.VISIBLE
+        ensureWebView(origin)
+        stage?.visibility = View.VISIBLE
         loadServer(origin)
     }
 
@@ -307,9 +333,14 @@ class MainActivity : Activity() {
         cancelPendingPermissionRequest()
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
-        wv.visibility = View.VISIBLE
-        wv.bringToFront()
+        stage?.visibility = View.VISIBLE
+        stage?.bringToFront()
         configView.visibility = View.GONE
+        readerInk?.setUiActive(true)
+        // The ink channel follows the configured origin; on a server switch the
+        // previous origin's port is detached and the local ink scope is suspended.
+        inkBridge?.retarget(origin)
+        readerInk?.onOriginChanged(origin)
         wv.loadUrl("$origin/")
     }
 
@@ -317,9 +348,23 @@ class MainActivity : Activity() {
     private fun ensureWebView(origin: String): WebView {
         webView?.let { return it }
         val wv = WebView(this)
-        (findViewById<View>(R.id.root_view) as android.view.ViewGroup).addView(wv)
+        if (stage == null) {
+            // P1.2-C: stack the native ink overlay over the WebView and open the
+            // narrow, origin-restricted typed channel to the web app.
+            val inkStage = InkStage(this)
+            val ink = InkView(this, inkLog) { stroke -> readerInk?.onStroke(stroke) }
+            ink.inputEligible = false
+            inkStage.attach(wv, ink)
+            (findViewById<View>(R.id.root_view) as android.view.ViewGroup).addView(inkStage)
+            stage = inkStage
+            val bridge = InkBridge(wv, origin, { message -> readerInk?.onMessage(message) }, { inkLog.event(it) })
+            inkBridge = bridge
+            readerInk = ReaderInk(filesDir, inkStage, bridge, inkLog, origin)
+            bridge.attach()
+            readerInk?.start()
+        }
         wv.settings.apply {
-            javaScriptEnabled = true // required by the React app; no bridges are exposed
+            javaScriptEnabled = true // required by the React app; no callable bridges — only the origin-restricted typed ink port (InkBridge)
             domStorageEnabled = true // session-independent reading state + offline manifest
             databaseEnabled = false
             allowFileAccess = false
@@ -355,6 +400,7 @@ class MainActivity : Activity() {
     private fun onMainFrameError(description: String) {
         errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
         errorView.visibility = View.VISIBLE
+        readerInk?.setUiActive(false)
         // The WebView is added to the root after the overlays; bring the error
         // view to the front so the retry UI is never hidden behind it.
         errorView.bringToFront()

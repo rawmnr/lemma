@@ -9,7 +9,16 @@ import {
 } from "./readerLayout";
 import { scheduleMeasurement } from "./measureSchedule";
 
-import { AskPanel } from "./AskPanel";
+import { AskPanel, blockExcerpt } from "./AskPanel";
+import { useAuth } from "./auth";
+import {
+  inkBridgeAvailable,
+  onInkOut,
+  resolveSelection,
+  sendHello,
+  sendLeave,
+  sendPage,
+} from "./inkBridge";
 
 type Block = DocumentAst["blocks"][number];
 
@@ -154,6 +163,12 @@ function Reader({
   // state: it never touches the measure flow, pagination, layout id or block
   // geometry.
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const { me } = useAuth();
+  const articleRef = useRef<HTMLElement | null>(null);
+  // Ink-driven Ask state (Android shell only; every bridge call is a no-op
+  // in a desktop browser because window.lemmaInk does not exist there).
+  const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
+  const [inkNote, setInkNote] = useState<string | null>(null);
   // A different document or revision is a different reading anchor: drop any
   // stale selection so Ask state can never leak across anchors.
   useEffect(() => {
@@ -242,6 +257,103 @@ function Reader({
   const current = layout?.pages[page];
   const visible = current ? items.slice(current.start, current.end) : [];
   const askEnabled = documentId !== undefined;
+  const shellInk = inkBridgeAvailable() && askEnabled && !!me?.id;
+
+  // Announce the reading scope (account + immutable document identity) to the
+  // native ink overlay so it can key local persistence.
+  useEffect(() => {
+    if (!shellInk || !documentId || !revisionId) return;
+    sendHello(me?.id ?? null, documentId, revisionId);
+  }, [shellInk, documentId, revisionId, me?.id]);
+
+  // Report page geometry (CSS px, viewport-relative so scroll is included)
+  // and the page-normalized block boxes whenever the page, layout or scroll
+  // position changes. The native overlay converts CSS px to view px.
+  useEffect(() => {
+    if (!shellInk || !layout || !current || !documentId || !revisionId) return;
+    let raf = 0;
+    const send = () => {
+      const el = articleRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const blocks = Object.entries(current.blocks)
+        .filter(
+          (entry): entry is [string, NonNullable<(typeof entry)[1]>] =>
+            entry[1] !== null,
+        )
+        .map(([id, box]) => {
+          const block = ast.blocks.find((candidate) => candidate.id === id);
+          return {
+            id,
+            text: block ? blockExcerpt(block) : "",
+            box: [box.left, box.top, box.right, box.bottom] as [
+              number,
+              number,
+              number,
+              number,
+            ],
+          };
+        });
+      try {
+        sendPage({
+          layoutId: layout.id,
+          pageId: current.id,
+          viewportW: document.documentElement.clientWidth,
+          viewportH: document.documentElement.clientHeight,
+          pageRect: [rect.left, rect.top, rect.right, rect.bottom],
+          scrollX: window.scrollX,
+          scrollY: window.scrollY,
+          blocks,
+        });
+      } catch {
+        /* geometry not measurable yet; the next scroll/resize retries */
+      }
+    };
+    send();
+    const queued = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(send);
+    };
+    window.addEventListener("scroll", queued, { passive: true });
+    window.addEventListener("resize", queued);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("scroll", queued);
+      window.removeEventListener("resize", queued);
+      sendLeave();
+    };
+  }, [shellInk, layout, current, ast, documentId, revisionId]);
+
+  // Native selection results: exactly one block opens the existing Ask panel;
+  // several are an explicit ambiguity the learner resolves; zero is a note.
+  useEffect(() => {
+    if (!shellInk) return;
+    return onInkOut((message) => {
+      if (message.type === "selection") {
+        const valid = new Set(ast.blocks.map((block) => block.id));
+        const resolution = resolveSelection(message.blocks, valid);
+        if (resolution.kind === "single") {
+          setInkCandidates(null);
+          setInkNote(null);
+          setSelectedBlockId(resolution.blockId);
+        } else if (resolution.kind === "ambiguous") {
+          setInkCandidates(resolution.blockIds);
+          setInkNote(null);
+        } else {
+          setInkCandidates(null);
+          setInkNote("No text block matched that ink selection.");
+        }
+      } else if (message.type === "error") {
+        setInkNote(message.message);
+      }
+    });
+  }, [shellInk, ast]);
+
+  // Stale ink results must never survive a page or anchor switch.
+  useEffect(() => {
+    setInkCandidates(null);
+    setInkNote(null);
+  }, [documentId, revisionId, page]);
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;
@@ -295,7 +407,45 @@ function Reader({
           ))}
         </div>
       </div>
+      {inkCandidates && inkCandidates.length > 0 && (
+        <div
+          className="ink-candidates"
+          role="dialog"
+          aria-label="Ink selection matched multiple blocks"
+        >
+          <span>
+            Ink matched {inkCandidates.length} blocks — choose one to ask about.
+          </span>
+          {inkCandidates.map((id) => {
+            const block = ast.blocks.find((candidate) => candidate.id === id);
+            return (
+              <button
+                key={id}
+                className="secondary"
+                onClick={() => {
+                  setSelectedBlockId(id);
+                  setInkCandidates(null);
+                }}
+              >
+                {block ? blockExcerpt(block) : id}
+              </button>
+            );
+          })}
+          <button className="secondary" onClick={() => setInkCandidates(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {inkNote && (
+        <div className="ink-note" role="status">
+          <span>{inkNote}</span>
+          <button className="secondary" onClick={() => setInkNote(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
       <article
+        ref={articleRef}
         className={`document reader-page${current?.oversized ? " is-oversized" : ""}`}
         data-layout-id={layout?.id}
         data-page-id={current?.id}

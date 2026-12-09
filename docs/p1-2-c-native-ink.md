@@ -1,0 +1,128 @@
+# P1.2-C — Native ink in the production reader (experimental)
+
+Status: `P1_2_C_IN_PROGRESS` on `p1/native-ink`. Software-qualified only; physical pen
+qualification is pending and this feature stays experimental until it is accepted.
+
+## What was built
+
+The P0 Hardware Lab capture, persistence and ONYX adapter code is reused verbatim: the
+`:reader` Gradle module compiles `apps/android/app/src/main/java/org/lemma/hardwarelab`
+plus the same `src/baseline` / `src/onyx` switch as `:app` (only the lab's own
+`MainActivity`/`LabApplication` are excluded). The ink engine was not rewritten. The
+Hardware Lab `:app` is untouched except for making `AtomicPageWriter`'s directory
+constructor non-private, and still builds and passes its 41 JVM tests independently.
+
+New production wiring in `:reader` (`org.lemma.app`):
+
+- `InkStage` — a FrameLayout stacking the WebView below and the lab `InkView` above.
+  Touch routing separates pen from finger by pointer **tool type** (`TOOL_TYPE_STYLUS` /
+  `TOOL_TYPE_ERASER` → ink; everything else → WebView). Source bits are not used for
+  this: on the Go103 digitizer `SOURCE_TOUCHSCREEN & SOURCE_STYLUS != 0`, which the
+  on-device instrumentation caught.
+- `InkBridge` — the only page→native channel: one `WebMessageListener` port
+  (`window.lemmaInk`) injected solely for frames whose origin is exactly the configured
+  server origin (allowed-origin-rules, main frame only, source origin re-checked).
+  No `@JavascriptInterface` exists; every envelope is parsed by `InkMessages.parseIn`,
+  which rejects unknown versions/types, oversize payloads, non-finite numbers,
+  non-ordered rects, non-page-normalized block boxes and oversized block lists.
+- `ReaderInk` — the controller: immutable `PageKey` identity
+  (document/revision/layout/page, sanitized to the engine charset), capture-session
+  lifecycle via the lab `Backend`/`CaptureSessions` (stale vendor callbacks sealed and
+  rejected on page switches; async restores guarded by a generation counter),
+  persistence through the lab `PageStore` rooted at
+  `filesDir/ink/<sha256(origin)>/<sha256(accountId)>/` (`InkScope`), restore after
+  navigation and process restart, and stroke→block resolution via the lab `select()`
+  with explicit ambiguity (0 / 1 / many) reported to the web app. Logout, account
+  switch and 401 revocation send a `logout` envelope; the shell wipes only the scoped
+  account directory (canonical-path guard in `InkScope.wipeUnder`).
+- Optional ONYX raw-drawing build: `-PonyxSdk=true :reader:assembleDebug` produces
+  `org.lemma.app.onyx` ("LEMMA READER ONYX") with the same ONYX adapter sources and a
+  reader-side `OnyxReaderApplication` doing the process-local hidden-API exemption.
+  The baseline APK has no ONYX dependency and uses the Android MotionEvent path.
+
+Web side (`apps/web/src/inkBridge.ts`, wired into `DocumentView.tsx` and `auth.tsx`):
+the reader sends `hello` (account + document/revision) and `page` (layout/page id,
+viewport CSS size, page element rect in viewport-relative CSS px — scroll already
+included — and page-normalized block boxes) on layout, page, scroll (rAF-throttled)
+and resize; it receives `selection` envelopes and opens the existing contextual Ask
+panel for a single resolved block, shows an explicit chooser for ambiguous matches,
+and a dismissible note when nothing matches. Outside the Android shell
+`window.lemmaInk` is absent and everything is a no-op. Document geometry is untouched:
+the Ask panel remains a separate overlay and block selection stays visual-only.
+
+## Coordinate contract
+
+`view px = css px × viewSize / clientSize` per axis (`PageGeometry.cssToView`); density
+cancels in the ratio. Stored strokes are page-normalized (0..1 of the page rect), so
+they survive scroll, relayout and restarts. `getBoundingClientRect()` already includes
+scroll offsets; native never adds `scrollX/Y` again (both are covered by
+`InkGeometryTest`, including a scrolled-page case). Block boxes arrive page-normalized
+from the web layout (`ReaderLayout`), so no CSS↔native conversion is needed for
+selection resolution.
+
+## Verification record (this branch)
+
+Automated, deterministic:
+
+- `:reader:testDebugUnitTest` — 53 JVM tests, 0 failures (message validation, geometry
+  transforms incl. scroll/density, scope isolation and wipe guard, selection
+  resolution incl. ambiguity and eraser, plus the pre-existing reader tests).
+- `:app:testDebugUnitTest` — 41 JVM tests, 0 failures (lab unchanged and green).
+- Both Gradle variants build fully: baseline and `-PonyxSdk=true`
+  `testDebugUnitTest assembleDebug assembleDebugAndroidTest`.
+- Web: `vitest` 59 tests pass (10 new `inkBridge.test.ts`), `tsc --noEmit`, eslint,
+  prettier clean.
+
+ADB-driven checks against the connected physical BOOX Go 10.3 (`C1084226`, model
+`Go103`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`):
+
+- `:reader:connectedDebugAndroidTest` — 4/4 synthetic `MotionEvent` tests pass on-device
+  (`InkStageTouchTest`: pen routes to ink and commits, finger routes to WebView and never
+  draws, eraser/combined-source tool-type routing). **These are synthetic events, not
+  physical EMR/ONYX input.**
+- Both reader APKs (`org.lemma.app`, `org.lemma.app.onyx`) install successfully.
+- Observation: on this firmware `am start`/monkey from the shell report the launcher
+  activity as missing although `dumpsys package` lists it; the previous qualification
+  cold-launched from the launcher icon. Recorded as a firmware quirk, not an app defect.
+
+Not claimed: physical pen latency, panel quality, eraser behavior, palm rejection or
+ONYX raw-input behavior on the device. No real pen input was available in this
+environment.
+
+## Guided physical pen test (for the maintainer, with the device connected)
+
+Prereqs: a deployed LEMMA server URL configured in the reader, one learner account,
+one published lesson; install the baseline APK first, then optionally the ONYX APK
+(`org.lemma.app.onyx`). Run with `adb` from `platform-tools` on the host.
+
+1. Cold-launch from the launcher icon; sign in; open a lesson. Expect the page to render
+   and no ink overlay artifacts. (`adb logcat -s LemmaReader LemmaLab` shows
+   `Ink channel 'lemmaInk' attached for origin …` once the page posts `hello`.)
+2. Draw one stroke with the pen on a text block. Expect: visible ink stroke on the page;
+   the Ask panel opens for the resolved block (single match). In logcat: a committed
+   `PEN end` event and a `selection` post. Ambiguous circle across two blocks → the web
+   ambiguity chooser appears; circle in empty space → "No text block matched" note.
+3. Navigate to another page and back; force-stop and relaunch the app
+   (`adb shell am force-stop org.lemma.app`). Expect the stroke restored from
+   `files/ink/<origin>/<account>/…` after relaunch (logcat `Page … accepted: N restored
+   strokes`).
+4. Sign out, sign in as a second learner, open the same lesson: expect an empty ink
+   page (account isolation) and, after sign-out, the first account's ink directory gone.
+5. With the ONYX APK (`org.lemma.app.onyx`), repeat step 2 and record raw ONYX callbacks
+   and committed strokes from logcat (`ONYX session … callback #…`, `pen point-list
+   committed`). Compare visible latency against stock BOOX Notes with 120-fps video if
+   measuring; software logs alone are not panel-latency evidence.
+6. Switch the configured server URL in the reader settings; expect the ink channel to
+   retarget and the old origin's ink to remain isolated on disk.
+
+Record per step: device/firmware, APK hash, PASS/FAIL, screenshots, and the raw logcat
+excerpt. Do not mark P1.2-C physically qualified until steps 2–5 pass with real pen
+input on both APK variants.
+
+## Boundaries
+
+No handwriting recognition, vision inference, remote annotation sync, firmware
+modifications or ONYX redistribution. The ONYX reader APK is experimental and must not
+be redistributed (same unresolved licensing as the lab). Production ink stays
+experimental until the physical pen test above is accepted. The Hardware Lab remains
+functional and independently buildable.

@@ -56,6 +56,10 @@ jobs:
           fi
 
   reader:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, onyx]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +82,11 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Run reader JVM tests and build the production APK
+      - name: Run reader JVM tests and build the production APK (P1.2-C ink, experimental)
         working-directory: apps/android
         run: |
-          bash ./gradlew :reader:testDebugUnitTest :reader:assembleDebug
+          if [ "${{ matrix.variant }}" = "onyx" ]; then
+            bash ./gradlew -PonyxSdk=true :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
+          else
+            bash ./gradlew :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
+          fi
