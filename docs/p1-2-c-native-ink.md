@@ -148,9 +148,11 @@ Detailed French hardware test guide for `LEMMA READER ONYX` (`org.lemma.app.onyx
 
 Prereqs: a deployed LEMMA server URL configured in the reader, one learner account,
 one published lesson; install the baseline APK first, then optionally the ONYX APK
-(`org.lemma.app.onyx`). Run with `adb` from `platform-tools` on the host.
+(`org.lemma.app.onyx`). With `apps/android/prefill.local` present (gitignored), debug
+builds open straight into the prefilled server already signed in — no manual setup
+(see `apps/android/README.md`). Run with `adb` from `platform-tools` on the host.
 
-1. Cold-launch from the launcher icon; sign in; open a lesson. Expect the page to render
+1. Cold-launch from the launcher icon; (with prefill: already signed in) open a lesson. Expect the page to render
    and no ink overlay artifacts. (`adb logcat -s LemmaReader LemmaLab` shows
    `Ink channel 'lemmaInk' attached for origin …` once the page posts `hello`.)
 2. Draw one stroke with the pen on a text block. Expect: visible ink stroke on the page;

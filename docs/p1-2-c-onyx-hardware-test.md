@@ -38,18 +38,21 @@ Quatre applications LEMMA peuvent coexister sur la tablette :
 
 ### Côté tablette (`LEMMA READER ONYX`)
 
+**Préfill automatique (build debug avec `apps/android/prefill.local` présent — voir `apps/android/README.md`) :** à l'installation ou après `pm clear`, l'app démarre directement sur le bon serveur (`https://192.168.1.196:8443`) **déjà connecté avec le compte A**, sans écran de configuration ni écran de connexion (logcat : `LemmaReader: Adopting prefill server URL…` puis `Prefill sign-in HTTP 200`). Les relancements suivants réutilisent la session persistante. Compte préfillé :
+
+- **Compte A** : `learner-a-1796802332@boox-qual.test` / `boox-qual-learner-password-1`
+- **Compte B** (test d'isolation, étape 7) : `learner-b-1796802332@boox-qual.test` / `boox-qual-learner-password-1`
+
 Si l'APK vient d'être installé ou réinitialisé :
 
 1. *(Si besoin, dégeler l'app sur ce firmware BOOX avant un lancement ADB)* :
    ```powershell
    C:\tools\android-sdk\platform-tools\adb.exe -s C1084226 shell pm enable org.lemma.app.onyx
+   C:\tools\android-sdk\platform-tools\adb.exe -s C1084226 shell pm grant org.lemma.app.onyx android.permission.RECORD_AUDIO
    ```
-2. Ouvrez **Applis** → **`LEMMA READER ONYX`**.
-3. Écran serveur : entrez `https://192.168.1.196:8443` (ou `https://127.0.0.1:8443` avec `adb reverse`) puis touchez **SAVE AND CONNECT**.
-4. Écran **Sign in**, connectez-vous avec le compte apprenant A (comptes de test jetables) :
-   - **Compte A** : `learner-a-1796802332@boox-qual.test` / `boox-qual-learner-password-1`
-   - **Compte B** (test d'isolation) : `learner-b-1796802332@boox-qual.test` / `boox-qual-learner-password-1`
-5. Ouvrez **Library** → **`La conservation de l'énergie`** (leçon scientifique de 9 pages).
+2. Ouvrez **Applis** → **`LEMMA READER ONYX`** : l'app s'ouvre directement connectée (compte A).
+3. *Sans prefill (ou pour changer de serveur/compte)* : menu ⋮ → **Server settings**, entrez `https://192.168.1.196:8443` (ou `https://127.0.0.1:8443` avec `adb reverse`) puis **SAVE AND CONNECT**, et connectez-vous à l'écran **Sign in**.
+4. Ouvrez **Library** → **`La conservation de l'énergie`** (leçon scientifique de 9 pages).
 
 ---
 

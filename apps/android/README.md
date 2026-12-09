@@ -27,6 +27,15 @@ The first command builds the Android-only baseline. The second opts into ONYX. A
 
 On Windows, Gradle completed successfully with the checked-in wrapper and a local Android SDK. That SDK lacked an accepted `platform-tools` package; a separately installed local `adb.exe` drove device tests. The wrapper printed a non-fatal `ulimit -n` query warning under Git Bash. These host warnings did not affect Gradle task results.
 
+## Debug-only prefill for hardware validation
+
+Debug builds of `:reader` (both variants) can open straight into the test backend, already signed in, so on-device qualification needs no manual server URL or credentials:
+
+1. Copy `apps/android/prefill.example` to `apps/android/prefill.local` and fill in `serverUrl`, `email`, `password` (any disposable account provisioned on that server).
+2. Build as usual: `bash ./gradlew -PonyxSdk=true :reader:assembleDebug`.
+
+`prefill.local` is gitignored (root `.gitignore` `*.local` plus an explicit entry) and only ever baked into **debug** `BuildConfig` fields — release compiles them as empty strings and CI never has the file, so no credential can reach the repo, CI artifacts or a release APK. On launch with no stored server URL, the reader adopts the prefilled origin; when no session cookie exists for it, it signs in once via `POST /api/auth/sign-in/email` and injects the returned cookies into the shared `CookieManager` before the first page load (logcat: `LemmaReader: Prefill sign-in HTTP 200`). An existing valid cookie is reused as-is. See [docs/p1-2-c-onyx-hardware-test.md](../../docs/p1-2-c-onyx-hardware-test.md).
+
 ## Persistence contract
 
 The UI makes an immutable page snapshot before queueing work. A single process-owned sequential writer performs encoding, file I/O and sync off the main thread. Revisions are scoped to immutable `PageKey`s; queued revisions coalesce without allowing an older write to replace a newer request. Pending snapshots remain available across in-process page navigation and after a failed write; the UI exposes pending/saving/saved/failed and explicit retry states. Page reads and restoration decoding also run off-main. A saved state is reported only after explicit file-descriptor `sync()`, `AtomicFile.finishWrite()`, and verification that the base file contains the expected bytes and neither `.new` nor `.bak` remains.

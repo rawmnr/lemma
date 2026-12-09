@@ -73,7 +73,13 @@ class MainActivity : Activity() {
 
         /** Debug-only intent extra that triggers the native audio probe. */
         private const val EXTRA_AUDIO_PROBE = "audio_probe"
+
+        /** Single background thread for the debug-only prefill sign-in POST. */
+        private val prefillExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
+
+    /** Set after a successful prefill sign-in; cleared once on first page finish. */
+    private var clearLocalLogoutOnce = false
 
     private lateinit var config: ServerConfig
     private lateinit var configView: View
@@ -143,8 +149,29 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.save_button).setOnClickListener { saveAndConnect() }
         findViewById<Button>(R.id.retry_button).setOnClickListener { currentOrigin?.let { loadServer(it) } }
 
-        val origin = config.getServerUrl()
+        val stored = config.getServerUrl()
+        val origin = stored ?: prefillServerUrl()?.also { config.setServerUrl(it) }
         if (origin == null) showConfig() else showWeb(origin)
+    }
+
+    /**
+     * Debug-only hardware-validation prefill: when no server is stored yet and
+     * the gitignored `prefill.local` supplied one at build time, adopt it so
+     * the app opens straight into the deployed backend instead of the config
+     * screen. Release builds compile the prefill fields as empty strings, so
+     * this never applies there.
+     */
+    private fun prefillServerUrl(): String? {
+        if (!BuildConfig.DEBUG) return null
+        val raw = BuildConfig.LEMMA_PREFILL_SERVER_URL
+        if (raw.isBlank()) return null
+        val normalized = Prefill.serverUrl(raw)
+        if (normalized == null) {
+            Log.w(TAG, "Ignoring invalid prefill server URL")
+            return null
+        }
+        Log.i(TAG, "Adopting prefill server URL from build config")
+        return normalized
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -349,7 +376,86 @@ class MainActivity : Activity() {
         // previous origin's port is detached and the local ink scope is suspended.
         inkBridge?.retarget(origin)
         readerInk?.onOriginChanged(origin)
-        wv.loadUrl("$origin/")
+        maybePrefillSignIn(origin) { wv.loadUrl("$origin/") }
+    }
+
+    /**
+     * Debug-only: when prefill credentials are baked in (debug builds only)
+     * and the shared cookie store has no session cookie for [origin] yet,
+     * sign in once through the Better Auth email endpoint and inject the
+     * returned cookies before the first page load, so hardware validation
+     * lands signed-in without typing anything. Any failure just loads the
+     * sign-in page as usual.
+     */
+    private fun maybePrefillSignIn(origin: String, onReady: () -> Unit) {
+        if (!BuildConfig.DEBUG) {
+            onReady()
+            return
+        }
+        val email = BuildConfig.LEMMA_PREFILL_EMAIL
+        val password = BuildConfig.LEMMA_PREFILL_PASSWORD
+        val cookies = CookieManager.getInstance().getCookie(origin)
+        if (!Prefill.wantsAutoSignIn(email, password, cookies)) {
+            onReady()
+            return
+        }
+        Log.i(TAG, "Prefill: signing in to $origin before first load")
+        prefillExecutor.execute {
+            val ok = try {
+                prefillSignIn(origin, email, password)
+            } catch (e: Exception) {
+                Log.w(TAG, "Prefill sign-in failed: $e")
+                false
+            }
+            runOnUiThread {
+                if (ok) clearLocalLogoutOnce = true
+                onReady()
+            }
+        }
+    }
+
+    /** POSTs the prefilled credentials and stores every returned cookie. */
+    private fun prefillSignIn(origin: String, email: String, password: String): Boolean {
+        val conn =
+            (java.net.URL("$origin/api/auth/sign-in/email").openConnection()
+                as javax.net.ssl.HttpsURLConnection)
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 10000
+        conn.readTimeout = 10000
+        conn.doOutput = true
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Accept", "application/json")
+        conn.setRequestProperty("Origin", origin)
+        conn.outputStream.use { it.write(Prefill.signInBody(email, password).toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        Log.i(TAG, "Prefill sign-in HTTP $code")
+        if (code != 200) return false
+        val cm = CookieManager.getInstance()
+        for ((key, values) in conn.headerFields) {
+            if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
+                for (v in values) {
+                    Prefill.normalizeSetCookie(v)?.let { cm.setCookie(origin, it) }
+                }
+            }
+        }
+        cm.flush()
+        return true
+    }
+
+    /**
+     * After a prefill sign-in, a previous explicit sign-out on this device
+     * (web-app localStorage marker) must not block the prefilled session:
+     * clear it once on the first page finish and reload signed-in.
+     */
+    private fun onFirstPageFinished() {
+        if (!clearLocalLogoutOnce) return
+        clearLocalLogoutOnce = false
+        webView?.evaluateJavascript(
+            "try{localStorage.removeItem('${Prefill.LOCAL_LOGOUT_KEY}')}catch(e){}",
+            null,
+        )
+        webView?.reload()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -396,7 +502,8 @@ class MainActivity : Activity() {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
-        wv.webViewClient = LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError)
+        wv.webViewClient =
+            LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError, ::onFirstPageFinished)
         wv.webChromeClient =
             LemmaWebChromeClient(::onWebPermissionRequest, ::onWebPermissionRequestCanceled)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
@@ -496,7 +603,18 @@ class MainActivity : Activity() {
         private val origin: () -> String,
         private val onBlocked: (String) -> Unit,
         private val onMainFrameError: (String) -> Unit,
+        private val onFirstPageFinished: () -> Unit,
     ) : WebViewClient() {
+
+        private var firstFinishPending = true
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            if (firstFinishPending) {
+                firstFinishPending = false
+                onFirstPageFinished()
+            }
+        }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
