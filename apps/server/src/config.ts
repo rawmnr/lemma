@@ -63,6 +63,20 @@ const envSchema = z.object({
     .min(16)
     .max(4096)
     .default(512),
+  /** Speech-to-text upload cap; raw audio is never persisted. */
+  LEMMA_STT_MAX_AUDIO_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1_024)
+    .max(104_857_600)
+    .default(12_582_912),
+  /** Maximum accepted dictation length; longer recordings are rejected. */
+  LEMMA_STT_MAX_DURATION_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(5)
+    .max(3_600)
+    .default(120),
 });
 
 export interface AppConfig {
@@ -86,6 +100,8 @@ export interface AppConfig {
   diagnosticTimeoutMs: number;
   diagnosticMaxOutputTokens: number;
   piDurableDir: string;
+  sttMaxAudioBytes: number;
+  sttMaxDurationSeconds: number;
 }
 
 export class ConfigError extends Error {
@@ -201,5 +217,7 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     diagnosticTimeoutMs: e.LEMMA_DIAGNOSTIC_TIMEOUT_MS,
     diagnosticMaxOutputTokens: e.LEMMA_DIAGNOSTIC_MAX_OUTPUT_TOKENS,
     piDurableDir: e.LEMMA_PI_DURABLE_DIR,
+    sttMaxAudioBytes: e.LEMMA_STT_MAX_AUDIO_BYTES,
+    sttMaxDurationSeconds: e.LEMMA_STT_MAX_DURATION_SECONDS,
   };
 }

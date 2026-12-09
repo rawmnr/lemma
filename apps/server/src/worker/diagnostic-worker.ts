@@ -47,6 +47,7 @@ import {
   settleDiagnosticJob,
   type LifecycleContext,
 } from "./lifecycle.js";
+import { providerSecretContext } from "../providers/secrets.js";
 
 export interface WorkerContext extends LifecycleContext {
   db: AppDb;
@@ -58,8 +59,7 @@ export interface WorkerContext extends LifecycleContext {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SECRET_CONTEXT = (providerId: string) =>
-  `lemma:v1:provider-secret:${providerId}:api_key`;
+const SECRET_CONTEXT = providerSecretContext;
 
 async function isCancellationRequested(
   ctx: WorkerContext,

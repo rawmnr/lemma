@@ -463,6 +463,58 @@ async function toUndiciBody(
   return body;
 }
 
+/**
+ * Adapts a Node response Readable to a web ReadableStream without the
+ * `Readable.toWeb` adapter's enqueue-after-close crash: when a request is
+ * aborted mid-response, the adapter can still receive data after the
+ * controller closed, which throws an uncaught ERR_INVALID_STATE.
+ *
+ * The adapter is pull-driven: each `pull` reads exactly one chunk from the
+ * source, so a slow or non-consuming reader never makes Node buffer the whole
+ * response in the stream queue — backpressure propagates to the socket. The
+ * race between an in-flight pull and cancel/abort is tolerated and always
+ * terminates the stream. `cancel` destroys the source, releasing the
+ * connection instead of draining it.
+ */
+export function guardedWebStream(source: Readable): ReadableStream<Uint8Array> {
+  const iterator = source[Symbol.asyncIterator]();
+  let finished = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (finished) return;
+      try {
+        const { done, value } = await iterator.next();
+        if (done) {
+          finished = true;
+          controller.close();
+          return;
+        }
+        controller.enqueue(
+          value instanceof Uint8Array ? value : new Uint8Array(value),
+        );
+      } catch (err) {
+        finished = true;
+        try {
+          controller.error(err);
+        } catch {
+          // Controller already closed (abort race); nothing more to do.
+        }
+      }
+    },
+    async cancel() {
+      finished = true;
+      // Destroy first so an in-flight pull settles immediately, then release
+      // the async iterator.
+      source.destroy();
+      try {
+        await iterator.return?.();
+      } catch {
+        // Iterator already settled; the source is destroyed regardless.
+      }
+    },
+  });
+}
+
 const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
   const dispatcher = init.dispatcher as ProviderDispatcher | undefined;
   const { statusCode, headers, body } = await undiciRequest(url, {
@@ -472,6 +524,8 @@ const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
     signal: init.signal,
     dispatcher: init.dispatcher as Dispatcher | undefined,
   } as Parameters<typeof undiciRequest>[1]);
+  // Never let a destroyed response body surface as an unhandled 'error' event.
+  body.on("error", () => undefined);
 
   // undici's `request` never follows redirects: a 3xx is delivered as-is.
   if (statusCode >= 300 && statusCode <= 399) {
@@ -493,7 +547,7 @@ const defaultFetchImpl: ProviderFetchImpl = async (url, init) => {
     statusCode === 204 || statusCode === 205 || statusCode === 304;
   const responseBody: BodyInit | null = noBodyStatus
     ? null
-    : (Readable.toWeb(body) as unknown as BodyInit);
+    : (guardedWebStream(body) as unknown as BodyInit);
   return new Response(responseBody, {
     status: statusCode,
     headers: toPlainHeaders(headers),

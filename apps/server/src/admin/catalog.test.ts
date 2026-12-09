@@ -539,6 +539,50 @@ describe.skipIf(!superUrl)(
       });
     });
 
+    it("routes speech_to_text only to audio-capable models and reports it implemented", async () => {
+      const { id: providerId } = await createCompatProvider({ keyless: true });
+
+      // Backwards compatible: a client that does not send the audio flag
+      // registers fine (it defaults to false) but is not STT-eligible.
+      const textOnly = await addModel(providerId, { text: true });
+      const rejected = await adminApp(db).request("/routes/speech_to_text", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ modelId: textOnly.id }),
+      });
+      expect(rejected.status).toBe(422);
+      expect(((await rejected.json()) as { error: string }).error).toBe(
+        "MODEL_MODALITY_MISMATCH",
+      );
+
+      const audioModel = await addModel(providerId, {
+        text: true,
+        audio: true,
+      });
+      const put = await adminApp(db).request("/routes/speech_to_text", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ modelId: audioModel.id }),
+      });
+      expect(put.status).toBe(200);
+      expect(await put.json()).toMatchObject({
+        role: "speech_to_text",
+        implemented: true,
+        modelId: audioModel.id,
+      });
+
+      const list = await adminApp(db).request("/routes");
+      const routes = (await list.json()) as Array<{
+        role: string;
+        implemented: boolean;
+        modelId: string | null;
+      }>;
+      expect(routes.find((r) => r.role === "speech_to_text")).toMatchObject({
+        implemented: true,
+        modelId: audioModel.id,
+      });
+    });
+
     it("persists keyless intent and clears secrets end to end", async () => {
       const { id } = await createCompatProvider({
         keyless: false,

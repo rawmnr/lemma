@@ -15,6 +15,9 @@ import type {
   RunStatus,
   RunSummary,
   StartConversationRequest,
+  SttAnchor,
+  SttStatus,
+  TranscriptionResult,
   TutorConversation,
   TutorConversationDetail,
 } from "@lemma/contracts";
@@ -188,6 +191,25 @@ export const askApi = {
     ),
   conversationDetail: (id: string) =>
     request<TutorConversationDetail>(`/api/ask/conversations/${id}`),
+};
+
+export const sttApi = {
+  status: () => request<SttStatus>("/api/stt/status"),
+  /** Uploads one recording for transcription; the anchor is validated server-side. */
+  transcribe: (anchor: SttAnchor, blob: Blob, signal?: AbortSignal) => {
+    const query =
+      `documentId=${encodeURIComponent(anchor.documentId)}` +
+      `&revisionId=${encodeURIComponent(anchor.revisionId)}` +
+      `&blockId=${encodeURIComponent(anchor.blockId)}`;
+    return request<TranscriptionResult>(`/api/stt/transcribe?${query}`, {
+      method: "POST",
+      body: blob,
+      signal: signal ?? null,
+      headers: {
+        "Content-Type": blob.type || "application/octet-stream",
+      },
+    });
+  },
 };
 
 export const adminApi = {

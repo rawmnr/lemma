@@ -75,6 +75,16 @@ describe("server surface", () => {
     ).toBe(403);
     expect((await app.request("/api/admin/health")).status).toBe(401);
     expect((await app.request("/api/admin/providers")).status).toBe(401);
+    expect((await app.request("/api/stt/status")).status).toBe(401);
+    expect(
+      (
+        await app.request("/api/stt/transcribe", {
+          method: "POST",
+          body: "audio",
+          headers: { "content-type": "audio/webm" },
+        })
+      ).status,
+    ).toBe(403);
   });
 
   it("allows only ordinary Better Auth HTTP operations", async () => {

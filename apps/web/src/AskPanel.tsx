@@ -5,13 +5,23 @@ import type {
   DocumentAst,
   RunDetail,
   RunStatus,
+  SttStatus,
   TutorConversation,
   TutorConversationDetail,
 } from "@lemma/contracts";
 
-import { askApi, isTerminal, runsApi, runStatusLabel } from "./api";
+import {
+  ApiError,
+  askApi,
+  isTerminal,
+  runsApi,
+  runStatusLabel,
+  sttApi,
+} from "./api";
 
 import { formatDate, shortId } from "./format";
+
+import { PushToTalkRecorder, VoiceRecorderError, type Recording } from "./stt";
 
 import { TextWithMath } from "./DocumentView";
 
@@ -28,6 +38,9 @@ const ACTIVE_STATUSES: readonly RunStatus[] = [
   "running",
   "cancellation_requested",
 ];
+
+/** UI states of the push-to-talk control (idle/starting/recording/transcribing). */
+type VoiceUiState = "idle" | "starting" | "recording" | "transcribing";
 
 /** Short plain-text excerpt of a semantic block for the context preview. */
 export function blockExcerpt(block: Block): string {
@@ -111,6 +124,25 @@ export function AskPanel({
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
+  // Push-to-talk dictation. `voiceState` drives the mic control; the raw
+  // transcription is kept separately from the (editable) question so the
+  // learner can always see and correct what the provider heard. A
+  // transcription never submits by itself. Every voice operation gets a
+  // unique token (`voiceOpRef`); async completions whose token no longer
+  // matches are stale and discarded — including cancel/restart within the
+  // same conversation.
+  const [voiceState, setVoiceState] = useState<VoiceUiState>("idle");
+  const [voiceError, setVoiceError] = useState("");
+  const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
+  const [rawTranscription, setRawTranscription] = useState<string | null>(null);
+  const recorderRef = useRef<PushToTalkRecorder | null>(null);
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const voiceOpRef = useRef(0);
+  // Scope (anchor + conversation) a voice request belongs to; responses that
+  // arrive for any other scope are stale and discarded.
+  const voiceScopeRef = useRef("");
+  const voiceScope = () =>
+    `${anchorRef.current}#${conversationRef.current ?? "standalone"}`;
   // Mirrors of the latest anchor/conversation so asynchronous responses that
   // arrive after a switch are rejected instead of overwriting newer state.
   const anchorRef = useRef(anchorKey);
@@ -288,6 +320,171 @@ export function AskPanel({
     refreshHistory,
   ]);
 
+  // Speech-to-text availability for this panel (missing configuration is an
+  // explicit, visible state rather than a first-use failure).
+  useEffect(() => {
+    let cancelled = false;
+    sttApi
+      .status()
+      .then((status) => {
+        if (!cancelled) setSttStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setSttStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [anchorKey]);
+
+  // Switching conversation or anchor (or unmounting) invalidates any
+  // in-flight recording or transcription: a stale result must never land in
+  // the wrong conversation. The operation token is bumped so even a
+  // same-scope late response is fenced out.
+  useEffect(() => {
+    voiceOpRef.current += 1;
+    voiceScopeRef.current = "";
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setVoiceState("idle");
+    setVoiceError("");
+    setRawTranscription(null);
+    return () => {
+      voiceOpRef.current += 1;
+      voiceAbortRef.current?.abort();
+      recorderRef.current?.cancel();
+    };
+  }, [anchorKey, activeConversationId]);
+
+  function voiceErrorMessage(err: unknown): string {
+    if (err instanceof VoiceRecorderError) return err.message;
+    if (err instanceof ApiError) {
+      if (err.status === 0)
+        return "You appear to be offline — transcription needs a connection.";
+      if (err.status === 401)
+        return "Your session expired — sign in again to dictate.";
+      if (err.status === 503)
+        return "Speech-to-text is not configured on this server.";
+      if (err.status === 504)
+        return "Transcription timed out — try a shorter recording.";
+      if (err.status === 413)
+        return "The recording is too large to transcribe.";
+      if (err.status === 400)
+        return "The recording could not be used — try again.";
+      if (err.status === 502)
+        return "The transcription provider failed — try again.";
+      if (err.status === 429)
+        return "Too many transcription requests right now — try again shortly.";
+      if (err.status === 408)
+        return "The upload took too long — try a shorter recording.";
+      return err.message;
+    }
+    return err instanceof Error ? err.message : "Transcription failed.";
+  }
+
+  async function startVoice() {
+    if (voiceState !== "idle") return; // double-start guard
+    if (offline) {
+      setVoiceError(
+        "You appear to be offline — transcription needs a connection.",
+      );
+      return;
+    }
+    // Unique identity for this whole voice operation; the scope is captured
+    // BEFORE capture begins so a late result can be fenced by token + scope.
+    const op = ++voiceOpRef.current;
+    const scope = voiceScope();
+    voiceScopeRef.current = scope;
+    setVoiceError("");
+    const recorder = new PushToTalkRecorder();
+    recorderRef.current = recorder;
+    setVoiceState("starting");
+    try {
+      // Resolves once the microphone is live and recording.
+      await recorder.start();
+    } catch (err) {
+      if (op !== voiceOpRef.current) return; // cancelled/switched meanwhile
+      recorderRef.current = null;
+      setVoiceState("idle");
+      if (err instanceof VoiceRecorderError && err.code === "cancelled") return;
+      setVoiceError(voiceErrorMessage(err));
+      return;
+    }
+    if (op !== voiceOpRef.current) return;
+    if (voiceScope() !== scope) return;
+    setVoiceState("recording");
+    let recording: Recording;
+    try {
+      // Resolves on manual stop AND on auto-stop at the recording cap — both
+      // finalize through the same transcription path below.
+      recording = await recorder.resultPromise;
+    } catch (err) {
+      if (op !== voiceOpRef.current) return;
+      recorderRef.current = null;
+      setVoiceState("idle");
+      if (err instanceof VoiceRecorderError && err.code === "cancelled") return;
+      setVoiceError(voiceErrorMessage(err));
+      return;
+    }
+    if (op !== voiceOpRef.current) return;
+    if (voiceScope() !== scope) return; // scope changed while capture ended
+    recorderRef.current = null;
+    await transcribeRecording(recording, op, scope);
+  }
+
+  async function transcribeRecording(
+    recording: Recording,
+    op: number,
+    scope: string,
+  ) {
+    setVoiceState("transcribing");
+    const controller = new AbortController();
+    voiceAbortRef.current = controller;
+    try {
+      const result = await sttApi.transcribe(
+        { documentId, revisionId, blockId: block.id },
+        recording.blob,
+        controller.signal,
+      );
+      // Stale guard: switching anchor/conversation (or a newer voice
+      // operation in the same scope) discards the result instead of
+      // inserting text into the wrong context.
+      if (op !== voiceOpRef.current || voiceScopeRef.current !== scope) return;
+      if (voiceScope() !== scope) return;
+      // The transcription only fills the editable input; it never submits.
+      // Existing typed text is preserved when nothing was recognized.
+      if (result.text.trim() !== "") setQuestion(result.text);
+      setRawTranscription(result.text);
+    } catch (err) {
+      if (op !== voiceOpRef.current || controller.signal.aborted) return;
+      if (voiceScopeRef.current !== scope) return;
+      // Failure preserves whatever the learner already typed.
+      setVoiceError(voiceErrorMessage(err));
+    } finally {
+      if (voiceAbortRef.current === controller) voiceAbortRef.current = null;
+      if (op === voiceOpRef.current && voiceScopeRef.current === scope)
+        setVoiceState("idle");
+    }
+  }
+
+  function stopVoice() {
+    // Manual stop; the start() promise resolves and transcribes normally.
+    recorderRef.current?.requestStop();
+  }
+
+  function cancelVoice() {
+    voiceOpRef.current += 1; // fence any in-flight capture/transcription
+    voiceScopeRef.current = "";
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setVoiceState("idle");
+    setVoiceError("");
+  }
+
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
     detail?.conversation.state === "inconsistent";
@@ -357,6 +554,7 @@ export function AskPanel({
       // run continues durably even if the panel closes or switches away.
       setDraft(null);
       setQuestion("");
+      setRawTranscription(null);
       setPendingTurn({
         conversationId: activeConversationId,
         run: toRunDetailView(interaction),
@@ -411,6 +609,83 @@ export function AskPanel({
           onChange={(event) => setQuestion(event.target.value)}
           placeholder="Ask about the selected passage…"
         />
+        <div className="ask-voice">
+          {voiceState === "recording" ? (
+            <>
+              <button data-testid="ask-voice-stop" onClick={stopVoice}>
+                Stop
+              </button>
+              <button
+                className="secondary"
+                data-testid="ask-voice-cancel"
+                onClick={cancelVoice}
+              >
+                Cancel
+              </button>
+              <span className="muted small" data-testid="ask-voice-recording">
+                Recording…
+              </span>
+            </>
+          ) : (
+            <button
+              className="secondary"
+              data-testid="ask-voice-toggle"
+              onClick={() => void startVoice()}
+              disabled={
+                voiceState !== "idle" ||
+                offline === true ||
+                sttStatus?.configured === false
+              }
+            >
+              {voiceState === "starting"
+                ? "Requesting microphone…"
+                : voiceState === "transcribing"
+                  ? "Transcribing…"
+                  : "Dictate"}
+            </button>
+          )}
+          {voiceState === "transcribing" && (
+            <button
+              className="secondary"
+              data-testid="ask-voice-cancel"
+              onClick={cancelVoice}
+            >
+              Cancel
+            </button>
+          )}
+          {sttStatus?.configured === false && (
+            <span className="muted small" data-testid="ask-voice-unavailable">
+              Speech-to-text is not configured on this server.
+            </span>
+          )}
+          {sttStatus?.configured === true && sttStatus.providerName && (
+            <span className="muted small" data-testid="ask-voice-provider">
+              Dictation is transcribed by {sttStatus.providerName}.
+            </span>
+          )}
+        </div>
+        {voiceError && (
+          <p className="error" role="alert" data-testid="ask-voice-error">
+            {voiceError}
+          </p>
+        )}
+        {rawTranscription !== null && (
+          <div data-testid="ask-transcription-note">
+            <p className="muted small">
+              {rawTranscription.trim() === ""
+                ? "No speech was recognized — try again."
+                : question === rawTranscription
+                  ? "Transcribed — review and edit before asking. Nothing is submitted until you press Ask."
+                  : "Edited from the original transcription."}
+            </p>
+            {rawTranscription.trim() !== "" &&
+              question !== rawTranscription && (
+                <p className="muted small" data-testid="ask-transcription-raw">
+                  Original transcription: {rawTranscription}
+                </p>
+              )}
+          </div>
+        )}
         <button
           onClick={() => void submit()}
           disabled={

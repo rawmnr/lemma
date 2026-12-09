@@ -31,6 +31,7 @@ import {
   type DiagnosticModelRef,
 } from "../llm/pi.js";
 import { ProviderSecurityError } from "../providers/secure-fetch.js";
+import { providerSecretContext } from "../providers/secrets.js";
 
 const PROBE_ERROR_MESSAGES: Record<string, string> = {
   MISSING_CREDENTIAL: "No API key is configured for this provider.",
@@ -47,8 +48,7 @@ function safeProbeMessage(errorCode: string): string {
   return PROBE_ERROR_MESSAGES[errorCode] ?? "The provider test failed.";
 }
 
-const SECRET_CONTEXT = (providerId: string) =>
-  `lemma:v1:provider-secret:${providerId}:api_key`;
+const SECRET_CONTEXT = providerSecretContext;
 
 export interface CatalogDeps {
   db: AppDb;
@@ -578,21 +578,26 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     "general_reasoning",
     "document_generation",
     "margin_tutoring",
+    "speech_to_text",
   ]);
   const isImplementedRole = (role: CapabilityRole): boolean =>
     IMPLEMENTED_ROLES.has(role);
   /** Input modalities each role requires from a routed model. */
-  const ROLE_MODALITIES: Record<CapabilityRole, readonly ("text" | "image")[]> =
-    {
-      general_reasoning: ["text"],
-      document_generation: ["text"],
-      margin_tutoring: ["text"],
-      socratic_tutoring: ["text"],
-      structured_assessment: ["text"],
-      vision: ["text", "image"],
-      speech_to_text: ["text"],
-      ocr: ["text", "image"],
-    };
+  const ROLE_MODALITIES: Record<
+    CapabilityRole,
+    readonly ("text" | "image" | "audio")[]
+  > = {
+    general_reasoning: ["text"],
+    document_generation: ["text"],
+    margin_tutoring: ["text"],
+    socratic_tutoring: ["text"],
+    structured_assessment: ["text"],
+    vision: ["text", "image"],
+    // Speech-to-text needs an explicit audio-capable model; a plain text
+    // model is never implied to be a transcriber.
+    speech_to_text: ["audio"],
+    ocr: ["text", "image"],
+  };
 
   app.get("/routes", async (c) => {
     const adminPrincipal = adminPrincipalOf(c);
