@@ -92,6 +92,7 @@ class MainActivity : Activity() {
 
     private var readerInk: ReaderInk? = null
     private val inkLog = LabLog()
+    private var activityResumed = false
 
     /** Outstanding WebView audio permission request awaiting the runtime grant. */
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -162,6 +163,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         webView?.onResume()
         readerInk?.onResume()
         // The window may already hold focus when the ink controller is created
@@ -171,6 +173,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        activityResumed = false
         readerInk?.onPause()
         webView?.onPause()
         // Lifecycle-safe permission cancellation: never leave a WebView grant
@@ -367,7 +370,9 @@ class MainActivity : Activity() {
             readerInk = ReaderInk(filesDir, inkStage, bridge, inkLog, origin)
             bridge.attach()
             readerInk?.start()
-            // Seed focus: the window can already be focused at this point.
+            // Seed resumed/focus state: when created after the server config screen,
+            // onResume() and onWindowFocusChanged(true) have already fired.
+            if (activityResumed) readerInk?.onResume()
             readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
         }
         wv.setBackgroundColor(android.graphics.Color.WHITE)

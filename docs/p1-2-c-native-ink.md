@@ -107,16 +107,35 @@ ADB-driven checks against the connected physical BOOX Go 10.3 (`C1084226`, model
   MotionEvent backend with live draw (`Android event: PEN start/end … samples`,
   `Android first draw: onDraw N ms after app receipt — not panel latency`) and persist
   (`Persistence … rN queued`). Logcat: `/c/tmp/lemma-qual/pen-live.log`.
-- Two device-found defects fixed on this branch: (1) the ink controller was created
-  after the window already had focus on first launch, so `onWindowFocusChanged` never
-  re-fired and capture stayed `interactive=false` — focus is now re-seeded from
-  `window.decorView.hasWindowFocus()` on controller creation and `onResume`; (2) the
-  deployed web bundle predated the bridge — image rebuilt. Also added the missing
-  explicit **Clear ink** action (web control in the shell only → `clear` envelope →
-  engine `resetCapture`: drain+seal the capture session, clear the sheet, persist).
-- Observation: on this firmware `am start`/monkey from the shell report the launcher
-  activity as missing although `dumpsys package` lists it; cold-launch from the
-  launcher icon works. Recorded as a firmware quirk, not an app defect.
+- Two device-found defects fixed on this branch (plus two more caught in live
+  audit/validation): (1) the ink controller was created after the window already had focus
+  on first launch, so `onWindowFocusChanged` never re-fired and capture stayed
+  `interactive=false` — focus is now re-seeded from `window.decorView.hasWindowFocus()`
+  on controller creation and `onResume`; (2) when `ReaderInk` was created after the
+  initial server-config screen, `onResume()` had already fired so `resumed` stayed `false`
+  until a background/foreground cycle — `MainActivity` now tracks `activityResumed` and
+  seeds `readerInk.onResume()` on creation; (3) the deployed web bundle predated the
+  bridge — image rebuilt; (4) `src/onyx/AndroidManifest.xml` replaced the main manifest
+  and dropped `MainActivity`/`INTERNET` — replaced by `${appClass}` placeholder +
+  `tools:replace` + stripping extraneous ONYX SDK permissions. Also added the missing
+  explicit **Clear ink** action (web control in the shell only with 2-step confirmation →
+  `clear` envelope → engine `resetCapture`: drain+seal the capture session, clear the
+  sheet, persist).
+- Live ADB/CDP validation on the connected Go 10.3 (`org.lemma.app` and
+  `org.lemma.app.onyx` against `https://192.168.1.196:8443`):
+  - Full `676×962` scientific page fits inside the `1860×2298` (`992×1225` CSS px,
+    `dpr=1.875`) tablet WebView with zero vertical scroll (`scrollHeight === clientHeight`).
+  - Both APKs pass cold setup → sign-in → lesson render → page navigation (`Next page` /
+    `ArrowRight`) → `Clear ink` 2-step → `Download for offline` → `Library` `OFFLINE`
+    badge → `Home` `Continue reading` (`Resume reading`) → live Ask answer with untouched
+    page geometry (`[158, 162.5, 676, 962]`).
+  - On `org.lemma.app.onyx`, `OnyxReaderApplication` (`ResManager + RxBaseAction`) and
+    `ONYX session` `TouchHelper` (`limitRect Rect(297, 305 - 1563, 2109)`) initialize
+    immediately on lesson entry, tear down cleanly when the Ask panel opens, and reopen
+    cleanly when it closes.
+- Observation: newly installed third-party APKs on this BOOX firmware start frozen
+  (`enabled=3`, `DISABLED_UNTIL_USED`), causing `am start` from the shell to report
+  `Error type 3` until launched from the launcher icon or enabled via `pm enable`.
 
 Not claimed: physical pen latency, panel quality, eraser behavior, palm rejection or
 ONYX raw-input behavior on the device — the ONYX APK (`org.lemma.app.onyx`) has not yet
