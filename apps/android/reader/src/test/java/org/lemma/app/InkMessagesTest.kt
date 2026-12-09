@@ -59,6 +59,7 @@ class InkMessagesTest {
     @Test
     fun parsesLeaveAndLogout() {
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"leave"}""").getOrThrow() is InkMessages.In.Leave)
+        assertTrue(InkMessages.parseIn("""{"v":1,"type":"clear"}""").getOrThrow() is InkMessages.In.Clear)
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"logout"}""").getOrThrow() is InkMessages.In.Logout)
     }
 

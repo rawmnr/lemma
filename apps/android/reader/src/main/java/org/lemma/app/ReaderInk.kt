@@ -86,6 +86,7 @@ internal class ReaderInk(
             is InkMessages.In.Hello -> onHello(message)
             is InkMessages.In.Page -> onPage(message)
             is InkMessages.In.Leave -> onLeave()
+            is InkMessages.In.Clear -> onClear()
             is InkMessages.In.Logout -> onLogout()
         }
     }
@@ -190,6 +191,21 @@ internal class ReaderInk(
     private fun onLeave() {
         persistCurrent()
         suspendPage()
+    }
+
+    /** Explicit Clear: the engine drains+seals the active capture session first, so no
+     *  pre-Clear vendor callback can commit after the wipe; the cleared sheet is persisted. */
+    private fun onClear() {
+        if (pageKey == null) {
+            log.event("Clear ignored: no active page")
+            return
+        }
+        backend.resetCapture {
+            sheet.clear()
+            ink.refreshInk()
+            persistCurrent()
+            log.event("Explicit Clear: sheet cleared and persisted for ${pageKey?.page}")
+        }
     }
 
     private fun onLogout() {

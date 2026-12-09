@@ -15,6 +15,7 @@ import {
   inkBridgeAvailable,
   onInkOut,
   resolveSelection,
+  sendClear,
   sendHello,
   sendLeave,
   sendPage,
@@ -391,6 +392,11 @@ function Reader({
         >
           Next page
         </button>
+        {shellInk && (
+          <button className="secondary" onClick={() => sendClear()}>
+            Clear ink
+          </button>
+        )}
       </nav>
       <div className="reader-measure" aria-hidden="true" inert>
         <div className="reader-flow document" ref={flow}>

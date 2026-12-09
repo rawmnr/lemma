@@ -63,6 +63,7 @@ export type InkInMessage =
       blocks: InkBlockMsg[];
     }
   | { v: 1; type: "leave" }
+  | { v: 1; type: "clear" }
   | { v: 1; type: "logout" };
 
 export type InkOutMessage =
@@ -185,6 +186,11 @@ export function sendPage(input: PageGeometryInput): void {
 
 export function sendLeave(): void {
   post({ v: VERSION, type: "leave" });
+}
+
+/** Explicit user action: erase all ink on the current page. */
+export function sendClear(): void {
+  post({ v: VERSION, type: "clear" });
 }
 
 /** Explicit sign-out: asks the shell to wipe the scoped local ink. */

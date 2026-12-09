@@ -5,6 +5,7 @@ import {
   onInkOut,
   pageMessage,
   resolveSelection,
+  sendClear,
   sendHello,
   sendLeave,
   sendLogout,
@@ -78,6 +79,7 @@ describe("inkBridge availability", () => {
     expect(inkBridgeAvailable()).toBe(true);
     sendHello("u1", "d1", "r1");
     sendLeave();
+    sendClear();
     sendLogout();
     expect(port.posted.map((raw) => JSON.parse(raw))).toEqual([
       {
@@ -88,6 +90,7 @@ describe("inkBridge availability", () => {
         revisionId: "r1",
       },
       { v: 1, type: "leave" },
+      { v: 1, type: "clear" },
       { v: 1, type: "logout" },
     ]);
   });

@@ -163,6 +163,10 @@ class MainActivity : Activity() {
         super.onResume()
         webView?.onResume()
         readerInk?.onResume()
+        // The window may already hold focus when the ink controller is created
+        // (config screen at first launch); onWindowFocusChanged will not fire
+        // again, so re-seed the focus state from the actual window here.
+        readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
     }
 
     override fun onPause() {
@@ -362,6 +366,8 @@ class MainActivity : Activity() {
             readerInk = ReaderInk(filesDir, inkStage, bridge, inkLog, origin)
             bridge.attach()
             readerInk?.start()
+            // Seed focus: the window can already be focused at this point.
+            readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
         }
         wv.settings.apply {
             javaScriptEnabled = true // required by the React app; no callable bridges — only the origin-restricted typed ink port (InkBridge)

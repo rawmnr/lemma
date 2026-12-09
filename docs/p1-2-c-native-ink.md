@@ -74,20 +74,34 @@ Automated, deterministic:
   prettier clean.
 
 ADB-driven checks against the connected physical BOOX Go 10.3 (`C1084226`, model
-`Go103`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`):
+`Go103`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, served over
+`https://192.168.1.196:8443` with a test-CA cert covering the LAN/Tailscale IPs):
 
 - `:reader:connectedDebugAndroidTest` — 4/4 synthetic `MotionEvent` tests pass on-device
   (`InkStageTouchTest`: pen routes to ink and commits, finger routes to WebView and never
   draws, eraser/combined-source tool-type routing). **These are synthetic events, not
   physical EMR/ONYX input.**
 - Both reader APKs (`org.lemma.app`, `org.lemma.app.onyx`) install successfully.
+- **Real pen input (maintainer-driven, baseline APK `org.lemma.app`)**: the bridge
+  attaches for the configured origin, `hello`/`page` envelopes are accepted
+  (`Page … accepted: N blocks`), and pen strokes commit through the Android
+  MotionEvent backend with live draw (`Android event: PEN start/end … samples`,
+  `Android first draw: onDraw N ms after app receipt — not panel latency`) and persist
+  (`Persistence … rN queued`). Logcat: `/c/tmp/lemma-qual/pen-live.log`.
+- Two device-found defects fixed on this branch: (1) the ink controller was created
+  after the window already had focus on first launch, so `onWindowFocusChanged` never
+  re-fired and capture stayed `interactive=false` — focus is now re-seeded from
+  `window.decorView.hasWindowFocus()` on controller creation and `onResume`; (2) the
+  deployed web bundle predated the bridge — image rebuilt. Also added the missing
+  explicit **Clear ink** action (web control in the shell only → `clear` envelope →
+  engine `resetCapture`: drain+seal the capture session, clear the sheet, persist).
 - Observation: on this firmware `am start`/monkey from the shell report the launcher
-  activity as missing although `dumpsys package` lists it; the previous qualification
-  cold-launched from the launcher icon. Recorded as a firmware quirk, not an app defect.
+  activity as missing although `dumpsys package` lists it; cold-launch from the
+  launcher icon works. Recorded as a firmware quirk, not an app defect.
 
 Not claimed: physical pen latency, panel quality, eraser behavior, palm rejection or
-ONYX raw-input behavior on the device. No real pen input was available in this
-environment.
+ONYX raw-input behavior on the device — the ONYX APK (`org.lemma.app.onyx`) has not yet
+been exercised with real pen input.
 
 ## Guided physical pen test (for the maintainer, with the device connected)
 
@@ -102,6 +116,8 @@ one published lesson; install the baseline APK first, then optionally the ONYX A
    the Ask panel opens for the resolved block (single match). In logcat: a committed
    `PEN end` event and a `selection` post. Ambiguous circle across two blocks → the web
    ambiguity chooser appears; circle in empty space → "No text block matched" note.
+   Tap **Clear ink** in the page controls → all strokes on the page disappear and the
+   cleared sheet is persisted (logcat `Explicit Clear`).
 3. Navigate to another page and back; force-stop and relaunch the app
    (`adb shell am force-stop org.lemma.app`). Expect the stroke restored from
    `files/ink/<origin>/<account>/…` after relaunch (logcat `Page … accepted: N restored

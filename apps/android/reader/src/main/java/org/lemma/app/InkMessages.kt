@@ -47,6 +47,9 @@ internal object InkMessages {
         /** The reader left the document view. */
         object Leave : In
 
+        /** Explicit user action: erase all ink on the current page. */
+        object Clear : In
+
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
         object Logout : In
     }
@@ -83,6 +86,7 @@ internal object InkMessages {
             "hello" -> parseHello(root)
             "page" -> parsePage(root)
             "leave" -> In.Leave
+            "clear" -> In.Clear
             "logout" -> In.Logout
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
