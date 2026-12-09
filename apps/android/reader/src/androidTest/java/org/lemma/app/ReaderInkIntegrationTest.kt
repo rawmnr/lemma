@@ -165,7 +165,8 @@ class ReaderInkIntegrationTest : TestCase() {
             user1Dir.listFiles()?.any { it.name.endsWith(".json") } == true
         }
 
-        // 2. Navigate to page-2 -> empty sheet, then back to page-1 -> restored stroke.
+        // 2. Navigate to page-2 (no strokes drawn) -> empty sheet and NO unnecessary flash write,
+        //    then back to page-1 -> restored stroke.
         onMain { controller.onMessage(pageMsg("page-2")) }
         waitUntil("page-2 loaded empty") {
             ink.geometry != null && ink.sheet.strokes.isEmpty() && ink.inputEligible
@@ -174,6 +175,11 @@ class ReaderInkIntegrationTest : TestCase() {
         waitUntil("page-1 stroke restored after navigation") {
             ink.sheet.strokes.size == 1 && ink.inputEligible
         }
+        assertEquals(
+            "visiting an unannotated page must not write redundant files to flash",
+            1,
+            user1Dir.listFiles()?.count { it.name.endsWith(".json") },
+        )
 
         // 3. Simulated process restart: brand-new ReaderInk against same testRoot restores stroke.
         onMain { controller.onDestroy() }

@@ -59,6 +59,7 @@ internal class ReaderInk(
 
     private var pageKey: PageKey? = null
     private var sheet = Sheet()
+    private var dirty = false
     private var blocks: List<Block> = emptyList()
     private var generation = 0L
 
@@ -187,6 +188,7 @@ internal class ReaderInk(
                 Sheet()
             }
             sheet = restored
+            dirty = false
             pageKey = key
             blocks = newBlocks
             ink.sheet = restored
@@ -223,6 +225,7 @@ internal class ReaderInk(
         }
         backend.resetCapture {
             sheet.clear()
+            dirty = true
             ink.refreshInk()
             persistCurrent()
             log.event("Explicit Clear: sheet cleared and persisted for ${pageKey?.page}")
@@ -252,6 +255,7 @@ internal class ReaderInk(
         ink.geometry = null
         ink.sheet = Sheet()
         sheet = Sheet()
+        dirty = false
         blocks = emptyList()
         pageKey = null
     }
@@ -267,6 +271,7 @@ internal class ReaderInk(
 
     /** Called on the main thread for every committed stroke (pen or eraser). */
     fun onStroke(stroke: Stroke) {
+        dirty = true
         persistCurrent()
         if (stroke.tool == Tool.PEN && blocks.isNotEmpty()) {
             val selection = select(sheet, blocks, MARGIN_LEFT)
@@ -319,9 +324,11 @@ internal class ReaderInk(
     }
 
     private fun persistCurrent() {
+        if (!dirty) return
         val key = pageKey ?: return
         val currentStore = store ?: return
         val revision = currentStore.submit(key, Sheet.Snapshot(sheet))
+        dirty = false
         log.event("Persistence ${key.page} r$revision queued (${sheet.strokes.size} strokes)")
     }
 }

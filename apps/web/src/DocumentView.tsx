@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { DocumentAst } from "@lemma/contracts";
 import katex from "katex";
 import katexCss from "katex/dist/katex.min.css?inline";
@@ -171,6 +171,11 @@ function Reader({
   // in a desktop browser because window.lemmaInk does not exist there).
   const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
   const [inkNote, setInkNote] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const blocksById = useMemo(
+    () => new Map(ast.blocks.map((block) => [block.id, block])),
+    [ast.blocks],
+  );
   // A different document or revision is a different reading anchor: drop any
   // stale selection so Ask state can never leak across anchors.
   useEffect(() => {
@@ -262,10 +267,12 @@ function Reader({
   const shellInk = inkBridgeAvailable() && askEnabled && !!me?.id;
 
   // Announce the reading scope (account + immutable document identity) to the
-  // native ink overlay so it can key local persistence.
+  // native ink overlay so it can key local persistence, and send `leave` only
+  // when leaving the document view or switching anchor (not on page flips).
   useEffect(() => {
     if (!shellInk || !documentId || !revisionId) return;
     sendHello(me?.id ?? null, documentId, revisionId);
+    return () => sendLeave();
   }, [shellInk, documentId, revisionId, me?.id]);
 
   // Report page geometry (CSS px, viewport-relative so scroll is included)
@@ -276,11 +283,13 @@ function Reader({
   useEffect(() => {
     if (!shellInk || !layout || !current || !documentId || !revisionId) return;
     let raf = 0;
+    let lastKey = "";
     const send = () => {
       const el = articleRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
+      lastKey = `${rect.left.toFixed(1)},${rect.top.toFixed(1)},${rect.width.toFixed(1)},${rect.height.toFixed(1)}`;
       const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
       const blocks = Array.from(
         el.querySelectorAll<HTMLElement>("[data-block-id]"),
@@ -288,7 +297,7 @@ function Reader({
         .map((node) => {
           const id = node.getAttribute("data-block-id") ?? "";
           const r = node.getBoundingClientRect();
-          const block = ast.blocks.find((candidate) => candidate.id === id);
+          const block = blocksById.get(id);
           return {
             id,
             text: block ? blockExcerpt(block) : "",
@@ -320,8 +329,8 @@ function Reader({
     // Re-send whenever the page rect actually moves: scroll (capture phase also catches
     // nested scrollers), resize, article resize — plus a timer poll, because e-ink
     // WebViews may never issue a BeginFrame, so rAF alone can stall on the BOOX.
-    let lastKey = "";
     const sendIfMoved = () => {
+      if (document.hidden) return;
       const el = articleRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -347,9 +356,8 @@ function Reader({
       window.removeEventListener("scroll", queued, { capture: true });
       window.removeEventListener("resize", queued);
       observer?.disconnect();
-      sendLeave();
     };
-  }, [shellInk, layout, current, ast, documentId, revisionId]);
+  }, [shellInk, layout, current, blocksById, documentId, revisionId]);
 
   // Native selection results: exactly one block opens the existing Ask panel;
   // several are an explicit ambiguity the learner resolves; zero is a note.
@@ -384,11 +392,58 @@ function Reader({
     });
   }, [shellInk, ast]);
 
-  // Stale ink results must never survive a page or anchor switch.
+  // Stale ink results and pending Clear confirmation must never survive a page or anchor switch.
   useEffect(() => {
     setInkCandidates(null);
     setInkNote(null);
+    setConfirmClear(false);
   }, [documentId, revisionId, page]);
+
+  // Auto-reset the Clear ink confirmation after 4 seconds so an accidental first tap fades away.
+  useEffect(() => {
+    if (!confirmClear) return;
+    const timer = window.setTimeout(() => setConfirmClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClear]);
+
+  // Hardware keyboard & BOOX page-turner shortcuts (when not typing in a field).
+  useEffect(() => {
+    if (!layout) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        if (event.key === "Escape" && (selectedBlockId || inkCandidates)) {
+          setSelectedBlockId(null);
+          setInkCandidates(null);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        setSelectedBlockId(null);
+        setInkCandidates(null);
+      } else if (
+        (event.key === "ArrowLeft" || event.key === "PageUp") &&
+        page > 0
+      ) {
+        event.preventDefault();
+        setPosition({ layoutId: layout.id, page: page - 1 });
+      } else if (
+        (event.key === "ArrowRight" || event.key === "PageDown") &&
+        page < layout.pages.length - 1
+      ) {
+        event.preventDefault();
+        setPosition({ layoutId: layout.id, page: page + 1 });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [layout, page, selectedBlockId, inkCandidates]);
 
   // While the Ask panel or ambiguity chooser is open, tell the native overlay to
   // hide itself so ink never covers it and pen taps reach the dialog (strokes are
@@ -435,11 +490,30 @@ function Reader({
         >
           Next page
         </button>
-        {shellInk && (
-          <button className="secondary" onClick={() => sendClear()}>
-            Clear ink
-          </button>
-        )}
+        {shellInk &&
+          (confirmClear ? (
+            <div className="ink-clear-group">
+              <button
+                className="danger"
+                onClick={() => {
+                  sendClear();
+                  setConfirmClear(false);
+                }}
+              >
+                Confirm clear
+              </button>
+              <button
+                className="secondary"
+                onClick={() => setConfirmClear(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button className="secondary" onClick={() => setConfirmClear(true)}>
+              Clear ink
+            </button>
+          ))}
       </nav>
       <div className="reader-measure" aria-hidden="true" inert>
         <div className="reader-flow document" ref={flow}>

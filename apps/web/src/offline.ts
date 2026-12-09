@@ -18,7 +18,47 @@ import {
 export const OFFLINE_CACHE = "lemma-offline-v1";
 const MANIFEST_KEY = "lemma-offline:manifest:v1";
 const GENERATION_KEY = "lemma-offline:generation:v1";
+const LAST_LESSON_KEY = "lemma-reading:last-lesson:v1";
 const OFFLINE_PREFIX = "/__lemma_offline__/";
+
+export interface LastOpenedLesson {
+  userId: string;
+  docId: string;
+  title: string;
+  revisionId: string;
+  openedAt: string;
+}
+
+export function saveLastOpenedLesson(lesson: LastOpenedLesson): void {
+  try {
+    window.localStorage.setItem(LAST_LESSON_KEY, JSON.stringify(lesson));
+  } catch {
+    /* best effort */
+  }
+}
+
+export function readLastOpenedLesson(userId: string): LastOpenedLesson | null {
+  if (!userId) return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_LESSON_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      (parsed as LastOpenedLesson).userId === userId &&
+      typeof (parsed as LastOpenedLesson).docId === "string" &&
+      typeof (parsed as LastOpenedLesson).title === "string" &&
+      typeof (parsed as LastOpenedLesson).revisionId === "string" &&
+      typeof (parsed as LastOpenedLesson).openedAt === "string"
+    ) {
+      return parsed as LastOpenedLesson;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export interface OfflineEntry {
   docId: string;
@@ -284,6 +324,7 @@ export async function clearOfflineData(): Promise<void> {
       String(currentGeneration() + 1),
     );
     window.localStorage.removeItem(MANIFEST_KEY);
+    window.localStorage.removeItem(LAST_LESSON_KEY);
   } catch {
     /* storage unavailable; the cache deletion below still applies */
   }

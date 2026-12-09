@@ -9,6 +9,8 @@ import {
   listDownloads,
   OFFLINE_CACHE,
   readCachedLesson,
+  readLastOpenedLesson,
+  saveLastOpenedLesson,
   verifyDownloaded,
 } from "./offline";
 
@@ -328,11 +330,21 @@ describe("offline lesson download and cache", () => {
       docA.revisionId,
       [],
     );
+    saveLastOpenedLesson({
+      userId: "user-a",
+      docId: docA.id,
+      title: docA.ast.title,
+      revisionId: docA.revisionId,
+      openedAt: "2026-12-09T18:00:00.000Z",
+    });
+    expect(readLastOpenedLesson("user-a")?.docId).toBe(docA.id);
+    expect(readLastOpenedLesson("user-b")).toBeNull();
     expect(local.size).toBeGreaterThan(0);
     await clearOfflineData();
     expect(await cacheStorage.keys()).not.toContain(OFFLINE_CACHE);
     expect(await readCachedLesson("user-a", docA.id)).toBeNull();
     expect(local.get("lemma-offline:manifest:v1")).toBeUndefined();
+    expect(readLastOpenedLesson("user-a")).toBeNull();
   });
 });
 

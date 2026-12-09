@@ -29,7 +29,7 @@ export const defaultScheduler: Scheduler = {
 export function scheduleMeasurement(
   measure: () => void,
   scheduler: Scheduler = defaultScheduler,
-  frameTimeoutMs = 250,
+  frameTimeoutMs = 40,
 ): () => void {
   let cancelled = false;
   let measured = false;

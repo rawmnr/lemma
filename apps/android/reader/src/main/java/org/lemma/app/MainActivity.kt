@@ -111,6 +111,7 @@ class MainActivity : Activity() {
             WebView.setWebContentsDebuggingEnabled(true)
         }
         setContentView(R.layout.activity_main)
+        actionBar?.elevation = 0f
         if (WEB_CONTENTS_DEBUGGING && intent?.getStringExtra(EXTRA_AUDIO_PROBE) == "1") {
             // Debug-only native audio probe, resolved reflectively so release
             // builds never reference the debug-only probe class.
@@ -369,6 +370,9 @@ class MainActivity : Activity() {
             // Seed focus: the window can already be focused at this point.
             readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
         }
+        wv.setBackgroundColor(android.graphics.Color.WHITE)
+        wv.overScrollMode = View.OVER_SCROLL_NEVER
+        wv.isHorizontalScrollBarEnabled = false
         wv.settings.apply {
             javaScriptEnabled = true // required by the React app; no callable bridges — only the origin-restricted typed ink port (InkBridge)
             domStorageEnabled = true // session-independent reading state + offline manifest
@@ -379,6 +383,7 @@ class MainActivity : Activity() {
             allowUniversalAccessFromFileURLs = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
+            textZoom = 100
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false

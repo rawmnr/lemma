@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "../auth";
-import { listDownloads, type OfflineEntry } from "../offline";
+import {
+  listDownloads,
+  readLastOpenedLesson,
+  type OfflineEntry,
+} from "../offline";
 import { navigate } from "../router";
 import { Card } from "../ui";
 
@@ -25,8 +29,35 @@ export function HomePage() {
 
   if (!me) return null;
 
+  const lastLesson = me ? readLastOpenedLesson(me.id) : null;
+  const canResumeOffline =
+    !offline ||
+    (lastLesson !== null &&
+      downloads !== null &&
+      downloads.some((entry) => entry.docId === lastLesson.docId));
+
   return (
     <div className="stack">
+      {lastLesson && canResumeOffline && (
+        <Card title="Continue reading">
+          <p className="lede">{lastLesson.title}</p>
+          <p className="muted small">
+            Last opened {lastLesson.openedAt.slice(0, 10)} · revision{" "}
+            {lastLesson.revisionId.slice(0, 8)}
+          </p>
+          <div className="actions">
+            <button onClick={() => navigate(`/documents/${lastLesson.docId}`)}>
+              Resume reading
+            </button>
+            <button
+              className="secondary"
+              onClick={() => navigate("/documents")}
+            >
+              Open library
+            </button>
+          </div>
+        </Card>
+      )}
       <Card title={`Welcome, ${me.name}`}>
         <p className="lede">
           A quiet place to learn, think, and return to what matters. Run a
