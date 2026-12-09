@@ -65,6 +65,7 @@ internal class ReaderInk(
     private var resumed = false
     private var focused = false
     private var uiActive = true
+    private var panelOpen = false
 
     companion object {
         // The production reader has no margin column: every stroke resolves by
@@ -87,6 +88,7 @@ internal class ReaderInk(
             is InkMessages.In.Page -> onPage(message)
             is InkMessages.In.Leave -> onLeave()
             is InkMessages.In.Clear -> onClear()
+            is InkMessages.In.Panel -> onPanel(message.open)
             is InkMessages.In.Logout -> onLogout()
         }
     }
@@ -183,14 +185,25 @@ internal class ReaderInk(
             ink.geometry = geometry
             backend.updatePage(key, ink, geometry)
             updateEligibility()
-            log.event("Page ${key.page} accepted: ${restored.strokes.size} restored strokes, ${newBlocks.size} blocks, page ${geometry.page} in view px")
+            log.event("Page ${key.page} accepted: ${restored.strokes.size} restored strokes, ${newBlocks.size} blocks, page ${geometry.page} in view px; backend ${backend.effective}")
             bridge.post(InkMessages.Out.PageAccepted(key.page))
+            bridge.post(InkMessages.Out.InkState(true, "backend=${backend.effective}"))
         }
     }
 
     private fun onLeave() {
         persistCurrent()
         suspendPage()
+    }
+
+    /** The Ask panel is web content inside the WebView, which the native overlay would cover.
+     *  While it is open, hide the overlay and suspend capture; strokes are stored
+     *  page-normalized and reappear unchanged when the panel closes. */
+    private fun onPanel(open: Boolean) {
+        panelOpen = open
+        ink.visibility = if (open) android.view.View.INVISIBLE else android.view.View.VISIBLE
+        updateEligibility()
+        log.event("Ask panel ${if (open) "open" else "closed"}: ink overlay ${if (open) "hidden" else "restored"}")
     }
 
     /** Explicit Clear: the engine drains+seals the active capture session first, so no
@@ -287,7 +300,7 @@ internal class ReaderInk(
     }
 
     private fun updateEligibility() {
-        val eligible = resumed && focused && uiActive && pageKey != null && ink.geometry != null
+        val eligible = resumed && focused && uiActive && !panelOpen && pageKey != null && ink.geometry != null
         ink.inputEligible = eligible
         backend.eligibility(resumed, eligible)
     }

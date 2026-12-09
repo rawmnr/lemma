@@ -50,6 +50,9 @@ internal object InkMessages {
         /** Explicit user action: erase all ink on the current page. */
         object Clear : In
 
+        /** The Ask panel opened/closed over the page: the native ink overlay must not cover it. */
+        data class Panel(val open: Boolean) : In
+
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
         object Logout : In
     }
@@ -87,6 +90,7 @@ internal object InkMessages {
             "page" -> parsePage(root)
             "leave" -> In.Leave
             "clear" -> In.Clear
+            "panel" -> In.Panel(root.optBoolean("open", false))
             "logout" -> In.Logout
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }

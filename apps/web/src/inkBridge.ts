@@ -64,6 +64,7 @@ export type InkInMessage =
     }
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
+  | { v: 1; type: "panel"; open: boolean }
   | { v: 1; type: "logout" };
 
 export type InkOutMessage =
@@ -191,6 +192,11 @@ export function sendLeave(): void {
 /** Explicit user action: erase all ink on the current page. */
 export function sendClear(): void {
   post({ v: VERSION, type: "clear" });
+}
+
+/** Ask panel visibility: while open, the native ink overlay hides so it never covers the panel. */
+export function sendPanel(open: boolean): void {
+  post({ v: VERSION, type: "panel", open });
 }
 
 /** Explicit sign-out: asks the shell to wipe the scoped local ink. */

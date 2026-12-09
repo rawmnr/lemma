@@ -120,7 +120,11 @@ one published lesson; install the baseline APK first, then optionally the ONYX A
    `PEN end` event and a `selection` post. Ambiguous circle across two blocks → the web
    ambiguity chooser appears; circle in empty space → "No text block matched" note.
    Tap **Clear ink** in the page controls → all strokes on the page disappear and the
-   cleared sheet is persisted (logcat `Explicit Clear`).
+   cleared sheet is persisted (logcat `Explicit Clear`). While the Ask panel is open the
+   native ink overlay hides itself (`panel` envelope) so ink never covers the panel, and
+   the page geometry is re-reported on any page-rect movement (scroll incl. nested
+   scrollers, resize, article resize, plus a 300 ms poll because e-ink WebViews may never
+   issue a BeginFrame) so annotations follow the page.
 3. Navigate to another page and back; force-stop and relaunch the app
    (`adb shell am force-stop org.lemma.app`). Expect the stroke restored from
    `files/ink/<origin>/<account>/…` after relaunch (logcat `Page … accepted: N restored

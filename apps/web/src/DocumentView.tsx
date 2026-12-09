@@ -17,6 +17,7 @@ import {
   resolveSelection,
   sendClear,
   sendHello,
+  sendPanel,
   sendLeave,
   sendPage,
 } from "./inkBridge";
@@ -316,18 +317,34 @@ function Reader({
       }
     };
     send();
+    // Re-send whenever the page rect actually moves: scroll (capture phase also catches
+    // nested scrollers), resize, article resize — plus a timer poll, because e-ink
+    // WebViews may never issue a BeginFrame, so rAF alone can stall on the BOOX.
+    let lastKey = "";
+    const sendIfMoved = () => {
+      const el = articleRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const key = `${rect.left.toFixed(1)},${rect.top.toFixed(1)},${rect.width.toFixed(1)},${rect.height.toFixed(1)}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      send();
+    };
     const queued = () => {
       cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(send);
+      raf = requestAnimationFrame(sendIfMoved);
+      sendIfMoved();
     };
-    window.addEventListener("scroll", queued, { passive: true });
+    window.addEventListener("scroll", queued, { passive: true, capture: true });
     window.addEventListener("resize", queued);
     const observer =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(queued) : null;
     if (observer && articleRef.current) observer.observe(articleRef.current);
+    const timer = window.setInterval(sendIfMoved, 300);
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener("scroll", queued);
+      window.clearInterval(timer);
+      window.removeEventListener("scroll", queued, { capture: true });
       window.removeEventListener("resize", queued);
       observer?.disconnect();
       sendLeave();
@@ -353,6 +370,12 @@ function Reader({
           setInkCandidates(null);
           setInkNote("No text block matched that ink selection.");
         }
+      } else if (message.type === "inkState") {
+        setInkNote(
+          message.enabled
+            ? (message.reason ?? "Ink enabled")
+            : `Ink paused${message.reason ? `: ${message.reason}` : ""}`,
+        );
       } else if (message.type === "error") {
         setInkNote(message.message);
       }
@@ -364,6 +387,12 @@ function Reader({
     setInkCandidates(null);
     setInkNote(null);
   }, [documentId, revisionId, page]);
+
+  // While the Ask panel is open, tell the native overlay to hide itself so ink
+  // never covers the panel (strokes are stored page-normalized and reappear on close).
+  useEffect(() => {
+    if (shellInk) sendPanel(!!selectedBlockId);
+  }, [shellInk, selectedBlockId]);
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;

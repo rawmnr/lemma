@@ -61,6 +61,9 @@ class InkMessagesTest {
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"leave"}""").getOrThrow() is InkMessages.In.Leave)
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"clear"}""").getOrThrow() is InkMessages.In.Clear)
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"logout"}""").getOrThrow() is InkMessages.In.Logout)
+        val panel = InkMessages.parseIn("""{"v":1,"type":"panel","open":true}""").getOrThrow() as InkMessages.In.Panel
+        assertTrue(panel.open)
+        assertTrue((InkMessages.parseIn("""{"v":1,"type":"panel"}""").getOrThrow() as InkMessages.In.Panel).open.not())
     }
 
     @Test
