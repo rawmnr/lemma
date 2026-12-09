@@ -467,20 +467,33 @@ async function toUndiciBody(
  * Adapts a Node response Readable to a web ReadableStream without the
  * `Readable.toWeb` adapter's enqueue-after-close crash: when a request is
  * aborted mid-response, the adapter can still receive data after the
- * controller closed, which throws an uncaught ERR_INVALID_STATE. This pump
- * tolerates that race and always terminates the stream.
+ * controller closed, which throws an uncaught ERR_INVALID_STATE.
+ *
+ * The adapter is pull-driven: each `pull` reads exactly one chunk from the
+ * source, so a slow or non-consuming reader never makes Node buffer the whole
+ * response in the stream queue — backpressure propagates to the socket. The
+ * race between an in-flight pull and cancel/abort is tolerated and always
+ * terminates the stream. `cancel` destroys the source, releasing the
+ * connection instead of draining it.
  */
-function guardedWebStream(source: Readable): ReadableStream<Uint8Array> {
+export function guardedWebStream(source: Readable): ReadableStream<Uint8Array> {
+  const iterator = source[Symbol.asyncIterator]();
+  let finished = false;
   return new ReadableStream<Uint8Array>({
-    async start(controller) {
+    async pull(controller) {
+      if (finished) return;
       try {
-        for await (const chunk of source) {
-          controller.enqueue(
-            chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
-          );
+        const { done, value } = await iterator.next();
+        if (done) {
+          finished = true;
+          controller.close();
+          return;
         }
-        controller.close();
+        controller.enqueue(
+          value instanceof Uint8Array ? value : new Uint8Array(value),
+        );
       } catch (err) {
+        finished = true;
         try {
           controller.error(err);
         } catch {
@@ -488,8 +501,16 @@ function guardedWebStream(source: Readable): ReadableStream<Uint8Array> {
         }
       }
     },
-    cancel() {
+    async cancel() {
+      finished = true;
+      // Destroy first so an in-flight pull settles immediately, then release
+      // the async iterator.
       source.destroy();
+      try {
+        await iterator.return?.();
+      } catch {
+        // Iterator already settled; the source is destroyed regardless.
+      }
     },
   });
 }

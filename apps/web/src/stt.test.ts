@@ -73,6 +73,74 @@ function stubMedia(
   return stream;
 }
 
+/**
+ * Asynchronous fake matching real MediaRecorder semantics: stop() flips the
+ * state to "inactive" immediately, but dataavailable/onstop are delivered
+ * later (microtask), so a second stop() in that window hits an inactive
+ * recorder. `terminate()` simulates spontaneous termination (e.g. the input
+ * track ended) without stop() being called.
+ */
+class AsyncFakeMediaRecorder {
+  static supported: string[] = ["audio/webm;codecs=opus", "audio/webm"];
+  static instances: AsyncFakeMediaRecorder[] = [];
+  static isTypeSupported(type: string): boolean {
+    return AsyncFakeMediaRecorder.supported.includes(type);
+  }
+  state: "inactive" | "recording" = "inactive";
+  mimeType: string;
+  stopCalls = 0;
+  ondataavailable: ((event: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(
+    public stream: unknown,
+    opts: { mimeType: string },
+  ) {
+    this.mimeType = opts.mimeType;
+    AsyncFakeMediaRecorder.instances.push(this);
+  }
+  start() {
+    this.state = "recording";
+  }
+  private emitStopEvents() {
+    queueMicrotask(() => {
+      this.ondataavailable?.({
+        data: new Blob(["fake-audio-bytes"], { type: this.mimeType }),
+      });
+      this.onstop?.();
+    });
+  }
+  stop() {
+    if (this.state === "inactive") {
+      throw new DOMException(
+        "The MediaRecorder is not active.",
+        "InvalidStateError",
+      );
+    }
+    this.stopCalls += 1;
+    this.state = "inactive";
+    this.emitStopEvents();
+  }
+  /** Spontaneous termination: the recorder stops without stop() being called. */
+  terminate() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.emitStopEvents();
+  }
+}
+
+function stubAsyncMedia() {
+  const stream = new FakeMediaStream();
+  AsyncFakeMediaRecorder.instances = [];
+  vi.stubGlobal("MediaRecorder", AsyncFakeMediaRecorder);
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: async () => stream,
+    },
+  });
+  return stream;
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -231,5 +299,93 @@ describe("PushToTalkRecorder lifecycle", () => {
     await expect(recorder.start()).rejects.toMatchObject({
       code: "unsupported",
     });
+  });
+});
+
+describe("PushToTalkRecorder with asynchronous recorder events", () => {
+  it("stop is idempotent while the async stop event is still pending", async () => {
+    stubAsyncMedia();
+    const recorder = new PushToTalkRecorder();
+    await recorder.start();
+    expect(recorder.state).toBe("recording");
+    recorder.requestStop();
+    // stop() flipped the fake to inactive immediately, but onstop has not
+    // fired yet: the recorder is in the stopping state.
+    expect(recorder.state).toBe("stopping");
+    const fake = AsyncFakeMediaRecorder.instances[0]!;
+    expect(fake.state).toBe("inactive");
+    // A second (and third) stop request must not call stop() again on the
+    // inactive recorder — that would throw and reject a valid result.
+    recorder.requestStop();
+    recorder.requestStop();
+    expect(fake.stopCalls).toBe(1);
+    const recording = await recorder.resultPromise;
+    expect(recording.reason).toBe("manual");
+    expect(recorder.state).toBe("idle");
+    expect(await recording.blob.text()).toBe("fake-audio-bytes");
+  });
+
+  it("a manual stop wins over the auto-stop cap without a double stop", async () => {
+    vi.useFakeTimers();
+    stubAsyncMedia();
+    const recorder = new PushToTalkRecorder();
+    await recorder.start();
+    recorder.requestStop();
+    expect(recorder.state).toBe("stopping");
+    // The auto-stop timer fires (or would have fired) while the async stop
+    // event is pending: it must be a no-op.
+    await vi.advanceTimersByTimeAsync(MAX_RECORDING_MS + 1);
+    const fake = AsyncFakeMediaRecorder.instances[0]!;
+    expect(fake.stopCalls).toBe(1);
+    const recording = await recorder.resultPromise;
+    expect(recording.reason).toBe("manual");
+    expect(recorder.state).toBe("idle");
+  });
+
+  it("auto-stop at the cap finalizes through the same async path", async () => {
+    vi.useFakeTimers();
+    const stream = stubAsyncMedia();
+    const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
+    await recorder.start();
+    await vi.advanceTimersByTimeAsync(MAX_RECORDING_MS + 1);
+    const recording = await result;
+    expect(recording.reason).toBe("auto");
+    expect(recorder.state).toBe("idle");
+    expect(AsyncFakeMediaRecorder.instances[0]!.stopCalls).toBe(1);
+    expect(stream.tracks[0]!.stopped).toBe(true);
+  });
+
+  it("handles spontaneous recording termination (track ended) without stop()", async () => {
+    const stream = stubAsyncMedia();
+    const recorder = new PushToTalkRecorder();
+    await recorder.start();
+    expect(recorder.state).toBe("recording");
+    // The recorder stops on its own (e.g. the microphone track ended):
+    // onstop fires without any requestStop().
+    AsyncFakeMediaRecorder.instances[0]!.terminate();
+    const recording = await recorder.resultPromise;
+    expect(await recording.blob.text()).toBe("fake-audio-bytes");
+    expect(recorder.state).toBe("idle");
+    expect(stream.tracks[0]!.stopped).toBe(true);
+    // A late manual stop request is a no-op.
+    recorder.requestStop();
+    expect(AsyncFakeMediaRecorder.instances[0]!.stopCalls).toBe(0);
+  });
+
+  it("cancel while the async stop event is pending rejects as cancelled", async () => {
+    const stream = stubAsyncMedia();
+    const recorder = new PushToTalkRecorder();
+    const result = recorder.resultPromise;
+    await recorder.start();
+    recorder.requestStop();
+    expect(recorder.state).toBe("stopping");
+    recorder.cancel();
+    await expect(result).rejects.toMatchObject({
+      name: "VoiceRecorderError",
+      code: "cancelled",
+    });
+    expect(recorder.state).toBe("idle");
+    expect(stream.tracks[0]!.stopped).toBe(true);
   });
 });

@@ -58,11 +58,12 @@ function abortWatcher(
 
 /**
  * Reads a request body incrementally with a hard byte cap and deadline. Only
- * the first `maxBytes` bytes are ever buffered; beyond the cap the rest of
- * the stream is drained and discarded (bounded by the deadline) rather than
- * buffered, so a missing or lying Content-Length (or a chunked upload) can
- * never make the server hold an unbounded body. The stream is only cancelled
- * when the client itself aborted.
+ * the first `maxBytes` bytes are ever buffered; beyond the cap the stream is
+ * cancelled immediately rather than drained, so a missing or lying
+ * Content-Length (or a chunked upload) can neither make the server hold an
+ * unbounded body nor keep a rejected connection lingering. The upload stream
+ * is also cancelled when the deadline expires or the client aborts. The
+ * reader lock is released on every path.
  */
 export async function readBoundedBody(
   stream: ReadableStream<Uint8Array>,
@@ -74,6 +75,7 @@ export async function readBoundedBody(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let overflow = false;
+  let cancelStream = false;
   const { aborted } = abortWatcher(signal, deadlineMs);
   try {
     while (true) {
@@ -82,21 +84,29 @@ export async function readBoundedBody(
       pending.catch(() => undefined);
       const { done, value } = await Promise.race([pending, aborted]);
       if (done) break;
-      if (overflow) continue; // drain and discard
       total += value.byteLength;
       if (total > maxBytes) {
+        // Stop reading right away; the stream is cancelled in `finally`.
         overflow = true;
+        cancelStream = true;
         chunks.length = 0;
         total = 0;
-        continue;
+        break;
       }
       chunks.push(value);
     }
+  } catch (err) {
+    // Deadline expired or the client aborted: cancel the upload so no more
+    // bytes flow on a connection we are already rejecting.
+    cancelStream = true;
+    throw err;
   } finally {
-    // Safe: after a completed read this is a no-op; on client abort the
-    // socket is already gone.
-    if (signal.aborted) await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+    if (cancelStream) await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Abandoned reads were already settled by cancel; nothing to release.
+    }
   }
   if (overflow) {
     throw new BodyReadError(
@@ -110,7 +120,8 @@ export async function readBoundedBody(
 /**
  * Drains and discards an unread request body so early rejections (before the
  * audio is consumed) never leave a half-read stream behind. Bounded by the
- * same upload deadline.
+ * same upload deadline; on deadline or client abort the stream is cancelled
+ * instead of drained, and the reader lock is released on every path.
  */
 export async function discardRequestBody(
   stream: ReadableStream<Uint8Array> | null,
@@ -118,8 +129,9 @@ export async function discardRequestBody(
   deadlineMs = STT_UPLOAD_DEADLINE_MS,
 ): Promise<void> {
   if (!stream) return;
+  const reader = stream.getReader();
+  let cancelStream = false;
   try {
-    const reader = stream.getReader();
     const { aborted } = abortWatcher(signal, deadlineMs);
     while (true) {
       const pending = reader.read();
@@ -127,9 +139,19 @@ export async function discardRequestBody(
       const { done } = await Promise.race([pending, aborted]);
       if (done) break;
     }
-    reader.releaseLock();
   } catch {
-    // Best effort: the response is already being sent.
+    // Deadline expired or the client aborted: cancel so the connection does
+    // not linger past the rejection response.
+    cancelStream = true;
+  } finally {
+    // Best effort: the response is already being sent. The lock is released
+    // even when the drain failed midway.
+    if (cancelStream) await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Abandoned reads were already settled by cancel.
+    }
   }
 }
 

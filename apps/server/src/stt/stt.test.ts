@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BodyReadError, readBoundedBody } from "./stt.js";
+import { BodyReadError, discardRequestBody, readBoundedBody } from "./stt.js";
 import { SttAdmission } from "./admission.js";
 
 function streamOf(chunks: number[][], opts: { hangAfter?: number } = {}) {
@@ -23,6 +23,40 @@ function streamOf(chunks: number[][], opts: { hangAfter?: number } = {}) {
       }
     },
   });
+}
+
+/** Stream that tracks cancellation, enqueues and mid-stream failures. */
+function trackedStream(
+  chunks: number[][],
+  opts: { hangAfter?: number; failAfter?: number } = {},
+) {
+  let index = 0;
+  let closed = false;
+  const state = { cancelled: false, enqueued: 0 };
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (closed) return;
+      if (opts.hangAfter !== undefined && index >= opts.hangAfter) return;
+      if (opts.failAfter !== undefined && index >= opts.failAfter) {
+        closed = true;
+        controller.error(new Error("source boom"));
+        return;
+      }
+      if (index >= chunks.length) {
+        closed = true;
+        controller.close();
+        return;
+      }
+      state.enqueued += 1;
+      controller.enqueue(new Uint8Array(chunks[index]!));
+      index += 1;
+    },
+    cancel() {
+      state.cancelled = true;
+      closed = true;
+    },
+  });
+  return { stream, state };
 }
 
 describe("readBoundedBody", () => {
@@ -73,6 +107,82 @@ describe("readBoundedBody", () => {
     controller.abort();
     await expect(promise).rejects.toBeInstanceOf(BodyReadError);
     await expect(promise).rejects.toMatchObject({ reason: "aborted" });
+  });
+
+  it("cancels the source instead of draining an oversized upload", async () => {
+    const chunks = Array.from({ length: 10 }, () => new Array(100).fill(7));
+    const { stream, state } = trackedStream(chunks);
+    await expect(
+      readBoundedBody(stream, 500, 5_000, new AbortController().signal),
+    ).rejects.toMatchObject({ name: "BodyReadError", reason: "too_large" });
+    // The stream was cancelled right at the cap, not drained to EOF.
+    expect(state.cancelled).toBe(true);
+    expect(state.enqueued).toBeLessThan(chunks.length);
+    // The reader lock was released: the stream can be locked again.
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("cancels the source and releases the lock when the deadline expires", async () => {
+    const { stream, state } = trackedStream([[1]], { hangAfter: 1 });
+    await expect(
+      readBoundedBody(stream, 1_000, 50, new AbortController().signal),
+    ).rejects.toMatchObject({ name: "BodyReadError", reason: "timeout" });
+    expect(state.cancelled).toBe(true);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("cancels the source and releases the lock when the client aborts", async () => {
+    const controller = new AbortController();
+    const { stream, state } = trackedStream([[1]], { hangAfter: 1 });
+    const promise = readBoundedBody(stream, 1_000, 5_000, controller.signal);
+    controller.abort();
+    await expect(promise).rejects.toMatchObject({ reason: "aborted" });
+    expect(state.cancelled).toBe(true);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("releases the reader lock after a successful read", async () => {
+    const { stream } = trackedStream([
+      [1, 2],
+      [3, 4],
+    ]);
+    const body = await readBoundedBody(
+      stream,
+      100,
+      5_000,
+      new AbortController().signal,
+    );
+    expect(Array.from(body)).toEqual([1, 2, 3, 4]);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+});
+
+describe("discardRequestBody", () => {
+  it("drains to EOF and releases the lock", async () => {
+    const { stream, state } = trackedStream([[1], [2]]);
+    await discardRequestBody(stream, new AbortController().signal, 5_000);
+    expect(state.enqueued).toBe(2);
+    expect(state.cancelled).toBe(false);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("releases the reader lock even when the drain fails midway", async () => {
+    const { stream, state } = trackedStream([[1], [2], [3]], { failAfter: 2 });
+    // Must not throw: the rejection response is already being sent.
+    await discardRequestBody(stream, new AbortController().signal, 5_000);
+    expect(state.enqueued).toBe(2);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("cancels the stream instead of draining past the deadline", async () => {
+    const { stream, state } = trackedStream([[1]], { hangAfter: 1 });
+    await discardRequestBody(stream, new AbortController().signal, 50);
+    expect(state.cancelled).toBe(true);
+    expect(() => stream.getReader()).not.toThrow();
+  });
+
+  it("is a no-op for a null body", async () => {
+    await discardRequestBody(null, new AbortController().signal);
   });
 });
 

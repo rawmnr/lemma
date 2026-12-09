@@ -23,7 +23,7 @@ export const MIME_CANDIDATES: readonly string[] = [
   "audio/wav",
 ];
 
-export type RecorderState = "idle" | "pending" | "recording";
+export type RecorderState = "idle" | "pending" | "recording" | "stopping";
 
 export type VoiceErrorCode =
   "denied" | "no_device" | "unsupported" | "cancelled" | "failed";
@@ -70,8 +70,11 @@ function releaseStream(stream: MediaStream | null): void {
 
 /**
  * One push-to-talk capture. Lifecycle: idle -> pending (permission +
- * recorder setup) -> recording -> idle, with the start() promise settling
- * exactly once. cancel() invalidates the in-flight operation and releases all
+ * recorder setup) -> recording -> stopping -> idle, with the start() promise
+ * settling exactly once. `stopping` covers the window after stop() was
+ * requested but before the recorder's asynchronous stop event fired, so a
+ * second stop request can never call MediaRecorder.stop() on an inactive
+ * recorder. cancel() invalidates the in-flight operation and releases all
  * resources; a late permission grant is discarded, never started.
  */
 export class PushToTalkRecorder {
@@ -82,6 +85,7 @@ export class PushToTalkRecorder {
   private chunks: Blob[] = [];
   private startedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private stopReason: "manual" | "auto" | null = null;
   private readonly result: Promise<Recording>;
   private settle!: (recording: Recording) => void;
   private reject!: (err: Error) => void;
@@ -119,7 +123,11 @@ export class PushToTalkRecorder {
     return this.result;
   }
 
-  /** Manual stop; a no-op unless currently recording (double-stop safe). */
+  /**
+   * Manual stop. Genuinely idempotent: only a live recording transitions to
+   * `stopping`; further requests while the asynchronous stop event is still
+   * pending are no-ops and never call MediaRecorder.stop() twice.
+   */
   requestStop(): void {
     if (this.state === "recording") this.finish("manual");
   }
@@ -211,6 +219,10 @@ export class PushToTalkRecorder {
         new VoiceRecorderError("failed", "Recording failed."),
       );
     };
+    // Installed BEFORE start() so a spontaneous termination (e.g. the input
+    // track ends and the recorder stops on its own) is handled too, instead
+    // of leaving the capture promise pending forever.
+    recorder.onstop = () => this.handleStop(generation);
     try {
       recorder.start(250);
     } catch {
@@ -225,42 +237,51 @@ export class PushToTalkRecorder {
     this.timer = setTimeout(() => this.finish("auto"), MAX_RECORDING_MS);
   }
 
-  /** Ends the capture, resolving the result promise with the recording. */
+  /**
+   * Ends the capture, resolving the result promise with the recording. Only a
+   * live recording can be stopped: the synchronous transition to `stopping`
+   * makes repeated stop requests (manual button, auto-stop cap) no-ops while
+   * the recorder's asynchronous dataavailable/stop events are still pending.
+   */
   private finish(reason: "manual" | "auto"): void {
-    const recorder = this.recorder;
-    if (!recorder || this.state !== "recording") return;
+    if (this.state !== "recording") return;
+    this.state = "stopping";
+    this.stopReason = reason;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    const generation = this.generation;
-    recorder.onstop = () => {
-      if (generation !== this.generation) return; // cancelled meanwhile
-      const mimeType = recorder.mimeType || "audio/webm";
-      const recording: Recording = {
-        blob: new Blob(this.chunks, { type: mimeType }),
-        mimeType,
-        durationMs: Date.now() - this.startedAt,
-        reason,
-      };
-      this.chunks = [];
-      this.teardown();
-      this.settle(recording);
-    };
-    recorder.onerror = () => {
-      this.fail(
-        generation,
-        new VoiceRecorderError("failed", "Recording failed."),
-      );
-    };
+    const recorder = this.recorder;
+    if (!recorder) return;
     try {
       recorder.stop();
     } catch {
-      this.fail(
-        generation,
-        new VoiceRecorderError("failed", "Recording could not be stopped."),
-      );
+      // stop() only throws when the recorder is already inactive, i.e. a
+      // spontaneous termination already fired (or is about to fire) onstop;
+      // handleStop finalizes the capture in that case.
     }
+  }
+
+  /**
+   * Finalizes the capture when the recorder's stop event arrives — whether we
+   * requested the stop (manual/auto) or the recording terminated
+   * spontaneously (e.g. the microphone track ended). Settles the result
+   * promise exactly once and releases all resources.
+   */
+  private handleStop(generation: number): void {
+    if (generation !== this.generation) return; // cancelled meanwhile
+    if (this.state !== "recording" && this.state !== "stopping") return;
+    const mimeType = this.recorder?.mimeType || "audio/webm";
+    const recording: Recording = {
+      blob: new Blob(this.chunks, { type: mimeType }),
+      mimeType,
+      durationMs: Date.now() - this.startedAt,
+      reason: this.stopReason ?? "manual",
+    };
+    this.chunks = [];
+    this.stopReason = null;
+    this.teardown();
+    this.settle(recording);
   }
 
   private fail(
@@ -280,6 +301,7 @@ export class PushToTalkRecorder {
       this.timer = null;
     }
     this.recorder = null;
+    this.stopReason = null;
     releaseStream(this.stream);
     this.stream = null;
     this.state = "idle";

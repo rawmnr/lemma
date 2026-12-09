@@ -1,5 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { LookupFunction } from "node:net";
+import { Readable } from "node:stream";
 import { Agent } from "undici";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -7,6 +8,7 @@ import {
   classifyAddress,
   createPinnedLookup,
   createProviderFetch,
+  guardedWebStream,
   resolveAndValidate,
   validateResolvedAddresses,
 } from "./secure-fetch.js";
@@ -722,6 +724,101 @@ describe("createProviderFetch — real stack against a local server", () => {
     expect(closeSpy).not.toHaveBeenCalled();
     await response.json();
     await vi.waitFor(() => expect(closeSpy).toHaveBeenCalled());
+  });
+});
+
+describe("guardedWebStream — pull-driven adaptation of a Node Readable", () => {
+  /** Readable that counts how many chunks were pulled from the source. */
+  function countedReadable(total: number, counter: { pulled: number }) {
+    return Readable.from(
+      (function* () {
+        for (let i = 0; i < total; i += 1) {
+          counter.pulled += 1;
+          yield Buffer.from([i]);
+        }
+      })(),
+    );
+  }
+
+  it("delivers every chunk in order and closes", async () => {
+    const counter = { pulled: 0 };
+    const stream = guardedWebStream(countedReadable(5, counter));
+    const reader = stream.getReader();
+    const seen: number[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      seen.push(value[0]!);
+    }
+    expect(seen).toEqual([0, 1, 2, 3, 4]);
+    expect(counter.pulled).toBe(5);
+  });
+
+  it("applies backpressure: a non-consuming reader never pulls the whole source", async () => {
+    const counter = { pulled: 0 };
+    const stream = guardedWebStream(countedReadable(10_000, counter));
+    const reader = stream.getReader();
+    // Read exactly one chunk, then stop consuming for a while.
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Pull-driven: only a small bounded number of chunks were taken from the
+    // source (queue + in-flight + the Readable's own read-ahead), never the
+    // whole 10 000 — an eager loop would have drained the source completely.
+    expect(counter.pulled).toBeGreaterThanOrEqual(1);
+    expect(counter.pulled).toBeLessThan(100);
+    await reader.cancel();
+  });
+
+  it("cancel destroys the source instead of draining it", async () => {
+    const counter = { pulled: 0 };
+    const source = countedReadable(1000, counter);
+    const stream = guardedWebStream(source);
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(source.destroyed).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(counter.pulled).toBeLessThan(1000);
+  });
+
+  it("surfaces a mid-stream source error as a read rejection", async () => {
+    const boom = new Error("socket reset");
+    const source = Readable.from(
+      (function* () {
+        yield Buffer.from([1]);
+        throw boom;
+      })(),
+    );
+    const stream = guardedWebStream(source);
+    const reader = stream.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    await expect(reader.read()).rejects.toBe(boom);
+  });
+
+  it("tolerates cancel while a pull is in flight (abort race)", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const source = Readable.from(
+      (async function* () {
+        yield Buffer.from([1]);
+        await gate; // hang until the test releases
+        yield Buffer.from([2]);
+      })(),
+    );
+    const stream = guardedWebStream(source);
+    const reader = stream.getReader();
+    await reader.read();
+    const cancelPromise = reader.cancel();
+    release();
+    await cancelPromise;
+    expect(source.destroyed).toBe(true);
+    // Reads after cancel settle immediately instead of hanging.
+    const after = await reader.read();
+    expect(after.done).toBe(true);
   });
 });
 
