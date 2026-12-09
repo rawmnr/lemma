@@ -143,6 +143,9 @@ been exercised with real pen input.
 
 ## Guided physical pen test (for the maintainer, with the device connected)
 
+Detailed French hardware test guide for `LEMMA READER ONYX` (`org.lemma.app.onyx`):
+[docs/p1-2-c-onyx-hardware-test.md](p1-2-c-onyx-hardware-test.md).
+
 Prereqs: a deployed LEMMA server URL configured in the reader, one learner account,
 one published lesson; install the baseline APK first, then optionally the ONYX APK
 (`org.lemma.app.onyx`). Run with `adb` from `platform-tools` on the host.
