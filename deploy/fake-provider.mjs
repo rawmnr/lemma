@@ -26,6 +26,25 @@ const server = createServer(async (request, response) => {
     );
     return;
   }
+  // P1.3-A: deterministic Whisper-compatible transcription for qualification.
+  // The audio body is read and discarded; no audio is ever persisted.
+  if (
+    request.method === "POST" &&
+    url.pathname === "/v1/audio/transcriptions"
+  ) {
+    let received = 0;
+    for await (const chunk of request) {
+      received += chunk.length;
+      if (received > 1_000_000) {
+        response.writeHead(413).end();
+        return;
+      }
+    }
+    response
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ text: "Pourquoi le ciel est-il bleu ?" }));
+    return;
+  }
   if (
     request.method !== "POST" ||
     !["/v1/chat/completions", "/v1/completions"].includes(url.pathname)

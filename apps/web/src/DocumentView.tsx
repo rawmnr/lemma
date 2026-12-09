@@ -7,6 +7,7 @@ import {
   measureLayout,
   type ReaderLayout,
 } from "./readerLayout";
+import { scheduleMeasurement } from "./measureSchedule";
 
 import { AskPanel } from "./AskPanel";
 
@@ -191,25 +192,18 @@ function Reader({
   ];
 
   useEffect(() => {
-    let frame = 0;
-    let cancelled = false;
-    void document.fonts.ready.then(() => {
-      if (cancelled) return;
-      frame = requestAnimationFrame(() => {
-        if (!cancelled && flow.current) {
-          setMeasurement({
-            ast,
-            revisionId,
-            ...(byline === undefined ? {} : { byline }),
-            layout: measureLayout(flow.current, revisionId, BOOX_VIEWPORT),
-          });
-        }
-      });
+    // E-ink WebViews may never issue a BeginFrame (no vsync); the scheduler
+    // falls back to a timer so pagination never stalls on a missing frame.
+    return scheduleMeasurement(() => {
+      if (flow.current) {
+        setMeasurement({
+          ast,
+          revisionId,
+          ...(byline === undefined ? {} : { byline }),
+          layout: measureLayout(flow.current, revisionId, BOOX_VIEWPORT),
+        });
+      }
     });
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(frame);
-    };
   }, [ast, byline, revisionId]);
 
   useEffect(() => {
