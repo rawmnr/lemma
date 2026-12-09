@@ -81,6 +81,12 @@ class MainActivity : Activity() {
     /** Outstanding WebView audio permission request awaiting the runtime grant. */
     private var pendingPermissionRequest: PermissionRequest? = null
 
+    /** The request the in-flight Android runtime permission request belongs to. */
+    private var runtimeInFlightFor: PermissionRequest? = null
+
+    /** One-runtime-request-in-flight coordinator for WebView media permissions. */
+    private val micFlow = MicPermissionCoordinator()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (WEB_CONTENTS_DEBUGGING) {
@@ -166,27 +172,28 @@ class MainActivity : Activity() {
         grantResults: IntArray,
     ) {
         if (requestCode == REQUEST_RECORD_AUDIO) {
-            val granted =
-                grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            val pending = pendingPermissionRequest
-            pendingPermissionRequest = null
-            if (pending != null) {
-                // Revalidate at callback time: only the stored request object,
-                // with its original resources and claimed origin, may be
-                // granted — and only for the exact configured origin while the
-                // runtime permission is actually held now.
-                val decision =
-                    MicPermissionGate.decide(
-                        currentOrigin,
-                        pending.origin?.toString(),
-                        pending.resources ?: emptyArray(),
-                        granted,
-                    )
-                if (decision == MicPermissionGate.Decision.GRANT) {
-                    pending.grant(pending.resources)
-                } else {
-                    pending.deny()
+            val id = runtimeInFlightFor
+            runtimeInFlightFor = null
+            if (id != null) {
+                // Revalidate at callback time: the original request identity,
+                // its origin against the current configured origin, and the
+                // *actual* runtime permission state are all rechecked by the
+                // coordinator before anything is granted.
+                val audioGrantedNow =
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                val decision = micFlow.onRuntimeResult(id, currentOrigin, audioGrantedNow)
+                val pending = pendingPermissionRequest
+                if (pending === id) {
+                    pendingPermissionRequest = null
+                    if (decision == MicPermissionCoordinator.WebDecision.GRANT) {
+                        pending.grant(pending.resources)
+                    } else {
+                        pending.deny()
+                    }
                 }
+                // If the page canceled the request meanwhile, there is nothing
+                // to answer; the runtime slot is already cleared above.
             }
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -194,38 +201,43 @@ class MainActivity : Activity() {
 
     /** Denies any outstanding WebView permission request, if present. */
     private fun cancelPendingPermissionRequest() {
+        micFlow.invalidate()
         pendingPermissionRequest?.deny()
         pendingPermissionRequest = null
     }
 
     /** Clears the pending request only when the page cancels that same request. */
     private fun onWebPermissionRequestCanceled(request: PermissionRequest) {
+        micFlow.onPageCanceled(request)
         if (pendingPermissionRequest === request) pendingPermissionRequest = null
     }
 
     /**
-     * Applies [MicPermissionGate] to a WebView media permission request: audio
-     * capture only, exact configured HTTPS origin only, and only once the
-     * RECORD_AUDIO runtime permission is held. Everything else is denied.
+     * Routes a WebView media permission request through [MicPermissionCoordinator]:
+     * audio capture only, exact configured HTTPS origin only, at most one runtime
+     * permission request in flight — competing requests are denied, never swapped
+     * in for the original.
      */
     private fun onWebPermissionRequest(request: PermissionRequest) {
         val audioGranted =
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
         when (
-            MicPermissionGate.decide(
-                currentOrigin,
+            micFlow.onWebRequest(
+                request,
                 request.origin?.toString(),
-                request.resources ?: emptyArray(),
+                request.resources?.toList() ?: emptyList(),
+                currentOrigin,
                 audioGranted,
             )
         ) {
-            MicPermissionGate.Decision.GRANT -> request.grant(request.resources)
-            MicPermissionGate.Decision.DENY -> request.deny()
-            MicPermissionGate.Decision.REQUEST_RUNTIME_PERMISSION -> {
-                // One request at a time; a second concurrent request is denied.
-                cancelPendingPermissionRequest()
+            MicPermissionCoordinator.WebDecision.GRANT -> request.grant(request.resources)
+            MicPermissionCoordinator.WebDecision.DENY,
+            MicPermissionCoordinator.WebDecision.DENY_RUNTIME_BUSY,
+            -> request.deny()
+            MicPermissionCoordinator.WebDecision.START_RUNTIME -> {
                 pendingPermissionRequest = request
+                runtimeInFlightFor = request
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.RECORD_AUDIO),
@@ -290,6 +302,9 @@ class MainActivity : Activity() {
 
     private fun loadServer(origin: String) {
         currentOrigin = origin
+        // Navigation/server change invalidates any pending WebView media
+        // permission request; a late runtime callback then grants nothing.
+        cancelPendingPermissionRequest()
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
         wv.visibility = View.VISIBLE

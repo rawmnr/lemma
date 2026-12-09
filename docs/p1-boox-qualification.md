@@ -13,7 +13,7 @@ device and a disposable HTTPS deployment. Classifications: `PASS_DEVICE`, `FAIL_
 | Firmware build | `2026-05-19_22-31_4.2-rel_0519_c76f35ce8` (fingerprint `ONYX/BOOX_Tab_EEA/BOOX_Tab:12/SP1A.210812.016/2212291810:user/release-keys`) |
 | Display | 1860×2480 @ 300 dpi, 40 fps mode, `appVsyncOff` (no continuous vsync) |
 | System WebView | `com.google.android.webview` **158.0.8127.92** (minSdk 32); service-worker feature present; CDP socket `webview_devtools_remote_<pid>` |
-| Reader APK | `apps/android/reader/build/outputs/apk/debug/reader-debug.apk`, SHA-256 `d275e5295b008b5eb26f3ea6aa0f2bd3769b4e69e63c5fba486829e96ab02b65` (mic gate + hardened callback + debug-only probe/flags; earlier probe-less build `e0695997…b0bd4`) |
+| Reader APK | `apps/android/reader/build/outputs/apk/debug/reader-debug.apk`, SHA-256 `c4664662c9f490b275035cee110a055f031de7d54d87f329661a37737b7b69f9` (mic coordinator + debug-only probe/flags; earlier builds `d275e529…`, `e0695997…`) |
 
 Test deployment: `deploy/compose.yaml` + `compose.test.yaml` (PostgreSQL 18.6, app, worker,
 deterministic fake provider incl. a deterministic `POST /v1/audio/transcriptions`) bound to
@@ -75,14 +75,20 @@ artifacts.
 - `AndroidManifest`: `RECORD_AUDIO` declared, requested at runtime only.
 - `MicPermissionGate` (pure, unit-tested): grant only audio-only capture, only for the exact
   configured HTTPS origin, only while the runtime permission is held; deny everything else.
-- `MainActivity`: `WebChromeClient.onPermissionRequest` routed through the gate; runtime
-  request on first use; **lifecycle-safe cancellation** — outstanding requests are denied in
-  `onPause`/`onDestroy` and when the page cancels them. Hardened callback: when the runtime
-  permission result returns, the *stored* request object is revalidated through the gate
-  (origin, audio-only resources, runtime grant) before `grant()`; `onPermissionRequestCanceled`
-  only clears the pending slot when the canceled request is the identical object.
+- `MainActivity`: `WebChromeClient.onPermissionRequest` routed through `MicPermissionCoordinator`
+  (pure, JVM-tested): audio-only + exact configured HTTPS origin via `MicPermissionGate`; at
+  most **one** Android runtime request in flight — competing WebView requests are denied
+  (`DENY_RUNTIME_BUSY`), never swapped in for the original, and the runtime request survives
+  page cancellation. On the runtime callback the original request identity, its origin against
+  the *current* configured origin, and the actual `checkSelfPermission` state are all
+  revalidated before `grant()`. Server-settings changes/navigation invalidate the pending WebView
+  request; `onPause`/`onDestroy` deny it (lifecycle-safe). Regression tests cover
+  cancellation-A-then-B-before-A-callback and origin-change invalidation.
 - Debug-only native `AudioProbe` (`src/debug`, intent extra `audio_probe=1`) for the bounded
-  microphone diagnosis above; never compiled into release.
+  microphone diagnosis above: `READ_NON_BLOCKING` reads against a monotonic `nanoTime` deadline
+  (500 ms per config, 10 s total), `finally`-based stop/release, stale probe file removed before
+  and after each run; only aggregates are logged, no raw audio retained. Never compiled into
+  release.
 - Debug-only: user-CA trust anchor and CDP flag (see above); release artifacts unchanged.
 
 ## Microphone diagnosis (2026-12-09, bounded)
