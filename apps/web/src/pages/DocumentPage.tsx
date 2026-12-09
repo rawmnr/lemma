@@ -6,12 +6,13 @@ import {
   collectRendererAssetUrls,
   downloadLesson,
   readCachedLesson,
+  saveLastOpenedLesson,
   verifyDownloaded,
 } from "../offline";
 import { formatDate, shortId } from "../format";
 import { navigate } from "../router";
 import { DocumentView } from "../DocumentView";
-import { Card, ErrorBox, Spinner } from "../ui";
+import { ErrorBox, Spinner } from "../ui";
 
 type DocumentState =
   | { id: string; status: "loading" }
@@ -54,42 +55,61 @@ export function DocumentPage({ id }: { id: string }) {
     let cancelled = false;
     setResult({ id, status: "loading" });
     const userId = me?.id;
-    documentsApi
-      .get(id)
-      .then((document) => {
-        if (!cancelled)
-          setResult({ id, status: "ready", document, offline: false });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 0 && userId) {
-          // Network unreachable: fall back to the explicitly downloaded copy.
-          readCachedLesson(userId, id).then((cached) => {
-            if (cancelled) return;
-            if (cached) {
-              setResult({
-                id,
-                status: "ready",
-                document: cached,
-                offline: true,
-              });
-            } else {
-              setResult({
-                id,
-                status: "error",
-                message:
-                  "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
-              });
-            }
+    const loadFromCache = async () => {
+      if (!userId) return false;
+      const cached = await readCachedLesson(userId, id);
+      if (cancelled) return true;
+      if (cached) {
+        setResult({ id, status: "ready", document: cached, offline: true });
+        return true;
+      }
+      return false;
+    };
+    const isCurrentlyOffline =
+      sessionOffline ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+    if (isCurrentlyOffline && userId) {
+      // Skip doomed network roundtrip when the device is already offline.
+      void loadFromCache().then((hit) => {
+        if (!hit && !cancelled) {
+          setResult({
+            id,
+            status: "error",
+            message:
+              "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
           });
-          return;
         }
-        setResult({
-          id,
-          status: "error",
-          message: err instanceof Error ? err.message : "Failed to load lesson",
-        });
       });
+    } else {
+      documentsApi
+        .get(id)
+        .then((document) => {
+          if (!cancelled)
+            setResult({ id, status: "ready", document, offline: false });
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          if (err instanceof ApiError && err.status === 0 && userId) {
+            void loadFromCache().then((hit) => {
+              if (!hit && !cancelled) {
+                setResult({
+                  id,
+                  status: "error",
+                  message:
+                    "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
+                });
+              }
+            });
+            return;
+          }
+          setResult({
+            id,
+            status: "error",
+            message:
+              err instanceof Error ? err.message : "Failed to load lesson",
+          });
+        });
+    }
     if (userId) {
       verifyDownloaded(userId, id)
         .then((value) => {
@@ -100,7 +120,18 @@ export function DocumentPage({ id }: { id: string }) {
     return () => {
       cancelled = true;
     };
-  }, [id, me?.id]);
+  }, [id, me?.id, sessionOffline]);
+
+  useEffect(() => {
+    if (!me?.id || current.status !== "ready") return;
+    saveLastOpenedLesson({
+      userId: me.id,
+      docId: current.document.id,
+      title: current.document.ast.title,
+      revisionId: current.document.revisionId,
+      openedAt: new Date().toISOString(),
+    });
+  }, [me?.id, current]);
 
   const download = useCallback(async () => {
     if (!me || downloading || offline) return;
@@ -127,13 +158,30 @@ export function DocumentPage({ id }: { id: string }) {
 
   return (
     <div className="stack">
+      <div className="actions document-topbar">
+        <button className="secondary" onClick={() => navigate("/documents")}>
+          Back to library
+        </button>
+        <button
+          className="secondary"
+          onClick={() => void download()}
+          disabled={!me || downloading || offline}
+        >
+          {downloaded
+            ? "Downloaded for offline"
+            : downloading
+              ? "Downloading…"
+              : "Download for offline"}
+        </button>
+      </div>
+      <ErrorBox message={downloadError} />
       {offline && (
         <p className="offline-banner" role="status">
           Offline mode — downloaded lessons remain readable; connect to
           revalidate access.
         </p>
       )}
-      <Card>
+      <div className="card reader-card">
         {current.status === "error" && <ErrorBox message={current.message} />}
         {current.status === "loading" && <Spinner label="Loading lesson…" />}
         {current.status === "ready" && (
@@ -152,24 +200,7 @@ export function DocumentPage({ id }: { id: string }) {
             />
           </>
         )}
-      </Card>
-      <div className="actions">
-        <button className="secondary" onClick={() => navigate("/documents")}>
-          Back to library
-        </button>
-        <button
-          className="secondary"
-          onClick={() => void download()}
-          disabled={!me || downloading || offline}
-        >
-          {downloaded
-            ? "Downloaded for offline"
-            : downloading
-              ? "Downloading…"
-              : "Download for offline"}
-        </button>
       </div>
-      <ErrorBox message={downloadError} />
     </div>
   );
 }

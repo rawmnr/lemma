@@ -45,12 +45,12 @@ describe("scheduleMeasurement", () => {
     const frames: (() => void)[] = [];
     const { scheduler, timers } = fakeScheduler(frames);
     const measure = vi.fn();
-    scheduleMeasurement(measure, scheduler, 250);
+    scheduleMeasurement(measure, scheduler);
     await Promise.resolve();
     expect(frames).toHaveLength(1); // frame requested but never delivered
     expect(measure).not.toHaveBeenCalled();
     const timer = timers[0]!;
-    expect(timer.ms).toBe(250);
+    expect(timer.ms).toBe(40);
     expect(timer.cleared).toBe(false);
     timer.cb(); // fallback timer fires
     expect(measure).toHaveBeenCalledTimes(1);

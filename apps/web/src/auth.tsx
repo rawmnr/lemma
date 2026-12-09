@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { ApiError, authApi, meApi } from "./api";
+import { sendLogout } from "./inkBridge";
 import { clearOfflineData } from "./offline";
 import { navigate } from "./router";
 import type { Me } from "./types";
@@ -115,6 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const persisted = readLastAccount();
       if (persisted && persisted.id !== profile.id) {
         await clearOfflineData();
+        sendLogout(persisted.id); // account switch wipes the previous account's local ink
         if (stale()) return meRef.current;
       }
       setMe(profile);
@@ -126,7 +128,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (stale()) return meRef.current;
         // Revoked session: revalidation failed, drop private cached content
         // and the persisted identity so it cannot be restored offline.
+        const revokedAccountId =
+          readLastAccount()?.id ?? meRef.current?.id ?? null;
         await clearOfflineData();
+        sendLogout(revokedAccountId);
         if (stale()) return meRef.current;
         writeLastAccount(null);
         setMe(null);
@@ -212,7 +217,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // and the explicit local-logout marker prevents resurrection.
     }
     // Await private cache cleanup before leaving the authenticated shell.
+    const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
     await clearOfflineData();
+    sendLogout(signingOutId); // explicit sign-out wipes the scoped local ink
     writeLastAccount(null);
     writeLocalLogout(true);
     setMe(null);

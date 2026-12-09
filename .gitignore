@@ -39,3 +39,4 @@ Thumbs.db
 
 # Playwright output
 apps/web/test-results/
+apps/android/prefill.local

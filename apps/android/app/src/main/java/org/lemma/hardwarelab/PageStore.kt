@@ -355,7 +355,7 @@ internal class PageStore(
  * the `.new` is absent and the base bytes equal what was written. Any failure calls
  * [android.util.AtomicFile.failWrite] and surfaces as an exception — never a silent loss.
  */
-internal class AtomicPageWriter private constructor(private val dir: File) : PageWriter {
+internal class AtomicPageWriter(private val dir: File) : PageWriter {
     constructor(context: Context) : this(context.applicationContext.filesDir)
 
     private fun file(key: PageKey) = AtomicFile(File(dir, key.fileName()))

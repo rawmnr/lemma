@@ -1,0 +1,11 @@
+# Template for the debug-only hardware-validation prefill.
+# Copy this file to `prefill.local` (same directory, gitignored via `*.local`)
+# and fill in the values. They are baked into DEBUG builds of `:reader` as
+# BuildConfig fields only — never committed, never in CI, never in release.
+#
+# serverUrl: bare HTTPS origin of the backend the device should open directly.
+# email / password: a disposable validation account provisioned on that server
+# (e.g. via the admin CLI `create-user`). Any account works.
+serverUrl=https://192.168.1.196:8443/
+email=
+password=

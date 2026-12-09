@@ -77,6 +77,8 @@ export function LibraryPage() {
     }
   }
 
+  const downloadedIds = new Set((downloads ?? []).map((entry) => entry.docId));
+
   return (
     <div className="stack">
       <Card title="New lesson">
@@ -132,6 +134,9 @@ export function LibraryPage() {
                       Published {formatDate(doc.publishedAt)}
                     </span>
                   </span>
+                  {downloadedIds.has(doc.id) && (
+                    <span className="badge">Offline</span>
+                  )}
                 </button>
               </li>
             ))}

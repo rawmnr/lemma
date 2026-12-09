@@ -27,6 +27,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
+import org.lemma.hardwarelab.InkView
+import org.lemma.hardwarelab.LabLog
 
 /**
  * Production reader shell: one persistent HTTPS server URL, one WebView that
@@ -35,8 +37,12 @@ import java.io.ByteArrayInputStream
  * storage partitioned by the web app per server origin and account.
  *
  * Hardening: navigation and network requests are restricted to the configured
- * origin, TLS errors always cancel, no file access, no JavaScript bridges,
- * third-party cookies disabled, cleartext traffic disabled by the manifest.
+ * origin, TLS errors always cancel, no file access, no unrestricted
+ * JavaScript bridges, third-party cookies disabled, cleartext traffic
+ * disabled by the manifest. The only page→native channel is the
+ * origin-restricted typed ink port (P1.2-C, experimental ink overlay):
+ * one WebMessageListener injected solely for the configured origin, with
+ * every envelope validated by InkMessages — no callable native methods.
  *
  * Remaining WebView security limitations (documented, not hidden):
  *  - shouldInterceptRequest does not observe redirect hops or requests issued
@@ -67,7 +73,13 @@ class MainActivity : Activity() {
 
         /** Debug-only intent extra that triggers the native audio probe. */
         private const val EXTRA_AUDIO_PROBE = "audio_probe"
+
+        /** Single background thread for the debug-only prefill sign-in POST. */
+        private val prefillExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     }
+
+    /** Set after a successful prefill sign-in; cleared once on first page finish. */
+    private var clearLocalLogoutOnce = false
 
     private lateinit var config: ServerConfig
     private lateinit var configView: View
@@ -77,6 +89,16 @@ class MainActivity : Activity() {
     private lateinit var errorText: TextView
     private var webView: WebView? = null
     private var currentOrigin: String? = null
+
+    /** Native ink overlay stage (P1.2-C, experimental): WebView + ink view. */
+    private var stage: InkStage? = null
+
+    /** Typed, origin-restricted ink channel to the same-origin web app. */
+    private var inkBridge: InkBridge? = null
+
+    private var readerInk: ReaderInk? = null
+    private val inkLog = LabLog()
+    private var activityResumed = false
 
     /** Outstanding WebView audio permission request awaiting the runtime grant. */
     private var pendingPermissionRequest: PermissionRequest? = null
@@ -96,6 +118,7 @@ class MainActivity : Activity() {
             WebView.setWebContentsDebuggingEnabled(true)
         }
         setContentView(R.layout.activity_main)
+        actionBar?.elevation = 0f
         if (WEB_CONTENTS_DEBUGGING && intent?.getStringExtra(EXTRA_AUDIO_PROBE) == "1") {
             // Debug-only native audio probe, resolved reflectively so release
             // builds never reference the debug-only probe class.
@@ -126,8 +149,29 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.save_button).setOnClickListener { saveAndConnect() }
         findViewById<Button>(R.id.retry_button).setOnClickListener { currentOrigin?.let { loadServer(it) } }
 
-        val origin = config.getServerUrl()
+        val stored = config.getServerUrl()
+        val origin = stored ?: prefillServerUrl()?.also { config.setServerUrl(it) }
         if (origin == null) showConfig() else showWeb(origin)
+    }
+
+    /**
+     * Debug-only hardware-validation prefill: when no server is stored yet and
+     * the gitignored `prefill.local` supplied one at build time, adopt it so
+     * the app opens straight into the deployed backend instead of the config
+     * screen. Release builds compile the prefill fields as empty strings, so
+     * this never applies there.
+     */
+    private fun prefillServerUrl(): String? {
+        if (!BuildConfig.DEBUG) return null
+        val raw = BuildConfig.LEMMA_PREFILL_SERVER_URL
+        if (raw.isBlank()) return null
+        val normalized = Prefill.serverUrl(raw)
+        if (normalized == null) {
+            Log.w(TAG, "Ignoring invalid prefill server URL")
+            return null
+        }
+        Log.i(TAG, "Adopting prefill server URL from build config")
+        return normalized
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -146,10 +190,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         webView?.onResume()
+        readerInk?.onResume()
+        // The window may already hold focus when the ink controller is created
+        // (config screen at first launch); onWindowFocusChanged will not fire
+        // again, so re-seed the focus state from the actual window here.
+        readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
     }
 
     override fun onPause() {
+        activityResumed = false
+        readerInk?.onPause()
         webView?.onPause()
         // Lifecycle-safe permission cancellation: never leave a WebView grant
         // pending while the activity is not in the foreground.
@@ -161,9 +213,16 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelPendingPermissionRequest()
+        readerInk?.onDestroy()
+        inkBridge?.detach()
         webView?.destroy()
         webView = null
         super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        readerInk?.onWindowFocus(hasFocus)
     }
 
     override fun onRequestPermissionsResult(
@@ -259,7 +318,8 @@ class MainActivity : Activity() {
 
     private fun showConfig() {
         errorView.visibility = View.GONE
-        webView?.visibility = View.GONE
+        stage?.visibility = View.GONE
+        readerInk?.setUiActive(false)
         configView.visibility = View.VISIBLE
         configView.bringToFront()
         serverInput.setText(currentOrigin ?: config.getServerUrl() ?: "")
@@ -296,7 +356,8 @@ class MainActivity : Activity() {
     private fun showWeb(origin: String) {
         configView.visibility = View.GONE
         errorView.visibility = View.GONE
-        ensureWebView(origin).visibility = View.VISIBLE
+        ensureWebView(origin)
+        stage?.visibility = View.VISIBLE
         loadServer(origin)
     }
 
@@ -307,19 +368,124 @@ class MainActivity : Activity() {
         cancelPendingPermissionRequest()
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
-        wv.visibility = View.VISIBLE
-        wv.bringToFront()
+        stage?.visibility = View.VISIBLE
+        stage?.bringToFront()
         configView.visibility = View.GONE
-        wv.loadUrl("$origin/")
+        readerInk?.setUiActive(true)
+        // The ink channel follows the configured origin; on a server switch the
+        // previous origin's port is detached and the local ink scope is suspended.
+        inkBridge?.retarget(origin)
+        readerInk?.onOriginChanged(origin)
+        maybePrefillSignIn(origin) { wv.loadUrl("$origin/") }
+    }
+
+    /**
+     * Debug-only: when prefill credentials are baked in (debug builds only)
+     * and the shared cookie store has no session cookie for [origin] yet,
+     * sign in once through the Better Auth email endpoint and inject the
+     * returned cookies before the first page load, so hardware validation
+     * lands signed-in without typing anything. Any failure just loads the
+     * sign-in page as usual.
+     */
+    private fun maybePrefillSignIn(origin: String, onReady: () -> Unit) {
+        if (!BuildConfig.DEBUG) {
+            onReady()
+            return
+        }
+        val email = BuildConfig.LEMMA_PREFILL_EMAIL
+        val password = BuildConfig.LEMMA_PREFILL_PASSWORD
+        val cookies = CookieManager.getInstance().getCookie(origin)
+        if (!Prefill.wantsAutoSignIn(email, password, cookies)) {
+            onReady()
+            return
+        }
+        Log.i(TAG, "Prefill: signing in to $origin before first load")
+        prefillExecutor.execute {
+            val ok = try {
+                prefillSignIn(origin, email, password)
+            } catch (e: Exception) {
+                Log.w(TAG, "Prefill sign-in failed: $e")
+                false
+            }
+            runOnUiThread {
+                if (ok) clearLocalLogoutOnce = true
+                onReady()
+            }
+        }
+    }
+
+    /** POSTs the prefilled credentials and stores every returned cookie. */
+    private fun prefillSignIn(origin: String, email: String, password: String): Boolean {
+        val conn =
+            (java.net.URL("$origin/api/auth/sign-in/email").openConnection()
+                as javax.net.ssl.HttpsURLConnection)
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 10000
+        conn.readTimeout = 10000
+        conn.doOutput = true
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Accept", "application/json")
+        conn.setRequestProperty("Origin", origin)
+        conn.outputStream.use { it.write(Prefill.signInBody(email, password).toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        Log.i(TAG, "Prefill sign-in HTTP $code")
+        if (code != 200) return false
+        val cm = CookieManager.getInstance()
+        for ((key, values) in conn.headerFields) {
+            if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
+                for (v in values) {
+                    Prefill.normalizeSetCookie(v)?.let { cm.setCookie(origin, it) }
+                }
+            }
+        }
+        cm.flush()
+        return true
+    }
+
+    /**
+     * After a prefill sign-in, a previous explicit sign-out on this device
+     * (web-app localStorage marker) must not block the prefilled session:
+     * clear it once on the first page finish and reload signed-in.
+     */
+    private fun onFirstPageFinished() {
+        if (!clearLocalLogoutOnce) return
+        clearLocalLogoutOnce = false
+        webView?.evaluateJavascript(
+            "try{localStorage.removeItem('${Prefill.LOCAL_LOGOUT_KEY}')}catch(e){}",
+            null,
+        )
+        webView?.reload()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(origin: String): WebView {
         webView?.let { return it }
         val wv = WebView(this)
-        (findViewById<View>(R.id.root_view) as android.view.ViewGroup).addView(wv)
+        if (stage == null) {
+            // P1.2-C: stack the native ink overlay over the WebView and open the
+            // narrow, origin-restricted typed channel to the web app.
+            val inkStage = InkStage(this)
+            val ink = InkView(this, inkLog) { stroke -> readerInk?.onStroke(stroke) }
+            ink.inputEligible = false
+            inkStage.attach(wv, ink)
+            (findViewById<View>(R.id.root_view) as android.view.ViewGroup).addView(inkStage)
+            stage = inkStage
+            val bridge = InkBridge(wv, origin, { message -> readerInk?.onMessage(message) }, { inkLog.event(it) })
+            inkBridge = bridge
+            readerInk = ReaderInk(filesDir, inkStage, bridge, inkLog, origin)
+            bridge.attach()
+            readerInk?.start()
+            // Seed resumed/focus state: when created after the server config screen,
+            // onResume() and onWindowFocusChanged(true) have already fired.
+            if (activityResumed) readerInk?.onResume()
+            readerInk?.onWindowFocus(window.decorView.hasWindowFocus())
+        }
+        wv.setBackgroundColor(android.graphics.Color.WHITE)
+        wv.overScrollMode = View.OVER_SCROLL_NEVER
+        wv.isHorizontalScrollBarEnabled = false
         wv.settings.apply {
-            javaScriptEnabled = true // required by the React app; no bridges are exposed
+            javaScriptEnabled = true // required by the React app; no callable bridges — only the origin-restricted typed ink port (InkBridge)
             domStorageEnabled = true // session-independent reading state + offline manifest
             databaseEnabled = false
             allowFileAccess = false
@@ -328,6 +494,7 @@ class MainActivity : Activity() {
             allowUniversalAccessFromFileURLs = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
+            textZoom = 100
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
@@ -335,7 +502,8 @@ class MainActivity : Activity() {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
-        wv.webViewClient = LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError)
+        wv.webViewClient =
+            LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError, ::onFirstPageFinished)
         wv.webChromeClient =
             LemmaWebChromeClient(::onWebPermissionRequest, ::onWebPermissionRequestCanceled)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
@@ -355,6 +523,7 @@ class MainActivity : Activity() {
     private fun onMainFrameError(description: String) {
         errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
         errorView.visibility = View.VISIBLE
+        readerInk?.setUiActive(false)
         // The WebView is added to the root after the overlays; bring the error
         // view to the front so the retry UI is never hidden behind it.
         errorView.bringToFront()
@@ -434,7 +603,18 @@ class MainActivity : Activity() {
         private val origin: () -> String,
         private val onBlocked: (String) -> Unit,
         private val onMainFrameError: (String) -> Unit,
+        private val onFirstPageFinished: () -> Unit,
     ) : WebViewClient() {
+
+        private var firstFinishPending = true
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            if (firstFinishPending) {
+                firstFinishPending = false
+                onFirstPageFinished()
+            }
+        }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()

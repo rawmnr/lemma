@@ -94,6 +94,8 @@ export function AskPanel({
 }) {
   // The panel is keyed by the full anchor (document/revision/block) in the
   // parent, so every state below belongs to exactly one semantic anchor.
+  const answerEndRef = useRef<HTMLDivElement | null>(null);
+  const previousTurnCountRef = useRef(0);
   const anchorKey = `${documentId}/${revisionId}/${block.id}`;
   const [question, setQuestion] = useState("");
   // Stable idempotency key for the current logical submission, scoped to the
@@ -575,6 +577,20 @@ export function AskPanel({
     }
   }
 
+  // Scroll newly arrived answers or conversation turns into view inside the panel.
+  useEffect(() => {
+    const turnCount = detail?.turns.length ?? 0;
+    const hasNewTurn = turnCount > previousTurnCountRef.current;
+    previousTurnCountRef.current = turnCount;
+    if (
+      hasNewTurn ||
+      pendingTurn?.run.status === "succeeded" ||
+      pendingTurn?.run.status === "failed"
+    ) {
+      answerEndRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [detail?.turns.length, pendingTurn?.run.status]);
+
   return (
     <aside
       className="ask-panel"
@@ -607,6 +623,12 @@ export function AskPanel({
           rows={3}
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+              event.preventDefault();
+              void submit();
+            }
+          }}
           placeholder="Ask about the selected passage…"
         />
         <div className="ask-voice">
@@ -862,6 +884,7 @@ export function AskPanel({
           </ul>
         </div>
       )}
+      <div ref={answerEndRef} />
     </aside>
   );
 }
