@@ -77,6 +77,19 @@ class SelectionResolveTest {
     }
 
     @Test
+    fun latestStrokeResolvesIndependentlyFromEarlierStrokes() {
+        val sheet = Sheet()
+        val s1 = stroke("s1", Point(0.25f, 0.5f), Point(0.35f, 0.5f))
+        val s2 = stroke("s2", Point(0.65f, 0.5f), Point(0.75f, 0.5f))
+        sheet.append(s1)
+        sheet.append(s2)
+        // Resolving only the newly committed stroke must pick b2 without merging b1.
+        val selection = select(sheet, blocks, ReaderInk.MARGIN_LEFT, setOf(s2.id))
+        assertEquals(listOf("b2"), selection.blocks.map { it.id })
+        assertEquals(1, selection.strokes.size)
+    }
+
+    @Test
     fun eraserRemovesVisibilityAndUnselects() {
         val sheet = Sheet()
         sheet.append(stroke("s1", Point(0.25f, 0.5f), Point(0.35f, 0.5f)))

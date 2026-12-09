@@ -144,12 +144,12 @@ C:\tools\android-sdk\platform-tools\adb.exe -s C1084226 logcat -d -s LemmaReader
 | Champ | Valeur |
 |---|---|
 | Appareil / firmware | `Go103` / `2026-05-19_22-31_4.2-rel_0519_c76f35ce8` |
-| APK (`org.lemma.app.onyx`) SHA-256 | `01b53eea4288bbb661297af172efc5a281bceec35919f7a779d3975d82e489c6` |
-| Étape 1 — Tracé brut ONYX & latence | _PASS / FAIL + notes_ |
-| Étape 2 — Stylet/doigt/paume/contrôles | _PASS / FAIL + notes_ |
-| Étape 3 — Gomme physique | _PASS / FAIL / N/A + notes_ |
-| Étape 4 — Ask (simple / ambiguïté / vide) | _PASS / FAIL + notes_ |
-| Étape 5 — Clear ink (2 temps) | _PASS / FAIL + notes_ |
-| Étape 6 — Persistance nav + force-stop | _PASS / FAIL + notes_ |
-| Étape 7 — Hors-ligne + isolation comptes | _PASS / FAIL + notes_ |
-| Étape 8 — Ghosting / panneau e-ink | _Observations_ |
+| APK (`org.lemma.app.onyx`) SHA-256 | `eae27b278f544720ab28dcdf7c1fd7ad7d26bb600964c0e34fd797bbc4472753` |
+| Étape 1 — Tracé brut ONYX & latence | PASS (tracé physique OK ; mesure 120 fps vs Notes encore ouverte) |
+| Étape 2 — Stylet/doigt/paume/contrôles | PASS paume + boutons stylet ; swipe horizontal ajouté & validé par `adb input swipe` (à re-valider au doigt) |
+| Étape 3 — Gomme physique | SKIPPED (stylet sans gomme physique) |
+| Étape 4 — Ask (simple / ambiguïté / vide) | PASS après correctif : `ReaderInk.onStroke` résout `setOf(stroke.id)` (dernier trait uniquement) au lieu de l'union des traits |
+| Étape 5 — Clear ink (2 temps) | PASS |
+| Étape 6 — Persistance nav + force-stop | PASS |
+| Étape 7 — Hors-ligne + isolation comptes | PASS |
+| Étape 8 — Ghosting / panneau e-ink | _Observations à compléter lors d'une session prolongée_ |

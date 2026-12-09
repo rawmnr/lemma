@@ -303,4 +303,104 @@ class ReaderInkIntegrationTest : TestCase() {
         assertEquals("\"undefined\"", evilHasBridge.get())
         onMain { wv.destroy() }
     }
+
+    fun testSecondStrokeResolvesLatestBlockWithoutMergingEarlierStroke() {
+        val origin = "https://a.example"
+        val pageReady = CountDownLatch(1)
+        val wv = onMain { WebView(context).apply { settings.javaScriptEnabled = true } }
+        val log = LabLog()
+        val (stage, controller, ink) = onMain {
+            val s = InkStage(context)
+            val c = View(context)
+            lateinit var rInk: ReaderInk
+            val bridge = InkBridge(wv, origin, { msg -> rInk.onMessage(msg) }, { log.event(it) })
+            bridge.attach()
+            val iv = InkView(context, log) { stroke -> rInk.onStroke(stroke) }
+            iv.inputEligible = false
+            s.attach(c, iv)
+            s.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            s.layout(0, 0, 1000, 2000)
+            rInk = ReaderInk(testRoot, s, bridge, log, origin)
+            rInk.start()
+            rInk.onResume()
+            rInk.onWindowFocus(true)
+            Triple(s, rInk, iv)
+        }
+        onMain {
+            wv.webViewClient = object : android.webkit.WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    pageReady.countDown()
+                }
+            }
+            wv.loadDataWithBaseURL(
+                "$origin/",
+                """
+                <html><body><script>
+                window.__selections = [];
+                window.lemmaInk.addEventListener('message', (e) => {
+                  const msg = JSON.parse(e.data);
+                  if (msg.type === 'selection') window.__selections.push(msg.blocks);
+                });
+                window.lemmaInk.postMessage(JSON.stringify({v:1,type:'hello',accountId:'u1',documentId:'d1',revisionId:'r1'}));
+                </script></body></html>
+                """.trimIndent(),
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+        assertTrue(pageReady.await(10, TimeUnit.SECONDS))
+        onMain { controller.onMessage(pageMsg("page-1")) }
+        waitUntil("page-1 ready for two-stroke selection test") { ink.inputEligible && ink.geometry != null }
+
+        fun drawAt(yPx: Float) {
+            onMain {
+                if (ink.nativeCandidate) {
+                    val g = checkNotNull(ink.geometry)
+                    val p1 = Point(400f, yPx)
+                    val p2 = Point(600f, yPx + 10f)
+                    ink.commitRaw(
+                        Tool.PEN,
+                        mutableListOf(
+                            Sample(g.normalize(p1), 100L, 0.5f, p1),
+                            Sample(g.normalize(p2), 116L, 0.5f, p2),
+                        ),
+                    )
+                } else {
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, yPx))
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, 600f, yPx + 10f))
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, yPx + 10f))
+                }
+            }
+        }
+
+        // Stroke 1 on b1 (y in 0.1..0.3 -> 200..600 px), then stroke 2 on b2 (y in 0.6..0.8 -> 1200..1600 px).
+        drawAt(400f)
+        drawAt(1400f)
+        var latest = ""
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            val resRef = AtomicReference<String?>()
+            val evalLatch = CountDownLatch(1)
+            onMain {
+                wv.evaluateJavascript("JSON.stringify(window.__selections)") { res ->
+                    resRef.set(res)
+                    evalLatch.countDown()
+                }
+            }
+            assertTrue(evalLatch.await(2, TimeUnit.SECONDS))
+            val decoded = resRef.get()?.trim('"')?.replace("\\\"", "\"") ?: ""
+            latest = decoded
+            if (decoded == "[[\"b1\"],[\"b2\"]]") break
+            Thread.sleep(50)
+        }
+        assertEquals("[[\"b1\"],[\"b2\"]]", latest)
+        onMain {
+            controller.onDestroy()
+            wv.destroy()
+        }
+    }
 }

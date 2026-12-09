@@ -133,13 +133,28 @@ ADB-driven checks against the connected physical BOOX Go 10.3 (`C1084226`, model
     `ONYX session` `TouchHelper` (`limitRect Rect(297, 305 - 1563, 2109)`) initialize
     immediately on lesson entry, tear down cleanly when the Ask panel opens, and reopen
     cleanly when it closes.
+  - **Maintainer physical pen test (`org.lemma.app.onyx`, 2026-12-09)** — steps 1, 2
+    (palm rejection + stylus button taps), 4 (single-block Ask, one-shot multi-block
+    ambiguity, out-of-block no-match), 5 (2-step Clear ink), 6 (navigation + force-stop
+    restore), and 7 (offline reopen + account isolation) PASS; step 3 (physical eraser)
+    skipped (stylus has no eraser). Two maintainer-reported defects fixed and verified
+    afterwards:
+    1. **Last-stroke selection**: drawing a second stroke on a different block previously
+       resolved the union of all page strokes (`select(sheet, blocks, MARGIN_LEFT)`),
+       triggering false ambiguity; `ReaderInk.onStroke` now passes `setOf(stroke.id)` so
+       only the newly committed stroke resolves (`SelectionResolveTest` 7/7,
+       `ReaderInkIntegrationTest` 3/3 -> 10/10 total on-device tests pass on both APKs).
+    2. **Finger swipe page turns**: added horizontal touch-swipe navigation on
+       `article.reader-page` (`DocumentView.tsx`, ignoring stylus/multi-touch/scrollable
+       blocks/text selection), verified live on `org.lemma.app.onyx` (`Page 1 of 9` →
+       swipe left → `Page 2 of 9` → swipe right → `Page 1 of 9`).
 - Observation: newly installed third-party APKs on this BOOX firmware start frozen
   (`enabled=3`, `DISABLED_UNTIL_USED`), causing `am start` from the shell to report
   `Error type 3` until launched from the launcher icon or enabled via `pm enable`.
 
-Not claimed: physical pen latency, panel quality, eraser behavior, palm rejection or
-ONYX raw-input behavior on the device — the ONYX APK (`org.lemma.app.onyx`) has not yet
-been exercised with real pen input.
+Not claimed: objective 120-fps latency vs stock Notes, physical eraser behavior, or
+sustained panel ghosting observations — these remain open; the branch stays experimental
+until the two follow-up fixes are re-checked with physical pen & finger on-device.
 
 ## Guided physical pen test (for the maintainer, with the device connected)
 

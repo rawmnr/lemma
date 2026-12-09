@@ -274,7 +274,9 @@ internal class ReaderInk(
         dirty = true
         persistCurrent()
         if (stroke.tool == Tool.PEN && blocks.isNotEmpty()) {
-            val selection = select(sheet, blocks, MARGIN_LEFT)
+            // Resolve only the newly committed stroke so earlier annotations on
+            // other blocks never bleed into an unwanted ambiguity prompt.
+            val selection = select(sheet, blocks, MARGIN_LEFT, setOf(stroke.id))
             bridge.post(InkMessages.Out.Selection(selection.blocks.map { it.id }, selection.strokes.size))
         }
     }

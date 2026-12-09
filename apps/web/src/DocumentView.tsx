@@ -1,4 +1,11 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type TouchEvent,
+} from "react";
 import type { DocumentAst } from "@lemma/contracts";
 import katex from "katex";
 import katexCss from "katex/dist/katex.min.css?inline";
@@ -172,6 +179,10 @@ function Reader({
   const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
   const [inkNote, setInkNote] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
+    null,
+  );
+  const suppressClickUntilRef = useRef(0);
   const blocksById = useMemo(
     () => new Map(ast.blocks.map((block) => [block.id, block])),
     [ast.blocks],
@@ -456,6 +467,72 @@ function Reader({
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;
+
+  const hasScrollableXAncestor = (target: EventTarget | null): boolean => {
+    let node = target instanceof HTMLElement ? target : null;
+    while (node && node !== articleRef.current) {
+      if (node.scrollWidth > node.clientWidth + 2) return true;
+      node = node.parentElement;
+    }
+    return false;
+  };
+
+  const onPageTouchStart = (event: TouchEvent<HTMLElement>) => {
+    if (
+      !layout ||
+      selectedBlockId ||
+      (inkCandidates && inkCandidates.length > 0)
+    ) {
+      swipeStartRef.current = null;
+      return;
+    }
+    if (event.touches.length !== 1) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = event.touches[0] as
+      ((typeof event.touches)[number] & { touchType?: string }) | undefined;
+    if (!touch || touch.touchType === "stylus") {
+      swipeStartRef.current = null;
+      return;
+    }
+    if (hasScrollableXAncestor(event.target)) {
+      swipeStartRef.current = null;
+      return;
+    }
+    swipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+    };
+  };
+
+  const onPageTouchMove = (event: TouchEvent<HTMLElement>) => {
+    if (event.touches.length > 1) swipeStartRef.current = null;
+  };
+
+  const onPageTouchEnd = (event: TouchEvent<HTMLElement>) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !layout) return;
+    if (window.getSelection()?.toString()) return;
+    const touch = event.changedTouches[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.time;
+    if (dt > 700 || Math.abs(dx) < 60 || Math.abs(dx) <= Math.abs(dy) * 1.5) {
+      return;
+    }
+    if (dx < 0 && page < layout.pages.length - 1) {
+      suppressClickUntilRef.current = Date.now() + 350;
+      setPosition({ layoutId: layout.id, page: page + 1 });
+    } else if (dx > 0 && page > 0) {
+      suppressClickUntilRef.current = Date.now() + 350;
+      setPosition({ layoutId: layout.id, page: page - 1 });
+    }
+  };
+
   return (
     <>
       <style>{katexCss}</style>
@@ -573,6 +650,12 @@ function Reader({
         data-layout-id={layout?.id}
         data-page-id={current?.id}
         aria-label={`Page ${page + 1} of ${layout?.pages.length ?? "…"}`}
+        onTouchStart={onPageTouchStart}
+        onTouchMove={onPageTouchMove}
+        onTouchEnd={onPageTouchEnd}
+        onTouchCancel={() => {
+          swipeStartRef.current = null;
+        }}
       >
         {visible.map(({ id, element, key }) => (
           <div
@@ -586,7 +669,10 @@ function Reader({
             data-geometry={id ? JSON.stringify(current?.blocks[id]) : undefined}
             onClick={
               id && askEnabled
-                ? () => setSelectedBlockId(selectedBlockId === id ? null : id)
+                ? () => {
+                    if (Date.now() < suppressClickUntilRef.current) return;
+                    setSelectedBlockId(selectedBlockId === id ? null : id);
+                  }
                 : undefined
             }
             key={key}
