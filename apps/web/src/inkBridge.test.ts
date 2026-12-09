@@ -81,6 +81,7 @@ describe("inkBridge availability", () => {
     sendLeave();
     sendClear();
     sendLogout();
+    sendLogout("u1");
     expect(port.posted.map((raw) => JSON.parse(raw))).toEqual([
       {
         v: 1,
@@ -92,6 +93,7 @@ describe("inkBridge availability", () => {
       { v: 1, type: "leave" },
       { v: 1, type: "clear" },
       { v: 1, type: "logout" },
+      { v: 1, type: "logout", accountId: "u1" },
     ]);
   });
 });

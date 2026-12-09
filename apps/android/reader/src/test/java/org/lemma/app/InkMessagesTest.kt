@@ -60,7 +60,10 @@ class InkMessagesTest {
     fun parsesLeaveAndLogout() {
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"leave"}""").getOrThrow() is InkMessages.In.Leave)
         assertTrue(InkMessages.parseIn("""{"v":1,"type":"clear"}""").getOrThrow() is InkMessages.In.Clear)
-        assertTrue(InkMessages.parseIn("""{"v":1,"type":"logout"}""").getOrThrow() is InkMessages.In.Logout)
+        val bareLogout = InkMessages.parseIn("""{"v":1,"type":"logout"}""").getOrThrow() as InkMessages.In.Logout
+        assertNull(bareLogout.accountId)
+        val scopedLogout = InkMessages.parseIn("""{"v":1,"type":"logout","accountId":"user-1"}""").getOrThrow() as InkMessages.In.Logout
+        assertEquals("user-1", scopedLogout.accountId)
         val panel = InkMessages.parseIn("""{"v":1,"type":"panel","open":true}""").getOrThrow() as InkMessages.In.Panel
         assertTrue(panel.open)
         assertTrue((InkMessages.parseIn("""{"v":1,"type":"panel"}""").getOrThrow() as InkMessages.In.Panel).open.not())

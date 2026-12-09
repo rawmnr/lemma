@@ -14,8 +14,11 @@ internal object InkScope {
 
     fun inkRoot(filesDir: File): File = File(filesDir, "ink")
 
+    fun originDir(filesDir: File, origin: String): File =
+        File(inkRoot(filesDir), sha256(origin))
+
     fun accountDir(filesDir: File, origin: String, accountId: String): File =
-        File(File(inkRoot(filesDir), sha256(origin)), sha256(accountId))
+        File(originDir(filesDir, origin), sha256(accountId))
 
     private fun sha256(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))

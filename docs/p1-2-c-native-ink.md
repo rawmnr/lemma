@@ -16,7 +16,9 @@ New production wiring in `:reader` (`org.lemma.app`):
 
 - `InkStage` — a FrameLayout stacking the WebView below and the lab `InkView` above.
   Touch routing separates pen from finger by pointer **tool type** (`TOOL_TYPE_STYLUS` /
-  `TOOL_TYPE_ERASER` → ink; everything else → WebView). Source bits are not used for
+  `TOOL_TYPE_ERASER` → ink when the overlay is visible/eligible and the gesture starts
+  inside the page rect; everything else — including pen taps on page controls, the
+  ambiguity chooser and the Ask panel — → WebView). Source bits are not used for
   this: on the Go103 digitizer `SOURCE_TOUCHSCREEN & SOURCE_STYLUS != 0`, which the
   on-device instrumentation caught.
 - `InkBridge` — the only page→native channel: one `WebMessageListener` port
@@ -80,11 +82,25 @@ ADB-driven checks against the connected physical BOOX Go 10.3 (`C1084226`, model
 `Go103`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, served over
 `https://192.168.1.196:8443` with a test-CA cert covering the LAN/Tailscale IPs):
 
-- `:reader:connectedDebugAndroidTest` — 4/4 synthetic `MotionEvent` tests pass on-device
-  (`InkStageTouchTest`: pen routes to ink and commits, finger routes to WebView and never
-  draws, eraser/combined-source tool-type routing). **These are synthetic events, not
-  physical EMR/ONYX input.**
-- Both reader APKs (`org.lemma.app`, `org.lemma.app.onyx`) install successfully.
+- `:reader:connectedDebugAndroidTest` — **9/9 tests pass on-device on both variants**
+  (baseline `org.lemma.app` and `-PonyxSdk=true` `org.lemma.app.onyx`):
+  - `InkStageTouchTest` (7/7): pen-inside-page routing & commit, finger-to-WebView routing,
+    combined-source/eraser tool-type routing, plus pen-tap passthrough to WebView when the
+    overlay is hidden or when touching controls outside the page rect.
+  - `ReaderInkIntegrationTest` (2/2): CSS→view→normalized coordinate transforms with 2×
+    density scaling and scroll offset, persistence across page navigation and simulated
+    process restart, stale async `loadAsync` rejection on rapid page switch, panel
+    hide/restore, origin & account isolation, explicit Clear, scoped logout wipe after
+    `leave`, and real-`WebView` `window.lemmaInk` origin restriction (`https://a.example`
+    accepted vs `https://evil.example` undefined). On the ONYX variant on the Go 10.3,
+    `TouchHelper` initializes raw drawing (`backend ONYX`), suppresses duplicate
+    `MotionEvent` capture (`nativeCandidate == true`), and commits via `commitRaw`.
+  **These are synthetic / software-driven checks, not physical EMR/ONYX pen validation.**
+- Both reader APKs (`org.lemma.app`, `org.lemma.app.onyx`) install and verify cleanly via
+  `dumpsys package` (the ONYX manifest merger bug where `src/onyx/AndroidManifest.xml`
+  previously dropped `MainActivity` and `INTERNET` was fixed using `appClass` manifest
+  placeholder + `tools:replace` + permission removal; extraneous ONYX SDK permissions are
+  stripped so only `INTERNET` and `RECORD_AUDIO` remain).
 - **Real pen input (maintainer-driven, baseline APK `org.lemma.app`)**: the bridge
   attaches for the configured origin, `hello`/`page` envelopes are accepted
   (`Page … accepted: N blocks`), and pen strokes commit through the Android

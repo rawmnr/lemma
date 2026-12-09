@@ -65,9 +65,11 @@ internal class InkBridge(
                         log("Rejected empty ink message")
                         return
                     }
-                    reply = replyProxy
                     InkMessages.parseIn(raw).fold(
-                        onSuccess = onMessage,
+                        onSuccess = { parsed ->
+                            reply = replyProxy
+                            onMessage(parsed)
+                        },
                         onFailure = { log("Rejected malformed ink message: ${it.message}") },
                     )
                 }

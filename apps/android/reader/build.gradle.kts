@@ -24,7 +24,6 @@ android.sourceSets.named("main") {
 
         // Reader-side ONYX process init (hidden-API exemptions before TouchHelper).
         java.srcDir("src/onyx/java")
-        manifest.srcFile("src/onyx/AndroidManifest.xml")
     }
 }
 
@@ -48,6 +47,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         manifestPlaceholders["appLabel"] = if (onyxSdk) "LEMMA READER ONYX" else "LEMMA READER"
+        manifestPlaceholders["appClass"] =
+            if (onyxSdk) "org.lemma.app.OnyxReaderApplication" else "android.app.Application"
     }
 
     compileOptions {

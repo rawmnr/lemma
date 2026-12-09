@@ -21,6 +21,8 @@ internal class InkStage(context: Context) : FrameLayout(context) {
     lateinit var ink: InkView
         private set
 
+    private var activeTarget: View? = null
+
     fun attach(content: View, ink: InkView) {
         check(!::content.isInitialized) { "InkStage already attached" }
         this.content = content
@@ -30,8 +32,23 @@ internal class InkStage(context: Context) : FrameLayout(context) {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        val target = if (isPenEvent(event)) ink else content
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            activeTarget = if (shouldRouteToInk(event)) ink else content
+        }
+        val target = activeTarget ?: if (shouldRouteToInk(event)) ink else content
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            activeTarget = null
+        }
         return target.dispatchTouchEvent(event)
+    }
+
+    private fun shouldRouteToInk(event: MotionEvent): Boolean {
+        if (!isPenEvent(event)) return false
+        if (ink.visibility != View.VISIBLE || !ink.inputEligible) return false
+        val page = ink.geometry?.page ?: return false
+        val index = event.actionIndex
+        return page.contains(org.lemma.hardwarelab.Point(event.getX(index), event.getY(index)))
     }
 
     companion object {

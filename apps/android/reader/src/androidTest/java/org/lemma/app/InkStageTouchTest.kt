@@ -96,4 +96,41 @@ class InkStageTouchTest : TestCase() {
         assertFalse(InkStage.isPenEvent(event(MotionEvent.ACTION_DOWN, 1f, 1f,
             InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER)))
     }
+
+    fun testPenTapWhenOverlayHiddenRoutesToContent() {
+        val (stage, content) = stage()
+        stage.ink.visibility = View.INVISIBLE
+        stage.ink.inputEligible = false
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_DOWN, 200f, 200f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_UP, 200f, 200f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertEquals("pen tap while Ask/dialog is open must reach WebView content", 2, content.events.get())
+        assertEquals("hidden overlay must not commit strokes", 0, stage.ink.sheet.strokes.size)
+    }
+
+    fun testPenTapOutsidePageRoutesToContent() {
+        val (stage, content) = stage()
+        stage.ink.geometry = PageGeometry(Bounds(100f, 200f, 900f, 900f))
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_DOWN, 150f, 50f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_UP, 150f, 50f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertEquals("pen tap on page controls outside page rect must reach WebView", 2, content.events.get())
+        assertEquals(0, stage.ink.sheet.strokes.size)
+    }
+
+    fun testPenStrokeStartingInsidePageStaysRoutedToInk() {
+        val (stage, content) = stage()
+        stage.ink.geometry = PageGeometry(Bounds(100f, 200f, 900f, 900f))
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_DOWN, 300f, 300f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        // Wanders outside page rect during move/up -> stays latched on ink, never leaks to content.
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_MOVE, 300f, 50f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        stage.dispatchTouchEvent(event(MotionEvent.ACTION_UP, 300f, 50f,
+            InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertEquals(0, content.events.get())
+        assertEquals(1, stage.ink.sheet.strokes.size)
+    }
 }

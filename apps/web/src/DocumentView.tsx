@@ -371,11 +371,13 @@ function Reader({
           setInkNote("No text block matched that ink selection.");
         }
       } else if (message.type === "inkState") {
-        setInkNote(
-          message.enabled
-            ? (message.reason ?? "Ink enabled")
-            : `Ink paused${message.reason ? `: ${message.reason}` : ""}`,
-        );
+        if (!message.enabled) {
+          setInkNote(
+            `Ink paused${message.reason ? `: ${message.reason}` : ""}`,
+          );
+        } else {
+          setInkNote((prev) => (prev?.startsWith("Ink paused") ? null : prev));
+        }
       } else if (message.type === "error") {
         setInkNote(message.message);
       }
@@ -388,11 +390,14 @@ function Reader({
     setInkNote(null);
   }, [documentId, revisionId, page]);
 
-  // While the Ask panel is open, tell the native overlay to hide itself so ink
-  // never covers the panel (strokes are stored page-normalized and reappear on close).
+  // While the Ask panel or ambiguity chooser is open, tell the native overlay to
+  // hide itself so ink never covers it and pen taps reach the dialog (strokes are
+  // stored page-normalized and reappear on close).
+  const overlayDialogOpen =
+    !!selectedBlockId || (inkCandidates !== null && inkCandidates.length > 0);
   useEffect(() => {
-    if (shellInk) sendPanel(!!selectedBlockId);
-  }, [shellInk, selectedBlockId]);
+    if (shellInk) sendPanel(overlayDialogOpen);
+  }, [shellInk, overlayDialogOpen]);
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;

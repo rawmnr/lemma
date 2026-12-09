@@ -65,7 +65,7 @@ export type InkInMessage =
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
   | { v: 1; type: "panel"; open: boolean }
-  | { v: 1; type: "logout" };
+  | { v: 1; type: "logout"; accountId?: string | null };
 
 export type InkOutMessage =
   | { v: 1; type: "ready"; onyxAvailable: boolean }
@@ -200,8 +200,12 @@ export function sendPanel(open: boolean): void {
 }
 
 /** Explicit sign-out: asks the shell to wipe the scoped local ink. */
-export function sendLogout(): void {
-  post({ v: VERSION, type: "logout" });
+export function sendLogout(accountId?: string | null): void {
+  post(
+    accountId === undefined
+      ? { v: VERSION, type: "logout" }
+      : { v: VERSION, type: "logout", accountId },
+  );
 }
 
 /** Validates a native→web envelope; returns null for anything unexpected. */

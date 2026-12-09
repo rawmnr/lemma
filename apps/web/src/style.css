@@ -826,26 +826,35 @@ html[data-lemma-shell="android"] .reader-page {
   margin: 0 0 12px;
 }
 
-/* P1.2-C ink-driven Ask (Android shell): ambiguity chooser and status note. */
+/* P1.2-C ink-driven Ask (Android shell): fixed overlays so document geometry never shifts. */
 .ink-candidates {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  width: min(360px, calc(100vw - 32px));
+  z-index: 20;
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
+  flex-direction: column;
+  gap: 8px;
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: #fff;
   color: var(--fg);
-  padding: 8px 10px;
-  margin: 0 0 10px;
+  padding: 12px;
+  box-shadow: 0 2px 8px #24231f12;
   font-size: 13px;
 }
 .ink-note {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  max-width: min(360px, calc(100vw - 32px));
+  z-index: 15;
   display: flex;
   gap: 8px;
   align-items: center;
   justify-content: space-between;
   border: 1px dashed var(--border);
+  background: #fff;
   padding: 6px 10px;
-  margin: 0 0 10px;
   font-size: 13px;
 }

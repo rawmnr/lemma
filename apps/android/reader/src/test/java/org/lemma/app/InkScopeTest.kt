@@ -17,10 +17,12 @@ class InkScopeTest {
     @Test
     fun accountDirIsScopedByOriginAndAccount() {
         val filesDir = temp.newFolder("files")
+        val o1 = InkScope.originDir(filesDir, "https://a.example")
         val a1 = InkScope.accountDir(filesDir, "https://a.example", "user-1")
         val a2 = InkScope.accountDir(filesDir, "https://a.example", "user-2")
         val b1 = InkScope.accountDir(filesDir, "https://b.example:8443", "user-1")
         assertTrue(a1.path.startsWith(File(filesDir, "ink").path))
+        assertEquals(o1, a1.parentFile)
         assertNotEquals(a1, a2) // account isolation
         assertNotEquals(a1, b1) // origin isolation
         // hashed directory names, 64 hex chars, never the raw strings

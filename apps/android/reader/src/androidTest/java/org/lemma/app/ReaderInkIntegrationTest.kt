@@ -1,0 +1,300 @@
+package org.lemma.app
+
+import android.os.Handler
+import android.os.Looper
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.webkit.WebView
+import androidx.test.platform.app.InstrumentationRegistry
+import junit.framework.TestCase
+import org.lemma.hardwarelab.InkView
+import org.lemma.hardwarelab.LabLog
+import org.lemma.hardwarelab.Point
+import org.lemma.hardwarelab.Sample
+import org.lemma.hardwarelab.Tool
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * On-device Android instrumentation tests for the P1.2-C reader ink integration.
+ *
+ * Exercises synthetic MotionEvent strokes, CSS->view->normalized coordinate
+ * transforms (including scroll offsets), navigation & process-restart persistence
+ * via PageStore/AtomicPageWriter, stale async page loads, origin & account
+ * isolation, scoped logout wipe, explicit Clear, and selection resolution.
+ */
+class ReaderInkIntegrationTest : TestCase() {
+
+    private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private lateinit var testRoot: File
+
+    override fun setUp() {
+        super.setUp()
+        testRoot = File(context.cacheDir, "reader-ink-it-${System.nanoTime()}").apply { mkdirs() }
+    }
+
+    override fun tearDown() {
+        testRoot.deleteRecursively()
+        super.tearDown()
+    }
+
+    private fun <T> onMain(block: () -> T): T {
+        val ref = AtomicReference<Result<T>>()
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            ref.set(runCatching(block))
+            latch.countDown()
+        }
+        assertTrue("main-thread action timed out", latch.await(10, TimeUnit.SECONDS))
+        return ref.get().getOrThrow()
+    }
+
+    private fun waitUntil(description: String, timeoutMs: Long = 5000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (onMain(condition)) return
+            Thread.sleep(25)
+        }
+        fail("Timed out waiting for: $description")
+    }
+
+    private fun penEvent(action: Int, x: Float, y: Float): MotionEvent {
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_STYLUS
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = 0.5f
+        })
+        return MotionEvent.obtain(0L, 0L, action, 1, props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_STYLUS, 0)
+    }
+
+    private fun pageMsg(
+        pageId: String,
+        pageRect: List<Double> = listOf(0.0, 0.0, 500.0, 1000.0),
+        scrollY: Double = 0.0,
+    ) = InkMessages.In.Page(
+        layoutId = "rev1-layout",
+        pageId = pageId,
+        viewportW = 500.0,
+        viewportH = 1000.0,
+        page = pageRect,
+        scrollX = 0.0,
+        scrollY = scrollY,
+        blocks = listOf(
+            InkMessages.BlockMsg("b1", "first", listOf(0.1, 0.1, 0.9, 0.3)),
+            InkMessages.BlockMsg("b2", "second", listOf(0.1, 0.6, 0.9, 0.8)),
+        ),
+    )
+
+    private fun createController(origin: String): Triple<InkStage, ReaderInk, InkView> = onMain {
+        val log = LabLog()
+        val stage = InkStage(context)
+        val content = View(context)
+        val wv = WebView(context)
+        val bridge = InkBridge(wv, origin, {}, { log.event(it) })
+        lateinit var controller: ReaderInk
+        val ink = InkView(context, log) { stroke -> controller.onStroke(stroke) }
+        ink.inputEligible = false
+        stage.attach(content, ink)
+        // Lay out at 1000x2000 native px (2x the 500x1000 CSS viewport) so density scaling is exercised.
+        stage.measure(
+            View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+        )
+        stage.layout(0, 0, 1000, 2000)
+        controller = ReaderInk(testRoot, stage, bridge, log, origin)
+        controller.start()
+        controller.onResume()
+        controller.onWindowFocus(true)
+        Triple(stage, controller, ink)
+    }
+
+    fun testCoordinateTransformScrollNavigationRestartIsolationAndClear() {
+        val originA = "https://a.example"
+        val originB = "https://b.example"
+        val (stage, controller, ink) = createController(originA)
+
+        // 1. User 1 opens page-1, scrolled by 100 CSS px (getBoundingClientRect top=-100..900).
+        //    In 2x view px, the page rect is [0, -200, 1000, 1800].
+        //    Block b1 is normalized y in [0.1..0.3] -> view y in [0..400].
+        onMain {
+            controller.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1", listOf(0.0, -100.0, 500.0, 900.0), scrollY = 100.0))
+        }
+        waitUntil("page-1 geometry ready") { ink.inputEligible && ink.geometry != null }
+
+        // Draw stroke at view y=200 (normalized y = (200 - (-200)) / 2000 = 0.2 -> hits b1).
+        // When the ONYX hardware session is active on-device (nativeCandidate == true),
+        // InkView suppresses synthetic MotionEvents and commits via commitRaw().
+        val strokeCommitted = onMain {
+            if (ink.nativeCandidate) {
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, 200f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, 220f))
+                assertEquals("ONYX active surface must suppress duplicate MotionEvent strokes", 0, ink.sheet.strokes.size)
+                val g = checkNotNull(ink.geometry)
+                val p1 = Point(400f, 200f)
+                val p2 = Point(600f, 220f)
+                ink.commitRaw(
+                    Tool.PEN,
+                    mutableListOf(
+                        Sample(g.normalize(p1), 100L, 0.5f, p1),
+                        Sample(g.normalize(p2), 116L, 0.5f, p2),
+                    ),
+                )
+            } else {
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, 200f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, 600f, 220f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, 220f))
+                true
+            }
+        }
+        assertTrue("stroke commit must succeed", strokeCommitted)
+        assertEquals(1, onMain { ink.sheet.strokes.size })
+        val firstSampleY = onMain { ink.sheet.strokes.single().samples.first().point.y }
+        assertEquals(0.2f, firstSampleY, 1e-3f)
+
+        // Wait for async AtomicPageWriter flush to disk under originA / user-1.
+        val user1Dir = InkScope.accountDir(testRoot, originA, "user-1")
+        waitUntil("page-1 persisted on disk") {
+            user1Dir.listFiles()?.any { it.name.endsWith(".json") } == true
+        }
+
+        // 2. Navigate to page-2 -> empty sheet, then back to page-1 -> restored stroke.
+        onMain { controller.onMessage(pageMsg("page-2")) }
+        waitUntil("page-2 loaded empty") {
+            ink.geometry != null && ink.sheet.strokes.isEmpty() && ink.inputEligible
+        }
+        onMain { controller.onMessage(pageMsg("page-1")) }
+        waitUntil("page-1 stroke restored after navigation") {
+            ink.sheet.strokes.size == 1 && ink.inputEligible
+        }
+
+        // 3. Simulated process restart: brand-new ReaderInk against same testRoot restores stroke.
+        onMain { controller.onDestroy() }
+        val (_, restarted, restartedInk) = createController(originA)
+        onMain {
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 stroke restored after simulated restart") {
+            restartedInk.sheet.strokes.size == 1
+        }
+
+        // 4. Stale page callback check: rapid switch page-1 (has 1 saved stroke) -> page-2
+        //    must reject the stale page-1 loadAsync callback and settle empty on page-2.
+        onMain {
+            restarted.onMessage(InkMessages.In.Leave)
+            restarted.onMessage(pageMsg("page-1"))
+            restarted.onMessage(pageMsg("page-2"))
+        }
+        waitUntil("rapid switch settles on page-2 with no leaked page-1 strokes") {
+            restartedInk.sheet.strokes.isEmpty() && restartedInk.inputEligible
+        }
+
+        // 4b. Panel hide/restore preserves strokes and suspends capture while open.
+        onMain { restarted.onMessage(pageMsg("page-1")) }
+        waitUntil("page-1 restored before panel test") { restartedInk.sheet.strokes.size == 1 }
+        onMain { restarted.onMessage(InkMessages.In.Panel(true)) }
+        assertEquals(View.INVISIBLE, onMain { restartedInk.visibility })
+        assertFalse(onMain { restartedInk.inputEligible })
+        onMain { restarted.onMessage(InkMessages.In.Panel(false)) }
+        assertEquals(View.VISIBLE, onMain { restartedInk.visibility })
+        assertTrue(onMain { restartedInk.inputEligible })
+        assertEquals(1, onMain { restartedInk.sheet.strokes.size })
+
+        // 5. Account isolation: user-2 on originA sees empty page-1, and originB user-1 sees empty page-1.
+        onMain {
+            restarted.onMessage(InkMessages.In.Hello("user-2", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("user-2 sees empty page-1") {
+            restartedInk.inputEligible && restartedInk.sheet.strokes.isEmpty()
+        }
+        onMain {
+            restarted.onOriginChanged(originB)
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("originB user-1 sees empty page-1") {
+            restartedInk.inputEligible && restartedInk.sheet.strokes.isEmpty()
+        }
+
+        // 6. Explicit Clear clears user-1 on originA and persists the empty sheet.
+        onMain {
+            restarted.onOriginChanged(originA)
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("user-1 page-1 restored before clear") { restartedInk.sheet.strokes.size == 1 }
+        onMain { restarted.onMessage(InkMessages.In.Clear) }
+        assertEquals(0, onMain { restartedInk.sheet.strokes.size })
+
+        // 7. Scoped logout wipes user-1 on originA even after Leave cleared active accountId,
+        //    while leaving user-2 / originB scopes untouched.
+        val user2Dir = InkScope.accountDir(testRoot, originA, "user-2")
+        onMain {
+            user2Dir.mkdirs()
+            File(user2Dir, "keep.json").writeText("{}")
+            restarted.onMessage(InkMessages.In.Leave)
+            restarted.onMessage(InkMessages.In.Logout("user-1"))
+        }
+        waitUntil("user-1 directory wiped on logout") { !user1Dir.exists() }
+        assertTrue("user-2 directory must remain untouched", File(user2Dir, "keep.json").exists())
+        onMain { restarted.onDestroy() }
+    }
+
+    fun testWebViewBridgeOnlyInjectedForConfiguredOrigin() {
+        val allowedOrigin = "https://a.example"
+        val received = AtomicReference<InkMessages.In?>(null)
+        val wv = onMain {
+            WebView(context).apply {
+                settings.javaScriptEnabled = true
+                InkBridge(this, allowedOrigin, { received.set(it) }, {}).attach()
+                loadDataWithBaseURL(
+                    "$allowedOrigin/",
+                    "<html><body><script>if (window.lemmaInk) window.lemmaInk.postMessage(JSON.stringify({v:1,type:'leave'}));</script></body></html>",
+                    "text/html",
+                    "utf-8",
+                    null,
+                )
+            }
+        }
+        waitUntil("allowed origin receives typed message via window.lemmaInk") {
+            received.get() is InkMessages.In.Leave
+        }
+
+        val evilHasBridge = AtomicReference<String?>(null)
+        val evilLoaded = CountDownLatch(1)
+        onMain {
+            wv.webViewClient = object : android.webkit.WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (url.startsWith("https://evil.example")) evilLoaded.countDown()
+                }
+            }
+            wv.loadDataWithBaseURL(
+                "https://evil.example/",
+                "<html><body>ok</body></html>",
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+        assertTrue("evil page load timed out", evilLoaded.await(10, TimeUnit.SECONDS))
+        val latch = CountDownLatch(1)
+        onMain {
+            wv.evaluateJavascript("typeof window.lemmaInk") { result ->
+                evilHasBridge.set(result)
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertEquals("\"undefined\"", evilHasBridge.get())
+        onMain { wv.destroy() }
+    }
+}

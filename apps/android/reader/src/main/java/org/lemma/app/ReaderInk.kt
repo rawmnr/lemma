@@ -89,7 +89,7 @@ internal class ReaderInk(
             is InkMessages.In.Leave -> onLeave()
             is InkMessages.In.Clear -> onClear()
             is InkMessages.In.Panel -> onPanel(message.open)
-            is InkMessages.In.Logout -> onLogout()
+            is InkMessages.In.Logout -> onLogout(message.accountId)
         }
     }
 
@@ -117,6 +117,7 @@ internal class ReaderInk(
             documentId = message.documentId
             revisionId = message.revisionId
         }
+        bridge.post(InkMessages.Out.Ready(org.lemma.hardwarelab.OnyxInk.available))
     }
 
     private fun onPage(message: InkMessages.In.Page) {
@@ -153,7 +154,14 @@ internal class ReaderInk(
             return
         }
         val current = pageKey
-        if (current == key && ink.geometry?.page == geometry.page && blocks == newBlocks) {
+        if (current == key) {
+            if (ink.geometry?.page != geometry.page || blocks != newBlocks) {
+                blocks = newBlocks
+                ink.geometry = geometry
+                backend.updatePage(key, ink, geometry)
+                updateEligibility()
+                log.event("Page ${key.page} geometry updated: ${newBlocks.size} blocks, page ${geometry.page} in view px; backend ${backend.effective}")
+            }
             bridge.post(InkMessages.Out.PageAccepted(key.page))
             return
         }
@@ -221,19 +229,24 @@ internal class ReaderInk(
         }
     }
 
-    private fun onLogout() {
-        val account = accountId ?: return
-        suspendAll("logout")
+    private fun onLogout(targetAccountId: String?) {
+        val account = targetAccountId ?: accountId
+        suspendAll("logout", persist = false)
         val root = InkScope.inkRoot(filesDir)
-        val dir = InkScope.accountDir(filesDir, origin, account)
+        val dir = if (account != null) {
+            InkScope.accountDir(filesDir, origin, account)
+        } else {
+            InkScope.originDir(filesDir, origin)
+        }
         val wiped = InkScope.wipeUnder(root, dir)
-        log.event("Logout: local ink wipe for account scope ${dir.name} on $origin ${if (wiped) "done" else "REFUSED (path guard)"}")
+        executor.execute { InkScope.wipeUnder(root, dir) }
+        log.event("Logout: local ink wipe for scope ${dir.name} on $origin ${if (wiped) "done" else "REFUSED (path guard)"}")
         bridge.post(InkMessages.Out.InkState(false, "signed out"))
     }
 
-    private fun suspendPage() {
+    private fun suspendPage(persist: Boolean = true) {
         generation++
-        persistCurrent()
+        if (persist) persistCurrent()
         ink.inputEligible = false
         backend.clearPage(ink)
         ink.geometry = null
@@ -243,8 +256,8 @@ internal class ReaderInk(
         pageKey = null
     }
 
-    private fun suspendAll(reason: String) {
-        suspendPage()
+    private fun suspendAll(reason: String, persist: Boolean = true) {
+        suspendPage(persist)
         accountId = null
         documentId = null
         revisionId = null

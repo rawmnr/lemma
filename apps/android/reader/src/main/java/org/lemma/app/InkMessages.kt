@@ -54,7 +54,7 @@ internal object InkMessages {
         data class Panel(val open: Boolean) : In
 
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
-        object Logout : In
+        data class Logout(val accountId: String? = null) : In
     }
 
     sealed interface Out {
@@ -91,7 +91,7 @@ internal object InkMessages {
             "leave" -> In.Leave
             "clear" -> In.Clear
             "panel" -> In.Panel(root.optBoolean("open", false))
-            "logout" -> In.Logout
+            "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
     }
