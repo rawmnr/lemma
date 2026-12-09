@@ -1,7 +1,9 @@
 package org.lemma.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
 import android.view.Menu
@@ -10,12 +12,15 @@ import android.view.View
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.PermissionRequest
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -56,6 +61,9 @@ class MainActivity : Activity() {
         private const val UA_TOKEN = "LEMMAApp/1.0"
         /** Fail-closed timeout for asynchronous WebView storage cleanup. */
         private const val WIPE_TIMEOUT_MS = 5000L
+
+        /** Runtime request code for the RECORD_AUDIO permission. */
+        private const val REQUEST_RECORD_AUDIO = 1001
     }
 
     private lateinit var config: ServerConfig
@@ -67,8 +75,17 @@ class MainActivity : Activity() {
     private var webView: WebView? = null
     private var currentOrigin: String? = null
 
+    /** Outstanding WebView audio permission request awaiting the runtime grant. */
+    private var pendingPermissionRequest: PermissionRequest? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (WEB_CONTENTS_DEBUGGING) {
+            // Debug builds only (see DebugFlags): local CDP inspection for
+            // hardware qualification. Must run before the first WebView is
+            // created; never enabled in release artifacts.
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
         setContentView(R.layout.activity_main)
 
         config = ServerConfig(
@@ -114,15 +131,74 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         webView?.onPause()
+        // Lifecycle-safe permission cancellation: never leave a WebView grant
+        // pending while the activity is not in the foreground.
+        cancelPendingPermissionRequest()
         // Persist session cookies so sign-in survives process death.
         CookieManager.getInstance().flush()
         super.onPause()
     }
 
     override fun onDestroy() {
+        cancelPendingPermissionRequest()
         webView?.destroy()
         webView = null
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            val granted =
+                grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val pending = pendingPermissionRequest
+            pendingPermissionRequest = null
+            if (pending != null) {
+                if (granted) pending.grant(pending.resources) else pending.deny()
+            }
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    /** Denies any outstanding WebView permission request, if present. */
+    private fun cancelPendingPermissionRequest() {
+        pendingPermissionRequest?.deny()
+        pendingPermissionRequest = null
+    }
+
+    /**
+     * Applies [MicPermissionGate] to a WebView media permission request: audio
+     * capture only, exact configured HTTPS origin only, and only once the
+     * RECORD_AUDIO runtime permission is held. Everything else is denied.
+     */
+    private fun onPermissionRequest(request: PermissionRequest) {
+        val audioGranted =
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        when (
+            MicPermissionGate.decide(
+                currentOrigin,
+                request.origin?.toString(),
+                request.resources ?: emptyArray(),
+                audioGranted,
+            )
+        ) {
+            MicPermissionGate.Decision.GRANT -> request.grant(request.resources)
+            MicPermissionGate.Decision.DENY -> request.deny()
+            MicPermissionGate.Decision.REQUEST_RUNTIME_PERMISSION -> {
+                // One request at a time; a second concurrent request is denied.
+                cancelPendingPermissionRequest()
+                pendingPermissionRequest = request
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                    REQUEST_RECORD_AUDIO,
+                )
+            }
+        }
     }
 
     @Deprecated("Deprecated in API 33; back handling for minSdk 26 shell.")
@@ -211,7 +287,7 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         wv.webViewClient = LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError)
-        wv.webChromeClient = WebChromeClient()
+        wv.webChromeClient = LemmaWebChromeClient(::onPermissionRequest, ::cancelPendingPermissionRequest)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
             Log.i(TAG, "WebView service worker support present; offline shell enabled")
         } else {
@@ -282,6 +358,26 @@ class MainActivity : Activity() {
         }
         cookieManager.removeAllCookies { cookieDone(it) }
         cookieManager.removeSessionCookies { cookieDone(true) }
+    }
+
+    /**
+     * Forwards WebView media permission requests to the activity gate and
+     * clears the pending request when the page cancels it. No other
+     * WebChromeClient behavior is changed.
+     */
+    private class LemmaWebChromeClient(
+        private val onRequest: (PermissionRequest) -> Unit,
+        private val onRequestCanceled: () -> Unit,
+    ) : WebChromeClient() {
+
+        override fun onPermissionRequest(request: PermissionRequest) {
+            onRequest(request)
+        }
+
+        override fun onPermissionRequestCanceled(request: PermissionRequest) {
+            onRequestCanceled()
+            super.onPermissionRequestCanceled(request)
+        }
     }
 
     private class LemmaWebViewClient(

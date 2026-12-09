@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      Debug-only: additionally trust user-installed certificate anchors so a
+      disposable test deployment fronted by a locally trusted CA can be
+      qualified on a physical device over HTTPS without bypassing TLS.
+      Release builds do not include this file and trust system anchors only.
+    -->
+    <application android:networkSecurityConfig="@xml/network_security_config" />
+</manifest>
