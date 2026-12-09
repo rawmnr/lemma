@@ -6,6 +6,8 @@ on:
       - apps/android/**
       - .github/workflows/android.yml
   push:
+    branches:
+      - main
     paths:
       - apps/android/**
       - .github/workflows/android.yml
@@ -50,12 +52,13 @@ jobs:
         working-directory: apps/android
         run: |
           if [ "${{ matrix.variant }}" = "onyx" ]; then
-            bash ./gradlew -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
+            bash ./gradlew --max-workers=2 -PonyxSdk=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
           else
-            bash ./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest
+            bash ./gradlew --max-workers=2 testDebugUnitTest assembleDebug assembleDebugAndroidTest
           fi
 
   reader:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +89,7 @@ jobs:
         working-directory: apps/android
         run: |
           if [ "${{ matrix.variant }}" = "onyx" ]; then
-            bash ./gradlew -PonyxSdk=true :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
+            bash ./gradlew --max-workers=2 -PonyxSdk=true :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
           else
-            bash ./gradlew :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
+            bash ./gradlew --max-workers=2 :reader:testDebugUnitTest :reader:assembleDebug :reader:assembleDebugAndroidTest
           fi
