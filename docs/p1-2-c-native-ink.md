@@ -56,9 +56,12 @@ the Ask panel remains a separate overlay and block selection stays visual-only.
 cancels in the ratio. Stored strokes are page-normalized (0..1 of the page rect), so
 they survive scroll, relayout and restarts. `getBoundingClientRect()` already includes
 scroll offsets; native never adds `scrollX/Y` again (both are covered by
-`InkGeometryTest`, including a scrolled-page case). Block boxes arrive page-normalized
-from the web layout (`ReaderLayout`), so no CSS↔native conversion is needed for
-selection resolution.
+`InkGeometryTest`, including a scrolled-page case). Block boxes are measured by the web
+reader directly against the visible page element (`<article class="reader-page">`), i.e.
+**the same reference frame as the ink rect** — the layout's hidden measure flow
+(`ReaderLayout`) uses a different origin and must not be used for the bridge, otherwise
+selection matching is offset from the ink (device-found defect, fixed). The page
+message is re-sent on page/layout/scroll/resize and on article resize (ResizeObserver).
 
 ## Verification record (this branch)
 

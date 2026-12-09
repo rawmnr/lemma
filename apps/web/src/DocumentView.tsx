@@ -268,8 +268,10 @@ function Reader({
   }, [shellInk, documentId, revisionId, me?.id]);
 
   // Report page geometry (CSS px, viewport-relative so scroll is included)
-  // and the page-normalized block boxes whenever the page, layout or scroll
-  // position changes. The native overlay converts CSS px to view px.
+  // and the page-normalized block boxes whenever the page, layout, scroll or article
+  // size changes. Block boxes are measured directly against the visible page element
+  // so the ink frame and the block frame are the SAME reference (the layout's hidden
+  // measure flow would be a different frame and offset the selection matching).
   useEffect(() => {
     if (!shellInk || !layout || !current || !documentId || !revisionId) return;
     let raf = 0;
@@ -277,24 +279,27 @@ function Reader({
       const el = articleRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
-      const blocks = Object.entries(current.blocks)
-        .filter(
-          (entry): entry is [string, NonNullable<(typeof entry)[1]>] =>
-            entry[1] !== null,
-        )
-        .map(([id, box]) => {
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
+      const blocks = Array.from(
+        el.querySelectorAll<HTMLElement>("[data-block-id]"),
+      )
+        .map((node) => {
+          const id = node.getAttribute("data-block-id") ?? "";
+          const r = node.getBoundingClientRect();
           const block = ast.blocks.find((candidate) => candidate.id === id);
           return {
             id,
             text: block ? blockExcerpt(block) : "",
-            box: [box.left, box.top, box.right, box.bottom] as [
-              number,
-              number,
-              number,
-              number,
-            ],
+            box: [
+              clamp01((r.left - rect.left) / rect.width),
+              clamp01((r.top - rect.top) / rect.height),
+              clamp01((r.right - rect.left) / rect.width),
+              clamp01((r.bottom - rect.top) / rect.height),
+            ] as [number, number, number, number],
           };
-        });
+        })
+        .filter((b) => b.id && b.box[2] > b.box[0] && b.box[3] > b.box[1]);
       try {
         sendPage({
           layoutId: layout.id,
@@ -317,10 +322,14 @@ function Reader({
     };
     window.addEventListener("scroll", queued, { passive: true });
     window.addEventListener("resize", queued);
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(queued) : null;
+    if (observer && articleRef.current) observer.observe(articleRef.current);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("scroll", queued);
       window.removeEventListener("resize", queued);
+      observer?.disconnect();
       sendLeave();
     };
   }, [shellInk, layout, current, ast, documentId, revisionId]);
