@@ -21,6 +21,7 @@ internal object InkMessages {
     const val MAX_BLOCKS = 512
     const val MAX_ID_CHARS = 128
     const val MAX_TEXT_CHARS = 200
+    const val MAX_ANNOTATIONS = InkAnnotationSync.MAX_ANNOTATIONS
 
     /** Block box is page-normalized [left, top, right, bottom] in 0..1. */
     data class BlockMsg(val id: String, val text: String, val box: List<Double>)
@@ -55,7 +56,20 @@ internal object InkMessages {
 
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
         data class Logout(val accountId: String? = null) : In
+
+        /** P1.2-D1: acknowledged server annotations for one exact page identity.
+         *  Applied only when the page matches and holds no local ink. */
+        data class Restore(
+            val documentId: String,
+            val revisionId: String,
+            val layoutId: String,
+            val pageId: String,
+            val docs: List<RestoreDoc>,
+        ) : In
     }
+
+    /** One server-acknowledged annotation payload; parsed by InkAnnotationSync. */
+    data class RestoreDoc(val id: String, val payload: JSONObject, val createdAtMs: Long)
 
     sealed interface Out {
 
@@ -64,6 +78,17 @@ internal object InkMessages {
         data class Selection(val blocks: List<String>, val strokes: Int) : Out
         data class InkState(val enabled: Boolean, val reason: String?) : Out
         data class Error(val message: String) : Out
+
+        /** P1.2-D1: local annotation payloads of the current page (empty after a Clear). */
+        data class Annotations(
+            val documentId: String,
+            val revisionId: String,
+            val layoutId: String,
+            val pageId: String,
+            val docs: List<Doc>,
+        ) : Out
+
+        data class Doc(val id: String, val payload: JSONObject)
     }
 
     private class Reject(message: String) : Exception(message)
@@ -92,8 +117,39 @@ internal object InkMessages {
             "clear" -> In.Clear
             "panel" -> In.Panel(root.optBoolean("open", false))
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
+            "restore" -> parseRestore(root)
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
+    }
+
+    /** Bounded, typed restore envelope: unknown shapes never reach the engine. */
+    private fun parseRestore(root: JSONObject): In {
+        val array = root.optJSONArray("annotations") ?: throw Reject("annotations missing")
+        if (array.length() > MAX_ANNOTATIONS) throw Reject("more than $MAX_ANNOTATIONS annotations")
+        val docs = (0 until array.length()).map { index ->
+            val entry = array.optJSONObject(index) ?: throw Reject("annotation $index is not an object")
+            val payload = entry.optJSONObject("payload")
+                ?: throw Reject("annotation $index has no payload")
+            if (payload.optInt("version", -1) != InkAnnotationSync.VERSION) {
+                throw Reject("annotation $index has an unsupported version")
+            }
+            val strokes = payload.optJSONArray("strokes") ?: throw Reject("annotation $index has no strokes")
+            if (strokes.length() > InkAnnotationSync.MAX_STROKES_PER_ANNOTATION) {
+                throw Reject("annotation $index has too many strokes")
+            }
+            RestoreDoc(
+                id(entry, "id"),
+                payload,
+                payload.optLong("createdAtMs", 0L).coerceAtLeast(0L),
+            )
+        }
+        return In.Restore(
+            id(root, "documentId"),
+            id(root, "revisionId"),
+            id(root, "layoutId"),
+            id(root, "pageId"),
+            docs,
+        )
     }
 
     private fun id(root: JSONObject, field: String): String {
@@ -163,5 +219,12 @@ internal object InkMessages {
             .put("reason", out.reason ?: JSONObject.NULL)
         is Out.Error -> JSONObject()
             .put("v", VERSION).put("type", "error").put("message", out.message.take(500))
+        is Out.Annotations -> JSONObject()
+            .put("v", VERSION).put("type", "annotations")
+            .put("documentId", out.documentId).put("revisionId", out.revisionId)
+            .put("layoutId", out.layoutId).put("pageId", out.pageId)
+            .put("annotations", JSONArray(out.docs.map { doc ->
+                JSONObject().put("id", doc.id).put("payload", doc.payload)
+            }))
     }.toString()
 }

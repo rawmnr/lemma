@@ -65,14 +65,42 @@ export type InkInMessage =
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
   | { v: 1; type: "panel"; open: boolean }
-  | { v: 1; type: "logout"; accountId?: string | null };
+  | { v: 1; type: "logout"; accountId?: string | null }
+  | {
+      v: 1;
+      type: "restore";
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+      /** Server-acknowledged annotations for exactly this page identity. */
+      annotations: NativeAnnotationMsg[];
+    };
+
+/** One annotation as the native side emits/accepts it; `payload` is validated by annotationSync. */
+export interface NativeAnnotationMsg {
+  id: string;
+  payload: unknown;
+}
+
+export const MAX_NATIVE_ANNOTATIONS = 32;
 
 export type InkOutMessage =
   | { v: 1; type: "ready"; onyxAvailable: boolean }
   | { v: 1; type: "pageAccepted"; page: string }
   | { v: 1; type: "selection"; blocks: string[]; strokes: number }
   | { v: 1; type: "inkState"; enabled: boolean; reason: string | null }
-  | { v: 1; type: "error"; message: string };
+  | { v: 1; type: "error"; message: string }
+  | {
+      v: 1;
+      type: "annotations";
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+      /** Local annotation snapshots of the current page (P1.2-D1). */
+      annotations: NativeAnnotationMsg[];
+    };
 
 export function inkBridgeAvailable(): boolean {
   return (
@@ -208,6 +236,57 @@ export function sendLogout(accountId?: string | null): void {
   );
 }
 
+/**
+ * Mirrors the native `InkGeometry.pageKeyComponent` sanitizer so the web app uses
+ * exactly the page identity tokens the shell persists under. Raw DOM ids (for
+ * example `rev1/scientific-v1/…`) and the native token must never be mixed: the
+ * server contract only accepts the sanitized form, and a mismatch would make a
+ * page look like a different layout identity.
+ */
+export function inkScopeToken(raw: string, maxChars = 64): string | null {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/^-+/, "")
+    .replace(/-+$/, "")
+    .slice(0, maxChars);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+export interface RestoreInput {
+  documentId: string;
+  revisionId: string;
+  layoutId: string;
+  pageId: string;
+  annotations: NativeAnnotationMsg[];
+}
+
+/**
+ * Hands acknowledged server annotations back to the native overlay for one
+ * exact page identity. Native applies them only when it has no local ink for
+ * that page, so a restore can never overwrite ink captured on this device and
+ * ink is never relocated onto another layout identity.
+ */
+export function sendRestore(input: RestoreInput): void {
+  const annotations: NativeAnnotationMsg[] = [];
+  for (const annotation of input.annotations) {
+    if (typeof annotation.id !== "string" || !annotation.id) continue;
+    if (!annotation.payload || typeof annotation.payload !== "object") continue;
+    annotations.push({ id: annotation.id, payload: annotation.payload });
+    if (annotations.length >= MAX_NATIVE_ANNOTATIONS) break;
+  }
+  if (annotations.length === 0) return;
+  post({
+    v: VERSION,
+    type: "restore",
+    documentId: input.documentId,
+    revisionId: input.revisionId,
+    layoutId: input.layoutId,
+    pageId: input.pageId,
+    annotations,
+  });
+}
+
 /** Validates a native→web envelope; returns null for anything unexpected. */
 export function decodeOut(raw: unknown): InkOutMessage | null {
   if (typeof raw !== "string" || raw.length > MAX_MESSAGE_CHARS) return null;
@@ -254,6 +333,35 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
       return typeof msg["message"] === "string"
         ? { v: 1, type: "error", message: msg["message"] }
         : null;
+    case "annotations": {
+      const ids = ["documentId", "revisionId", "layoutId", "pageId"] as const;
+      if (!ids.every((key) => typeof msg[key] === "string" && msg[key]))
+        return null;
+      if (!Array.isArray(msg["annotations"])) return null;
+      if (msg["annotations"].length > MAX_NATIVE_ANNOTATIONS) return null;
+      const annotations: NativeAnnotationMsg[] = [];
+      for (const entry of msg["annotations"]) {
+        if (typeof entry !== "object" || entry === null) return null;
+        const candidate = entry as { id?: unknown; payload?: unknown };
+        if (typeof candidate.id !== "string" || !candidate.id) return null;
+        if (
+          typeof candidate.payload !== "object" ||
+          candidate.payload === null
+        ) {
+          return null;
+        }
+        annotations.push({ id: candidate.id, payload: candidate.payload });
+      }
+      return {
+        v: 1,
+        type: "annotations",
+        documentId: msg["documentId"] as string,
+        revisionId: msg["revisionId"] as string,
+        layoutId: msg["layoutId"] as string,
+        pageId: msg["pageId"] as string,
+        annotations,
+      };
+    }
     default:
       return null;
   }

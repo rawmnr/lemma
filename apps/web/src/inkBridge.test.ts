@@ -10,6 +10,9 @@ import {
   sendLeave,
   sendLogout,
   sendPage,
+  sendRestore,
+  MAX_NATIVE_ANNOTATIONS,
+  inkScopeToken,
   type LemmaInkPort,
 } from "./inkBridge";
 
@@ -247,6 +250,121 @@ describe("decodeOut", () => {
     off();
     port.emit(JSON.stringify({ v: 1, type: "pageAccepted", page: "p2" }));
     expect(seen).toEqual([{ v: 1, type: "pageAccepted", page: "p1" }]);
+  });
+});
+
+describe("inkScopeToken", () => {
+  it("mirrors the native page-identity sanitizer", () => {
+    // Native InkGeometry.pageKeyComponent output for the real reader layout ids.
+    expect(
+      inkScopeToken(
+        "rev1/scientific-v1/boox-go103-v1/676x962+45/abcd1234",
+        128,
+      ),
+    ).toBe("rev1-scientific-v1-boox-go103-v1-676x962-45-abcd1234");
+    expect(inkScopeToken("Page 1")).toBe("page-1");
+    expect(inkScopeToken("--trim--")).toBe("trim");
+    expect(inkScopeToken("")).toBeNull();
+    expect(inkScopeToken("///")).toBeNull();
+    expect(inkScopeToken("abcdef", 3)).toBe("abc");
+  });
+});
+
+describe("annotation envelopes (P1.2-D1)", () => {
+  const payload = {
+    version: 1,
+    anchor: { kind: "page" },
+    strokes: [{ id: "s1", tool: "pen", samples: [[0.1, 0.2, 0, 0.5]] }],
+    createdAtMs: 1,
+    updatedAtMs: 2,
+  };
+
+  it("posts a bounded restore envelope for one exact page identity", () => {
+    const port = fakePort();
+    installWindow(port);
+    sendRestore({
+      documentId: "11111111-1111-4111-8111-111111111111",
+      revisionId: "22222222-2222-4222-8222-222222222222",
+      layoutId: "layout-a",
+      pageId: "page-1",
+      annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+    });
+    const messages = port.posted.map((raw) => JSON.parse(raw) as unknown);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      v: 1,
+      type: "restore",
+      layoutId: "layout-a",
+      pageId: "page-1",
+      annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+    });
+  });
+
+  it("sends nothing when there is no restorable annotation", () => {
+    const port = fakePort();
+    installWindow(port);
+    sendRestore({
+      documentId: "d",
+      revisionId: "r",
+      layoutId: "layout-a",
+      pageId: "page-1",
+      annotations: [{ id: "", payload: null }],
+    });
+    expect(port.posted).toEqual([]);
+  });
+
+  it("accepts a native annotations snapshot and bounds its size", () => {
+    const port = fakePort();
+    installWindow(port);
+    const seen: unknown[] = [];
+    const off = onInkOut((message) => seen.push(message));
+    port.emit(
+      JSON.stringify({
+        v: 1,
+        type: "annotations",
+        documentId: "d",
+        revisionId: "r",
+        layoutId: "layout-a",
+        pageId: "page-1",
+        annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+      }),
+    );
+    expect(decodeOut(port.posted[0] ?? null)).toBeNull();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      type: "annotations",
+      pageId: "page-1",
+      annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }],
+    });
+
+    // Oversized or malformed envelopes are dropped, never partially applied.
+    port.emit(
+      JSON.stringify({
+        v: 1,
+        type: "annotations",
+        documentId: "d",
+        revisionId: "r",
+        layoutId: "layout-a",
+        pageId: "page-1",
+        annotations: Array.from({ length: MAX_NATIVE_ANNOTATIONS + 1 }, () => ({
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          payload,
+        })),
+      }),
+    );
+    port.emit(
+      JSON.stringify({
+        v: 1,
+        type: "annotations",
+        documentId: "d",
+        revisionId: "r",
+        layoutId: "layout-a",
+        pageId: "page-1",
+        annotations: [{ id: "x", payload: null }],
+      }),
+    );
+    off();
+    expect(seen).toHaveLength(1);
   });
 });
 

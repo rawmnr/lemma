@@ -24,6 +24,23 @@ For P0, each page is keyed by immutable document revision, layout and page ident
 
 A question carries selected block text, an optional image crop, the learner's explicit request and relevant conversation context. The response is a separate thread object, not a destructive edit of the published document.
 
+### Annotation synchronization (P1.2-D1)
+
+The native engine remains the local capture source; PostgreSQL holds a private
+copy per annotation. `packages/contracts/src/ink.ts` defines version 1 of the
+payload (ordered stroke history, page-normalized samples, tool, time/pressure,
+semantic anchor) and of the operation `put`/`delete` with a client `opId` and the
+acknowledged `baseSeq`. `app.ink_annotations` pins the identity with composite
+foreign keys to the immutable revision, applies owner-only FORCE RLS, and bumps
+`seq` only when the operation's `baseSeq` matches, so a stale write or a
+conflicting deletion is refused rather than silently overwriting newer ink;
+`app.ink_operations` records each acknowledgement so a repeated operation returns
+the original result instead of applying twice. The web app keeps the durable
+account-scoped outbox and does all network work; native only posts page
+annotation snapshots and applies an acknowledged `restore` envelope for the same
+page identity when it holds no local ink. No CRDT, realtime channel or second
+service exists: the protocol is an idempotent log with optimistic concurrency.
+
 ## Learner state (P2)
 
 Topic, Skill, TopicSkill, SelfAssessment, AssessmentEvidence, MasteryState and LearningSession are conceptual entities, not frozen schemas.

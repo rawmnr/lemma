@@ -847,6 +847,14 @@ html[data-lemma-shell="android"] .reader-page {
   gap: 6px;
   align-items: center;
 }
+/* P1.2-D1 annotation sync status: inline in the page controls, never over the page. */
+.ink-sync {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+}
 .offline-flag {
   border: 1px solid var(--border);
   padding: 2px 8px;

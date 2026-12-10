@@ -27,7 +27,21 @@ import {
   sendPanel,
   sendLeave,
   sendPage,
+  sendRestore,
+  inkScopeToken,
 } from "./inkBridge";
+import { inkAnnotationPayloadSchema } from "@lemma/contracts";
+import {
+  applyPageSnapshot,
+  inkSyncSummary,
+  listInkRecords,
+  pageKeyOf,
+  restorePageInk,
+  retryInkSync,
+  syncInk,
+  type InkSyncSummary,
+  type NativeAnnotation,
+} from "./annotationSync";
 
 type Block = DocumentAst["blocks"][number];
 
@@ -179,6 +193,10 @@ function Reader({
   const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
   const [inkNote, setInkNote] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  // Annotation synchronization status (P1.2-D1): local/syncing/synced/failed
+  // counts plus an explicit retry. Network work never runs on the ink path.
+  const [inkSync, setInkSync] = useState<InkSyncSummary | null>(null);
+  const restoredPages = useRef(new Set<string>());
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null,
   );
@@ -369,6 +387,76 @@ function Reader({
       observer?.disconnect();
     };
   }, [shellInk, layout, current, blocksById, documentId, revisionId]);
+
+  // Annotation synchronization (Android shell only). Native remains the local
+  // capture source: it emits the page's annotation snapshots, this effect
+  // enqueues them in the durable account-scoped outbox and syncs them without
+  // blocking capture. Acknowledged ink is restored to native once per page
+  // identity, and only for that exact document/revision/layout/page.
+  useEffect(() => {
+    const accountId = me?.id;
+    if (!shellInk || !accountId || !layout || !documentId || !revisionId)
+      return;
+    const refresh = () => setInkSync(inkSyncSummary(accountId));
+    refresh();
+    return onInkOut((message) => {
+      if (message.type === "annotations") {
+        const annotations: NativeAnnotation[] = [];
+        for (const entry of message.annotations) {
+          const parsed = inkAnnotationPayloadSchema.safeParse(entry.payload);
+          if (parsed.success) {
+            annotations.push({ id: entry.id, payload: parsed.data });
+          }
+        }
+        applyPageSnapshot(
+          accountId,
+          {
+            documentId: message.documentId,
+            revisionId: message.revisionId,
+            layoutId: message.layoutId,
+            pageId: message.pageId,
+          },
+          annotations,
+        );
+        refresh();
+        void syncInk(accountId).then(refresh);
+        return;
+      }
+      if (message.type !== "pageAccepted") return;
+      const layoutToken = inkScopeToken(layout.id, 128);
+      const pageToken = inkScopeToken(message.page, 128);
+      if (!layoutToken || !pageToken) return;
+      const scope = {
+        documentId,
+        revisionId,
+        layoutId: layoutToken,
+        pageId: pageToken,
+      };
+      const key = pageKeyOf(scope);
+      if (restoredPages.current.has(key)) return;
+      restoredPages.current.add(key);
+      void restorePageInk(accountId, scope).then((restored) => {
+        refresh();
+        if (restored.length > 0) {
+          sendRestore({ ...scope, annotations: restored });
+        }
+      });
+    });
+  }, [shellInk, me?.id, layout, documentId, revisionId]);
+
+  // Reconnect: retry whatever the outbox still holds for this account.
+  useEffect(() => {
+    const accountId = me?.id;
+    if (!shellInk || !accountId) return;
+    if (listInkRecords(accountId).length === 0) return;
+    const refresh = () => setInkSync(inkSyncSummary(accountId));
+    const retry = () => {
+      void syncInk(accountId).then(refresh);
+    };
+    window.addEventListener("online", retry);
+    retry();
+    return () => window.removeEventListener("online", retry);
+  }, [shellInk, me?.id]);
 
   // Native selection results: exactly one block opens the existing Ask panel;
   // several are an explicit ambiguity the learner resolves; zero is a note.
@@ -567,6 +655,25 @@ function Reader({
         >
           Next page
         </button>
+        {shellInk && inkSync && (inkSync.pending > 0 || inkSync.failed > 0) && (
+          <span className="ink-sync" role="status">
+            {inkSync.failed > 0
+              ? `Ink sync failed (${inkSync.failed})`
+              : `Ink pending (${inkSync.pending})`}
+            <button
+              className="secondary"
+              onClick={() => {
+                if (!me?.id) return;
+                const accountId = me.id;
+                void retryInkSync(accountId).then(() =>
+                  setInkSync(inkSyncSummary(accountId)),
+                );
+              }}
+            >
+              Retry ink sync
+            </button>
+          </span>
+        )}
         {shellInk &&
           (confirmClear ? (
             <div className="ink-clear-group">

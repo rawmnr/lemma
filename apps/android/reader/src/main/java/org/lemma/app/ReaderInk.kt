@@ -91,6 +91,7 @@ internal class ReaderInk(
             is InkMessages.In.Clear -> onClear()
             is InkMessages.In.Panel -> onPanel(message.open)
             is InkMessages.In.Logout -> onLogout(message.accountId)
+            is InkMessages.In.Restore -> onRestore(message)
         }
     }
 
@@ -199,6 +200,41 @@ internal class ReaderInk(
             bridge.post(InkMessages.Out.PageAccepted(key.page))
             bridge.post(InkMessages.Out.InkState(true, "backend=${backend.effective}"))
         }
+    }
+
+    /**
+     * Applies server-acknowledged annotations (P1.2-D1). Only for the exact page
+     * identity currently open and only when this page holds no local ink, so a
+     * restore can never overwrite work captured on this device and ink is never
+     * relocated onto another layout identity.
+     */
+    private fun onRestore(message: InkMessages.In.Restore) {
+        val key = pageKey
+        val account = accountId
+        val currentStore = store
+        if (key == null || account == null || currentStore == null) return
+        if (message.documentId != documentId || message.revisionId != revisionId) return
+        val target = InkGeometry.pageKey(
+            message.documentId, message.revisionId, message.layoutId, message.pageId,
+        ) ?: return
+        if (target != key) {
+            log.event("Restore ignored for ${message.pageId}: current page is ${key.page}")
+            return
+        }
+        if (sheet.strokes.isNotEmpty()) {
+            log.event("Restore ignored for ${key.page}: local ink already present")
+            return
+        }
+        val restored = InkAnnotationSync.restore(message.docs) ?: run {
+            log.event("Restore for ${key.page} carried no usable stroke")
+            return
+        }
+        sheet = restored
+        dirty = true
+        ink.sheet = restored
+        ink.refreshInk()
+        persistCurrent()
+        log.event("Restored ${restored.strokes.size} strokes from the server for ${key.page}")
     }
 
     private fun onLeave() {
@@ -329,8 +365,36 @@ internal class ReaderInk(
         if (!dirty) return
         val key = pageKey ?: return
         val currentStore = store ?: return
-        val revision = currentStore.submit(key, Sheet.Snapshot(sheet))
+        val snapshot = Sheet.Snapshot(sheet)
+        val revision = currentStore.submit(key, snapshot)
         dirty = false
         log.event("Persistence ${key.page} r$revision queued (${sheet.strokes.size} strokes)")
+        emitAnnotations(key, snapshot)
+    }
+
+    /**
+     * Hands the page's annotation payloads to the web app, which owns the durable
+     * outbox and the network. This runs after the local durable submit, never
+     * before a stroke is committed, and its failure cannot affect capture: the
+     * device copy is already authoritative.
+     */
+    private fun emitAnnotations(key: PageKey, snapshot: Sheet.Snapshot) {
+        val account = accountId ?: return
+        val docs = try {
+            InkAnnotationSync.build(key, account, origin, snapshot, blocks, System.currentTimeMillis())
+        } catch (e: Exception) {
+            log.event("Annotation payload build failed for ${key.page}: ${e.message}")
+            return
+        }
+        bridge.post(
+            InkMessages.Out.Annotations(
+                key.document,
+                key.revision,
+                key.layout,
+                key.page,
+                docs.map { InkMessages.Out.Doc(it.id, it.payload) },
+            ),
+        )
+        log.event("Annotations ${key.page}: ${docs.size} payload(s) for synchronization")
     }
 }

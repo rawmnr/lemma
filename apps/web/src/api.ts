@@ -1,3 +1,8 @@
+import {
+  inkAnnotationAckResponseSchema,
+  inkAnnotationListSchema,
+  inkAnnotationOpRequestSchema,
+} from "@lemma/contracts";
 import type {
   AccountCreateInput,
   AskInteraction,
@@ -5,6 +10,9 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
+  InkAnnotation,
+  InkAnnotationAck,
+  InkAnnotationOp,
   ModelInput,
   ModelSummary,
   PasswordResetInput,
@@ -168,6 +176,27 @@ export const documentsApi = {
     request<void>(`/api/documents/drafts/${runId}/discard`, {
       method: "POST",
     }),
+};
+
+export const inkApi = {
+  /** Submits one idempotent operation batch; acks come back per operation. */
+  submit: async (ops: InkAnnotationOp[]): Promise<InkAnnotationAck[]> => {
+    const body = inkAnnotationOpRequestSchema.parse({ ops });
+    const response = await request<unknown>("/api/ink/operations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return inkAnnotationAckResponseSchema.parse(response).acks;
+  },
+  /** Every annotation of one immutable revision the account owns (tombstones included). */
+  list: async (
+    documentId: string,
+    revisionId: string,
+  ): Promise<InkAnnotation[]> => {
+    const query = new URLSearchParams({ documentId, revisionId });
+    const response = await request<unknown>(`/api/ink/annotations?${query}`);
+    return inkAnnotationListSchema.parse(response).annotations;
+  },
 };
 
 export const askApi = {

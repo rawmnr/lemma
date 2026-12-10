@@ -6,11 +6,44 @@ Build an e-ink-first, pen-first personal learning environment. Optimize for an e
 
 Read [product vision](docs/product.md), [architecture](docs/architecture.md), [roadmap](docs/roadmap.md) and the current phase specification before changing code.
 
-## Current phase: P1.3-B — Native audio capture
+## Current phase: P1.2-D1 — Annotation persistence and synchronization
 
-Implement only P1.3-B on `p1/native-audio`: native push-to-talk capture in the Android reader shell, because the WebView microphone path fails on this firmware (see [docs/p1-boox-qualification.md](docs/p1-boox-qualification.md#microphone-diagnosis-2026-12-09-bounded)). A native `MediaRecorder` capture (AAC/m4a, 16 kHz, mono, 64 kbps, the configuration the on-device probe proved) streams the recording over a second narrow, origin-restricted typed WebView channel (`window.lemmaAudio`, same rules as `window.lemmaInk`), and the web app uploads it through the existing authenticated `POST /api/stt/transcribe` into the existing editable transcription flow. The browser keeps `getUserMedia` + `MediaRecorder` everywhere the shell is absent. Raw audio is never persisted, the shell deletes its temporary recording on every termination path, captures are bounded in duration and size, and a transcription is never auto-submitted. Do not start TTS, OCR, VAD, streaming or realtime protocols, a separate speech service, a generic JavaScript bridge, a second backend transcription pipeline, annotation synchronization or P2.
+Implement only P1.2-D1 on `p1/annotation-sync`: make native ink durable, server-backed
+and offline-capable without changing the capture engine or the reader geometry (see
+[docs/p1-2-d1-annotation-sync.md](docs/p1-2-d1-annotation-sync.md)). A versioned annotation
+contract (`packages/contracts/src/ink.ts`) binds an annotation to (owner, document, revision,
+layout, page, stable id) and preserves the ordered stroke history with page-normalized
+vector samples, tool, time/pressure when available and the semantic anchor. PostgreSQL holds
+private `app.ink_annotations` rows (composite immutable-revision foreign keys, bounded payload
+CHECKs, owner-only FORCE RLS) plus an idempotent `app.ink_operations` log. Clients submit `put`
+/ `delete` operations carrying a client `opId` and the acknowledged `baseSeq`; the server
+applies them only at that sequence, so repeats return the recorded acknowledgement and stale or
+conflicting destructive writes are refused. The web app owns a durable, account-scoped outbox
+and all network work; native remains the capture source and only posts typed `annotations`
+envelopes and applies an acknowledged `restore` envelope for the same page identity when it
+holds no local ink. Do not start CRDTs, WebSocket or realtime synchronization, a new service,
+handwriting recognition, vision inference, OCR, a generic JavaScript bridge, an ink-engine
+rewrite, or P2.
 
-P1.1-A is software-qualified, P1.1-B is browser-qualified, P1.1-C is software-ready (`P1_1_C_SOFTWARE_READY`), P1.2-A and P1.2-B are merged (PR #10), P1.3-A is merged from `p1/speech-to-text` (PR #11) with a deterministic fake transcription provider in CI, P1.2-C (native ink in the production reader, experimental) is merged from `p1/native-ink` (PR #13), and P1.3-B is in progress on `p1/native-audio` (`P1_3_B_SOFTWARE_READY`, report: [docs/p1-3-b-native-audio.md](docs/p1-3-b-native-audio.md)). The physical BOOX Go 10.3 qualification ran on `p1/boox-qualification` (report: [docs/p1-boox-qualification.md](docs/p1-boox-qualification.md)): reader auth, rendering, pagination, Ask, offline, revocation, isolation and the microphone permission gate pass on-device; the WebView audio source fails on this firmware and pen/eraser/palm/panel-refresh checks remain manual. Native capture is verified on the physical device: real AAC bytes, a real WebView round trip, delivery fencing, permission denial/retry, the 120 s cap, and the deployed end-to-end flow (native capture → existing `/api/stt/transcribe` → deterministic fake provider → editable transcription → explicit Ask, with a provider-down control) on the local qualification stack. Real speech recognition quality remains BLOCKED: the configured route is the deterministic fake provider and no spoken input was used. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md) still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical BOOX qualification remain open.
+P1.1-A is software-qualified, P1.1-B is browser-qualified, P1.1-C is software-ready
+(`P1_1_C_SOFTWARE_READY`), P1.2-A and P1.2-B are merged (PR #10), P1.3-A is merged from
+`p1/speech-to-text` (PR #11) with a deterministic fake transcription provider in CI, P1.2-C
+(native ink in the production reader, experimental) is merged from `p1/native-ink` (PR #13),
+P1.3-B (native audio capture) is merged from `p1/native-audio` (PR #14, report:
+[docs/p1-3-b-native-audio.md](docs/p1-3-b-native-audio.md)), and P1.2-D1 is in progress on
+`p1/annotation-sync` (`P1_2_D1_SOFTWARE_READY`, report:
+[docs/p1-2-d1-annotation-sync.md](docs/p1-2-d1-annotation-sync.md)). The physical BOOX Go 10.3
+qualification ran on `p1/boox-qualification` (report:
+[docs/p1-boox-qualification.md](docs/p1-boox-qualification.md)): reader auth, rendering,
+pagination, Ask, offline, revocation, isolation and the microphone permission gate pass
+on-device; the WebView audio source fails on this firmware and pen/eraser/palm/panel-refresh
+checks remain manual. Real speech recognition quality remains BLOCKED: the configured route is
+the deterministic fake provider and no spoken input was used. P1.2-D1 is verified by real
+PostgreSQL integration tests, deterministic client-protocol tests and 23 on-device
+instrumentation tests on the connected Go 10.3; no physical pen input was used for it, so its
+pen-level checks stay `MANUAL_REQUIRED`. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md)
+still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical
+BOOX qualification remain open.
 
 ## Engineering rules
 
