@@ -1,22 +1,25 @@
 package org.lemma.app
 
 /**
- * Coordinates WebView media permission requests with the Android runtime
- * RECORD_AUDIO request.
+ * Coordinates WebView media permission requests and the shell's own native
+ * capture requests (P1.3-B) with the Android runtime RECORD_AUDIO request.
  *
  * Invariants:
- * - At most one runtime permission request is in flight. A competing WebView
- *   request is denied ([WebDecision.DENY_RUNTIME_BUSY]); it never replaces the
- *   original pending request, and the runtime request survives page
- *   cancellation of the original.
+ * - At most one runtime permission request is in flight, across both kinds of
+ *   requester. A competing request is refused
+ *   ([WebDecision.DENY_RUNTIME_BUSY]/[NativeDecision.DENY_RUNTIME_BUSY]); it
+ *   never replaces the original pending request, and the runtime request
+ *   survives page cancellation of the original.
  * - On the runtime callback, the original request identity, its claimed
  *   origin (revalidated against the *current* configured origin) and the
  *   *actual* runtime permission state are all rechecked before granting.
  * - [invalidate] (server settings change / navigation) drops the pending WebView
- *   request; a late runtime callback then grants nothing.
+ *   request and any pending native request; a late runtime callback then
+ *   grants nothing.
  *
  * Pure and JVM-testable: the activity adapts real
- * [android.webkit.PermissionRequest] objects to opaque ids.
+ * [android.webkit.PermissionRequest] objects and native capture operation
+ * tokens to opaque ids.
  */
 class MicPermissionCoordinator {
 
@@ -27,9 +30,20 @@ class MicPermissionCoordinator {
         DENY_RUNTIME_BUSY,
     }
 
+    /** Outcome for the shell's own native capture requests (P1.3-B). */
+    enum class NativeDecision {
+        GRANT,
+        START_RUNTIME,
+        DENY_RUNTIME_BUSY,
+    }
+
     private class Pending(val id: Any, val origin: String?, val resources: List<String>)
 
     private var pending: Pending? = null
+
+    /** Operation token of a native capture awaiting the runtime grant, if any. */
+    private var pendingNative: Any? = null
+
     private var runtimeInFlightFor: Any? = null
 
     /** Handles a new WebView permission request. */
@@ -69,6 +83,7 @@ class MicPermissionCoordinator {
      * now — otherwise nothing is granted.
      */
     fun onRuntimeResult(id: Any, configuredOrigin: String?, runtimeGrantedNow: Boolean): WebDecision {
+        if (runtimeInFlightFor != id) return WebDecision.DENY
         runtimeInFlightFor = null
         val current = pending ?: return WebDecision.DENY
         if (current.id != id) return WebDecision.DENY
@@ -83,9 +98,37 @@ class MicPermissionCoordinator {
         }
     }
 
-    /** Server settings changed or navigation occurred: drop the pending WebView request. */
+    /**
+     * A native capture (not a WebView media request) needs RECORD_AUDIO. It
+     * shares the single runtime-request slot with the WebView flow, so a
+     * competing request of either kind is refused instead of silently
+     * replacing the original.
+     */
+    fun onNativeRequest(id: Any, runtimeGranted: Boolean): NativeDecision {
+        if (runtimeGranted) return NativeDecision.GRANT
+        if (runtimeInFlightFor != null) return NativeDecision.DENY_RUNTIME_BUSY
+        pendingNative = id
+        runtimeInFlightFor = id
+        return NativeDecision.START_RUNTIME
+    }
+
+    /**
+     * The runtime callbacks for native request [id]. True only when that same
+     * native request is still pending, the slot belongs to it, and the
+     * permission is actually held now.
+     */
+    fun onNativeResult(id: Any, runtimeGrantedNow: Boolean): Boolean {
+        if (runtimeInFlightFor != id) return false
+        runtimeInFlightFor = null
+        if (pendingNative != id) return false
+        pendingNative = null
+        return runtimeGrantedNow
+    }
+
+    /** Server settings changed or navigation occurred: drop the pending request. */
     fun invalidate() {
         pending = null
+        pendingNative = null
     }
 
     /** True while a runtime permission request is in flight. */

@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.lemma.app.MicPermissionCoordinator.NativeDecision
 import org.lemma.app.MicPermissionCoordinator.WebDecision
 
 class MicPermissionCoordinatorTest {
@@ -127,5 +128,81 @@ class MicPermissionCoordinatorTest {
         c.invalidate() // server settings / navigation
         assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `native capture is granted directly when the runtime permission is held`() {
+        val c = MicPermissionCoordinator()
+        assertEquals(NativeDecision.GRANT, c.onNativeRequest("op-1", runtimeGranted = true))
+        assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `native capture starts one runtime request and is granted only on its own callback`() {
+        val c = MicPermissionCoordinator()
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-1", runtimeGranted = false))
+        assertTrue(c.runtimeInFlight())
+        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `native capture is not granted when the runtime permission was denied`() {
+        val c = MicPermissionCoordinator()
+        c.onNativeRequest("op-1", runtimeGranted = false)
+        assertFalse(c.onNativeResult("op-1", runtimeGrantedNow = false))
+        assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `a web request cannot steal the runtime slot from a pending native capture`() {
+        val c = MicPermissionCoordinator()
+        c.onNativeRequest("op-1", runtimeGranted = false)
+        assertEquals(
+            WebDecision.DENY_RUNTIME_BUSY,
+            c.onWebRequest("a", origin, audio, origin, runtimeGranted = false),
+        )
+        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        // The slot is free again for the WebView flow.
+        assertEquals(
+            WebDecision.GRANT,
+            c.onWebRequest("b", origin, audio, origin, runtimeGranted = true),
+        )
+    }
+
+    @Test
+    fun `a native capture cannot steal the runtime slot from a pending web request`() {
+        val c = MicPermissionCoordinator()
+        c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
+        assertEquals(NativeDecision.DENY_RUNTIME_BUSY, c.onNativeRequest("op-1", runtimeGranted = false))
+        assertEquals(WebDecision.GRANT, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `a second native capture is refused while one is pending`() {
+        val c = MicPermissionCoordinator()
+        c.onNativeRequest("op-1", runtimeGranted = false)
+        assertEquals(NativeDecision.DENY_RUNTIME_BUSY, c.onNativeRequest("op-2", runtimeGranted = false))
+        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        // The refused capture never inherits the grant.
+        assertFalse(c.onNativeResult("op-2", runtimeGrantedNow = true))
+    }
+
+    @Test
+    fun `invalidate drops a pending native capture so a late callback grants nothing`() {
+        val c = MicPermissionCoordinator()
+        c.onNativeRequest("op-1", runtimeGranted = false)
+        c.invalidate() // navigation / backgrounding
+        assertFalse(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertFalse(c.runtimeInFlight())
+    }
+
+    @Test
+    fun `a web callback does not consume a native grant`() {
+        val c = MicPermissionCoordinator()
+        c.onNativeRequest("op-1", runtimeGranted = false)
+        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
     }
 }
