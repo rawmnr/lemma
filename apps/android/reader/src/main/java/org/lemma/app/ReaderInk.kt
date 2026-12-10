@@ -4,7 +4,6 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.util.concurrent.Executors
-import org.lemma.hardwarelab.AtomicPageWriter
 import org.lemma.hardwarelab.Backend
 import org.lemma.hardwarelab.Block
 import org.lemma.hardwarelab.Bounds
@@ -12,7 +11,6 @@ import org.lemma.hardwarelab.InkView
 import org.lemma.hardwarelab.LabLog
 import org.lemma.hardwarelab.PageGeometry
 import org.lemma.hardwarelab.PageKey
-import org.lemma.hardwarelab.PageStore
 import org.lemma.hardwarelab.Point
 import org.lemma.hardwarelab.Sheet
 import org.lemma.hardwarelab.Stroke
@@ -30,7 +28,10 @@ import org.lemma.hardwarelab.select
  *  - page identity comes from the trusted same-origin web app and is sanitized
  *    into an immutable [PageKey] (document/revision/layout/page);
  *  - every sheet is persisted under `filesDir/ink/<sha256(origin)>/<sha256(account)>`
- *    via [InkScope], so origins and accounts are isolated on disk;
+ *    via [InkScope], so origins and accounts are isolated on disk; durable
+ *    persistence and all synchronization state live in ONE transactional
+ *    SQLite store per scope ([InkSyncStore], P1.2-D1 v2), coordinated by
+ *    [InkSyncCoordinator] behind the experimental sync flag;
  *  - a page switch persists the old sheet, suspends capture (stale callbacks
  *    are sealed/rejected by the engine) and asynchronously restores the new
  *    one, discarding stale loads with a generation counter;
@@ -55,13 +56,15 @@ internal class ReaderInk(
     private var accountId: String? = null
     private var documentId: String? = null
     private var revisionId: String? = null
-    private var store: PageStore? = null
+    private var store: InkSyncStore? = null
+    private var sync: InkSyncCoordinator? = null
 
     private var pageKey: PageKey? = null
     private var sheet = Sheet()
     private var dirty = false
     private var blocks: List<Block> = emptyList()
     private var generation = 0L
+    private var syncEnabled = false
 
     private var resumed = false
     private var focused = false
@@ -91,11 +94,18 @@ internal class ReaderInk(
             is InkMessages.In.Clear -> onClear()
             is InkMessages.In.Panel -> onPanel(message.open)
             is InkMessages.In.Logout -> onLogout(message.accountId)
+            is InkMessages.In.SyncResponse -> sync?.onTransportResponse(message.reqId, message.ok, message.body)
+            is InkMessages.In.SyncRetry -> {
+                val key = pageKey
+                if (key != null) sync?.onRetry(key)
+            }
         }
     }
 
     private fun onHello(message: InkMessages.In.Hello) {
         if (message.accountId == null) {
+            syncEnabled = false
+            sync?.setEnabled(false)
             suspendAll("signed out")
             bridge.post(InkMessages.Out.InkState(false, "signed out"))
             return
@@ -104,12 +114,37 @@ internal class ReaderInk(
             persistCurrent()
             suspendPage()
             accountId = message.accountId
-            store = PageStore(
-                AtomicPageWriter(InkScope.accountDir(filesDir, origin, message.accountId)),
+            val scopeDir = InkScope.accountDir(filesDir, origin, message.accountId)
+            val newStore = InkSyncStore.open(
+                scopeDir,
+                origin,
+                message.accountId,
                 executor,
                 { r -> mainHandler.post(r) },
             )
-            log.event("Ink scope set for account ${InkScope.accountDir(filesDir, origin, message.accountId).name} on $origin")
+            store = newStore
+            val transport = object : InkSyncCoordinator.Transport {
+                override fun submitOps(reqId: String, requestJson: String) {
+                    bridge.post(InkMessages.Out.SyncRequest(reqId, "submitOps", requestJson))
+                }
+                override fun fetchPage(reqId: String, queryJson: String) {
+                    bridge.post(InkMessages.Out.SyncRequest(reqId, "fetchPage", queryJson))
+                }
+            }
+            sync = InkSyncCoordinator(
+                newStore,
+                executor,
+                transport,
+                { page, state, messageText ->
+                    bridge.post(InkMessages.Out.SyncStatus(page, state, messageText))
+                },
+                { log.event(it) },
+            )
+            sync?.setEnabled(message.syncEnabled)
+            log.event("Ink scope set for account ${scopeDir.name} on $origin (sync ${if (message.syncEnabled) "enabled" else "disabled"})")
+        } else if (sync != null && message.syncEnabled != syncEnabled) {
+            syncEnabled = message.syncEnabled
+            sync?.setEnabled(message.syncEnabled)
         }
         if (message.documentId != documentId || message.revisionId != revisionId) {
             // New reading anchor: the next page message re-keys persistence.
@@ -169,7 +204,7 @@ internal class ReaderInk(
         switchPage(currentStore, key, geometry, newBlocks)
     }
 
-    private fun switchPage(store: PageStore, key: PageKey, geometry: PageGeometry, newBlocks: List<Block>) {
+    private fun switchPage(store: InkSyncStore, key: PageKey, geometry: PageGeometry, newBlocks: List<Block>) {
         persistCurrent()
         // Suspend capture while identity/geometry change; the engine seals the
         // old session so stale vendor callbacks are rejected.
@@ -198,6 +233,7 @@ internal class ReaderInk(
             log.event("Page ${key.page} accepted: ${restored.strokes.size} restored strokes, ${newBlocks.size} blocks, page ${geometry.page} in view px; backend ${backend.effective}")
             bridge.post(InkMessages.Out.PageAccepted(key.page))
             bridge.post(InkMessages.Out.InkState(true, "backend=${backend.effective}"))
+            sync?.onPageAccepted(key, newBlocks)
         }
     }
 
@@ -217,39 +253,47 @@ internal class ReaderInk(
     }
 
     /** Explicit Clear: the engine drains+seals the active capture session first, so no
-     *  pre-Clear vendor callback can commit after the wipe; the cleared sheet is persisted. */
+     *  pre-Clear vendor callback can commit after the wipe. The wipe and the durable
+     *  deletion obligations (tombstones) are ONE SQLite transaction ([InkSyncStore.clearPage]),
+     *  so a crash between Clear and the visible wipe cannot lose the sync obligation. */
     private fun onClear() {
-        if (pageKey == null) {
+        val key = pageKey
+        if (key == null) {
             log.event("Clear ignored: no active page")
             return
         }
         backend.resetCapture {
             sheet.clear()
-            dirty = true
+            dirty = false
             ink.refreshInk()
-            persistCurrent()
-            log.event("Explicit Clear: sheet cleared and persisted for ${pageKey?.page}")
+            val currentStore = store
+            if (currentStore != null) {
+                executor.execute { currentStore.clearPage(key, System.currentTimeMillis()) }
+            }
+            log.event("Explicit Clear: sheet cleared and deletion recorded durably for ${key.page}")
         }
     }
 
+    /**
+     * Explicit sign-out: stop synchronization and remove the ink from the visible
+     * reader. P1.2-D1 v2 RETAINS the durable native annotation data in its
+     * origin/account scope (automatic destructive cleanup is disabled for this
+     * increment); it is never exposed to another account and resumes only after
+     * authentication as the original owner.
+     */
     private fun onLogout(targetAccountId: String?) {
-        val account = targetAccountId ?: accountId
-        suspendAll("logout", persist = false)
-        val root = InkScope.inkRoot(filesDir)
-        val dir = if (account != null) {
-            InkScope.accountDir(filesDir, origin, account)
-        } else {
-            InkScope.originDir(filesDir, origin)
-        }
-        val wiped = InkScope.wipeUnder(root, dir)
-        executor.execute { InkScope.wipeUnder(root, dir) }
-        log.event("Logout: local ink wipe for scope ${dir.name} on $origin ${if (wiped) "done" else "REFUSED (path guard)"}")
+        syncEnabled = false
+        sync?.setEnabled(false)
+        suspendAll("logout", persist = true)
+        log.event("Logout: ink hidden and sync stopped for scope ${InkScope.accountDir(filesDir, origin, targetAccountId ?: accountId ?: "").name} on $origin; durable data retained")
         bridge.post(InkMessages.Out.InkState(false, "signed out"))
     }
 
     private fun suspendPage(persist: Boolean = true) {
         generation++
         if (persist) persistCurrent()
+        val key = pageKey
+        if (key != null) sync?.onPageLeft(key)
         ink.inputEligible = false
         backend.clearPage(ink)
         ink.geometry = null
@@ -329,7 +373,10 @@ internal class ReaderInk(
         if (!dirty) return
         val key = pageKey ?: return
         val currentStore = store ?: return
-        val revision = currentStore.submit(key, Sheet.Snapshot(sheet))
+        // One store transaction commits the lossless sheet AND derives the
+        // annotation groups/sync obligations; queued on the writer thread so
+        // no disk I/O ever blocks stylus input.
+        val revision = currentStore.submit(key, Sheet.Snapshot(sheet), blocks)
         dirty = false
         log.event("Persistence ${key.page} r$revision queued (${sheet.strokes.size} strokes)")
     }

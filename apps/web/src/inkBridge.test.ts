@@ -10,6 +10,8 @@ import {
   sendLeave,
   sendLogout,
   sendPage,
+  sendSyncResponse,
+  sendSyncRetry,
   type LemmaInkPort,
 } from "./inkBridge";
 
@@ -78,10 +80,14 @@ describe("inkBridge availability", () => {
     installWindow(port);
     expect(inkBridgeAvailable()).toBe(true);
     sendHello("u1", "d1", "r1");
+    sendHello("u1", "d1", "r1", true);
     sendLeave();
     sendClear();
     sendLogout();
     sendLogout("u1");
+    sendSyncResponse("req-1", true, '{"acks":[]}');
+    sendSyncResponse("req-2", false);
+    sendSyncRetry();
     expect(port.posted.map((raw) => JSON.parse(raw))).toEqual([
       {
         v: 1,
@@ -89,11 +95,23 @@ describe("inkBridge availability", () => {
         accountId: "u1",
         documentId: "d1",
         revisionId: "r1",
+        syncEnabled: false,
+      },
+      {
+        v: 1,
+        type: "hello",
+        accountId: "u1",
+        documentId: "d1",
+        revisionId: "r1",
+        syncEnabled: true,
       },
       { v: 1, type: "leave" },
       { v: 1, type: "clear" },
       { v: 1, type: "logout" },
       { v: 1, type: "logout", accountId: "u1" },
+      { v: 1, type: "syncResponse", reqId: "req-1", ok: true, body: '{"acks":[]}' },
+      { v: 1, type: "syncResponse", reqId: "req-2", ok: false, body: null },
+      { v: 1, type: "syncRetry" },
     ]);
   });
 });
@@ -235,6 +253,52 @@ describe("decodeOut", () => {
     ).toBeNull();
     expect(decodeOut("not json")).toBeNull();
     expect(decodeOut(42)).toBeNull();
+  });
+
+  it("decodes the native sync transport envelopes and rejects malformed ones", () => {
+    expect(
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "syncRequest",
+          reqId: "r1",
+          kind: "submitOps",
+          body: '{"ops":[]}',
+        }),
+      ),
+    ).toEqual({
+      v: 1,
+      type: "syncRequest",
+      reqId: "r1",
+      kind: "submitOps",
+      body: '{"ops":[]}',
+    });
+    expect(
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "syncStatus",
+          page: "page-1",
+          state: "conflict",
+          message: "preserved",
+        }),
+      ),
+    ).toEqual({
+      v: 1,
+      type: "syncStatus",
+      page: "page-1",
+      state: "conflict",
+      message: "preserved",
+    });
+    expect(
+      decodeOut(JSON.stringify({ v: 1, type: "syncRequest", reqId: "r", kind: "eval", body: "x" })),
+    ).toBeNull();
+    expect(
+      decodeOut(JSON.stringify({ v: 1, type: "syncRequest", reqId: "r", kind: "submitOps" })),
+    ).toBeNull();
+    expect(
+      decodeOut(JSON.stringify({ v: 1, type: "syncStatus", page: 3, state: "synced", message: null })),
+    ).toBeNull();
   });
 
   it("delivers native messages to subscribers only while subscribed", () => {

@@ -10,11 +10,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import junit.framework.TestCase
 import org.lemma.hardwarelab.InkView
 import org.lemma.hardwarelab.LabLog
+import org.lemma.hardwarelab.PageKey
 import org.lemma.hardwarelab.Point
 import org.lemma.hardwarelab.Sample
 import org.lemma.hardwarelab.Tool
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -23,13 +25,16 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Exercises synthetic MotionEvent strokes, CSS->view->normalized coordinate
  * transforms (including scroll offsets), navigation & process-restart persistence
- * via PageStore/AtomicPageWriter, stale async page loads, origin & account
- * isolation, scoped logout wipe, explicit Clear, and selection resolution.
+ * via the P1.2-D1 v2 SQLite sync store (InkSyncStore), stale async page loads,
+ * origin & account isolation, scoped logout RETENTION (v2 keeps durable data),
+ * explicit Clear, and selection resolution.
  */
 class ReaderInkIntegrationTest : TestCase() {
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private lateinit var testRoot: File
+    private val direct = Executor { it.run() }
+    private val main = { r: Runnable -> r.run() }
 
     override fun setUp() {
         super.setUp()
@@ -159,10 +164,15 @@ class ReaderInkIntegrationTest : TestCase() {
         val firstSampleY = onMain { ink.sheet.strokes.single().samples.first().point.y }
         assertEquals(0.2f, firstSampleY, 1e-3f)
 
-        // Wait for async AtomicPageWriter flush to disk under originA / user-1.
+        // Wait for the async InkSyncStore flush to disk under originA / user-1
+        // (P1.2-D1 v2: one SQLite store per origin/account scope).
         val user1Dir = InkScope.accountDir(testRoot, originA, "user-1")
-        waitUntil("page-1 persisted on disk") {
-            user1Dir.listFiles()?.any { it.name.endsWith(".json") } == true
+        val page1Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-1")
+        val page2Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-2")
+        waitUntil("page-1 persisted in the SQLite sync store") {
+            File(user1Dir, InkSyncStore.DB_NAME).exists() &&
+                InkSyncStore.open(user1Dir, originA, "user-1", direct, main)
+                    .loadSheet(page1Key)?.strokes?.size == 1
         }
 
         // 2. Navigate to page-2 (no strokes drawn) -> empty sheet and NO unnecessary flash write,
@@ -176,9 +186,9 @@ class ReaderInkIntegrationTest : TestCase() {
             ink.sheet.strokes.size == 1 && ink.inputEligible
         }
         assertEquals(
-            "visiting an unannotated page must not write redundant files to flash",
-            1,
-            user1Dir.listFiles()?.count { it.name.endsWith(".json") },
+            "visiting an unannotated page must not write a redundant page row",
+            0L,
+            InkSyncStore.open(user1Dir, originA, "user-1", direct, main).localRevision(page2Key),
         )
 
         // 3. Simulated process restart: brand-new ReaderInk against same testRoot restores stroke.
@@ -241,8 +251,9 @@ class ReaderInkIntegrationTest : TestCase() {
         onMain { restarted.onMessage(InkMessages.In.Clear) }
         assertEquals(0, onMain { restartedInk.sheet.strokes.size })
 
-        // 7. Scoped logout wipes user-1 on originA even after Leave cleared active accountId,
-        //    while leaving user-2 / originB scopes untouched.
+        // 7. P1.2-D1 v2: scoped logout RETAINS user-1's durable annotation data on originA
+        //    (automatic destructive cleanup is disabled this increment) and hides it from
+        //    the reader; user-2 / originB scopes stay untouched.
         val user2Dir = InkScope.accountDir(testRoot, originA, "user-2")
         onMain {
             user2Dir.mkdirs()
@@ -250,7 +261,16 @@ class ReaderInkIntegrationTest : TestCase() {
             restarted.onMessage(InkMessages.In.Leave)
             restarted.onMessage(InkMessages.In.Logout("user-1"))
         }
-        waitUntil("user-1 directory wiped on logout") { !user1Dir.exists() }
+        waitUntil("logout hides ink") { !restartedInk.inputEligible && restartedInk.sheet.strokes.isEmpty() }
+        assertTrue(
+            "user-1 durable annotation data must be retained after logout",
+            InkSyncStore.open(user1Dir, originA, "user-1", direct, main)
+                .loadSheet(page1Key)?.strokes?.isEmpty() == true, // Clear in step 6 emptied it
+        )
+        assertTrue(
+            "user-1 scope directory must still exist (no wipe)",
+            user1Dir.exists() && File(user1Dir, InkSyncStore.DB_NAME).exists(),
+        )
         assertTrue("user-2 directory must remain untouched", File(user2Dir, "keep.json").exists())
         onMain { restarted.onDestroy() }
     }

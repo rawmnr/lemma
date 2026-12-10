@@ -27,8 +27,17 @@ internal object InkMessages {
 
     sealed interface In {
 
-        /** Reading scope: account + immutable document identity. Null account = signed out. */
-        data class Hello(val accountId: String?, val documentId: String, val revisionId: String) : In
+        /**
+         * Reading scope: account + immutable document identity. Null account = signed out.
+         * [syncEnabled] is the experimental remote-sync feature flag; when false the native
+         * side never issues synchronization requests.
+         */
+        data class Hello(
+            val accountId: String?,
+            val documentId: String,
+            val revisionId: String,
+            val syncEnabled: Boolean = false,
+        ) : In
 
         /** Current page geometry. `page` is the page element rect in viewport-relative CSS
          *  pixels (getBoundingClientRect, so scroll offsets are already included); `scrollX/Y`
@@ -53,8 +62,24 @@ internal object InkMessages {
         /** The Ask panel opened/closed over the page: the native ink overlay must not cover it. */
         data class Panel(val open: Boolean) : In
 
-        /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
+        /**
+         * Explicit sign-out: synchronization stops and the scoped ink leaves the
+         * visible reader. The durable native data is RETAINED in its origin/account
+         * scope (P1.2-D1 v2 disables automatic destructive cleanup).
+         */
         data class Logout(val accountId: String? = null) : In
+
+        /**
+         * Transport response to a native-issued [Out.SyncRequest]: the server
+         * acknowledgement body (`{"acks":[…]}`, or a restore chunk
+         * `{"index","count","annotations":[…]}`) when [ok], else a transport
+         * failure. [reqId] correlates it; unknown ids are ignored (the frozen
+         * operation stays pending and is re-sent under a fresh id).
+         */
+        data class SyncResponse(val reqId: String, val ok: Boolean, val body: String?) : In
+
+        /** Explicit retry control from the reader UI. */
+        object SyncRetry : In
     }
 
     sealed interface Out {
@@ -64,6 +89,17 @@ internal object InkMessages {
         data class Selection(val blocks: List<String>, val strokes: Int) : Out
         data class InkState(val enabled: Boolean, val reason: String?) : Out
         data class Error(val message: String) : Out
+
+        /**
+         * Native→web transport request (P1.2-D1 v2): the WebView relays it with the
+         * authenticated session and returns the response as [In.SyncResponse].
+         * [kind] is `submitOps` (body `{"ops":[…]}`) or `fetchPage` (body the page
+         * query); the web side may not choose URLs, methods or headers.
+         */
+        data class SyncRequest(val reqId: String, val kind: String, val body: String) : Out
+
+        /** Native-owned synchronization status for the reader UI. */
+        data class SyncStatus(val page: String?, val state: String, val message: String?) : Out
     }
 
     private class Reject(message: String) : Exception(message)
@@ -92,6 +128,12 @@ internal object InkMessages {
             "clear" -> In.Clear
             "panel" -> In.Panel(root.optBoolean("open", false))
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
+            "syncResponse" -> {
+                val body = if (root.isNull("body")) null else root.optString("body")
+                if (body != null && body.length > MAX_MESSAGE_BYTES) throw Reject("sync response body too large")
+                In.SyncResponse(id(root, "reqId"), root.optBoolean("ok", false), body)
+            }
+            "syncRetry" -> In.SyncRetry
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
     }
@@ -128,7 +170,7 @@ internal object InkMessages {
 
     private fun parseHello(root: JSONObject): In {
         val accountId = if (root.isNull("accountId")) null else id(root, "accountId")
-        return In.Hello(accountId, id(root, "documentId"), id(root, "revisionId"))
+        return In.Hello(accountId, id(root, "documentId"), id(root, "revisionId"), root.optBoolean("syncEnabled", false))
     }
 
     private fun parsePage(root: JSONObject): In {
@@ -163,5 +205,13 @@ internal object InkMessages {
             .put("reason", out.reason ?: JSONObject.NULL)
         is Out.Error -> JSONObject()
             .put("v", VERSION).put("type", "error").put("message", out.message.take(500))
+        is Out.SyncRequest -> JSONObject()
+            .put("v", VERSION).put("type", "syncRequest")
+            .put("reqId", out.reqId).put("kind", out.kind).put("body", out.body)
+        is Out.SyncStatus -> JSONObject()
+            .put("v", VERSION).put("type", "syncStatus")
+            .put("page", out.page ?: JSONObject.NULL)
+            .put("state", out.state)
+            .put("message", out.message ?: JSONObject.NULL)
     }.toString()
 }

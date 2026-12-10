@@ -161,6 +161,7 @@ export type InkAnnotationOp = z.infer<typeof inkAnnotationOpSchema>;
 export const inkAnnotationOpRequestSchema = z.strictObject({
   ops: z.array(inkAnnotationOpSchema).min(1).max(MAX_ANNOTATION_OPS),
 });
+export type InkAnnotationOpRequest = z.infer<typeof inkAnnotationOpRequestSchema>;
 
 /**
  * Outcomes are the server's verdicts, never a client-side interpretation:

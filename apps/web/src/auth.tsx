@@ -116,7 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const persisted = readLastAccount();
       if (persisted && persisted.id !== profile.id) {
         await clearOfflineData();
-        sendLogout(persisted.id); // account switch wipes the previous account's local ink
+        sendLogout(persisted.id); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
         if (stale()) return meRef.current;
       }
       setMe(profile);
@@ -219,7 +219,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Await private cache cleanup before leaving the authenticated shell.
     const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
     await clearOfflineData();
-    sendLogout(signingOutId); // explicit sign-out wipes the scoped local ink
+    sendLogout(signingOutId); // explicit sign-out hides the scoped local ink (retained durably, never wiped)
     writeLastAccount(null);
     writeLocalLogout(true);
     setMe(null);

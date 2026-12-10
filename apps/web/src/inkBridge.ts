@@ -48,6 +48,8 @@ export type InkInMessage =
       accountId: string | null;
       documentId: string;
       revisionId: string;
+      /** Experimental remote annotation sync flag (P1.2-D1 v2); default off. */
+      syncEnabled?: boolean;
     }
   | {
       v: 1;
@@ -65,14 +67,38 @@ export type InkInMessage =
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
   | { v: 1; type: "panel"; open: boolean }
-  | { v: 1; type: "logout"; accountId?: string | null };
+  | { v: 1; type: "logout"; accountId?: string | null }
+  | {
+      v: 1;
+      type: "syncResponse";
+      reqId: string;
+      ok: boolean;
+      /** Server response body (`{"acks":[…]}` or a restore chunk); null on transport failure. */
+      body?: string | null;
+    }
+  | { v: 1; type: "syncRetry" };
 
 export type InkOutMessage =
   | { v: 1; type: "ready"; onyxAvailable: boolean }
   | { v: 1; type: "pageAccepted"; page: string }
   | { v: 1; type: "selection"; blocks: string[]; strokes: number }
   | { v: 1; type: "inkState"; enabled: boolean; reason: string | null }
-  | { v: 1; type: "error"; message: string };
+  | { v: 1; type: "error"; message: string }
+  | {
+      v: 1;
+      type: "syncRequest";
+      reqId: string;
+      /** "submitOps" (body `{"ops":[…]}`) or "fetchPage" (body the page query). */
+      kind: "submitOps" | "fetchPage";
+      body: string;
+    }
+  | {
+      v: 1;
+      type: "syncStatus";
+      page: string | null;
+      state: string;
+      message: string | null;
+    };
 
 export function inkBridgeAvailable(): boolean {
   return (
@@ -97,8 +123,9 @@ export function sendHello(
   accountId: string | null,
   documentId: string,
   revisionId: string,
+  syncEnabled = false,
 ): void {
-  post({ v: VERSION, type: "hello", accountId, documentId, revisionId });
+  post({ v: VERSION, type: "hello", accountId, documentId, revisionId, syncEnabled });
 }
 
 export interface PageGeometryInput {
@@ -199,13 +226,35 @@ export function sendPanel(open: boolean): void {
   post({ v: VERSION, type: "panel", open });
 }
 
-/** Explicit sign-out: asks the shell to wipe the scoped local ink. */
+/**
+ * Explicit sign-out: stops native synchronization and hides the scoped ink.
+ * P1.2-D1 v2: the shell RETAINS the durable native annotation data in its
+ * origin/account scope; nothing is wiped.
+ */
 export function sendLogout(accountId?: string | null): void {
   post(
     accountId === undefined
       ? { v: VERSION, type: "logout" }
       : { v: VERSION, type: "logout", accountId },
   );
+}
+
+/**
+ * Returns a transport response to a native sync request. The WebView holds no
+ * durable sync state: if this message is lost, the native side keeps the
+ * frozen operation and re-sends it under a fresh request id.
+ */
+export function sendSyncResponse(
+  reqId: string,
+  ok: boolean,
+  body?: string | null,
+): void {
+  post({ v: VERSION, type: "syncResponse", reqId, ok, body: body ?? null });
+}
+
+/** Explicit retry control: asks the native coordinator to re-drain. */
+export function sendSyncRetry(): void {
+  post({ v: VERSION, type: "syncRetry" });
 }
 
 /** Validates a native→web envelope; returns null for anything unexpected. */
@@ -253,6 +302,30 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
     case "error":
       return typeof msg["message"] === "string"
         ? { v: 1, type: "error", message: msg["message"] }
+        : null;
+    case "syncRequest": {
+      const kind = msg["kind"];
+      if (
+        typeof msg["reqId"] !== "string" ||
+        msg["reqId"].length === 0 ||
+        msg["reqId"].length > 128 ||
+        (kind !== "submitOps" && kind !== "fetchPage") ||
+        typeof msg["body"] !== "string"
+      )
+        return null;
+      return { v: 1, type: "syncRequest", reqId: msg["reqId"], kind, body: msg["body"] };
+    }
+    case "syncStatus":
+      return typeof msg["state"] === "string" &&
+        (msg["page"] === null || typeof msg["page"] === "string") &&
+        (msg["message"] === null || typeof msg["message"] === "string")
+        ? {
+            v: 1,
+            type: "syncStatus",
+            page: msg["page"] as string | null,
+            state: msg["state"],
+            message: msg["message"] as string | null,
+          }
         : null;
     default:
       return null;

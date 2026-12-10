@@ -5,6 +5,9 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
+  InkAnnotationAckResponse,
+  InkAnnotationOpRequest,
+  InkAnnotationPage,
   ModelInput,
   ModelSummary,
   PasswordResetInput,
@@ -209,6 +212,40 @@ export const sttApi = {
         "Content-Type": blob.type || "application/octet-stream",
       },
     });
+  },
+};
+
+/**
+ * P1.2-D1 v2 annotation synchronization endpoints. The WebView is only a
+ * stateless transport for native-frozen operations: requests go out with the
+ * Better Auth session cookies, responses return to the originating native
+ * operation, and nothing is persisted here.
+ */
+export const inkApi = {
+  /** Submits one idempotent, fingerprinted batch of frozen annotation operations. */
+  submitOps: (body: InkAnnotationOpRequest) =>
+    request<InkAnnotationAckResponse>("/api/ink/operations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** One page of one revision's annotations (tombstones included), keyset-paginated. */
+  listAnnotations: (query: {
+    documentId: string;
+    revisionId: string;
+    layoutId: string;
+    pageId: string;
+    after?: string | null;
+    limit?: number;
+  }) => {
+    const params = new URLSearchParams({
+      documentId: query.documentId,
+      revisionId: query.revisionId,
+      layoutId: query.layoutId,
+      pageId: query.pageId,
+    });
+    if (query.after) params.set("after", query.after);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    return request<InkAnnotationPage>(`/api/ink/annotations?${params}`);
   },
 };
 
