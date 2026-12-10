@@ -26,9 +26,7 @@ A question carries selected block text, an optional image crop, the learner's ex
 
 ## Learner state (P2)
 
-Topic, Skill, TopicSkill, SelfAssessment, AssessmentEvidence, MasteryState and LearningSession are conceptual entities, not frozen schemas.
-
-Store evidence separately from computed mastery. The service validates promotions using explicit rules and records the originating assessment and rubric. A model's conversational memory is not authoritative. Shared skills use stable IDs; do not auto-merge superficially similar concepts.
+See the [P2 Learning Core specification](p2-learning-core.md). Domain (topic), concept and atomic skill form a progressively mapped personal graph; only skill mastery is stored as a current projection with distinct provenance and separate evidence history. PostgreSQL owns state and constraints, including owner isolation, acyclic advisory prerequisites and stable IDs. A single convincing independent observation can support acquisition; no mandatory two-check policy or numeric confidence. Permanent domain workspaces reuse native conversations, not a separate pedagogical session lifecycle. USER.md and SOUL.md are qualitative per-owner context under invariant rules. Global owner-scoped typed tools, deterministic graph algorithms, semantic Pi interpretation and service-side validation form the boundary. Internal MCP is a candidate adapter; no unrestricted SQL writes or external MCP exposure in P2.
 
 ## Agent execution
 

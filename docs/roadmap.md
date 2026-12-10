@@ -85,14 +85,18 @@ Software gate: reader JVM tests cover the capture state machine (one capture at 
 
 Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync and richer tutoring are authorized only in later increments. P0 hardware limitations remain open.
 
-## P2 — Learning core (not started)
+## P2 — Learning core (design specified; implementation not started)
 
-Introduce topics, learner profile, diagnostic self-assessment, skill map, Socratic sessions and evidence-based progression. Resume from persistent learning state. Reuse the reader from P1.
+The proposed [P2 Learning Core specification](p2-learning-core.md) consolidates the maintainer's design decisions. This is design work only, not phase authorization.
 
-Exit gate: complete diagnostic -> learning -> unaided assessment -> evidence-based progression -> resume loop, with tests rejecting unjustified promotions.
+- P2.0 — Personal learning model and atlas: onboarding, USER.md/SOUL.md, personal progressive graph, four mastery states and provenance, owner-scoped tools.
+- P2.1 — Agentic tutoring, practice and reflection: reuse reader and Pi Durable, optional Socratic dialogue, implicit evidence, deterministic mastery gates.
+- P2.2 — Goals, discovery, home and resume: Learn/Explore, bounded deterministic candidates and semantic recommendations, editorial e-ink navigation and continuity.
+
+Exit gate: complete an optional-goal learning/exploration loop with an independent demonstration, admissible evidence update and durable resume; prove isolation, rejection of unjustified promotions and non-blocking prerequisites. Existing P0/P1 device, provider and lifecycle gates still apply. No compulsory diagnostic or two-check policy.
 
 ## Later (uncommitted)
 
-Spaced review/FSRS, proactive research and document generation, richer exercises, cross-topic graph, MCP/CLI integration, portable exports, optional vector retrieval, advanced multi-device sync.
+Spaced review/FSRS, proactive research and document generation, richer exercises, advanced cross-topic visualization, external MCP/CLI integration, portable exports, optional vector retrieval, advanced multi-device sync.
 
 Do not implement these until core usage justifies them. Avoid premature multi-agent orchestration, graph databases, complex RAG, cloud accounts, and gamification.

@@ -17,18 +17,9 @@ LEMMA is a personal learning workspace, not a generic chatbot, static ebook read
 
 ## Learning model
 
-Topics organize learning goals; skills describe assessable capabilities and may be shared across topics. Self-assessment is a starting hypothesis, not proof.
+See [P2 Learning Core](p2-learning-core.md) for the detailed design. Domains and subdomains organize a personal, progressively mapped graph of concepts and atomic skills. Skills alone carry mastery: unknown, not acquired, partial or acquired, with distinct inferred, declared or demonstrated provenance. Skill depth (foundational, intermediate, advanced) is not mastery.
 
-| Level | Capability |
-| --- | --- |
-| 0 | Unaware |
-| 1 | Recognizes the concept |
-| 2 | Can follow an explanation |
-| 3 | Can solve with assistance |
-| 4 | Can solve independently |
-| 5 | Can teach and handle edge cases |
-
-An unassessed skill is distinct from level 0. Progress is based on independent checks, including unaided recall before promotion, rather than consumption, confidence or agreement with an explanation. The agent proposes evidence and changes; the learning service validates them. Keep retention distinct from mastery when spaced review is introduced.
+Learn toward an optional goal or Explore freely through reading, dialogue and practice. Reuse existing knowledge across domains and trust prior background unless there is a reason to revise it. One convincing autonomous demonstration can validate a skill; reading, agreement or credentials are not demonstrated evidence. Agent proposes changes; domain service validates them. Prerequisites never block exploration. No automatic decay or absolute mastery percentage.
 
 ## UX principles
 
