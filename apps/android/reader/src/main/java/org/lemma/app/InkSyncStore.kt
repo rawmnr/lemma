@@ -17,8 +17,10 @@ import org.lemma.hardwarelab.SheetCodec
 /**
  * P1.2-D1 v2 authoritative native annotation store (approach A).
  *
- * One SQLite database per (origin, account) scope —
- * `filesDir/ink/<sha256(origin)>/<sha256(accountId)>/annotations.db` — holds
+ * One SQLite database per (origin, account) scope — in production under the
+ * ISOLATED `filesDir/ink-sync/<sha256(origin)>/<sha256(accountId)>/annotations.db`
+ * tree (InkScope.syncAccountDir), outside the legacy `ink/` logout-wipe tree,
+ * so experimental pending data survives enable → disable → logout — holds
  * everything the client must recover on its own:
  *
  *  - `pages`: the lossless original ink (SheetCodec format 3, including ONYX
@@ -160,10 +162,14 @@ internal class InkSyncStore private constructor(
         """
 
         /**
-         * Opens (creating if needed) the scope's store, applies the schema and
-         * imports any legacy PageStore JSON files non-destructively: each file
-         * is decoded, inserted in one transaction, re-read and verified; the
-         * original file is never modified or deleted.
+         * Opens (creating if needed) the scope's store at `scopeDir/annotations.db`
+         * (production: the isolated `ink-sync` tree via InkScope.syncAccountDir,
+         * OUTSIDE the legacy `ink/` logout-wipe tree), applies the schema and
+         * imports any legacy PageStore JSON files from [legacyDir] (production:
+         * the legacy account dir) non-destructively: each file is decoded,
+         * inserted in one transaction, re-read and verified; the original file
+         * is never modified or deleted. When [legacyDir] is null, [scopeDir]
+         * itself is scanned (test convenience).
          */
         fun open(
             scopeDir: File,
@@ -171,6 +177,7 @@ internal class InkSyncStore private constructor(
             accountId: String,
             executor: Executor,
             toMain: (Runnable) -> Unit,
+            legacyDir: File? = null,
         ): InkSyncStore {
             scopeDir.mkdirs()
             val db = SQLiteDatabase.openOrCreateDatabase(File(scopeDir, DB_NAME), null)
@@ -190,7 +197,7 @@ internal class InkSyncStore private constructor(
                 db.endTransaction()
             }
             val store = InkSyncStore(scopeDir, db, executor, toMain)
-            store.migrateLegacy()
+            store.migrateLegacy(legacyDir ?: scopeDir)
             return store
         }
 
@@ -203,13 +210,15 @@ internal class InkSyncStore private constructor(
     // ---- legacy PageStore migration -------------------------------------------
 
     /**
-     * Imports P1.2-C PageStore files (`<doc>_<rev>_<layout>_<page>.json`) into
-     * `pages`. Idempotent: a page row that already exists is left alone and the
-     * file is kept. The original file is only ever read, never removed, so the
-     * pre-migration durable copy survives even if the import is interrupted.
+     * Imports P1.2-C PageStore files (`<doc>_<rev>_<layout>_<page>.json`) from
+     * [legacyDir] into `pages`. Idempotent: a page row that already exists is
+     * left alone and the file is kept. The original file is only ever read,
+     * never removed, so the pre-migration durable copy survives even if the
+     * import is interrupted. [legacyDir] may live outside the store's own
+     * directory (production: legacy `ink/` tree vs isolated `ink-sync/` tree).
      */
-    private fun migrateLegacy() {
-        val files = scopeDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
+    private fun migrateLegacy(legacyDir: File) {
+        val files = legacyDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
         for (file in files) {
             val parts = file.name.removeSuffix(".json").split("_")
             if (parts.size != 4) continue

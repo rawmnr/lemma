@@ -33,12 +33,16 @@ import org.lemma.hardwarelab.select
  *    via [InkScope], so origins and accounts are isolated on disk. The
  *    DEFAULT-OFF path is the qualified P1.2-C [PageStore]/[AtomicPageWriter]
  *    file persistence, byte-identical to main; the experimental P1.2-D1 v2
- *    path (ONE transactional SQLite store per scope, [InkSyncStore],
- *    coordinated by [InkSyncCoordinator]) is opened ONLY when the web app
- *    sends `hello.syncEnabled=true`. With sync disabled no [InkSyncStore]
- *    is ever opened — no SQLite file, no legacy migration, no coordinator,
- *    hence no remote annotation requests, no restore and no sync-driven
- *    cleanup, and sign-out wipes the local scope exactly as P1.2-C did;
+ *    path (ONE transactional SQLite store per scope under the ISOLATED
+ *    `filesDir/ink-sync/...` tree, [InkSyncStore], coordinated by
+ *    [InkSyncCoordinator]) is opened ONLY when the web app sends
+ *    `hello.syncEnabled=true`. With sync disabled no [InkSyncStore] is ever
+ *    opened — no SQLite file, no legacy migration, no coordinator, hence no
+ *    remote annotation requests, no restore and no sync-driven cleanup, and
+ *    sign-out wipes only the legacy `ink/` scope exactly as P1.2-C did (the
+ *    `ink-sync/` tree is outside that wipe tree, so experimental pending data
+ *    survives enable → disable → logout); leaving experimental mode disables
+ *    and detaches the coordinator immediately and fences its transport;
  *  - a page switch persists the old sheet, suspends capture (stale callbacks
  *    are sealed/rejected by the engine) and asynchronously restores the new
  *    one, discarding stale loads with a generation counter;
@@ -185,19 +189,36 @@ internal class ReaderInk(
         persistence = null
         val scopeDir = InkScope.accountDir(filesDir, origin, account)
         if (enableSync) {
+            // The experimental store lives in the isolated `ink-sync` tree, OUTSIDE
+            // the legacy `ink/` wipe tree, so a later default-off logout can never
+            // delete experimental pending data. Legacy PageStore files under the
+            // legacy account dir are only read (non-destructive import).
+            val syncDir = InkScope.syncAccountDir(filesDir, origin, account)
             val newStore = InkSyncStore.open(
-                scopeDir,
+                syncDir,
                 origin,
                 account,
                 executor,
                 { r -> mainHandler.post(r) },
+                legacyDir = scopeDir,
             )
             persistence = SyncPagePersistence(newStore)
             val transport = object : InkSyncCoordinator.Transport {
+                // Fenced transport: a queued coordinator task that reaches the
+                // bridge AFTER the scope left experimental mode must never emit
+                // a sync request in default-off mode.
                 override fun submitOps(reqId: String, requestJson: String) {
+                    if (!syncEnabled) {
+                        log.event("Fenced submitOps $reqId: sync disabled")
+                        return
+                    }
                     bridge.post(InkMessages.Out.SyncRequest(reqId, "submitOps", requestJson))
                 }
                 override fun fetchPage(reqId: String, queryJson: String) {
+                    if (!syncEnabled) {
+                        log.event("Fenced fetchPage $reqId: sync disabled")
+                        return
+                    }
                     bridge.post(InkMessages.Out.SyncRequest(reqId, "fetchPage", queryJson))
                 }
             }
@@ -361,7 +382,7 @@ internal class ReaderInk(
         sync?.setEnabled(false)
         suspendAll("logout", persist = true)
         if (wasSync) {
-            log.event("Logout: ink hidden and sync stopped for scope ${InkScope.accountDir(filesDir, origin, account ?: "").name} on $origin; durable data retained (experimental sync path)")
+            log.event("Logout: ink hidden and sync stopped; experimental data retained in the isolated ink-sync tree for scope ${InkScope.syncAccountDir(filesDir, origin, account ?: "").name} on $origin (outside the legacy wipe tree)")
         } else {
             val root = InkScope.inkRoot(filesDir)
             val dir = if (account != null) {
@@ -393,6 +414,12 @@ internal class ReaderInk(
 
     private fun suspendAll(reason: String, persist: Boolean = true) {
         suspendPage(persist)
+        // Detach the experimental coordinator IMMEDIATELY: once disabled it can
+        // no longer drain or send, and the transport fence blocks any queued
+        // task that was already past the enabled check. No stale experimental
+        // transport request can continue after this point.
+        sync?.setEnabled(false)
+        sync = null
         accountId = null
         documentId = null
         revisionId = null

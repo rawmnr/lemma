@@ -20,6 +20,22 @@ internal object InkScope {
     fun accountDir(filesDir: File, origin: String, accountId: String): File =
         File(originDir(filesDir, origin), sha256(accountId))
 
+    /**
+     * Experimental P1.2-D1 v2 sync-store root: `filesDir/ink-sync/<sha256(origin)>/<sha256(accountId)>/`.
+     * Deliberately OUTSIDE the legacy `ink/` tree, so the qualified P1.2-C logout
+     * wipe ([wipeUnder] over [inkRoot]) can never delete the experimental
+     * `annotations.db` — pending experimental data survives enable → disable →
+     * logout. Legacy PageStore files under [accountDir] are only ever READ
+     * (non-destructive import), never moved or deleted.
+     */
+    fun syncRoot(filesDir: File): File = File(filesDir, "ink-sync")
+
+    fun syncOriginDir(filesDir: File, origin: String): File =
+        File(syncRoot(filesDir), sha256(origin))
+
+    fun syncAccountDir(filesDir: File, origin: String, accountId: String): File =
+        File(syncOriginDir(filesDir, origin), sha256(accountId))
+
     private fun sha256(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }

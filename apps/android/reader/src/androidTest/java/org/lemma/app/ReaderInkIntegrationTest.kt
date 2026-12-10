@@ -69,6 +69,33 @@ class ReaderInkIntegrationTest : TestCase() {
         fail("Timed out waiting for: $description")
     }
 
+    /** Like [waitUntil] but the condition runs on the test thread (for conditions that
+     *  themselves need main-thread async callbacks, e.g. evaluateJavascript). */
+    private fun waitUntilPlain(description: String, timeoutMs: Long = 5000, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (condition()) return
+            Thread.sleep(25)
+        }
+        fail("Timed out waiting for: $description")
+    }
+
+    /** Reads window.__out from the test thread; the evaluateJavascript callback runs on main. */
+    private fun readOutTypes(wv: WebView): List<String> {
+        val resRef = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            wv.evaluateJavascript("JSON.stringify(window.__out || [])") { res ->
+                resRef.set(res)
+                latch.countDown()
+            }
+        }
+        assertTrue("evaluateJavascript timed out", latch.await(5, TimeUnit.SECONDS))
+        val raw = resRef.get()?.trim('"')?.replace("\\\"", "\"") ?: "[]"
+        val arr = org.json.JSONArray(raw)
+        return List(arr.length()) { arr.getString(it) }
+    }
+
     private fun penEvent(action: Int, x: Float, y: Float): MotionEvent {
         val props = arrayOf(MotionEvent.PointerProperties().apply {
             id = 0
@@ -168,13 +195,15 @@ class ReaderInkIntegrationTest : TestCase() {
         assertEquals(0.2f, firstSampleY, 1e-3f)
 
         // Wait for the async InkSyncStore flush to disk under originA / user-1
-        // (P1.2-D1 v2: one SQLite store per origin/account scope).
+        // (P1.2-D1 v2: one SQLite store per origin/account scope, in the ISOLATED
+        // ink-sync tree outside the legacy ink/ wipe tree).
         val user1Dir = InkScope.accountDir(testRoot, originA, "user-1")
+        val user1SyncDir = InkScope.syncAccountDir(testRoot, originA, "user-1")
         val page1Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-1")
         val page2Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-2")
-        waitUntil("page-1 persisted in the SQLite sync store") {
-            File(user1Dir, InkSyncStore.DB_NAME).exists() &&
-                InkSyncStore.open(user1Dir, originA, "user-1", direct, main)
+        waitUntil("page-1 persisted in the isolated SQLite sync store") {
+            File(user1SyncDir, InkSyncStore.DB_NAME).exists() &&
+                InkSyncStore.open(user1SyncDir, originA, "user-1", direct, main, legacyDir = user1Dir)
                     .loadSheet(page1Key)?.strokes?.size == 1
         }
 
@@ -191,7 +220,7 @@ class ReaderInkIntegrationTest : TestCase() {
         assertEquals(
             "visiting an unannotated page must not write a redundant page row",
             0L,
-            InkSyncStore.open(user1Dir, originA, "user-1", direct, main).localRevision(page2Key),
+            InkSyncStore.open(user1SyncDir, originA, "user-1", direct, main, legacyDir = user1Dir).localRevision(page2Key),
         )
 
         // 3. Simulated process restart: brand-new ReaderInk against same testRoot restores stroke.
@@ -267,12 +296,12 @@ class ReaderInkIntegrationTest : TestCase() {
         waitUntil("logout hides ink") { !restartedInk.inputEligible && restartedInk.sheet.strokes.isEmpty() }
         assertTrue(
             "user-1 durable annotation data must be retained after logout",
-            InkSyncStore.open(user1Dir, originA, "user-1", direct, main)
+            InkSyncStore.open(user1SyncDir, originA, "user-1", direct, main, legacyDir = user1Dir)
                 .loadSheet(page1Key)?.strokes?.isEmpty() == true, // Clear in step 6 emptied it
         )
         assertTrue(
-            "user-1 scope directory must still exist (no wipe)",
-            user1Dir.exists() && File(user1Dir, InkSyncStore.DB_NAME).exists(),
+            "user-1 isolated sync store must still exist after logout (outside the wipe tree)",
+            user1SyncDir.exists() && File(user1SyncDir, InkSyncStore.DB_NAME).exists(),
         )
         assertTrue("user-2 directory must remain untouched", File(user2Dir, "keep.json").exists())
         onMain { restarted.onDestroy() }
@@ -323,6 +352,9 @@ class ReaderInkIntegrationTest : TestCase() {
                 window.lemmaInk.addEventListener('message', (e) => {
                   window.__out.push(JSON.parse(e.data).type);
                 });
+                // Open the channel from the page side so native replies have a
+                // reply proxy (OriginChannel drops posts until the page posts once).
+                window.lemmaInk.postMessage(JSON.stringify({v:1,type:'panel',open:false}));
                 </script></body></html>
                 """.trimIndent(),
                 "text/html",
@@ -332,20 +364,7 @@ class ReaderInkIntegrationTest : TestCase() {
         }
         assertTrue(pageReady.await(10, TimeUnit.SECONDS))
 
-        fun outTypes(): List<String> {
-            val resRef = AtomicReference<String?>(null)
-            val latch = CountDownLatch(1)
-            onMain {
-                wv.evaluateJavascript("JSON.stringify(window.__out || [])") { res ->
-                    resRef.set(res)
-                    latch.countDown()
-                }
-            }
-            assertTrue(latch.await(5, TimeUnit.SECONDS))
-            val raw = resRef.get()?.trim('"')?.replace("\\\"", "\"") ?: "[]"
-            val arr = org.json.JSONArray(raw)
-            return List(arr.length()) { arr.getString(it) }
-        }
+        fun outTypes(): List<String> = readOutTypes(wv)
 
         // Default-off session: no syncEnabled flag (defaults to false).
         onMain {
@@ -353,6 +372,10 @@ class ReaderInkIntegrationTest : TestCase() {
             controller.onMessage(pageMsg("page-1"))
         }
         waitUntil("page-1 ready (default-off)") { ink.inputEligible && ink.geometry != null }
+        // The channel must really be open: native posts (ready/pageAccepted/...)
+        // must reach the page, otherwise the no-sync assertions below are vacuous.
+        waitUntilPlain("native posts reach the page") { outTypes().isNotEmpty() }
+
 
         onMain {
             if (ink.nativeCandidate) {
@@ -417,6 +440,166 @@ class ReaderInkIntegrationTest : TestCase() {
         onMain { restarted.onMessage(InkMessages.In.Logout("user-off")) }
         waitUntil("logout wipes the local scope (P1.2-C behavior)") { !userDir.exists() }
         onMain { restarted.onDestroy() }
+    }
+
+    /**
+     * Focused regression for the storage isolation boundary: experimental
+     * pending data (SQLite store in the isolated `ink-sync` tree, outside the
+     * legacy `ink/` logout-wipe tree) must survive enable → disable → logout;
+     * off mode keeps using the legacy PageStore path and emits no sync traffic;
+     * ordinary legacy-only behavior is unchanged.
+     */
+    fun testExperimentalPendingDataSurvivesFlagRollbackAndLogout() {
+        val origin = "https://a.example"
+        val wv = onMain { WebView(context).apply { settings.javaScriptEnabled = true } }
+        val log = LabLog()
+        val (stage, controller, ink) = onMain {
+            val s = InkStage(context)
+            val c = View(context)
+            lateinit var rInk: ReaderInk
+            val bridge = InkBridge(wv, origin, { msg -> rInk.onMessage(msg) }, { log.event(it) })
+            bridge.attach()
+            val iv = InkView(context, log) { stroke -> rInk.onStroke(stroke) }
+            iv.inputEligible = false
+            s.attach(c, iv)
+            s.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            s.layout(0, 0, 1000, 2000)
+            rInk = ReaderInk(testRoot, s, bridge, log, origin)
+            rInk.start()
+            rInk.onResume()
+            rInk.onWindowFocus(true)
+            Triple(s, rInk, iv)
+        }
+        val pageReady = CountDownLatch(1)
+        onMain {
+            wv.webViewClient = object : android.webkit.WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) { pageReady.countDown() }
+            }
+            wv.loadDataWithBaseURL(
+                "$origin/",
+                """
+                <html><body><script>
+                window.__out = [];
+                window.lemmaInk.addEventListener('message', (e) => {
+                  window.__out.push(JSON.parse(e.data).type);
+                });
+                // Open the channel from the page side so native replies have a
+                // reply proxy (OriginChannel drops posts until the page posts once).
+                window.lemmaInk.postMessage(JSON.stringify({v:1,type:'panel',open:false}));
+                </script></body></html>
+                """.trimIndent(),
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+        assertTrue(pageReady.await(10, TimeUnit.SECONDS))
+
+        fun outTypes(): List<String> = readOutTypes(wv)
+
+        fun drawStroke() {
+            onMain {
+                if (ink.nativeCandidate) {
+                    val g = checkNotNull(ink.geometry)
+                    ink.commitRaw(
+                        Tool.PEN,
+                        mutableListOf(
+                            Sample(g.normalize(Point(400f, 200f)), 100L, 0.5f, Point(400f, 200f)),
+                            Sample(g.normalize(Point(600f, 220f)), 116L, 0.5f, Point(600f, 220f)),
+                        ),
+                    )
+                } else {
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, 200f))
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, 600f, 220f))
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, 220f))
+                }
+            }
+        }
+
+        val account = "user-exp"
+        val legacyDir = InkScope.accountDir(testRoot, origin, account)
+        val syncDir = InkScope.syncAccountDir(testRoot, origin, account)
+        val page1Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-1")
+        val page2Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-2")
+
+        /** Unresolved (pending/inflight/failed) ops in the isolated store: (opId, requestJson). */
+        fun opRows(): List<Pair<String, String>> {
+            val dbFile = File(syncDir, InkSyncStore.DB_NAME)
+            if (!dbFile.exists()) return emptyList()
+            val db = android.database.sqlite.SQLiteDatabase.openDatabase(
+                dbFile.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
+            )
+            val out = mutableListOf<Pair<String, String>>()
+            db.rawQuery(
+                "SELECT op_id, request_json FROM ops WHERE status IN ('pending','inflight','failed')",
+                null,
+            ).use { c -> while (c.moveToNext()) out.add(c.getString(0) to c.getString(1)) }
+            db.close()
+            return out
+        }
+
+        // 1. Experimental mode ON: capture freezes a submitted op (the test page
+        //    never responds, so it stays unresolved) in the ISOLATED sync tree.
+        onMain {
+            controller.onMessage(InkMessages.In.Hello(account, "doc-1", "rev-1", syncEnabled = true))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 ready (experimental)") { ink.inputEligible && ink.geometry != null }
+        // The channel must really be open: native posts (ready/pageAccepted/...)
+        // must reach the page, otherwise the no-sync assertions below are vacuous.
+        waitUntilPlain("native posts reach the page") { outTypes().isNotEmpty() }
+
+        drawStroke()
+        assertEquals(1, onMain { ink.sheet.strokes.size })
+        onMain { controller.onMessage(InkMessages.In.SyncRetry) }
+        waitUntil("frozen experimental op durable in the isolated sync store") { opRows().isNotEmpty() }
+        val pendingOpsBefore = opRows()
+        val beforeRollback = outTypes()
+        assertTrue("experimental mode emits sync requests", beforeRollback.count { it == "syncRequest" } > 0)
+        assertTrue("experimental DB lives in the isolated ink-sync tree", File(syncDir, InkSyncStore.DB_NAME).exists())
+        assertFalse("experimental DB must NOT live in the legacy wipe tree", File(legacyDir, InkSyncStore.DB_NAME).exists())
+
+        // 2. Roll back to default-off on the same account: coordinator is disabled
+        //    and detached immediately; off mode uses the legacy PageStore path.
+        onMain { controller.onMessage(InkMessages.In.Hello(account, "doc-1", "rev-1", syncEnabled = false)) }
+        onMain { controller.onMessage(pageMsg("page-2")) }
+        waitUntil("page-2 ready after rollback") { ink.inputEligible && ink.geometry != null }
+        drawStroke()
+        onMain {
+            controller.onMessage(InkMessages.In.SyncRetry)
+            controller.onMessage(InkMessages.In.SyncResponse("req-stale", true, "{\"acks\":[]}"))
+        }
+        waitUntil("off-mode stroke persisted via the legacy PageStore path") {
+            File(legacyDir, page2Key.fileName()).exists()
+        }
+        val afterRollback = outTypes()
+        assertEquals(
+            "no syncRequest may be posted after leaving experimental mode",
+            beforeRollback.count { it == "syncRequest" },
+            afterRollback.count { it == "syncRequest" },
+        )
+        assertEquals(
+            "no syncStatus may be posted after leaving experimental mode",
+            beforeRollback.count { it == "syncStatus" },
+            afterRollback.count { it == "syncStatus" },
+        )
+
+        // 3. Logout in off mode: legacy ink/ scope wiped (P1.2-C behavior), the
+        //    isolated experimental store and its pending bytes are retained.
+        onMain { controller.onMessage(InkMessages.In.Logout(account)) }
+        waitUntil("legacy scope wiped on logout in off mode") { !legacyDir.exists() }
+        assertTrue(
+            "experimental sync store must survive flag rollback + logout",
+            File(syncDir, InkSyncStore.DB_NAME).exists(),
+        )
+        val reopened = InkSyncStore.open(syncDir, origin, account, direct, main, legacyDir = legacyDir)
+        assertEquals("pending sheet survives", 1, reopened.loadSheet(page1Key)?.strokes?.size)
+        assertEquals("frozen unresolved op bytes survive verbatim", pendingOpsBefore, opRows())
+        assertTrue("page still has open sync work after rollback + logout", !reopened.pageIsClean(page1Key))
+        onMain { controller.onDestroy() }
     }
 
     fun testWebViewBridgeOnlyInjectedForConfiguredOrigin() {
