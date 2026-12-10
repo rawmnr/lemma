@@ -1,7 +1,7 @@
 # LEMMA — MVP product specification and feature roadmap
 
-**Version:** 0.1 · 2026-12-07  
-**Status:** Accepted product baseline; only P1.0 implementation is authorized.  
+**Version:** 0.2 · 2026-12-10 (P2 design review)  
+**Status:** Existing MVP baseline with proposed P2 design reconciliation. Implementation authorization is governed by the current phase and explicit maintainer decisions.  
 **Scope:** MVP product design; later increments require explicit authorization.
 
 This specification extends the [product vision](product.md), [architecture](architecture.md) and [roadmap](roadmap.md). PostgreSQL supersedes the earlier provisional server-side SQLite assumption. The [conditional transition](adr/0001-conditional-p1-0-transition.md) keeps the Hardware Lab separate and does not change the remaining production Android qualification requirements.
@@ -29,7 +29,7 @@ The durable value is the learner-owned knowledge graph, assessment evidence, lea
 The MVP is the combination of P1 (functional agentic reader) and P2 (learning core), not all future features. It must support one complete learning loop for at least two isolated local accounts:
 
 1. Administrator deploys the instance, creates accounts and configures a text/vision-capable provider and optional speech endpoint.
-2. Learner describes their background, interests and a concrete learning goal conversationally.
+2. Learner describes their background, interests and optionally a learning goal conversationally.
 3. LEMMA proposes relevant skills and prerequisite hypotheses, which the learner can inspect or correct.
 4. A document is generated, published to the library and opened on BOOX or desktop.
 5. Learner annotates a passage, asks a question with ink/text/voice, and receives a contextual answer without reflowing the page.
@@ -64,49 +64,26 @@ IDs are stable planning references; no feature is implied to exist today. MUST r
 
 #### Learner model and learning loop (P2)
 
-- **MVP-020 MUST — Conversational onboarding.** Enter goals, background, studies, experience, interests and self-reported skills in natural language. Import optional pasted CV/course outline as untrusted text. Agent proposes a compact relevant graph rather than asking for an exhaustive inventory; learner can correct, accept or reject. Credentials and background inform hypotheses, not mastery proof.
-- **MVP-021 MUST — Topics, concepts and skills.** Create/archive topics; distinguish conceptual entities from assessable competencies (verb + object + context + criteria). A skill can appear in several topics. Typed edges support prerequisites, related concepts and contextual application; no automatic equivalence based on names or embeddings. User-approved merge/alias/split with provenance. Prerequisite edges are acyclic; other relationships may be cyclic.
-- **MVP-022 MUST — Evidence and mastery.** Keep self-assessment, inferred estimate, demonstrated level, confidence/quality of evidence, last demonstrated date, evidence history and optional retention status separate. Evidence includes task, answer reference, rubric, hints, assessor, source, timestamp, outcome and policy version. Unknown is not level zero. Learner can inspect and dispute an assessment.
-- **MVP-023 MUST — Socratic tutor.** Diagnostic placement with a few targeted questions; propose a bounded learning goal and prerequisites; ask one question at a time; adjust difficulty and hints; avoid giving the solution prematurely in assessment mode. Support free text, voice and pen responses. Explicit switch to direct explanation without treating explanation as mastery evidence.
-- **MVP-024 MUST — Practice and assessment.** Generate bounded exercises and rubric before seeing the answer. Distinguish spontaneous/assisted/unaided/transfer attempts. Provide feedback, track misconceptions as revisable hypotheses, and permit retry. The agent proposes evidence and a transition; deterministic service gates validate admissibility and state changes. No agent has direct write access to mastery tables.
-- **MVP-025 MUST — Progress view.** Show an inspectable, filterable topic/skill map with inferred versus demonstrated mastery, last checked date, prerequisites and evidence drill-down. Provide a compact monochrome tree/list on BOOX and interactive graph on desktop. Do not reduce the learner to a single global intelligence score.
-- **MVP-026 MUST — Home and resume.** Show resume last activity, one next recommended action and recent demonstrated progress. Permit short or extended sessions and free exploration. Recommendations must give a reason and be dismissible. A simple deterministic ranking over goal, prerequisites and freshness is sufficient; no autonomous research scheduler required.
-- **MVP-027 SHOULD — Simple goals and milestones.** A learner-defined goal with a small set of skills and progress milestones. Reward substantive work; avoid XP inflation, leaderboard, streak penalties and artificial locks. Full quest generation and XP ledger are post-MVP.
+See the detailed [P2 Learning Core specification](p2-learning-core.md) for the design decisions, evidence policy, UX and acceptance scenarios. The following retain the stable requirement IDs.
+
+- **MVP-020 MUST — Conversational onboarding.** Maintain an editable, living USER.md and personal SOUL.md under invariant pedagogical rules; infer relevant background lazily, allow correction without compulsory tests.
+- **MVP-021 MUST — Personal graph.** Nested domains (topics), concepts, atomic skills, progressive depth, stable cross-domain identities, advisory acyclic prerequisites and symmetric associations; search before create; explicit approval for destructive merges/splits.
+- **MVP-022 MUST — Evidence and mastery.** Four states (unknown, not acquired, partial, acquired); distinct inferred, declared and demonstrated provenance; inspectable observations and historical evidence, no automatic time decay.
+- **MVP-023 MUST — Tutor.** Optional Socratic or direct dialogue, one question at a time when appropriate; text/voice/pen per qualified capabilities; global owner-scoped context.
+- **MVP-024 MUST — Practice and implicit evidence.** One convincing independent demonstration suffices; assisted/revealed responses cannot count as autonomous acquisition. Structured proposals validated by the domain service; no arbitrary agent writes.
+- **MVP-025 MUST — Atlas.** Compact e-ink directory, skills grouped by foundational/intermediate/advanced, provenance and evidence drill-down, cross-domain links; no absolute mastery percentages.
+- **MVP-026 MUST — Home/resume.** Permanent domain workspaces, resume reading or conversation; on-demand discoveries and dismissible recommendations using deterministic graph candidates plus semantic selection.
+- **MVP-027 MUST — Learn and Explore.** Optional coverage/capacity goals and free exploration share one graph and Read/Discuss/Practice experiences. No compulsory milestones or session lifecycle.
 
 ### Primary screens
 
-- BOOX: Home / Resume, Library, Reader + Ask, Tutor / Practice, Skills / Progress, Profile / Settings. Few persistent navigation destinations; modes are contextual actions, not a proliferation of menus.
-- Desktop: same learner capabilities plus richer graph exploration and account/provider administration. Same API, data model and document renderer; not two independently implemented products.
+- BOOX: Home, Atlas, Library, Agent; contextual reader/Ask, practice, onboarding and settings. Editorial monochrome direction, stable pagination.
+- Desktop: same learner capabilities plus richer graph exploration and account/provider administration. Same API, data model and document renderer.
 - Admin: instance health, accounts/invitations, provider connections, routing, usage and job errors. Restrict access to sensitive learner content.
 
 ## 3. Pedagogical model
 
-### Mastery scale
-
-Use the existing six-level rubric, with **unassessed** represented separately.
-
-| Level | Demonstrated capability |
-| --- | --- |
-| 0 | Does not recognize the concept in an appropriate diagnostic |
-| 1 | Recognizes and identifies |
-| 2 | Can follow and explain a guided example |
-| 3 | Can solve with assistance |
-| 4 | Can solve independently |
-| 5 | Can teach, transfer and handle edge cases |
-
-Store declared and inferred levels separately from last demonstrated level. Confidence at MVP is an explainable qualitative status (unassessed/low/medium/high) derived from provenance, independence, diversity and recency; do not claim calibrated probabilities without validation.
-
-Proposed initial promotion policy (versioned; subject to evaluation): two distinct successful checks at the target level, with at least one unaided check for levels 4–5; level 5 additionally requires explanation plus transfer/edge-case evidence. An assisted success cannot count as unaided. No promotion solely on reading, confidence, a diploma, a model assertion or a previously revealed answer. An incorrect answer can trigger a targeted reassessment; repeated credible contrary evidence may revise mastery with a recorded explanation. A single failure should not erase a historical achievement. Policy changes and learner corrections are auditable; keep historical evidence and previous derived states subject to deletion policy.
-
-For MVP, show freshness as last assessed date and needs-review status, not a fictitious forgetting curve. Later introduce calibrated retention/retrievability estimates and spaced review; absence of recent evidence is not proof of forgetting.
-
-### Graph model
-
-A directed typed graph, scoped to a learner's workspace. Separate topics (goals/collections), concepts (knowledge objects), skills (assessable capabilities), and learner-skill state. Use stable UUIDs and aliases. The same Fourier transform concept can connect optics, acoustics and signal processing; competence in calculation is not equivalent to competence in optical interpretation.
-
-Example: concept Fourier transform -> contextualized skill interpret optical transfer function -> prerequisite skill reason about spatial frequency. When recommending a lesson on Fourier optics, traverse relevant prerequisites and inspect evidence/confidence before skipping foundational material.
-
-Graph updates are proposed structured operations. Validate IDs, ownership, edge types, self-edges, duplicates and prerequisite cycles transactionally. Serialize conflicting prerequisite edits per workspace or otherwise enforce acyclicity under concurrency. Show proposed changes and make corrections reversible by recorded events. Do not infer the entirety of a person's knowledge or add thousands of speculative nodes.
+The [P2 specification](p2-learning-core.md#3-learner-model-and-evidence-policy-d04d05-d08-d16d17) replaces the six-level scale and mandatory two-check promotion policy. Mastery is separate from skill depth and provenance. Reading, inferred background and declaration do not constitute demonstrated mastery. One correct independent demonstration meeting a skill criterion is sufficient; corrections preserve history. The personal graph is progressively mapped and never claimed exhaustive; prerequisites are non-blocking. Retention scheduling is post-MVP.
 
 ## 4. Recommended technical stack
 
@@ -141,7 +118,7 @@ Neo4j is unnecessary for expected personal/small-group graphs. Benchmark actual 
 
 The service owns domain data and authorization. Pi is an adapter inside the worker, not a long-lived shared personal coding session. Use only explicit pedagogical tools with validated arguments, user scope and capability limits. Disable shell, unrestricted filesystem, arbitrary network/tool execution, uncontrolled extensions and package loading. If embedding the full coding SDK, prove these defaults are disabled; prefer lower-level Pi APIs if that is simpler. Per-run context and credentials are isolated; avoid shared global provider auth files. Record run metadata and enforce concurrency, time/token budgets and cancellation. Treat imported documents, OCR, voice and external content as untrusted data. Persist domain evidence outside Pi transcripts; reconstruct context from canonical records and bounded relevant history.
 
-Three initial skills: document-author, margin-tutor, socratic-tutor. Assessment/graph proposals are structured outputs within these workflows initially, not a new swarm of agents. Tools: get learner/topic context, retrieve document/block/annotation, propose document, publish validated revision, post reply, propose skill/edge changes, submit assessment evidence, propose mastery transition. All mutations validated by the domain service. MCP is later a thin authorized adapter over these same operations.
+Three initial skills: document-author, margin-tutor, socratic-tutor. Assessment/graph proposals are structured outputs within these workflows initially, not a new swarm of agents. Tools: get learner/topic context, retrieve document/block/annotation, propose document, publish validated revision, post reply, propose skill/edge changes, submit assessment evidence, propose mastery transition. All mutations validated by the domain service. Internal owner-scoped MCP is a possible thin adapter if justified by Pi integration; external MCP/CLI exposure remains post-MVP.
 
 ### Provider and modality contracts
 
@@ -161,12 +138,12 @@ Conceptual entities, not frozen DDL. Each user-owned record carries an owner/wor
 | --- | --- |
 | Identity | users, sessions, invitations; admin role separated from learner data |
 | Configuration | provider_connections, encrypted_secrets, models, role_routing, usage_events |
-| Learner | profiles, goals, learning_preferences, profile_claims with provenance |
+| Learner | versioned USER.md/SOUL.md, goals, structured settings; provenance for estimates |
 | Graph | topics, concepts, skills, topic_skills, graph_edges, aliases, graph_change_events |
-| Assessment | assessment_tasks, attempts, evidence, mastery_state, mastery_events, misconceptions |
+| Assessment | bounded tasks/attempts as needed, evidence, mastery projection and audit |
 | Documents | documents, immutable document_revisions, semantic_blocks or indexed block projection, immutable layout_profiles/pages |
 | Ink | annotations, stroke batches/operations, question_threads, messages, asset_refs |
-| Activity | learning_sessions, activities, progress_events, recommendations |
+| Activity | existing conversations, runs, reading position, activity references and recommendations; no mandatory pedagogical session lifecycle |
 | Execution | agent_runs, job state, tool/action audit, idempotency records, schema version |
 
 Relational columns for ownership, keys, statuses, timestamps, edge types, evidence links and constraints. JSONB for validated revision AST, structured rubric/output, stroke batches and capability metadata where their schema is versioned. Do not put everything in a single JSON blob. Store vector strokes as appendable batches (or bounded annotation payloads), never a single SQL row per input sample unless a measured use case justifies it. Large binary crops/audio/figures in assets volume; metadata, checksum, MIME/size, ownership and references in DB. Use generated asset keys, atomic publish and orphan collection; serve through authorized routes, not a public directory. Keep deletion/ref-count behavior tenant-safe.
@@ -221,11 +198,11 @@ P0 remains a prerequisite for physical BOOX product acceptance. The [conditional
 | P1.1 | Generate/publish/read document using one configured text model | Real durable document on desktop and BOOX, stable revision/layout and offline cache |
 | P1.2 | Ink Ask, vision, thread, synchronization and job durability | Real contextual question/answer from BOOX; reopen, retry, no reflow or lost acknowledged ink |
 | P1.3 | Push-to-talk STT and multimodal submission | Actual configured STT, editable transcript, combined ink/text/voice, explicit provider failure behavior |
-| P2.0 | Onboarding, topics, concepts, skills, evidence and graph projection | Inspectable graph with declaration/inference/evidence distinction; two-account isolation |
-| P2.1 | Socratic tutor and practice/assessment | Real learning activity, versioned rubric and independently tested mastery gates |
-| P2.2 | Home/resume, progress and recommendation | Full learning loop including next-session continuity; MVP acceptance |
+| P2.0 | Personal learning model and atlas | Progressive graph, four states and provenance, identity and isolation |
+| P2.1 | Agentic tutoring, practice and reflection | Implicit and explicit evidence, one independent proof, durable resume and tested mastery gates |
+| P2.2 | Goals, discovery, home and resume | Learn/Explore, bounded recommendations, continuity and MVP acceptance subject to P0/P1 gates |
 
-**MVP acceptance scenario:** deploy from a clean VM, create two learners with different backgrounds; generate a scientific document for one, read and annotate on the qualified BOOX, ask with ink and voice, reconnect after offline capture, receive a persistent reply; complete a diagnostic and unaided exercise, inspect evidence and mastery changes, resume on desktop/tablet, confirm the second user cannot access any private object or job, restore a backup and repeat the resume flow. Provider outages and failed jobs remain explicit; no arbitrary mastery update is accepted. Scope validation uses synthetic automated tests plus real learner/device sessions where appropriate.
+**MVP acceptance scenario:** deploy from a clean VM, create two learners with different backgrounds; generate a scientific document for one, read and annotate on the qualified BOOX, ask with ink and voice, reconnect after offline capture, receive a persistent reply; complete a learning activity with an independent demonstration (diagnostic optional), inspect evidence and mastery changes, resume on desktop/tablet, confirm the second user cannot access any private object or job, restore a backup and repeat the resume flow. Provider outages and failed jobs remain explicit; no arbitrary mastery update is accepted. Scope validation uses synthetic automated tests plus real learner/device sessions where appropriate.
 
 Measure value with qualitative session feedback, time to first useful reading/question, repeated voluntary use, successful resume, evidence-backed skill progression, and proportion of recommendations accepted. Avoid treating time spent or XP as learning effectiveness. Define baselines after initial use rather than inventing product metrics now.
 
@@ -245,7 +222,7 @@ The following are planned possibilities, prioritized by user value and evidence.
 
 ### P4 — Personal knowledge system
 
-- Rich cross-topic visual exploration, provenance-aware deduplication and learner-approved links; synthesis exercises connecting disciplines.
+- Advanced cross-topic visual exploration and richer synthesis exercises; basic cross-domain reuse, deduplication and associations are P2.
 - Refined adaptive pedagogy, preference hypotheses with explicit controls, retrospective progress timeline, exportable knowledge map.
 - Document imports (PDF/EPUB, source citations, secure parsing), richer math and diagram tools, revision/re-anchoring workflows, portable Markdown/JSON/PDF exports.
 - Semantic retrieval with pgvector only after demonstrating full-text/structured retrieval is insufficient; enforce ownership before retrieval and measure retrieval quality.
