@@ -63,6 +63,22 @@ export interface Recording {
   reason: "manual" | "auto";
 }
 
+/**
+ * One push-to-talk capture, whatever produces it: the browser MediaRecorder
+ * ([PushToTalkRecorder]) or, inside the Android shell, native capture
+ * (nativeAudio.ts). The Ask panel only sees this surface.
+ */
+export interface VoiceRecorder {
+  /** Resolves once the microphone is live and recording. */
+  start(): Promise<void>;
+  /** Manual stop; no-op unless a capture is live. */
+  requestStop(): void;
+  /** Cancels the capture and discards any audio. */
+  cancel(): void;
+  /** Settles exactly once when the capture ends or is cancelled. */
+  readonly resultPromise: Promise<Recording>;
+}
+
 function releaseStream(stream: MediaStream | null): void {
   if (!stream) return;
   for (const track of stream.getTracks()) track.stop();
@@ -77,7 +93,7 @@ function releaseStream(stream: MediaStream | null): void {
  * recorder. cancel() invalidates the in-flight operation and releases all
  * resources; a late permission grant is discarded, never started.
  */
-export class PushToTalkRecorder {
+export class PushToTalkRecorder implements VoiceRecorder {
   state: RecorderState = "idle";
   private generation = 0;
   private stream: MediaStream | null = null;
