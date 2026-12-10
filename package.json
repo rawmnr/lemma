@@ -18,7 +18,8 @@
     "lint": "eslint .",
     "check:eol": "node scripts/check-eol.mjs",
     "typecheck": "pnpm --filter @lemma/contracts build && pnpm -r typecheck",
-    "test": "pnpm -r build && pnpm -r test"
+    "test": "pnpm -r build && pnpm -r test",
+    "test:unit": "pnpm -r build && pnpm --filter @lemma/server run test:unit && pnpm --filter @lemma/web test && pnpm --filter @lemma/contracts test"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
