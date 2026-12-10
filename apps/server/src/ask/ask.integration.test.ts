@@ -386,6 +386,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0008_ask.sql",
       "0009_tutor_conversations.sql",
       "0011_ask_attachments.sql",
+      "0012_ask_attachments_owner_sha_lookup.sql",
     ]) {
       await apply(file);
     }
@@ -393,6 +394,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     await apply("0008_ask.sql");
     await apply("0009_tutor_conversations.sql");
     await apply("0011_ask_attachments.sql");
+    await apply("0012_ask_attachments_owner_sha_lookup.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
@@ -1018,6 +1020,47 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
         5,
       ),
     ).rejects.toThrow();
+  });
+
+  it("admits a new turn that re-attaches identical attachment bytes", async () => {
+    // Regression (found on the physical BOOX): 0011 made (owner_id, sha256)
+    // unique while storage never dedupes across runs, so a follow-up turn
+    // attaching the unchanged pen selection failed with a unique violation.
+    // 0012 replaces it with a plain lookup index; each run keeps its own
+    // immutable copy.
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const snapshot = mmSnapshot(document.id, document.revisionId, block.id);
+    const image = mmImage();
+    const submit = () =>
+      createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "follow-up with the same ink",
+          attachments: [{ kind: "ink", snapshot }, image],
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+    const first = await submit();
+    expect(first.created).toBe(true);
+    const second = await submit();
+    expect(second.created).toBe(true);
+    expect(second.run.id).not.toBe(first.run.id);
+    for (const run of [first.run, second.run]) {
+      const rows = await attachmentRows(run.id, owner);
+      expect(rows.map((r) => (r as { kind: string }).kind).sort()).toEqual([
+        "image",
+        "ink",
+      ]);
+    }
   });
 
   it("fails explicitly with VISION_NOT_SUPPORTED when the routed model lacks image input", async () => {

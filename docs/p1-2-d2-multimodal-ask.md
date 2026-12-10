@@ -1,6 +1,6 @@
 # P1.2-D2 — Multimodal contextual Ask (native ink + deterministic crop + durable vision tutoring)
 
-**Status:** `P1_2_D2_SOFTWARE_READY_PROVIDER_DEVICE_PENDING`
+**Status:** `P1_2_D2_DEVICE_QUALIFIED_PROVIDER_PENDING`
 **Branch:** `p1/multimodal-ask` · **Spec:** the P1.2-D2 increment brief (MVP-013/014/015/017)
 
 One contextual Ask pipeline, extended with optional typed attachments. Text-only
@@ -117,8 +117,16 @@ display equation.
 - `POST /api/ask` now reads the body with a hard cap (`MAX_ASK_BODY_BYTES` =
   4 MiB, `parseBoundedBody`) before JSON parsing.
 - Migration `0011_ask_attachments.sql`: `app.ask_attachments` with composite
-  owner FK to `agent_runs`, FORCE RLS owner policy, unique `(run_id, kind)` and
-  `(owner_id, sha256)`, CHECKs mirroring the contract caps; SELECT/INSERT only.
+  owner FK to `agent_runs`, FORCE RLS owner policy, unique `(run_id, kind)`,
+  CHECKs mirroring the contract caps; SELECT/INSERT only.
+- Migration `0012_ask_attachments_owner_sha_lookup.sql`: drops the
+  `(owner_id, sha256)` UNIQUE index from 0011 and replaces it with a plain
+  lookup index. Found during physical BOOX qualification: storage never
+  dedupes across runs (each accepted turn persists its own immutable copy,
+  bounded by the per-attachment caps), so the unique index turned a
+  legitimate follow-up turn re-attaching the unchanged pen selection into a
+  unique-violation HTTP 500. Regression test: "admits a new turn that
+  re-attaches identical attachment bytes" (`ask.integration.test.ts`).
 - Admission (`createContextualAsk`) validates and fingerprints attachments
   (PNG magic + IHDR dimension match + sha256 + byte cap; ink signature; anchor
   checks), persists rows in the same transaction, and stores fingerprints in the
@@ -156,13 +164,16 @@ the ink channel (bridge absent → no attachments).
 - `packages/contracts`: `src/ask.test.ts` — 9 tests (text-only compat,
   ink-only, combined, duplicate kinds, stroke/sample/signature bounds, image
   bounds, DTO summaries). All pass.
-- Server, real PostgreSQL 18.6 (`TEST_DATABASE_URL`): **245 tests, 17 files,
-  all pass**, including 5 new P1.2-D2 integration tests in
-  `ask.integration.test.ts` (multimodal admission + provider delivery +
+- Server, real PostgreSQL 18.6 (`TEST_DATABASE_URL`): **246 tests, 17 files**;
+  the ask suites (`ask.integration.test.ts` + `tutor.integration.test.ts`, 19
+  tests incl. 6 new P1.2-D2 ones: multimodal admission + provider delivery +
   persistence + cross-account `getRunAttachment`; ink-only; idempotency
-  converge/reject; malformed/mismatched attachment matrix; multimodal
-  conversation turn + text follow-up with single image) and the 5-test Pi
-  probe `pi-multimodal.test.ts`.
+  converge/reject; malformed/mismatched matrix; multimodal conversation turn +
+  text follow-up; re-attach identical bytes after 0012) and the 5-test Pi
+  probe `pi-multimodal.test.ts` all pass. The only 2 failures in the full run
+  are `runs/lifecycle.integration.test.ts` reconciliation tests that time out
+  identically on the base commit in this local environment (pre-existing,
+  unrelated).
 - Web: 95 vitest pass (incl. new `inkBridge` snapshot decode cases and
   `selectionCrop` geometry). Playwright (Chromium, vite preview): 29/31 pass;
   the 2 failures are `platform.spec.ts` tests that require the full Compose
@@ -173,17 +184,56 @@ the ink channel (bridge absent → no attachments).
   pass** (incl. new `SelectionSnapshotTest`: codec build/refusals, snapshot
   encoding, oversized fallback). Both variants build:
   `:reader:assembleDebug{,AndroidTest}` baseline and `-PonyxSdk=true` ONYX
-  (APK + instrumentation APK).
+  (APK + instrumentation APK). On-device instrumented test
+  `SelectionSnapshotIntegrationTest` passes on the physical BOOX
+  (`adb shell am instrument -w -e class org.lemma.app.SelectionSnapshotIntegrationTest …` → OK):
+  pen stroke → selection event with bounded snapshot (pageKey + page-normalized
+  strokes) through the real WebView `lemmaInk` channel. The test injects the
+  stroke synthetically (`commitRaw` when the ONYX surface is active) — that
+  path is labeled synthetic, not real-pen validation; the real-pen evidence
+  is below.
+
+## Physical BOOX Go 10.3 qualification (2026-12-10, device `C1084226`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`)
+
+Setup: local qualification stack (`deploy/compose.yaml` + `compose.test.yaml`,
+rebuilt from this branch; migration 0012 applied) behind an HTTPS proxy on
+`127.0.0.1:8443` via `adb reverse`; debug reader APK prefilled (gitignored
+`prefill.local`) with a disposable learner; TLS accepted through the debug
+network-security-config user-CA trust (`Prefill sign-in HTTP 200`, no
+certificate errors). Lesson: seeded French 9-page document
+`20000000-…-0002` / revision `30000000-…-0002` ("La conservation de l'énergie",
+with equations). Routes: `margin_tutoring` → `lemma-fake-vision`
+(`capabilities.image=true`), STT → `whisper-fake`. `VITE_INK_SYNC=false`
+(default): logcat shows `Ink scope set … (sync disabled: P1.2-C PageStore
+persistence)`.
+
+Scenario executed on-device (real pen stroke drawn by the operator; everything
+else driven through the debug WebView CDP):
+
+| # | Step | Result | Evidence |
+|---|------|--------|----------|
+| 1 | Open lesson, tap equation block `∫₀¹ x² dx = 1/3` | Ask panel opens anchored on the block | `shots/d2-ask-open.png` |
+| 2 | Draw one stroke with the physical pen over the equation | Selection event with snapshot; chip "Handwriting attached: 1 stroke on 2 blocks" + PNG crop preview in the panel; `PEN end, 184 samples`; PageStore `…-page-1 r1 queued (1 strokes)` | logcat `LemmaLab`; `shots/d2-ink-attached.png`; crop `data:image/png` 61,750 b64 chars |
+| 3 | Type "Pourquoi cette intégrale vaut-elle 1/3 ? Explique le calcul." and press Ask | Turn admitted (HTTP 201), run `774e14f6-…` `succeeded` on model `lemma-fake-vision`; `app.ask_attachments` rows: `ink` 13,195 B sha `16a0842a…`, `image/png` 46,294 B sha `c530fe3a…`; `ask_interactions.question` = typed text; fake provider logged `chat image parts=1 dataBytes=61750` (metadata-only counter added to `deploy/fake-provider.mjs`) — the real crop reached the provider as an `image_url` part | PostgreSQL queries; `docker logs lemma-fake-provider-1`; `shots/d2-final.png` |
+| 4 | Answer displayed, then close and reopen the turn from "Previous asks on this block" | Persistent tutor answer reopens with "Attached: image, ink"; text-only turns also reopen | `shots/d2-final.png` |
+| 5 | Original ink after submit/reopen | Unchanged: 1 stroke still persisted and rendered (PageStore), attachment removal not used | logcat persistence line; `shots/d2-ink-on-page.png` |
+| 6 | Ink-only submission (no typed question) with attachments | Admitted and answered (run `ababcbab-…`, `Attached: image, ink`) | `app.agent_runs` / `app.ask_attachments` |
+| 7 | Follow-up turn re-attaching the SAME unchanged selection | Initially HTTP 500 (unique `(owner_id, sha256)` violation) → fixed by migration 0012 → 201 and succeeded on-device | curl replay of the captured panel payload before/after 0012; run `ea881d6d-…` |
+
+All of the above ran with remote annotation synchronization disabled; the
+experimental SQLite sync store was never opened.
 
 ## Not qualified here (explicit gates)
 
-- **Physical BOOX Go 10.3**: not available in this session. The native
-  snapshot emission, the WebView round trip and the end-to-end device flow
-  (handwrite → select → preview → submit → persistent answer → reopen, with
-  sync disabled) are `MANUAL_REQUIRED`.
-- **Real vision provider**: the configured route in CI is the deterministic
-  fake provider; no real multimodal inference was run → `PROVIDER_PENDING`.
-  Real speech recognition remains `BLOCKED` as in P1.3-B.
+- **Real vision provider**: the configured route on device and in CI is the
+  deterministic fake provider; no real multimodal inference was run →
+  `PROVIDER_PENDING`. Real speech recognition remains `BLOCKED` as in P1.3-B
+  (the configured STT route is the deterministic fake; no spoken input was
+  used). Dictation on-device was therefore not exercised end-to-end — the
+  editable-transcription composer path is covered by web e2e/unit tests only.
+- **Offline queued multimodal submission** remains an MVP-017 gap by design:
+  local ink is preserved offline, but Ask needs connectivity and never claims
+  server acknowledgement before durable admission (existing behavior, kept).
 - **Offline queued multimodal submission** remains an MVP-017 gap by design:
   local ink is preserved offline, but Ask needs connectivity and never claims
   server acknowledgement before durable admission (existing behavior, kept).
