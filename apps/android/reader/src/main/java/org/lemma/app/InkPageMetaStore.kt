@@ -17,15 +17,19 @@ import org.lemma.hardwarelab.PageKey
  *
  *  - [epoch] is bumped by an explicit Clear. Ink drawn afterwards is a new
  *    annotation identity, so a deleted annotation is never resurrected;
+ *  - [clearPending] survives a clear whose snapshot never reached the server, so a
+ *    restart still delivers the tombstones instead of silently keeping the ink;
  *  - [anchors] maps a semantic anchor key to the annotation id already published
  *    for it, so re-emits and server-restored ids keep the exact same identity
  *    instead of being re-derived and duplicated;
  *  - [createdAtMs]/[updatedAtMs] keep capture timestamps stable across restarts
  *    (an unchanged page is not re-dated, and [signature] is what decides
  *    "unchanged": content only, never timestamps);
- *  - [emitSeq]/[ackedEmitSeq] record the last snapshot handed to the web app and
- *    the last one it confirmed as durably queued. Logout keeps the scope on disk
- *    while any page still has an unconfirmed snapshot.
+ *  - [emitSeq], [queuedEmitSeq] and [committedEmitSeq] are three different
+ *    promises: the snapshot handed to the bridge, the one the web app durably
+ *    queued locally, and the one the server actually committed. Only the last one
+ *    makes the device copy safe to delete, so a lost browser storage or a server
+ *    switch cannot drop the only remaining unsent operation.
  */
 internal data class InkPageMeta(
     val epoch: Long = 0,
@@ -33,29 +37,45 @@ internal data class InkPageMeta(
     val updatedAtMs: Long = 0,
     val signature: String = "",
     val emitSeq: Long = 0,
-    val ackedEmitSeq: Long = 0,
+    val queuedEmitSeq: Long = 0,
+    val committedEmitSeq: Long = 0,
+    val clearPending: Boolean = false,
     val anchors: Map<String, String> = emptyMap(),
 ) {
-    /** True while a snapshot handed to the web app has not been confirmed as queued. */
-    val unconfirmed: Boolean get() = emitSeq > ackedEmitSeq
+    /** True while a snapshot handed to the bridge is not yet server-committed. */
+    val uncommitted: Boolean get() = emitSeq > committedEmitSeq && !clearPending || clearPending
 
-    /** Records the web app's confirmation of [seq]; never moves the marker backwards. */
-    fun confirmed(seq: Long): InkPageMeta =
-        copy(ackedEmitSeq = maxOf(ackedEmitSeq, seq).coerceAtMost(emitSeq))
+    /** True when nothing about this page still needs delivery. */
+    val settled: Boolean get() = emitSeq <= committedEmitSeq && !clearPending
 
-    /** Explicit Clear: new ink identity, no carried-over anchors, no carried-over timestamps. */
+    /** The web app durably queued [seq]; only sequences this shell emitted are accepted. */
+    fun withQueued(seq: Long): InkPageMeta? =
+        if (seq <= 0 || seq > emitSeq) null else copy(queuedEmitSeq = maxOf(queuedEmitSeq, seq))
+
+    /** The server committed [seq]; only sequences this shell emitted are accepted. */
+    fun withCommitted(seq: Long): InkPageMeta? {
+        if (seq <= 0 || seq > emitSeq) return null
+        val committed = maxOf(committedEmitSeq, seq)
+        return copy(
+            committedEmitSeq = committed,
+            clearPending = if (committed >= emitSeq) false else clearPending,
+        )
+    }
+
+    /** Explicit Clear: new ink identity, no carried-over anchors, and a durable clear intent. */
     fun cleared(): InkPageMeta = copy(
         epoch = epoch + 1,
         createdAtMs = 0,
         updatedAtMs = 0,
         signature = "",
+        clearPending = true,
         anchors = emptyMap(),
     )
 }
 
 internal object InkPageMetaCodec {
 
-    const val VERSION = 1
+    const val VERSION = 2
 
     fun encode(meta: InkPageMeta): String {
         val anchors = JSONObject()
@@ -67,12 +87,14 @@ internal object InkPageMetaCodec {
             .put("updatedAtMs", meta.updatedAtMs)
             .put("signature", meta.signature)
             .put("emitSeq", meta.emitSeq)
-            .put("ackedEmitSeq", meta.ackedEmitSeq)
+            .put("queuedEmitSeq", meta.queuedEmitSeq)
+            .put("committedEmitSeq", meta.committedEmitSeq)
+            .put("clearPending", meta.clearPending)
             .put("anchors", anchors)
             .toString()
     }
 
-    /** Null when the file is unreadable or from an unsupported version; the caller starts fresh. */
+    /** Null when the file is unreadable or from an unsupported version; the caller stays conservative. */
     fun decode(raw: String): InkPageMeta? = try {
         val root = JSONObject(raw)
         if (root.optInt("version", -1) != VERSION) {
@@ -92,7 +114,9 @@ internal object InkPageMetaCodec {
                 updatedAtMs = root.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
                 signature = root.optString("signature"),
                 emitSeq = root.optLong("emitSeq", 0L).coerceAtLeast(0L),
-                ackedEmitSeq = root.optLong("ackedEmitSeq", 0L).coerceAtLeast(0L),
+                queuedEmitSeq = root.optLong("queuedEmitSeq", 0L).coerceAtLeast(0L),
+                committedEmitSeq = root.optLong("committedEmitSeq", 0L).coerceAtLeast(0L),
+                clearPending = root.optBoolean("clearPending", false),
                 anchors = anchors,
             )
         }
@@ -103,14 +127,14 @@ internal object InkPageMetaCodec {
 
 /** Durable-metadata seam: the production writer uses [AtomicFile], tests inject a fake. */
 internal interface InkMetaWriter {
-    /** Stored metadata for one page, or null when none is (or it is unreadable). */
-    fun read(name: String): InkPageMeta
+    /** Stored metadata for one page; null when unreadable (never treated as clean). */
+    fun read(name: String): InkPageMeta?
 
     /** Durably replace one page's metadata; throws on any failure. */
     fun write(name: String, meta: InkPageMeta)
 
-    /** Page names whose last emitted snapshot was never confirmed as queued. */
-    fun unconfirmed(): List<String>
+    /** Page names whose delivery was never server-committed (unreadable metadata counts). */
+    fun uncommitted(): List<String>
 }
 
 /**
@@ -148,15 +172,14 @@ internal class AtomicInkMetaWriter(private val dir: File) : InkMetaWriter {
         }
     }
 
-    override fun read(name: String): InkPageMeta {
+    override fun read(name: String): InkPageMeta? {
         val base = file(name)
         val backup = File(dir, "${base.name}.bak")
         if (!base.exists() && !backup.exists()) return InkPageMeta()
         return try {
             InkPageMetaCodec.decode(AtomicFile(base).readFully().toString(Charsets.UTF_8))
-                ?: InkPageMeta()
         } catch (e: Exception) {
-            InkPageMeta()
+            null
         }
     }
 
@@ -184,12 +207,12 @@ internal class AtomicInkMetaWriter(private val dir: File) : InkMetaWriter {
         }
     }
 
-    override fun unconfirmed(): List<String> {
+    override fun uncommitted(): List<String> {
         val names = dir.list() ?: return emptyList()
         return names
             .filter { it.endsWith(".json") }
             .map { it.removeSuffix(".json") }
-            .filter { read(it).unconfirmed }
+            .filter { read(it)?.settled != true }
             .sorted()
     }
 }

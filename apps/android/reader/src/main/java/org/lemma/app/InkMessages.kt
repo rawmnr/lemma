@@ -25,6 +25,9 @@ internal object InkMessages {
     const val MAX_TEXT_CHARS = 200
     const val MAX_RESTORE_ANNOTATIONS = InkAnnotationSync.MAX_RESTORE_ANNOTATIONS
 
+    /** Ceiling on the mirrored web outbox, so one bridge message always fits. */
+    const val MAX_OUTBOX_CHARS = 128 * 1024
+
     /** Block box is page-normalized [left, top, right, bottom] in 0..1. */
     data class BlockMsg(val id: String, val text: String, val box: List<Double>)
 
@@ -59,26 +62,46 @@ internal object InkMessages {
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
         data class Logout(val accountId: String? = null) : In
 
-        /** P1.2-D1: acknowledged server annotations for one exact page identity, in
-         *  chunks. Applied only when the page matches, holds no local ink, and the
-         *  chunk marked [last] arrives: a partial restore is never applied. */
+        /** P1.2-D1: acknowledged server annotations for one exact page identity, as an
+         *  identified transfer. Nothing is applied until every chunk of the transfer
+         *  arrived, in order, for this page. */
         data class Restore(
             val documentId: String,
             val revisionId: String,
             val layoutId: String,
             val pageId: String,
             val docs: List<RestoreDoc>,
-            val last: Boolean,
+            val transfer: String,
+            val index: Int,
+            val of: Int,
         ) : In
 
         /** P1.2-D1: the web app durably queued native snapshot [emitSeq] of this page. */
         data class Synced(
+            val accountId: String,
             val documentId: String,
             val revisionId: String,
             val layoutId: String,
             val pageId: String,
             val emitSeq: Long,
         ) : In
+
+        /** P1.2-D1: the server committed everything derived from snapshot [emitSeq]. */
+        data class Committed(
+            val accountId: String,
+            val documentId: String,
+            val revisionId: String,
+            val layoutId: String,
+            val pageId: String,
+            val emitSeq: Long,
+        ) : In
+
+        /** P1.2-D1: mirrors the web outbox into native storage, so losing browser
+         *  storage (server switch, eviction) cannot destroy the only unsent copy. */
+        data class OutboxStash(val accountId: String, val json: String) : In
+
+        /** P1.2-D1: asks native for the last mirrored outbox of this account. */
+        data class OutboxRequest(val accountId: String) : In
     }
 
     /** One server-acknowledged annotation payload; parsed by InkAnnotationSync. */
@@ -106,6 +129,22 @@ internal object InkMessages {
         ) : Out
 
         data class Doc(val id: String, val payload: JSONObject)
+
+        /** P1.2-D1: native applied (or refused) one restore transfer. */
+        data class Restored(
+            val documentId: String,
+            val revisionId: String,
+            val layoutId: String,
+            val pageId: String,
+            val transfer: String,
+            val accepted: Boolean,
+            val reason: String?,
+        ) : Out
+
+        data class OutboxStashed(val ok: Boolean) : Out
+
+        /** The mirrored outbox of one account, or null when native has none. */
+        data class Outbox(val json: String?) : Out
     }
 
     private class Reject(message: String) : Exception(message)
@@ -136,6 +175,9 @@ internal object InkMessages {
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
             "restore" -> parseRestore(root)
             "synced" -> parseSynced(root)
+            "committed" -> parseCommitted(root)
+            "outboxStash" -> In.OutboxStash(id(root, "accountId"), text(root, "json", MAX_OUTBOX_CHARS))
+            "outboxRequest" -> In.OutboxRequest(id(root, "accountId"))
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
     }
@@ -163,13 +205,35 @@ internal object InkMessages {
                 payload.optLong("createdAtMs", 0L).coerceAtLeast(0L),
             )
         }
+        val transfer = id(root, "transfer")
+        val index = root.optInt("index", -1)
+        val of = root.optInt("of", -1)
+        if (of < 1 || of > InkRestoreTransfer.MAX_CHUNKS) throw Reject("restore chunk count $of is out of range")
+        if (index < 1 || index > of) throw Reject("restore chunk index $index is out of range")
+        if (root.optBoolean("last", false) != (index == of)) throw Reject("restore chunk $index of $of is inconsistent")
         return In.Restore(
             id(root, "documentId"),
             id(root, "revisionId"),
             id(root, "layoutId"),
             id(root, "pageId"),
             docs,
-            root.optBoolean("last", false),
+            transfer,
+            index,
+            of,
+        )
+    }
+
+    /** One fence envelope: account + exact page identity + the snapshot number. */
+    private fun parseCommitted(root: JSONObject): In {
+        val emitSeq = root.optLong("emitSeq", -1L)
+        if (emitSeq < 0) throw Reject("emitSeq missing or negative")
+        return In.Committed(
+            id(root, "accountId"),
+            id(root, "documentId"),
+            id(root, "revisionId"),
+            id(root, "layoutId"),
+            id(root, "pageId"),
+            emitSeq,
         )
     }
 
@@ -178,6 +242,7 @@ internal object InkMessages {
         val emitSeq = root.optLong("emitSeq", -1L)
         if (emitSeq < 0) throw Reject("emitSeq missing or negative")
         return In.Synced(
+            id(root, "accountId"),
             id(root, "documentId"),
             id(root, "revisionId"),
             id(root, "layoutId"),
@@ -191,6 +256,13 @@ internal object InkMessages {
         if (value.isBlank()) throw Reject("field '$field' missing or blank")
         if (value.length > MAX_ID_CHARS) throw Reject("field '$field' longer than $MAX_ID_CHARS chars")
         if (value.any { it < ' ' }) throw Reject("field '$field' contains control characters")
+        return value
+    }
+
+    /** Bounded opaque text field (the mirrored outbox). */
+    private fun text(root: JSONObject, field: String, limit: Int): String {
+        val value = root.optString(field)
+        if (value.length > limit) throw Reject("field '$field' exceeds $limit chars")
         return value
     }
 
@@ -253,6 +325,17 @@ internal object InkMessages {
             .put("reason", out.reason ?: JSONObject.NULL)
         is Out.Error -> JSONObject()
             .put("v", VERSION).put("type", "error").put("message", out.message.take(500))
+        is Out.Restored -> JSONObject()
+            .put("v", VERSION).put("type", "restored")
+            .put("documentId", out.documentId).put("revisionId", out.revisionId)
+            .put("layoutId", out.layoutId).put("pageId", out.pageId)
+            .put("transfer", out.transfer)
+            .put("accepted", out.accepted)
+            .put("reason", out.reason ?: JSONObject.NULL)
+        is Out.OutboxStashed -> JSONObject()
+            .put("v", VERSION).put("type", "outboxStashed").put("ok", out.ok)
+        is Out.Outbox -> JSONObject()
+            .put("v", VERSION).put("type", "outbox").put("json", out.json ?: JSONObject.NULL)
         is Out.Annotations -> JSONObject()
             .put("v", VERSION).put("type", "annotations")
             .put("documentId", out.documentId).put("revisionId", out.revisionId)

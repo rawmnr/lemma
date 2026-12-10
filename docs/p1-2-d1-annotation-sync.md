@@ -163,6 +163,35 @@ to the ink path.
   `ink/<sha256(origin)>/<sha256(account)>`, and a later sign-in of the same account
   delivers it. It is never read or sent under another identity.
 
+### Durable handoff: queued is not committed
+
+Three promises are tracked separately, per page, in native metadata: the snapshot
+handed to the bridge, the one the web app durably queued (`synced`), and the one
+the _server_ committed (`committed`, only when every operation derived from that
+snapshot was applied or tombstoned). Sign-out deletes the device copy only when
+every page in the scope is server-committed; anything queued, cleared-but-unsent,
+locally captured or _unreadable_ keeps the whole scope. Unreadable metadata is
+never treated as clean, and a metadata write failure skips delivery instead of
+reporting a snapshot the device did not record.
+
+The web outbox is mirrored into that same origin/account scope (`outbox.json`) on
+every change and re-imported when browser storage is missing, so a server switch
+(which clears WebStorage) cannot destroy the only unsent operation; imports only
+add work and never overwrite newer local state. A local queue write therefore
+survives storage loss, and a lost Clear snapshot is re-emitted after a restart
+from the durable clear intent.
+
+### Per-page fencing and clear recovery
+
+Delivery state is per page, not per controller: one durable watcher per page (a
+save of page B never cancels page A's), a scope-bound ledger that is closed on
+account or origin switch so late workers, late page loads and delayed
+acknowledgements become no-ops, and metadata writes that persist the _current_
+cached state so a queued write cannot resurrect an older generation. The shell
+re-emits a page on load whenever it owes the server something, including an empty
+page whose Clear tombstones never arrived, and the web app answers `committed`
+only for the snapshot it actually converged.
+
 ### Web app (durable outbox and network)
 
 `apps/web/src/annotationSync.ts` — a durable, account-scoped outbox in
@@ -268,6 +297,35 @@ Automated, deterministic (all commands run in this session):
   transforms, persistence across navigation and simulated process restart,
   origin/account isolation, explicit Clear, origin restriction) still passes, with
   the logout semantics updated to "preserve what is not yet synchronized".
+
+Post-review corrective round (client data-loss paths):
+
+- 10 new device-free fence tests (`InkPageLedgerTest`): the three promises
+  (handed over / queued / committed), rejected future and zero sequences, a Clear
+  intent that is durable before the page is saved, sign-out retention for queued,
+  unreadable and locally captured state, a closed scope ignoring late workers and
+  delayed acknowledgements, current-state persistence, failed metadata writes and
+  origin/account isolation, plus restore-transfer assembly (in-order completion,
+  a chunk-count change, an early chunk, bounds, and an empty page transfer).
+- 8 new web regressions: local handoff versus server commitment, a page staying
+  uncommitted while one annotation is unsent, recovery after browser storage is
+  wiped by a server switch (same operation id, other account refused), imports
+  never overwriting newer state, reverting to the acknowledged content, a drain
+  stopping on logout with its delayed acknowledgement ignored and the retry
+  replaying the same id, a restore completing after an account switch writing
+  nothing, and an unreadable queue being refused instead of overwritten.
+- One new **integrated recovery slice** against real PostgreSQL
+  (`apps/server/src/ink/ink.client-recovery.integration.test.ts`): the real web
+  outbox module, the real HTTP surface and real rows — offline capture, server
+  switch with browser storage gone, re-import from the device mirror, reconnect,
+  acknowledgement, and a fresh client restoring the native fixture's vectors byte
+  for byte. Only the native capture is synthetic; no tier is stubbed.
+- Device: `ReaderInkIntegrationTest` now also proves that a _queued_ snapshot does
+  not authorize deletion while a server `committed` marker does, that a Clear
+  whose bridge message was lost is re-emitted as an empty snapshot after a process
+  restart while the other page keeps its ink, that a delayed acknowledgement from
+  a previous account is ignored, and that an incomplete restore transfer is
+  refused instead of applied.
 
 Also verified: `assembleDebug` + `assembleDebugAndroidTest` for the baseline and
 `-PonyxSdk=true` variants, `npx vite build` for the web app, `tsc --noEmit` for web

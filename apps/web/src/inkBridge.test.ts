@@ -10,7 +10,11 @@ import {
   sendLeave,
   sendLogout,
   sendPage,
+  requestOutbox,
+  sendCommitted,
+  sendOutboxStash,
   sendRestore,
+  sendSynced,
   MAX_NATIVE_ANNOTATIONS,
   inkScopeToken,
   type LemmaInkPort,
@@ -288,6 +292,9 @@ describe("annotation envelopes (P1.2-D1)", () => {
       layoutId: "layout-a",
       pageId: "page-1",
       annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+      transfer: "transfer-1",
+      index: 1,
+      of: 1,
       last: true,
     });
     const messages = port.posted.map((raw) => JSON.parse(raw) as unknown);
@@ -298,8 +305,141 @@ describe("annotation envelopes (P1.2-D1)", () => {
       layoutId: "layout-a",
       pageId: "page-1",
       annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+      transfer: "transfer-1",
+      index: 1,
+      of: 1,
       last: true,
     });
+  });
+
+  it("refuses a restore chunk whose position or transfer is wrong", () => {
+    const port = fakePort();
+    installWindow(port);
+    const base = {
+      documentId: "d",
+      revisionId: "r",
+      layoutId: "layout-a",
+      pageId: "page-1",
+      annotations: [],
+      transfer: "transfer-1",
+      last: false,
+    };
+    expect(() =>
+      sendRestore({ ...base, transfer: "", index: 1, of: 1 }),
+    ).toThrow(/transfer/);
+    expect(() => sendRestore({ ...base, index: 0, of: 2 })).toThrow(/position/);
+    expect(() => sendRestore({ ...base, index: 3, of: 2 })).toThrow(/position/);
+    // `last` must agree with the position: an incomplete transfer is never final.
+    expect(() => sendRestore({ ...base, index: 1, of: 2, last: true })).toThrow(
+      /position|disagree/,
+    );
+    expect(() =>
+      sendRestore({ ...base, index: 2, of: 2, last: false }),
+    ).toThrow(/disagree/);
+    expect(port.posted).toEqual([]);
+  });
+
+  it("posts an empty final chunk, so a page with no annotations can be cleared", () => {
+    const port = fakePort();
+    installWindow(port);
+    sendRestore({
+      documentId: "d",
+      revisionId: "r",
+      layoutId: "layout-a",
+      pageId: "page-1",
+      annotations: [],
+      transfer: "transfer-empty",
+      index: 1,
+      of: 1,
+      last: true,
+    });
+    const [message] = port.posted.map(
+      (raw) => JSON.parse(raw) as { annotations: unknown[] },
+    );
+    expect(message?.annotations).toEqual([]);
+  });
+
+  it("reports the local handoff and the server commitment differently", () => {
+    const port = fakePort();
+    installWindow(port);
+    const scope = {
+      accountId: "acct-a",
+      documentId: "d",
+      revisionId: "r",
+      layoutId: "layout-a",
+      pageId: "page-1",
+    };
+    sendSynced({ ...scope, emitSeq: 2 });
+    sendCommitted({ ...scope, emitSeq: 2 });
+    // A committed envelope for an impossible sequence is never posted.
+    sendCommitted({ ...scope, emitSeq: 0 });
+    const messages = port.posted.map(
+      (raw) => JSON.parse(raw) as { type: string; accountId: string },
+    );
+    expect(messages.map((message) => message.type)).toEqual([
+      "synced",
+      "committed",
+    ]);
+    expect(messages.every((message) => message.accountId === "acct-a")).toBe(
+      true,
+    );
+  });
+
+  it("mirrors the outbox and asks for it back", () => {
+    const port = fakePort();
+    installWindow(port);
+    sendOutboxStash({
+      accountId: "acct-a",
+      json: '{"version":1,"records":[]}',
+    });
+    requestOutbox("acct-a");
+    const messages = port.posted.map(
+      (raw) => JSON.parse(raw) as { type: string },
+    );
+    expect(messages.map((message) => message.type)).toEqual([
+      "outboxStash",
+      "outboxRequest",
+    ]);
+  });
+
+  it("decodes the restore verdict and the mirrored outbox", () => {
+    const port = fakePort();
+    installWindow(port);
+    const seen: unknown[] = [];
+    const off = onInkOut((message) => seen.push(message));
+    port.emit(
+      JSON.stringify({
+        v: 1,
+        type: "restored",
+        documentId: "d",
+        revisionId: "r",
+        layoutId: "layout-a",
+        pageId: "page-1",
+        transfer: "transfer-1",
+        accepted: false,
+        reason: "dirty page",
+      }),
+    );
+    port.emit(
+      JSON.stringify({
+        v: 1,
+        type: "outbox",
+        json: '{"version":1,"records":[]}',
+      }),
+    );
+    port.emit(JSON.stringify({ v: 1, type: "outboxStashed", ok: true }));
+    // Unknown shapes are dropped rather than trusted.
+    port.emit(JSON.stringify({ v: 1, type: "restored", documentId: "d" }));
+    port.emit(JSON.stringify({ v: 1, type: "outbox", json: 7 }));
+    off();
+    expect(seen).toHaveLength(3);
+    expect(seen[0]).toMatchObject({
+      type: "restored",
+      accepted: false,
+      transfer: "transfer-1",
+    });
+    expect(seen[1]).toMatchObject({ type: "outbox" });
+    expect(seen[2]).toMatchObject({ type: "outboxStashed", ok: true });
   });
 
   it("refuses an invalid restore chunk instead of silently dropping it", () => {
@@ -312,6 +452,9 @@ describe("annotation envelopes (P1.2-D1)", () => {
         layoutId: "layout-a",
         pageId: "page-1",
         annotations: [{ id: "", payload: null }],
+        transfer: "transfer-1",
+        index: 1,
+        of: 1,
         last: true,
       }),
     ).toThrow(/without an id/);

@@ -28,13 +28,20 @@ import {
   sendLeave,
   sendPage,
   sendRestore,
+  sendCommitted,
+  sendOutboxStash,
   sendSynced,
+  requestOutbox,
   inkScopeToken,
 } from "./inkBridge";
 import { inkAnnotationPayloadSchema } from "@lemma/contracts";
 import {
   applyPageSnapshot,
+  committedEmitSeq,
+  exportOutbox,
+  importOutbox,
   inkSyncSummary,
+  stopInkSync,
   pageKeyOf,
   restoreChunks,
   restorePageInk,
@@ -210,6 +217,12 @@ function Reader({
     pageId: string;
   } | null>(null);
   const retryRestore = useRef<(() => void) | null>(null);
+  // Restore transfers awaiting native acceptance: a page is only "restored" once
+  // the shell confirms it applied the whole transfer.
+  const restoreTransfers = useRef(
+    new Map<string, { key: string; pageId: string }>(),
+  );
+  const stashedOutbox = useRef(false);
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null,
   );
@@ -434,7 +447,9 @@ function Reader({
       }
       restoringPages.current.add(key);
       try {
-        const restored = await restorePageInk(accountId, scope);
+        // The session fence reaches into the storage mutation: a restore that
+        // completes after an account or origin switch writes nothing.
+        const restored = await restorePageInk(accountId, scope, {}, live);
         if (!live()) return;
         refresh();
         if (restored.error) {
@@ -445,11 +460,22 @@ function Reader({
           return;
         }
         pendingRestore.current = null;
-        restoredPages.current.add(key);
-        for (const chunk of restoreChunks(restored.annotations)) {
+        const chunks = restoreChunks(restored.annotations);
+        const transfer = `${key}#${Date.now().toString(36)}`;
+        restoreTransfers.current.set(transfer, { key, pageId: pageToken });
+        for (const chunk of chunks) {
+          const position = chunks.indexOf(chunk);
           try {
-            sendRestore({ ...scope, ...chunk });
+            sendRestore({
+              ...scope,
+              ...chunk,
+              transfer,
+              index: position + 1,
+              of: chunks.length,
+              last: position === chunks.length - 1,
+            });
           } catch (error) {
+            restoreTransfers.current.delete(transfer);
             setInkNote(
               error instanceof Error
                 ? error.message
@@ -468,6 +494,44 @@ function Reader({
     };
 
     const unsubscribe = onInkOut((message) => {
+      if (message.type === "restored") {
+        const scope = {
+          documentId: message.documentId,
+          revisionId: message.revisionId,
+          layoutId: message.layoutId,
+          pageId: message.pageId,
+        };
+        const entry = restoreTransfers.current.get(message.transfer);
+        if (!live() || !entry || pageKeyOf(scope) !== entry.key) return;
+        restoreTransfers.current.delete(message.transfer);
+        if (!message.accepted) {
+          // Native refused (dirty page, conflicting ink): both states stay, the
+          // page is not complete, and an explicit retry can reconcile it later.
+          pendingRestore.current = scope;
+          setInkNote(
+            message.reason
+              ? `Ink restore pending: ${message.reason}`
+              : "The reader did not accept the restored ink.",
+          );
+          return;
+        }
+        restoredPages.current.add(entry.key);
+        setInkNote(null);
+        refresh();
+        return;
+      }
+      if (message.type === "outbox") {
+        if (!live() || stashedOutbox.current === false) return;
+        try {
+          const added = importOutbox(accountId, message.json);
+          if (added > 0)
+            setInkNote("Recovered unsent ink operations from the device.");
+        } catch {
+          /* unreadable queue: nothing is overwritten */
+        }
+        refresh();
+        return;
+      }
       if (message.type === "annotations") {
         if (
           message.documentId !== documentId ||
@@ -476,8 +540,8 @@ function Reader({
           return;
         }
         const scope = {
-          documentId,
-          revisionId,
+          documentId: message.documentId,
+          revisionId: message.revisionId,
           layoutId: message.layoutId,
           pageId: message.pageId,
         };
@@ -494,8 +558,12 @@ function Reader({
             "Some ink could not be read back from the reader; nothing was deleted.",
           );
         }
+        if (!live()) return;
         try {
-          applyPageSnapshot(accountId, scope, annotations, { complete });
+          applyPageSnapshot(accountId, scope, annotations, {
+            complete,
+            emitSeq: message.emitSeq,
+          });
         } catch (error) {
           // Never acknowledge a snapshot this device could not record.
           setInkNote(
@@ -506,15 +574,36 @@ function Reader({
           return;
         }
         refresh();
-        try {
-          sendSynced({ ...scope, emitSeq: message.emitSeq });
-        } catch {
-          /* bridge closed mid-navigation: the outbox already holds the ink */
+        if (complete && message.emitSeq > 0) {
+          try {
+            // A local handoff only: it says "queued on this device", never
+            // "committed on the server".
+            sendSynced({
+              ...scope,
+              accountId,
+              emitSeq: message.emitSeq,
+            });
+            sendOutboxStash({ accountId, json: exportOutbox(accountId) });
+          } catch {
+            /* bridge closed mid-navigation: the outbox already holds the ink */
+          }
         }
         void syncInk(accountId).then((result) => {
+          if (!live()) return;
           refresh();
           if (result.failed) {
             setInkNote("Ink is saved on this device but not yet synchronized.");
+            return;
+          }
+          try {
+            sendOutboxStash({ accountId, json: exportOutbox(accountId) });
+            const committed = committedEmitSeq(accountId, scope);
+            if (committed > 0)
+              sendCommitted({ ...scope, accountId, emitSeq: committed });
+            else if (complete)
+              sendCommitted({ ...scope, accountId, emitSeq: message.emitSeq });
+          } catch {
+            /* bridge closed: the next page open recomputes the same watermark */
           }
         });
         return;
@@ -522,15 +611,32 @@ function Reader({
       if (message.type === "pageAccepted") {
         const pageToken = inkScopeToken(message.page, 128);
         if (pageToken) void restoreFor(pageToken);
+        return;
       }
     });
 
+    // Ask the shell for the mirrored outbox: browser storage may have been wiped
+    // by a server switch, and those operations are still the only copy.
+    if (!stashedOutbox.current) {
+      stashedOutbox.current = true;
+      try {
+        requestOutbox(accountId);
+      } catch {
+        /* no bridge: nothing to recover */
+      }
+    }
     const onOnline = () => retryRestore.current?.();
     window.addEventListener("online", onOnline);
     return () => {
       unsubscribe();
       window.removeEventListener("online", onOnline);
       syncGeneration.current += 1;
+      restoredPages.current = new Set();
+      restoreTransfers.current.clear();
+      stashedOutbox.current = false;
+      // A stale synchronization or restore must not continue into the next
+      // account/origin/page generation.
+      if (accountId) stopInkSync(accountId);
     };
   }, [shellInk, me?.id, layout, documentId, revisionId]);
 

@@ -83,6 +83,12 @@ export interface InkRecord extends InkPageScope {
   ackedDeleted: boolean;
   /** Complete operation persisted before its first send; resent verbatim. */
   inflight: InkAnnotationOp | null;
+  /**
+   * Native snapshot number this record's desired state came from. A page is only
+   * "handed over" once every record up to a snapshot is server-acknowledged, which
+   * is what allows the shell to drop its recoverable copy.
+   */
+  emitSeq: number;
   source: "native" | "server";
   state: InkSyncState;
   attempts: number;
@@ -215,6 +221,7 @@ function normalizeRecord(record: InkRecord): InkRecord {
     payload: record.payload ?? null,
     nativeId: record.nativeId ?? record.annotationId,
     annotationId: record.annotationId ?? record.nativeId,
+    emitSeq: typeof record.emitSeq === "number" ? record.emitSeq : 0,
   };
 }
 
@@ -228,17 +235,29 @@ export function listInkRecords(
   let raw: string | null;
   try {
     raw = resolved.storage.getItem(INK_OUTBOX_KEY);
-  } catch {
-    return [];
+  } catch (cause) {
+    // Unreadable storage is not an empty queue: refusing to continue keeps the
+    // stored operations intact instead of overwriting them with nothing.
+    throw new InkStorageError(
+      "This device cannot read the annotation queue (storage unavailable).",
+      { cause },
+    );
   }
   if (!raw) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
-    return [];
+  } catch (cause) {
+    throw new InkStorageError(
+      "The annotation queue on this device is unreadable; it was left untouched.",
+      { cause },
+    );
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) {
+    throw new InkStorageError(
+      "The annotation queue on this device has an unknown shape; it was left untouched.",
+    );
+  }
   return parsed
     .filter(isRecord)
     .filter((record) => record.accountId === accountId)
@@ -331,53 +350,57 @@ function buildOp(record: InkRecord, opId: string): InkAnnotationOp {
 }
 
 /**
- * Applies one native page snapshot to the outbox.
+ * Records one native page snapshot.
  *
- * `complete` is the native shell's assertion that it encoded the whole page: only
- * then may an annotation this client holds be tombstoned because the snapshot no
- * longer contains it. An incomplete snapshot updates the annotations it carries
- * and deletes nothing.
+ * `emitSeq` is the native snapshot number and `complete` is the shell's promise
+ * that nothing was clipped. Only a complete snapshot can delete, a tombstoned
+ * server identity is never resurrected under a fresh id, and reverting to the
+ * acknowledged content really reverts the desired state.
  */
 export function applyPageSnapshot(
   accountId: string,
   scope: InkPageScope,
   annotations: readonly NativeAnnotation[],
-  options: { complete: boolean } = { complete: false },
+  options: { complete: boolean; emitSeq?: number } = { complete: false },
   env: Partial<Env> = {},
 ): InkRecord[] {
   if (!accountId) return [];
   const resolved = defaultEnv(env);
   const records = listInkRecords(accountId, env);
   const now = resolved.now();
+  const emitSeq = options.emitSeq ?? 0;
+  if (emitSeq > 0) {
+    const key = `${accountId}|${pageKeyOf(scope)}`;
+    answered.set(key, Math.max(answered.get(key) ?? 0, emitSeq));
+  }
   const seenNativeIds = new Set<string>();
 
   for (const annotation of annotations) {
     const payload = inkAnnotationPayloadSchema.parse(annotation.payload);
     seenNativeIds.add(annotation.id);
     const content = contentJson(payload);
-    let existing = records.find(
+    const existing = records.find(
       (record) => record.nativeId === annotation.id && sameScope(record, scope),
     );
-    let tombstoned = false;
     if (existing && existing.ackedDeleted) {
-      // The server refuses to resurrect a tombstone: new ink in a deleted
-      // identity becomes a new annotation identity instead of a silent overwrite.
-      tombstoned = true;
-      existing = records.find(
-        (record) =>
-          record.nativeId === annotation.id &&
-          sameScope(record, scope) &&
-          !record.ackedDeleted,
-      );
+      // A tombstone is final for that identity. Cached ink reappearing under it is
+      // stale, so it is preserved visibly and *never* re-sent under a new id: only
+      // genuinely new capture (a new page epoch on the device) may sync again.
+      existing.payload = normalizePayload(payload, existing.payload);
+      existing.anchor = payload.anchor;
+      existing.permanent = true;
+      existing.state = "failed";
+      existing.lastError =
+        "This annotation was deleted on the server; clear the page to keep new ink.";
+      continue;
     }
     if (!existing) {
       records.push({
         accountId,
         nativeId: annotation.id,
-        // The native id is already a stable uuid scoped to owner, page, anchor
-        // and page epoch, so it is the server identity too; only a tombstoned
-        // identity is replaced, because a tombstone is final on the server.
-        annotationId: tombstoned ? resolved.randomId() : annotation.id,
+        // The native id is already a stable uuid scoped to owner, page, anchor and
+        // page epoch, so it is the server identity too.
+        annotationId: annotation.id,
         ...scope,
         anchor: payload.anchor,
         seq: 0,
@@ -387,6 +410,7 @@ export function applyPageSnapshot(
         ackedJson: null,
         ackedDeleted: false,
         inflight: null,
+        emitSeq,
         state: "local",
         attempts: 0,
         blocked: false,
@@ -396,14 +420,18 @@ export function applyPageSnapshot(
       });
       continue;
     }
-    // Once the shell holds this annotation again it is locally known: an
-    // explicit deletion must synchronize for restored ink too.
+    // Once the shell holds this annotation again it is locally known: an explicit
+    // deletion must synchronize for restored ink too.
     existing.source = "native";
     if (existing.ackedJson === content && !existing.inflight) {
-      // Unchanged content: keep the stored state (and its timestamps) untouched.
-      existing.payload = existing.payload
-        ? normalizePayload(existing.payload, payload)
-        : existing.payload;
+      // Reverting to the acknowledged content is a real change of intent: the desired
+      // state follows the shell, otherwise an abandoned edit would still be sent.
+      existing.payload = normalizePayload(payload, existing.payload);
+      existing.anchor = payload.anchor;
+      existing.permanent = false;
+      existing.lastError = null;
+      if (existing.state !== "syncing") existing.state = "synced";
+      existing.emitSeq = Math.max(existing.emitSeq, emitSeq);
       continue;
     }
     if (existing.state !== "syncing") {
@@ -414,6 +442,7 @@ export function applyPageSnapshot(
     existing.payload = normalizePayload(payload, existing.payload);
     existing.anchor = payload.anchor;
     existing.deletedAtMs = null;
+    existing.emitSeq = Math.max(existing.emitSeq, emitSeq);
   }
 
   if (options.complete) {
@@ -424,6 +453,7 @@ export function applyPageSnapshot(
       if (record.payload === null) continue;
       record.payload = null;
       record.deletedAtMs = now;
+      record.emitSeq = Math.max(record.emitSeq, emitSeq);
       if (record.state !== "syncing") {
         record.state = "local";
         record.permanent = false;
@@ -437,6 +467,88 @@ export function applyPageSnapshot(
     (record) =>
       sameScope(record, scope) && (isDirty(record) || record.inflight),
   );
+}
+
+/** Highest native snapshot whose whole page state the server acknowledged. */
+export function committedEmitSeq(
+  accountId: string,
+  scope: InkPageScope,
+  env: Partial<Env> = {},
+): number {
+  if (!accountId) return 0;
+  const records = listInkRecords(accountId, env).filter((record) =>
+    sameScope(record, scope),
+  );
+  const answeredSeq = answered.get(`${accountId}|${pageKeyOf(scope)}`) ?? 0;
+  if (records.length === 0) return answeredSeq;
+  const uncommitted = records.filter((record) => !serverAcked(record));
+  if (uncommitted.length === 0) {
+    return Math.max(answeredSeq, ...records.map((record) => record.emitSeq));
+  }
+  return Math.max(
+    0,
+    Math.min(...uncommitted.map((record) => record.emitSeq)) - 1,
+  );
+}
+
+/** The server stored (or tombstoned) this record's current state. */
+function serverAcked(record: InkRecord): boolean {
+  if (record.state !== "synced" || record.inflight !== null) return false;
+  return record.ackedDeleted || record.seq > 0;
+}
+
+/**
+ * Everything the server has not accepted yet, as one portable document. Native
+ * mirrors it into the account scope, so losing browser storage cannot lose the
+ * only unsent operation. Synced records are omitted: they carry no obligation.
+ */
+export function exportOutbox(
+  accountId: string,
+  env: Partial<Env> = {},
+): string {
+  const records = listInkRecords(accountId, env).filter(
+    (record) => !serverAcked(record) || record.inflight !== null,
+  );
+  return JSON.stringify({ version: 1, accountId, records });
+}
+
+/**
+ * Merges a mirrored outbox back after browser storage was lost. Existing local
+ * records always win: this may only add work, never overwrite newer state.
+ */
+export function importOutbox(
+  accountId: string,
+  raw: string | null,
+  env: Partial<Env> = {},
+): number {
+  if (!accountId || !raw) return 0;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 0;
+  }
+  if (!parsed || typeof parsed !== "object") return 0;
+  const incoming = (parsed as { records?: unknown }).records;
+  if (!Array.isArray(incoming)) return 0;
+  const records = listInkRecords(accountId, env);
+  let added = 0;
+  for (const candidate of incoming) {
+    if (!isRecord(candidate)) continue;
+    const record = normalizeRecord(candidate);
+    if (record.accountId !== accountId) continue;
+    const known = records.find(
+      (existing) =>
+        existing.nativeId === record.nativeId &&
+        sameScope(existing, record) &&
+        existing.accountId === accountId,
+    );
+    if (known) continue;
+    records.push(record);
+    added += 1;
+  }
+  if (added > 0) writeInkRecords(accountId, records, env);
+  return added;
 }
 
 /** Preserves the stable capture timestamp and only moves `updatedAtMs` forward. */
@@ -473,6 +585,23 @@ const EMPTY_RESULT: InkSyncResult = {
 /** One drain per account: concurrent callers join the running one. */
 const drains = new Map<string, Promise<InkSyncResult>>();
 
+/** Last native snapshot number answered per account|page, even with no records. */
+const answered = new Map<string, number>();
+
+/** Per-account session generation: a logout or origin switch stops the drain. */
+const sessions = new Map<string, number>();
+
+/**
+ * Cancels the running drain of this account and fences everything it would do
+ * afterwards (storage writes, native delivery). Called on logout, account switch
+ * and server-origin switch.
+ */
+export function stopInkSync(accountId: string): void {
+  if (!accountId) return;
+  sessions.set(accountId, (sessions.get(accountId) ?? 0) + 1);
+  answered.clear();
+}
+
 /**
  * Sends every pending operation of this account, one batch at a time, until no
  * due work remains (including edits made while a request was in flight). Never
@@ -486,27 +615,40 @@ export function syncInk(
   if (!accountId) return Promise.resolve({ ...EMPTY_RESULT });
   const running = drains.get(accountId);
   if (running) return running;
-  const run = drain(accountId, env).finally(() => {
-    drains.delete(accountId);
+  const session = sessions.get(accountId) ?? 0;
+  const run = drain(
+    accountId,
+    env,
+    () => (sessions.get(accountId) ?? 0) === session,
+  ).finally(() => {
+    if (drains.get(accountId) === run) drains.delete(accountId);
   });
   drains.set(accountId, run);
   return run;
 }
 
 const MAX_DRAIN_ROUNDS = 8;
+/** Hard ceiling on drain rounds, so a large backlog still terminates. */
+const MAX_DRAIN_BACKLOG = 32;
 
 async function drain(
   accountId: string,
   env: Partial<Env>,
+  live: () => boolean,
 ): Promise<InkSyncResult> {
   const resolved = defaultEnv(env);
   const total: InkSyncResult = { ...EMPTY_RESULT };
-  for (let round = 0; round < MAX_DRAIN_ROUNDS; round += 1) {
+  let rounds = 0;
+  for (;;) {
+    // A logout, account switch or origin switch stops the whole drain here.
+    if (!live()) return total;
+    rounds += 1;
     // Reload after every await: an in-flight request must never write back a
     // snapshot of state that the learner has since changed.
     const records = listInkRecords(accountId, env);
     const batch = records.filter(due).slice(0, MAX_ANNOTATION_OPS);
     if (batch.length === 0) break;
+    if (rounds > MAX_DRAIN_ROUNDS * MAX_DRAIN_BACKLOG) break;
     for (const record of batch) {
       // Persist the complete immutable operation before it is sent. A retry
       // after a lost acknowledgement resends exactly these bytes.
@@ -526,10 +668,12 @@ async function drain(
     try {
       acks = await resolved.api.submit(ops);
     } catch (error) {
+      if (!live()) return total;
       applyTransportFailure(accountId, ops, error, env);
       total.failed = true;
       return total;
     }
+    if (!live()) return total;
     const counts = applyAcks(accountId, ops, acks, env);
     total.applied += counts.applied;
     total.stale += counts.stale;
@@ -683,9 +827,12 @@ export async function restorePageInk(
   accountId: string,
   scope: InkPageScope,
   env: Partial<Env> = {},
+  isLive: () => boolean = () => true,
 ): Promise<{ annotations: NativeAnnotation[]; error: string | null }> {
   if (!accountId) return { annotations: [], error: null };
   const resolved = defaultEnv(env);
+  const session = sessions.get(accountId) ?? 0;
+  const live = () => isLive() && (sessions.get(accountId) ?? 0) === session;
   let stored: InkAnnotation[];
   try {
     stored = await readPageAnnotations(resolved, scope);
@@ -697,6 +844,11 @@ export async function restorePageInk(
           ? error.message
           : "The server could not list this page's annotations.",
     };
+  }
+  if (!live()) {
+    // The session or the reading scope changed while the request was open: the
+    // server copy is dropped rather than written into another identity's storage.
+    return { annotations: [], error: null };
   }
   // Reload after the network round trip: only current records are touched.
   const records = listInkRecords(accountId, env);
@@ -789,6 +941,7 @@ export async function restorePageInk(
       ackedJson: contentJson(annotation.payload),
       ackedDeleted: false,
       inflight: null,
+      emitSeq: 0,
       state: "synced",
       attempts: 0,
       blocked: false,
@@ -799,6 +952,7 @@ export async function restorePageInk(
     restored.push(annotation);
   }
 
+  if (!live()) return { annotations: [], error: null };
   writeInkRecords(accountId, records, env);
   return {
     annotations: restored.map((annotation) => ({

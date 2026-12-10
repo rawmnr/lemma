@@ -77,19 +77,44 @@ export type InkInMessage =
       pageId: string;
       /** Server-acknowledged annotations for exactly this page identity. */
       annotations: NativeAnnotationMsg[];
+      /** Identifies one restore transfer; native applies only a whole transfer. */
+      transfer: string;
+      /** 1-based position of this chunk and the number of chunks in the transfer. */
+      index: number;
+      of: number;
       /** True on the final chunk: native applies the accumulated page atomically. */
       last: boolean;
     }
   | {
       v: 1;
       type: "synced";
+      accountId: string;
       documentId: string;
       revisionId: string;
       layoutId: string;
       pageId: string;
-      /** The native snapshot number this client durably accepted. */
+      /** The native snapshot number this client durably *queued* (local handoff). */
       emitSeq: number;
-    };
+    }
+  | {
+      v: 1;
+      type: "committed";
+      accountId: string;
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+      /** The native snapshot number the *server* committed. */
+      emitSeq: number;
+    }
+  | {
+      v: 1;
+      type: "outboxStash";
+      accountId: string;
+      /** Mirror of the unsent operations, so browser storage loss cannot lose them. */
+      json: string;
+    }
+  | { v: 1; type: "outboxRequest"; accountId: string };
 
 /** One annotation as the native side emits/accepts it; `payload` is validated by annotationSync. */
 export interface NativeAnnotationMsg {
@@ -118,7 +143,20 @@ export type InkOutMessage =
       emitSeq: number;
       /** Local annotation snapshots of the current page (P1.2-D1). */
       annotations: NativeAnnotationMsg[];
-    };
+    }
+  | {
+      v: 1;
+      type: "restored";
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+      transfer: string;
+      accepted: boolean;
+      reason: string | null;
+    }
+  | { v: 1; type: "outboxStashed"; ok: boolean }
+  | { v: 1; type: "outbox"; json: string | null };
 
 export function inkBridgeAvailable(): boolean {
   return (
@@ -282,6 +320,9 @@ export interface RestoreInput {
   layoutId: string;
   pageId: string;
   annotations: NativeAnnotationMsg[];
+  transfer: string;
+  index: number;
+  of: number;
   last: boolean;
 }
 
@@ -307,7 +348,19 @@ export function sendRestore(input: RestoreInput): void {
   if (annotations.length > MAX_NATIVE_ANNOTATIONS) {
     throw new Error("restore chunk is larger than the bridge allows");
   }
-  if (annotations.length === 0 && !input.last) return;
+  if (!input.transfer) throw new Error("restore chunk has no transfer id");
+  if (
+    !Number.isInteger(input.of) ||
+    !Number.isInteger(input.index) ||
+    input.of < 1 ||
+    input.index < 1 ||
+    input.index > input.of
+  ) {
+    throw new Error("restore chunk position is out of range");
+  }
+  if (input.last !== (input.index === input.of)) {
+    throw new Error("restore chunk flags disagree with its position");
+  }
   post({
     v: VERSION,
     type: "restore",
@@ -316,26 +369,75 @@ export function sendRestore(input: RestoreInput): void {
     layoutId: input.layoutId,
     pageId: input.pageId,
     annotations,
+    transfer: input.transfer,
+    index: input.index,
+    of: input.of,
     last: input.last,
   });
 }
 
 /**
- * Confirms that this client durably accepted native snapshot `emitSeq`. The
- * shell uses it to know which local ink is safe to drop on logout.
+ * Confirms that this client durably *queued* native snapshot `emitSeq`. This is a
+ * local handoff only: it never authorizes the shell to delete its own copy.
  */
-export function sendSynced(
-  input: Omit<RestoreInput, "annotations" | "last"> & { emitSeq: number },
-): void {
+export function sendSynced(input: FenceInput & { emitSeq: number }): void {
   post({
     v: VERSION,
     type: "synced",
+    accountId: input.accountId,
     documentId: input.documentId,
     revisionId: input.revisionId,
     layoutId: input.layoutId,
     pageId: input.pageId,
     emitSeq: input.emitSeq,
   });
+}
+
+/**
+ * Reports that the *server* committed every operation derived from native
+ * snapshot `emitSeq`. Only this acknowledgement makes the device copy redundant.
+ */
+export function sendCommitted(input: FenceInput & { emitSeq: number }): void {
+  if (!Number.isInteger(input.emitSeq) || input.emitSeq < 1) return;
+  post({
+    v: VERSION,
+    type: "committed",
+    accountId: input.accountId,
+    documentId: input.documentId,
+    revisionId: input.revisionId,
+    layoutId: input.layoutId,
+    pageId: input.pageId,
+    emitSeq: input.emitSeq,
+  });
+}
+
+/** Mirrors the unsent operations into native storage (server-switch safe). */
+export function sendOutboxStash(input: {
+  accountId: string;
+  json: string;
+}): void {
+  if (!input.accountId) return;
+  if (input.json.length > MAX_MESSAGE_CHARS) return;
+  post({
+    v: VERSION,
+    type: "outboxStash",
+    accountId: input.accountId,
+    json: input.json,
+  });
+}
+
+/** Asks native for the last mirrored outbox of this account. */
+export function requestOutbox(accountId: string): void {
+  if (!accountId) return;
+  post({ v: VERSION, type: "outboxRequest", accountId });
+}
+
+export interface FenceInput {
+  accountId: string;
+  documentId: string;
+  revisionId: string;
+  layoutId: string;
+  pageId: string;
 }
 
 /** Validates a native→web envelope; returns null for anything unexpected. */
@@ -424,6 +526,37 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
         emitSeq,
         annotations,
       };
+    }
+    case "restored": {
+      const ids = ["documentId", "revisionId", "layoutId", "pageId"] as const;
+      if (!ids.every((key) => typeof msg[key] === "string" && msg[key]))
+        return null;
+      if (typeof msg["transfer"] !== "string" || !msg["transfer"]) return null;
+      if (typeof msg["accepted"] !== "boolean") return null;
+      if (msg["reason"] !== null && typeof msg["reason"] !== "string")
+        return null;
+      return {
+        v: 1,
+        type: "restored",
+        documentId: msg["documentId"] as string,
+        revisionId: msg["revisionId"] as string,
+        layoutId: msg["layoutId"] as string,
+        pageId: msg["pageId"] as string,
+        transfer: msg["transfer"] as string,
+        accepted: msg["accepted"] as boolean,
+        reason: msg["reason"] as string | null,
+      };
+    }
+    case "outboxStashed":
+      return typeof msg["ok"] === "boolean"
+        ? { v: 1, type: "outboxStashed", ok: msg["ok"] }
+        : null;
+    case "outbox": {
+      const json = msg["json"];
+      if (json !== null && typeof json !== "string") return null;
+      if (typeof json === "string" && json.length > MAX_MESSAGE_CHARS)
+        return null;
+      return { v: 1, type: "outbox", json: json as string | null };
     }
     default:
       return null;

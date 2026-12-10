@@ -12,6 +12,8 @@ import org.lemma.hardwarelab.InkView
 import org.lemma.hardwarelab.LabLog
 import org.lemma.hardwarelab.Point
 import org.lemma.hardwarelab.Sample
+import org.lemma.hardwarelab.Sheet
+import org.lemma.hardwarelab.Stroke
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -43,7 +45,7 @@ class ReaderInkIntegrationTest : TestCase() {
                 try { msg = JSON.parse(event.data); } catch (e) { return; }
                 if (msg.type === "annotations") {
                   window.lemmaInk.postMessage(JSON.stringify({
-                    v: 1, type: "synced",
+                    v: 1, type: "synced", accountId: "user-1",
                     documentId: msg.documentId, revisionId: msg.revisionId,
                     layoutId: msg.layoutId, pageId: msg.pageId,
                     emitSeq: msg.emitSeq
@@ -429,15 +431,41 @@ class ReaderInkIntegrationTest : TestCase() {
             ) + ".json",
         )
         assertTrue("annotation state is durable on the device", metaFile.exists())
-        var acked = false
+        var queued = false
         val ackDeadline = System.currentTimeMillis() + 15_000
-        while (!acked && System.currentTimeMillis() < ackDeadline) {
+        while (!queued && System.currentTimeMillis() < ackDeadline) {
             Thread.sleep(100)
-            acked = InkPageMetaCodec.decode(metaFile.readText())?.let { it.emitSeq <= it.ackedEmitSeq } == true
+            queued = InkPageMetaCodec.decode(metaFile.readText())
+                ?.let { it.emitSeq <= it.queuedEmitSeq } == true
         }
-        assertTrue("the page's acknowledgement is recorded on the device", acked)
+        assertTrue("the page's local handoff is recorded on the device", queued)
+
+        // A local handoff is not a server commitment: signing out now must keep the
+        // only copy of this ink.
         onMain { controllerRef.get().onMessage(InkMessages.In.Logout("user-1")) }
-        waitUntil("an acknowledged scope is wiped on logout") { !pageDir.exists() }
+        Thread.sleep(600)
+        assertTrue("a queued snapshot alone must not delete the device copy", pageDir.exists())
+
+        // Only the server's commitment makes it redundant: reconnect, acknowledge
+        // the snapshot the shell re-emitted, then sign out again.
+        onMain {
+            controllerRef.get().onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            controllerRef.get().onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 restored after the interruption") { inkRef.get().sheet.strokes.size == 1 }
+        val emitted = InkPageMetaCodec.decode(metaFile.readText())!!.emitSeq
+        onMain {
+            controllerRef.get().onMessage(
+                InkMessages.In.Committed(
+                    "user-1", "doc-1", "rev-1", "rev1-layout", "page-1", emitted,
+                ),
+            )
+        }
+        waitUntil("the committed marker is recorded") {
+            InkPageMetaCodec.decode(metaFile.readText())?.settled == true
+        }
+        onMain { controllerRef.get().onMessage(InkMessages.In.Logout("user-1")) }
+        waitUntil("a server-committed scope is wiped on logout") { !pageDir.exists() }
         onMain { controllerRef.get().onDestroy() }
     }
 
@@ -613,4 +641,182 @@ class ReaderInkIntegrationTest : TestCase() {
             wv.destroy()
         }
     }
+    /** Draws one synthetic pen stroke through the real capture path. */
+    private fun drawStroke(stage: InkStage, ink: InkView, x: Float, y: Float) {
+        onMain {
+            if (ink.nativeCandidate) {
+                val geometry = checkNotNull(ink.geometry)
+                val start = Point(x, y)
+                val end = Point(x + 40f, y + 20f)
+                ink.commitRaw(
+                    Tool.PEN,
+                    mutableListOf(
+                        Sample(geometry.normalize(start), 10L, 0.5f, start),
+                        Sample(geometry.normalize(end), 26L, 0.5f, end),
+                    ),
+                )
+            } else {
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, x, y))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, x + 40f, y + 20f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, x + 40f, y + 20f))
+            }
+        }
+    }
+
+    private fun metaOf(origin: String, account: String, pageId: String): InkPageMeta? {
+        val key = checkNotNull(InkGeometry.pageKey("doc-1", "rev-1", "rev1-layout", pageId))
+        val file = File(
+            InkScope.metaDir(testRoot, origin, account),
+            InkPageMetaStore.name(key) + ".json",
+        )
+        if (!file.exists()) return null
+        return InkPageMetaCodec.decode(file.readText())
+    }
+
+    /**
+     * A Clear whose bridge message never arrived, plus two pages persisted
+     * concurrently, survive a process restart: the empty snapshot is re-emitted
+     * (its tombstones were durable before the page was saved) and the other page
+     * keeps its ink. The lost message is what the old code silently dropped.
+     */
+    fun testLostClearAndConcurrentPagesSurviveRestart() {
+        val origin = "https://a.example"
+        val (stage, controller, ink) = createController(origin)
+        onMain {
+            controller.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 ready") { ink.inputEligible && ink.geometry != null }
+        drawStroke(stage, ink, 400f, 200f)
+        waitUntil("page-1 durable") { metaOf(origin, "user-1", "page-1")?.emitSeq ?: 0L >= 1L }
+
+        // Second page while the first write is still settling: per-page watchers.
+        onMain { controller.onMessage(pageMsg("page-2")) }
+        waitUntil("page-2 ready") { ink.inputEligible && ink.geometry != null }
+        drawStroke(stage, ink, 300f, 700f)
+        waitUntil("page-2 durable") { metaOf(origin, "user-1", "page-2")?.emitSeq ?: 0L >= 1L }
+
+        // Back to page-1, then Clear. The bridge is not attached in this fixture, so
+        // the snapshot is lost exactly like a closed channel or a killed process.
+        onMain { controller.onMessage(pageMsg("page-1")) }
+        waitUntil("page-1 restored") { ink.sheet.strokes.size == 1 && ink.inputEligible }
+        onMain { controller.onMessage(InkMessages.In.Clear) }
+        assertEquals(0, onMain { ink.sheet.strokes.size })
+        // The frame that carries the tombstones is dropped by this fixture (no bridge),
+        // so the page simply holds no ink and owes the server a snapshot.
+        waitUntil("the cleared page is recorded") { metaOf(origin, "user-1", "page-1") != null }
+        onMain { controller.onDestroy() }
+
+        // Process restart: the empty page must still be delivered, not forgotten.
+        val (stage2, restarted, restartedInk) = createController(origin)
+        onMain {
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 is empty after the restart") { restartedInk.sheet.strokes.isEmpty() && restartedInk.inputEligible }
+        waitUntil("the empty clear is re-emitted after the restart") {
+            val meta = metaOf(origin, "user-1", "page-1")
+            meta != null && meta.emitSeq > meta.committedEmitSeq && meta.clearPending
+        }
+        // The other page kept both its ink and its own delivery state.
+        onMain { restarted.onMessage(pageMsg("page-2")) }
+        waitUntil("page-2 still holds its stroke") { restartedInk.sheet.strokes.size == 1 }
+        assertTrue((metaOf(origin, "user-1", "page-2")?.emitSeq ?: 0L) >= 1L)
+        onMain { restarted.onDestroy() }
+        stage2.hashCode()
+    }
+
+    /**
+     * A delayed acknowledgement from a previous account can never clear the current
+     * one, and an incomplete restore transfer is refused instead of applied as a
+     * page that lost annotations.
+     */
+    fun testStaleAcknowledgementAndIncompleteRestoreAreRefused() {
+        val origin = "https://a.example"
+        val (stage, controller, ink) = createController(origin)
+        onMain {
+            controller.onMessage(InkMessages.In.Hello("account-a", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("account-a page ready") { ink.inputEligible && ink.geometry != null }
+        drawStroke(stage, ink, 400f, 200f)
+        waitUntil("account-a durable") { metaOf(origin, "account-a", "page-1")?.emitSeq ?: 0L >= 1L }
+        val accountAEmit = metaOf(origin, "account-a", "page-1")!!.emitSeq
+
+        // Account switch: the previous scope is closed, and its late envelope is ignored.
+        onMain {
+            controller.onMessage(InkMessages.In.Hello("account-b", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("account-b page ready") { ink.inputEligible && ink.geometry != null }
+        drawStroke(stage, ink, 500f, 300f)
+        waitUntil("account-b durable") { metaOf(origin, "account-b", "page-1")?.emitSeq ?: 0L >= 1L }
+        val beforeB = metaOf(origin, "account-b", "page-1")!!
+        onMain {
+            controller.onMessage(
+                InkMessages.In.Synced("account-a", "doc-1", "rev-1", "rev1-layout", "page-1", accountAEmit),
+            )
+            controller.onMessage(
+                InkMessages.In.Committed("account-a", "doc-1", "rev-1", "rev1-layout", "page-1", accountAEmit),
+            )
+        }
+        val afterB = metaOf(origin, "account-b", "page-1")!!
+        assertEquals(beforeB.emitSeq, afterB.emitSeq)
+        assertEquals(0L, afterB.committedEmitSeq)
+        assertEquals(0L, afterB.queuedEmitSeq)
+        // The previous account's own state is untouched too.
+        assertEquals(false, metaOf(origin, "account-a", "page-1")!!.settled)
+
+        // An incomplete restore transfer never touches the page.
+        onMain { controller.onMessage(pageMsg("page-9")) }
+        waitUntil("page-9 ready") { ink.inputEligible && ink.geometry != null }
+        val source = Sheet(
+            listOf(
+                Stroke(
+                    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa91",
+                    Tool.PEN,
+                    listOf(Sample(Point(0.2f, 0.2f), 0L, 0.5f)),
+                ),
+            ),
+        )
+        val built = InkAnnotationSync.build(
+            checkNotNull(InkGeometry.pageKey("doc-1", "rev-1", "rev1-layout", "page-1")),
+            "account-b",
+            origin,
+            Sheet.Snapshot(source),
+            emptyList(),
+            InkPageMeta(),
+            1L,
+        ) as InkAnnotationSync.Build.Ok
+        val docs = built.docs.map { InkMessages.RestoreDoc(it.id, it.payload, it.payload.getLong("createdAtMs")) }
+        onMain {
+            controller.onMessage(
+                InkMessages.In.Restore("doc-1", "rev-1", "rev1-layout", "page-9", docs, "t-1", 1, 2),
+            )
+        }
+        // Chunk 1 of 2 must not be applied, and the transfer cannot be completed by
+        // skipping to the end with another transfer id.
+        Thread.sleep(300)
+        assertEquals(0, onMain { ink.sheet.strokes.size })
+        onMain {
+            controller.onMessage(
+                InkMessages.In.Restore("doc-1", "rev-1", "rev1-layout", "page-9", docs, "t-2", 2, 2),
+            )
+        }
+        Thread.sleep(300)
+        assertEquals(0, onMain { ink.sheet.strokes.size })
+
+        // A complete, identified transfer is applied.
+        onMain {
+            controller.onMessage(
+                InkMessages.In.Restore("doc-1", "rev-1", "rev1-layout", "page-9", docs, "t-3", 1, 2),
+            )
+            controller.onMessage(
+                InkMessages.In.Restore("doc-1", "rev-1", "rev1-layout", "page-9", emptyList(), "t-3", 2, 2),
+            )
+        }
+        waitUntil("the complete transfer is applied") { ink.sheet.strokes.size == 1 }
+        onMain { controller.onDestroy() }
+    }
+
 }

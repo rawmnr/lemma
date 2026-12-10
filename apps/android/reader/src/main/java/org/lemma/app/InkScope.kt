@@ -28,6 +28,14 @@ internal object InkScope {
     fun metaDir(filesDir: File, origin: String, accountId: String): File =
         File(accountDir(filesDir, origin, accountId), "meta")
 
+    /**
+     * Mirror of the web outbox for one account. It lives in the same origin/account
+     * scope as the ink, so losing browser storage (a server switch, eviction) cannot
+     * destroy the only unsent operation, and it can never be read by another identity.
+     */
+    fun outboxFile(filesDir: File, origin: String, accountId: String): File =
+        File(accountDir(filesDir, origin, accountId), "outbox.json")
+
     private fun sha256(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }

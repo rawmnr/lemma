@@ -132,7 +132,7 @@ class InkAnnotationSyncTest {
         // The snapshot still carries a sequence number: an explicit Clear is delivered
         // as "complete and empty", which is what makes tombstones explicit.
         assertEquals(1L, result.meta.emitSeq)
-        assertEquals(0L, result.meta.ackedEmitSeq)
+        assertEquals(0L, result.meta.committedEmitSeq)
     }
 
     @Test
@@ -147,7 +147,7 @@ class InkAnnotationSyncTest {
 
     @Test
     fun publishedAnchorsAreReusedAndEmptiedAnchorsStayEmptyPayloads() {
-        val meta = InkPageMeta(epoch = 2, createdAtMs = 4_000L, emitSeq = 3, ackedEmitSeq = 3)
+        val meta = InkPageMeta(epoch = 2, createdAtMs = 4_000L, emitSeq = 3, committedEmitSeq = 3)
         val first = ok(build(Sheet(listOf(pen("s1", 0.15f, 0.15f))), listOf(blockA), meta))
         val published = first.meta.anchors.getValue(InkAnnotationSync.blockAnchor("block-a"))
         assertEquals(4L, first.meta.emitSeq)
@@ -381,19 +381,28 @@ class InkAnnotationSyncTest {
             updatedAtMs = 2_000L,
             signature = "abcd",
             emitSeq = 7,
-            ackedEmitSeq = 5,
+            queuedEmitSeq = 6,
+            committedEmitSeq = 5,
             anchors = mapOf(InkAnnotationSync.pageAnchor() to "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
         )
         assertEquals(meta, InkPageMetaCodec.decode(InkPageMetaCodec.encode(meta)))
         assertNull(InkPageMetaCodec.decode("not json"))
         assertNull(InkPageMetaCodec.decode(JSONObject().put("version", 9).toString()))
-        assertTrue(meta.unconfirmed)
-        assertEquals(7L, meta.confirmed(9).ackedEmitSeq)
-        assertEquals(4L, meta.copy(emitSeq = 4).confirmed(9).ackedEmitSeq)
-        // A clear is still a delivery: the sequence markers survive it.
-        assertTrue(meta.cleared().unconfirmed)
-        assertEquals(7L, meta.cleared().emitSeq)
-        assertEquals(4L, meta.cleared().epoch)
+        assertTrue(meta.uncommitted)
+        // Queued is not committed: only the server's marker settles a page.
+        assertEquals(7L, meta.withQueued(7)!!.queuedEmitSeq)
+        assertEquals(5L, meta.withQueued(7)!!.committedEmitSeq)
+        assertEquals(null, meta.withQueued(9))
+        assertEquals(null, meta.withCommitted(0))
+        assertEquals(6L, meta.withCommitted(6)!!.committedEmitSeq)
+        assertTrue(meta.withCommitted(7)!!.settled)
+        // A clear is still a delivery: it needs its own committed snapshot.
+        val cleared = meta.cleared()
+        assertTrue(cleared.clearPending)
+        assertTrue(cleared.uncommitted)
+        assertEquals(7L, cleared.emitSeq)
+        assertEquals(4L, cleared.epoch)
+        assertTrue(cleared.copy(emitSeq = 8).withCommitted(8)!!.settled)
         assertEquals(0, meta.cleared().anchors.size)
     }
 
@@ -406,54 +415,113 @@ class InkAnnotationSyncTest {
     }
 
     @Test
-    fun restoreEnvelopeIsTypedBoundedAndChunked() {
+    fun restoreEnvelopeIsIdentifiedBoundedAndOrdered() {
         val payload = pagePayload(5L, restoredStroke("s1", "pen", 0, 0.1, 0.2))
-        fun envelope(annotations: JSONArray, last: Boolean) = JSONObject().put("v", 1).put("type", "restore")
+        fun envelope(
+            annotations: JSONArray,
+            transfer: String = "transfer-1",
+            index: Int = 1,
+            of: Int = 1,
+            last: Boolean = index == of,
+        ) = JSONObject().put("v", 1).put("type", "restore")
             .put("documentId", "doc1").put("revisionId", "rev1")
             .put("layoutId", "layout-a").put("pageId", "page-1")
             .put("annotations", annotations)
+            .put("transfer", transfer)
+            .put("index", index)
+            .put("of", of)
             .put("last", last)
             .toString()
 
-        val first = InkMessages.parseIn(
-            envelope(JSONArray().put(JSONObject().put("id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").put("payload", payload)), false),
-        ).getOrThrow() as InkMessages.In.Restore
-        assertEquals("page-1", first.pageId)
-        assertEquals(1, first.docs.size)
+        val chunk = JSONArray().put(
+            JSONObject().put("id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").put("payload", payload),
+        )
+        val first = InkMessages.parseIn(envelope(chunk, index = 1, of = 2)).getOrThrow() as InkMessages.In.Restore
+        assertEquals("transfer-1", first.transfer)
+        assertEquals(1, first.index)
+        assertEquals(2, first.of)
         assertEquals(5L, first.docs.single().createdAtMs)
-        assertTrue(!first.last)
 
-        val last = InkMessages.parseIn(
-            envelope(JSONArray().put(JSONObject().put("id", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").put("payload", payload)), true),
-        ).getOrThrow() as InkMessages.In.Restore
-        assertTrue(last.last)
-
-        // Unknown version, a missing payload, too many annotations and an unknown type
-        // never reach the engine.
-        assertTrue(InkMessages.parseIn(envelope(JSONArray().put(JSONObject().put("id", "a").put("payload", payload)), true).replace("\"version\":1", "\"version\":9")).isFailure)
-        assertTrue(InkMessages.parseIn(
-            envelope(JSONArray().put(JSONObject().put("id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")), true),
-        ).isFailure)
+        // A transfer must be identified, bounded and internally consistent.
+        assertTrue(InkMessages.parseIn(envelope(chunk, transfer = "")).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(chunk, of = 0)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(chunk, of = InkRestoreTransfer.MAX_CHUNKS + 1)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(chunk, index = 0)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(chunk, index = 2, of = 2, last = false)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(chunk, index = 1, of = 2, last = true)).isFailure)
+        assertTrue(
+            InkMessages.parseIn(envelope(chunk).replace("\"version\":1", "\"version\":9")).isFailure,
+        )
+        assertTrue(
+            InkMessages.parseIn(envelope(JSONArray().put(JSONObject().put("id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")))).isFailure,
+        )
         val tooMany = JSONArray().also { array ->
             repeat(InkMessages.MAX_RESTORE_ANNOTATIONS + 1) {
                 array.put(JSONObject().put("id", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").put("payload", payload))
             }
         }
-        assertTrue(InkMessages.parseIn(envelope(tooMany, true)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope(tooMany)).isFailure)
         assertTrue(InkMessages.parseIn("{\"v\":1,\"type\":\"nope\"}").isFailure)
     }
 
     @Test
-    fun syncedEnvelopeCarriesTheSnapshotNumber() {
-        val raw = JSONObject().put("v", 1).put("type", "synced")
+    fun fenceEnvelopesCarryTheAccountAndTheSnapshotNumber() {
+        fun envelope(type: String, emitSeq: Long) = JSONObject().put("v", 1).put("type", type)
+            .put("accountId", "account-1")
             .put("documentId", "doc1").put("revisionId", "rev1")
             .put("layoutId", "layout-a").put("pageId", "page-1")
-            .put("emitSeq", 4).toString()
-        val parsed = InkMessages.parseIn(raw).getOrThrow() as InkMessages.In.Synced
-        assertEquals(4L, parsed.emitSeq)
-        assertEquals("page-1", parsed.pageId)
-        assertTrue(InkMessages.parseIn(raw.replace("\"emitSeq\":4", "\"emitSeq\":-1")).isFailure)
-        assertTrue(InkMessages.parseIn(raw.replace(",\"emitSeq\":4", "")).isFailure)
+            .put("emitSeq", emitSeq).toString()
+
+        val synced = InkMessages.parseIn(envelope("synced", 4)).getOrThrow() as InkMessages.In.Synced
+        assertEquals(4L, synced.emitSeq)
+        assertEquals("account-1", synced.accountId)
+        assertEquals("page-1", synced.pageId)
+        val committed = InkMessages.parseIn(envelope("committed", 4)).getOrThrow() as InkMessages.In.Committed
+        assertEquals(4L, committed.emitSeq)
+        assertEquals("account-1", committed.accountId)
+        assertTrue(InkMessages.parseIn(envelope("committed", -1)).isFailure)
+        assertTrue(InkMessages.parseIn(envelope("synced", 4).replace("\"accountId\":\"account-1\",", "")).isFailure)
+
+        // The mirrored outbox is opaque but bounded, and asks for an account.
+        val stash = InkMessages.parseIn(
+            JSONObject().put("v", 1).put("type", "outboxStash")
+                .put("accountId", "account-1").put("json", "{\"records\":[]}").toString(),
+        ).getOrThrow() as InkMessages.In.OutboxStash
+        assertEquals("account-1", stash.accountId)
+        assertTrue(!stash.json.isEmpty())
+        assertTrue(
+            InkMessages.parseIn(
+                JSONObject().put("v", 1).put("type", "outboxStash")
+                    .put("accountId", "account-1")
+                    .put("json", "x".repeat(InkMessages.MAX_OUTBOX_CHARS + 1)).toString(),
+            ).isFailure,
+        )
+        assertTrue(
+            InkMessages.parseIn(
+                JSONObject().put("v", 1).put("type", "outboxRequest").put("accountId", "account-1").toString(),
+            ).getOrThrow() is InkMessages.In.OutboxRequest,
+        )
+    }
+
+    @Test
+    fun encodesTheRestoreAndOutboxReplies() {
+        val restored = JSONObject(
+            InkMessages.encodeOut(
+                InkMessages.Out.Restored(
+                    "doc1", "rev1", "layout-a", "page-1", "transfer-1",
+                    accepted = false, reason = "this page holds ink that is not synchronized yet",
+                ),
+            ),
+        )
+        assertEquals("restored", restored.getString("type"))
+        assertTrue(!restored.getBoolean("accepted"))
+        assertEquals("transfer-1", restored.getString("transfer"))
+        assertEquals("page-1", restored.getString("pageId"))
+
+        val outbox = JSONObject(InkMessages.encodeOut(InkMessages.Out.Outbox(null)))
+        assertEquals("outbox", outbox.getString("type"))
+        assertTrue(outbox.isNull("json"))
+        assertTrue(!JSONObject(InkMessages.encodeOut(InkMessages.Out.OutboxStashed(false))).getBoolean("ok"))
     }
 
     @Test

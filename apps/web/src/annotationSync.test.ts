@@ -19,8 +19,12 @@ import {
   isDirty,
   listInkRecords,
   restoreChunks,
+  committedEmitSeq,
+  exportOutbox,
+  importOutbox,
   restorePageInk,
   retryInkSync,
+  stopInkSync,
   syncInk,
 } from "./annotationSync";
 
@@ -725,7 +729,7 @@ describe("durable recovery and scope isolation", () => {
     );
   });
 
-  it("mints a new annotation identity instead of resurrecting a tombstone", async () => {
+  it("never resurrects stale cached ink under another identity", async () => {
     const server = fakeServer();
     const store = storage();
     const id = annotationId("14");
@@ -747,7 +751,7 @@ describe("durable recovery and scope isolation", () => {
     await syncInk(account, env(server, store));
     expect(server.rows.get(id)?.deleted).toBe(true);
 
-    // New ink in the same native identity after the tombstone.
+    // The same native identity reappears: a stale cache, not new capture.
     applyPageSnapshot(
       account,
       scope,
@@ -755,11 +759,33 @@ describe("durable recovery and scope isolation", () => {
       { complete: true },
       env(server, store),
     );
-    const records = listInkRecords(account, { storage: store });
-    const revived = records.find((record) => record.payload !== null)!;
-    expect(revived.annotationId).not.toBe(id);
+    const before = server.submitted.length;
     await syncInk(account, env(server, store));
-    expect(server.rows.get(revived.annotationId)?.deleted).toBe(false);
+    // A tombstone is final: nothing is invented, nothing is written, and the
+    // stale ink is preserved locally and visibly instead of silently dropped.
+    expect(server.submitted).toHaveLength(before);
+    expect(server.rows.get(id)?.deleted).toBe(true);
+    const stale = listInkRecords(account, { storage: store }).find(
+      (record) => record.annotationId === id,
+    )!;
+    expect(stale.state).toBe("failed");
+    expect(stale.permanent).toBe(true);
+    expect(stale.payload?.strokes.map((stroke) => stroke.id)).toEqual([
+      "fresh",
+    ]);
+
+    // Genuinely new capture carries a new native identity (the shell bumps its
+    // page epoch on Clear), and that one synchronizes.
+    const fresh = annotationId("114");
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id: fresh, payload: payload([pen("fresh")]) }],
+      { complete: true },
+      env(server, store),
+    );
+    await syncInk(account, env(server, store));
+    expect(server.rows.get(fresh)?.deleted).toBe(false);
     expect(server.rows.get(id)?.deleted).toBe(true);
   });
 });
@@ -949,6 +975,207 @@ describe("restore, deletion and conflict semantics", () => {
       synced: 1,
       failed: 0,
     });
+  });
+});
+
+describe("durable handoff, recovery and session fencing", () => {
+  it("separates a local handoff from a server commitment", async () => {
+    const server = fakeServer();
+    const store = storage();
+    const id = annotationId("31");
+    server.goOffline(new Error("offline"));
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id, payload: payload([pen("s1")]) }],
+      { complete: true, emitSeq: 1 },
+      env(server, store),
+    );
+    // Queued on this device only: the shell may not drop its copy yet.
+    expect(committedEmitSeq(account, scope, { storage: store })).toBe(0);
+
+    server.goOnline();
+    await syncInk(account, env(server, store));
+    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+  });
+
+  it("keeps a page uncommitted while one of its annotations is still unsent", async () => {
+    const server = fakeServer();
+    const store = storage();
+    server.goOffline(new Error("offline"));
+    applyPageSnapshot(
+      account,
+      scope,
+      [
+        { id: annotationId("32"), payload: payload([pen("a")]) },
+        { id: annotationId("33"), payload: payload([pen("b")]) },
+      ],
+      { complete: true, emitSeq: 2 },
+      env(server, store),
+    );
+    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+
+    // One of them is refused permanently: the page still owes snapshot 2.
+    const records = listInkRecords(account, { storage: store });
+    records[0]!.permanent = true;
+    records[0]!.state = "failed";
+    store.setItem(
+      INK_OUTBOX_KEY,
+      JSON.stringify(records.map((record) => ({ ...record }))),
+    );
+    server.goOnline();
+    await syncInk(account, env(server, store));
+    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+  });
+
+  it("recovers unsent operations after browser storage is wiped by a server switch", async () => {
+    const server = fakeServer();
+    const first = storage();
+    server.goOffline(new Error("offline"));
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id: annotationId("34"), payload: payload([pen("offline-ink")]) }],
+      { complete: true, emitSeq: 1 },
+      env(server, first),
+    );
+    const stash = exportOutbox(account, { storage: first });
+    const opId =
+      listInkRecords(account, { storage: first })[0]?.inflight?.opId ?? null;
+
+    // Server switch: browser storage is gone, native's mirror is not.
+    const wiped = storage();
+    const otherAccountStore = storage();
+    expect(
+      importOutbox(otherAccount, stash, { storage: otherAccountStore }),
+    ).toBe(0);
+    expect(
+      listInkRecords(otherAccount, { storage: otherAccountStore }),
+    ).toHaveLength(0);
+    expect(importOutbox(account, stash, { storage: wiped })).toBe(1);
+
+    // The recovered operation is the same bytes under the same operation id.
+    server.goOnline();
+    await syncInk(account, env(server, wiped));
+    expect(server.rows.get(annotationId("34"))?.payload?.strokes[0]?.id).toBe(
+      "offline-ink",
+    );
+    if (opId)
+      expect(server.submitted.some((op) => op.opId === opId)).toBe(true);
+  });
+
+  it("never lets an import overwrite newer local state", async () => {
+    const server = fakeServer();
+    const store = storage();
+    const id = annotationId("35");
+    const stale = exportOutbox(account, { storage: store });
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id, payload: payload([pen("newer")]) }],
+      { complete: true, emitSeq: 2 },
+      env(server, store),
+    );
+    expect(importOutbox(account, stale, { storage: store })).toBe(0);
+    const record = listInkRecords(account, { storage: store })[0]!;
+    expect(record.payload?.strokes[0]?.id).toBe("newer");
+    expect(record.emitSeq).toBe(2);
+  });
+
+  it("reverts to the acknowledged content when the shell goes back", async () => {
+    const server = fakeServer();
+    const store = storage();
+    const id = annotationId("36");
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id, payload: payload([pen("a")]) }],
+      { complete: true, emitSeq: 1 },
+      env(server, store),
+    );
+    await syncInk(account, env(server, store));
+    const applied = server.submitted.length;
+
+    // A new stroke, then the learner undoes it: the desired state is back to A.
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id, payload: payload([pen("a"), pen("b")]) }],
+      { complete: true, emitSeq: 2 },
+      env(server, store),
+    );
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id, payload: payload([pen("a")]) }],
+      { complete: true, emitSeq: 3 },
+      env(server, store),
+    );
+    expect(isDirty(listInkRecords(account, { storage: store })[0]!)).toBe(
+      false,
+    );
+    await syncInk(account, env(server, store));
+    expect(server.submitted).toHaveLength(applied);
+    expect(committedEmitSeq(account, scope, { storage: store })).toBe(3);
+  });
+
+  it("stops a drain on logout and ignores its delayed acknowledgement", async () => {
+    const server = fakeServer();
+    const store = storage();
+    applyPageSnapshot(
+      account,
+      scope,
+      [{ id: annotationId("37"), payload: payload([pen("pending")]) }],
+      { complete: true, emitSeq: 1 },
+      env(server, store),
+    );
+    const release = server.hold();
+    const running = syncInk(account, env(server, store));
+    stopInkSync(account);
+    release();
+    await running;
+    // The session fence settled nothing locally, and the queued operation is still
+    // the same bytes under the same id, so the retry is a replay (the server may
+    // have applied it before the transition; nothing is lost either way).
+    const record = listInkRecords(account, { storage: store })[0]!;
+    expect(record.inflight).not.toBeNull();
+    expect(record.state).not.toBe("synced");
+    const opId = record.inflight!.opId;
+    await syncInk(account, env(server, store));
+    expect(server.submitted.filter((op) => op.opId === opId)).toHaveLength(2);
+    expect(listInkRecords(account, { storage: store })[0]?.state).toBe(
+      "synced",
+    );
+  });
+
+  it("writes nothing when a restore completes after the account switched", async () => {
+    const server = fakeServer();
+    const store = storage();
+    server.remotePut(annotationId("38"), payload([pen("remote")]), 1);
+    const restored = await restorePageInk(
+      account,
+      scope,
+      env(server, store),
+      () => false,
+    );
+    expect(restored.annotations).toHaveLength(0);
+    expect(listInkRecords(account, { storage: store })).toHaveLength(0);
+
+    // The same fence catches a logout that happened while the listing was open.
+    const pending = restorePageInk(account, scope, env(server, store));
+    stopInkSync(account);
+    const afterLogout = await pending;
+    expect(afterLogout.annotations).toHaveLength(0);
+    expect(listInkRecords(account, { storage: store })).toHaveLength(0);
+  });
+
+  it("refuses an unreadable queue instead of overwriting it", () => {
+    const store = storage();
+    store.data.set(INK_OUTBOX_KEY, "{not json");
+    expect(() => listInkRecords(account, { storage: store })).toThrow(
+      InkStorageError,
+    );
+    expect(store.data.get(INK_OUTBOX_KEY)).toBe("{not json");
   });
 });
 
