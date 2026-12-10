@@ -19,6 +19,7 @@ import {
   sttApi,
 } from "./api";
 
+import { Fence } from "./fence";
 import { formatDate, shortId } from "./format";
 
 import { VoiceRecorderError, type Recording, type VoiceRecorder } from "./stt";
@@ -131,16 +132,16 @@ export function AskPanel({
   // transcription is kept separately from the (editable) question so the
   // learner can always see and correct what the provider heard. A
   // transcription never submits by itself. Every voice operation gets a
-  // unique token (`voiceOpRef`); async completions whose token no longer
-  // matches are stale and discarded — including cancel/restart within the
-  // same conversation.
+  // unique token from a shared Fence (./fence); async completions whose token
+  // is no longer live are stale and discarded — including cancel/restart within
+  // the same conversation.
   const [voiceState, setVoiceState] = useState<VoiceUiState>("idle");
   const [voiceError, setVoiceError] = useState("");
   const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
   const [rawTranscription, setRawTranscription] = useState<string | null>(null);
   const recorderRef = useRef<VoiceRecorder | null>(null);
   const voiceAbortRef = useRef<AbortController | null>(null);
-  const voiceOpRef = useRef(0);
+  const voiceFenceRef = useRef(new Fence());
   // Scope (anchor + conversation) a voice request belongs to; responses that
   // arrive for any other scope are stale and discarded.
   const voiceScopeRef = useRef("");
@@ -345,7 +346,7 @@ export function AskPanel({
   // the wrong conversation. The operation token is bumped so even a
   // same-scope late response is fenced out.
   useEffect(() => {
-    voiceOpRef.current += 1;
+    voiceFenceRef.current.begin();
     voiceScopeRef.current = "";
     voiceAbortRef.current?.abort();
     voiceAbortRef.current = null;
@@ -355,7 +356,7 @@ export function AskPanel({
     setVoiceError("");
     setRawTranscription(null);
     return () => {
-      voiceOpRef.current += 1;
+      voiceFenceRef.current.begin();
       voiceAbortRef.current?.abort();
       recorderRef.current?.cancel();
     };
@@ -397,7 +398,7 @@ export function AskPanel({
     }
     // Unique identity for this whole voice operation; the scope is captured
     // BEFORE capture begins so a late result can be fenced by token + scope.
-    const op = ++voiceOpRef.current;
+    const op = voiceFenceRef.current.begin();
     const scope = voiceScope();
     voiceScopeRef.current = scope;
     setVoiceError("");
@@ -409,14 +410,14 @@ export function AskPanel({
       // Resolves once the microphone is live and recording.
       await recorder.start();
     } catch (err) {
-      if (op !== voiceOpRef.current) return; // cancelled/switched meanwhile
+      if (!voiceFenceRef.current.isLive(op)) return; // cancelled/switched meanwhile
       recorderRef.current = null;
       setVoiceState("idle");
       if (err instanceof VoiceRecorderError && err.code === "cancelled") return;
       setVoiceError(voiceErrorMessage(err));
       return;
     }
-    if (op !== voiceOpRef.current) return;
+    if (!voiceFenceRef.current.isLive(op)) return;
     if (voiceScope() !== scope) return;
     setVoiceState("recording");
     let recording: Recording;
@@ -425,14 +426,14 @@ export function AskPanel({
       // finalize through the same transcription path below.
       recording = await recorder.resultPromise;
     } catch (err) {
-      if (op !== voiceOpRef.current) return;
+      if (!voiceFenceRef.current.isLive(op)) return;
       recorderRef.current = null;
       setVoiceState("idle");
       if (err instanceof VoiceRecorderError && err.code === "cancelled") return;
       setVoiceError(voiceErrorMessage(err));
       return;
     }
-    if (op !== voiceOpRef.current) return;
+    if (!voiceFenceRef.current.isLive(op)) return;
     if (voiceScope() !== scope) return; // scope changed while capture ended
     recorderRef.current = null;
     await transcribeRecording(recording, op, scope);
@@ -440,7 +441,7 @@ export function AskPanel({
 
   async function transcribeRecording(
     recording: Recording,
-    op: number,
+    op: string,
     scope: string,
   ) {
     setVoiceState("transcribing");
@@ -455,20 +456,22 @@ export function AskPanel({
       // Stale guard: switching anchor/conversation (or a newer voice
       // operation in the same scope) discards the result instead of
       // inserting text into the wrong context.
-      if (op !== voiceOpRef.current || voiceScopeRef.current !== scope) return;
+      if (!voiceFenceRef.current.isLive(op) || voiceScopeRef.current !== scope)
+        return;
       if (voiceScope() !== scope) return;
       // The transcription only fills the editable input; it never submits.
       // Existing typed text is preserved when nothing was recognized.
       if (result.text.trim() !== "") setQuestion(result.text);
       setRawTranscription(result.text);
     } catch (err) {
-      if (op !== voiceOpRef.current || controller.signal.aborted) return;
+      if (!voiceFenceRef.current.isLive(op) || controller.signal.aborted)
+        return;
       if (voiceScopeRef.current !== scope) return;
       // Failure preserves whatever the learner already typed.
       setVoiceError(voiceErrorMessage(err));
     } finally {
       if (voiceAbortRef.current === controller) voiceAbortRef.current = null;
-      if (op === voiceOpRef.current && voiceScopeRef.current === scope)
+      if (voiceFenceRef.current.isLive(op) && voiceScopeRef.current === scope)
         setVoiceState("idle");
     }
   }
@@ -479,7 +482,7 @@ export function AskPanel({
   }
 
   function cancelVoice() {
-    voiceOpRef.current += 1; // fence any in-flight capture/transcription
+    voiceFenceRef.current.begin(); // fence any in-flight capture/transcription
     voiceScopeRef.current = "";
     voiceAbortRef.current?.abort();
     voiceAbortRef.current = null;
