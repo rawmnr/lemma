@@ -46,8 +46,9 @@ jobs:
           pnpm --version
       - name: Install frozen workspace
         run: pnpm install --frozen-lockfile
-      - name: Check formatting and lint
+      - name: Check LF-only line endings, formatting and lint
         run: |
+          pnpm check:eol
           pnpm format:check
           pnpm lint
       - name: Typecheck and build/test packages with real PostgreSQL
