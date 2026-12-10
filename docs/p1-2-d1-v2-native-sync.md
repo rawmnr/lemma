@@ -1,0 +1,112 @@
+# P1.2-D1 v2 — Native-authoritative annotation synchronization
+
+**Status:** implemented on `p1/native-annotation-sync` (PR open, not merged). Remote sync is gated behind an experimental flag, **disabled by default**. Engineering decision: `NO_GO_REMOTE_SYNC_DISABLED` — see §10.
+
+This document supersedes the client architecture of PR #15 (`p1/annotation-sync`, abandoned): PR #15 distributed durable state across Android and WebView and needed an increasingly complex cross-runtime acknowledgement protocol. v2 keeps **one** client-side source of truth: Android native. The WebView is exclusively an authenticated HTTP transport and UI layer; deleting all WebStorage cannot affect recoverability of unsynchronized ink.
+
+## 1. Architecture and data ownership
+
+| Owner | State |
+|---|---|
+| Android native (one SQLite DB per origin/account scope) | Original vector ink, stable annotation identities, page/layout identity, last acknowledged server sequences, pending immutable operations, tombstones, sync status, conflict state, restore validation, crash recovery |
+| WebView (memory only) | In-flight request/response bytes, session-cookie HTTP relay, sync status display, explicit Retry button |
+| PostgreSQL | Private `app.ink_annotations` rows, idempotent `app.ink_operations` log, per-annotation optimistic sequences, tombstones, owner-only FORCE RLS |
+
+- Native store: `filesDir/ink/<sha256(origin)>/<sha256(accountId)>/annotations.db` (SQLite via `android.database.sqlite`, WAL). One database per scope = one authoritative local store; there is no second client-side copy anywhere.
+- Web relay: `apps/web/src/inkSyncTransport.ts` — relays only the two fixed endpoints (`POST /api/ink/operations`, `GET /api/ink/annotations` paged, chunked ≤160 KiB per transfer chunk) with the existing Better Auth session. No WebStorage/IndexedDB sync state, no retry state machine, no mirrored outbox. JS cannot choose URLs/methods/headers.
+- Bridge: typed envelopes on the existing origin-restricted `window.lemmaInk` port (`InkMessages`): native→web `syncRequest{reqId,kind,body}` + `syncStatus`; web→native `syncResponse{reqId,ok,body}` + `syncRetry`. Every request/response carries a correlation id fenced to the session and page.
+
+## 2. Storage decision (approach A) and transaction boundaries
+
+Approach A was chosen: page vectors, sync metadata and frozen operations live in **one transactional SQLite store**, so there is no crash window between "ink durable" and "sync obligation durable" (the old approach-B gap between two AtomicFile writes is eliminated by construction). The capture engine (`InkView`/`Backend`/`CaptureSessions`) and its in-memory `Sheet` API are untouched; `ReaderInk` only swaps the persistence backend (`PageStore`→`InkSyncStore`).
+
+Schema (`InkSyncStore.SCHEMA`, version 1): `meta`, `pages(document_id,revision_id,layout_id,page_id, sheet_json, local_rev, sync_error, blocks_json)`, `annotations(annotation_id PK, page identity, anchor, base_seq, deleted, dirty, signature, frozen_signature, created_at_ms, state)`, `ops(op_id PK, req_id, annotation identity+page, kind, base_seq, request_json, frozen_signature, status, attempts, outcome, result_seq, reason, replayed, created_at_ms)`.
+
+Each of these is exactly ONE SQLite transaction:
+
+1. **Capture commit** (`commitPage`): lossless `SheetCodec` sheet + block map + local_rev+1, and per-anchor annotation upserts (fresh UUID for a new anchor; `dirty=1` when the content signature changed) + `sync_error` when the page cannot be expressed within limits.
+2. **Clear** (`clearPage`): empty sheet + `local_rev+1` + every active annotation `deleted=1, dirty=1, signature=''` (blanked so an in-flight put's ack can never be mistaken for "tombstone is current").
+3. **Op freeze** (`freezeOps`): inserts `pending` ops carrying the complete frozen request JSON.
+4. **Ack apply** (`applyAck`): op outcome recorded + `base_seq` advanced only on `applied` + dirty cleared only when the frozen content is still current.
+5. **Restore** (`applyRestore`): replace sheet + annotations + drop page ops, only when the page is clean and `local_rev` matches the fence captured when the fetch started.
+
+Writes are enqueued on a single process-owned worker thread (same pattern as the old `PageStore`), so stylus input never blocks on disk I/O.
+
+**Crash-window recovery matrix** (all verified on-device, see §7):
+
+| Crash point | Recovery |
+|---|---|
+| after durable capture, before op freeze | sheet+annotations durable; next drain freezes ops from the stored sheet/blocks |
+| after freeze, before send | op is `pending`; drain re-sends the identical `request_json` |
+| after send, before ack | op `inflight`; `setEnabled` resets stale `inflight`→`pending` on restart; server replays recorded outcome if it committed |
+| after ack, before persisting it | op still `pending` locally; resend replays the recorded outcome (never re-applies) |
+| between Clear and sheet wipe | impossible: one transaction |
+| corrupt/unreadable DB row | refused (`loadSheet`→null), never replaced with empty; original legacy files are never deleted |
+
+**Migration:** on first open, legacy P1.2-C `PageStore` JSON files in the same scope dir are decoded, inserted in one transaction, re-read and verified; the original file is kept (never removed). Idempotent (existing page rows are skipped).
+
+## 3. Durable state machine
+
+Per annotation: `pending` (dirty, not submitted) → op `pending` (frozen) → op `inflight` (sent under `reqId`) → op `acked` with outcome `applied` (base_seq advances) / `stale`|`rejected` (annotation → `conflict`, both versions preserved, visible error, no auto-retry). `failed` after 5 transport attempts; explicit Retry resets it. Tombstoned (`deleted=1`) annotations never get a new op with the same id; new ink after Clear gets a fresh UUID (no resurrection). At most one in-flight op per annotation; a later edit stays dirty in `pages` and is frozen against the new base after the earlier op settles.
+
+## 4. Invariant coverage
+
+| Invariant | Enforced by |
+|---|---|
+| I1 local durability | `commitPage` single transaction; WAL; verified reopen tests |
+| I2 immutable operation | `ops.request_json` frozen before first send, resent verbatim |
+| I3 idempotency | server `ink_operations` replay (recorded outcome), verified in PG tests + e2e |
+| I4 correct commitment | `applyAck` advances `base_seq` only on `applied` |
+| I5 concurrent edits | dirty survives ack when content changed; op never mutated in flight |
+| I6 explicit deletion | `clearPage` transaction; delete deferred until the put's base is known |
+| I7 no resurrection | tombstone-final server-side; fresh UUIDs after Clear; e2e assertion |
+| I8 isolation | per-scope DB path; server RLS; e2e second-learner assertions |
+| I9 conflict preservation | `conflict` state, no merge/rebase/last-write-wins |
+| I10 complete restoration | whole-transfer validation, chunk reassembly, local-rev fence, clean-page-only |
+| I11 lossless representation | `SheetCodec` locally (incl. ONYX source points), contract payloads exclude view-pixel `sourcePoint` |
+| I12 WebView independence | zero durable web state; all recovery in SQLite |
+
+## 5. Exact limits (mirrored in contracts, native codec, store and server CHECKs)
+
+256 strokes/annotation, 4096 samples/stroke, 24 000 samples/annotation, 32 ops/batch, 128 KiB/annotation payload, 192 KiB/page snapshot, 1 MiB/request body, 160 KiB/restore chunk (≤64 chunks), 32 listed annotations per page (keyset-paginated until `nextAfter=null`), 5 transport attempts, 30 s request timeout. **Nothing is ever silently truncated**: an inexpressible page stays durable locally with a visible `sync_error` and no ops are frozen for it.
+
+## 6. Conflict policy
+
+Conservative optimistic concurrency (`baseSeq` must equal the row's `seq`). Stale/rejected → local state and the pending op with its failure evidence are preserved, remote intact, annotation marked `conflict`, visible error + Retry. No automatic merging, no prefix rebase, no last-write-wins, no invented ids. A retry resends the identical frozen op (the server replays the recorded refusal) or re-fetches remote state; it never silently authorizes overwriting newer remote content. Full conflict-resolution UX is out of scope; a visible unresolved conflict with both versions preserved is the MVP outcome.
+
+## 7. Commands executed and test evidence
+
+All on this branch; PostgreSQL 18.6 disposable instance (`TEST_DATABASE_URL`), BOOX Go 10.3 connected via ADB (`C1084226`).
+
+- `pnpm --filter @lemma/contracts build && pnpm --filter @lemma/contracts test` → **27 passed** (12 ink contract tests).
+- `TEST_DATABASE_URL=… pnpm --filter @lemma/server test` → **235 passed**, incl. `src/ink/ink.integration.test.ts` **21 passed** on real PostgreSQL (replay, fingerprint mismatch, stale/concurrent, RLS/ownership, tombstones, complete pagination, anchor validation). Two `runs/lifecycle` reconciliation tests flaked with 5 s timeouts under full-suite load on this box; they fail identically on unmodified `origin/main` here and pass in isolation — pre-existing environmental flake, not from this change.
+- `pnpm --filter @lemma/web test` → **86 passed** (11 bridge + 4 transport relay tests incl. verbatim batch relay, full pagination, chunking, failure path).
+- `./gradlew :reader:testDebugUnitTest` (also `-PonyxSdk=true`) → **105 passed** (codec, messages, coordinator state machine over an in-memory store double).
+- `./gradlew :reader:assembleDebug :reader:assembleDebugAndroidTest` (+ `-PonyxSdk=true`) → BUILD SUCCESSFUL; `:app:assembleDebug` SUCCESSFUL (lab untouched).
+- On-device `am instrument` on the BOOX: `InkSyncStoreInstrumentedTest` **14 passed** over the REAL SQLite store (abandon/reopen crash simulation, legacy migration non-destructive + idempotent, corrupt-state refusal, freeze/send/ack crash windows, deferred delete, no-resurrection, restore fencing, empty-remote-page, scope isolation, oversized refusal, coordinator end-to-end); `ReaderInkIntegrationTest` **3 passed** (updated to the SQLite store + logout retention); `InkSyncIntegratedTest` capture/restore phases **OK**; `InkStageTouchTest`, `AudioBridgeInstrumentedTest`, `NativeAudioCaptureInstrumentedTest` (10) pass — no regressions.
+- **Integrated recovery scenario** (real production path, `apps/server/ink-sync-e2e.driver.mts` + adb phases): device capture of synthetic strokes on two semantic blocks → simulated force-stop → restart → recovered frozen batch pulled via adb → POSTed to the real server (disposable PG, real migrations, real Better Auth sign-in) → first response dropped → identical re-POST returned `replayed` recorded outcomes with exactly one op-log row per op (applied once) → complete paged listing → pushed to a FRESH on-device scope → coordinator restore → **restored vector history matched byte for byte** → Clear → delete batch → server tombstones final (`deleted=true, payload=null`), replayed puts do not resurrect, fresh puts on tombstoned ids rejected, second learner sees nothing and its writes are rejected (RLS). Result: `UPLOAD PHASE OK`, `VERIFY-DELETE PHASE OK` (exit 0), disposable database dropped.
+
+Mocks/synthetic: the coordinator JVM tests use an in-memory store double (the real SQLite store is covered on-device); the e2e transport leg device→server is bridged by adb file transfer of the exact bytes because the BOOX cannot reach a TLS origin from this environment; all other legs are production code. No physical pen input was used — pen-level checks remain `MANUAL_REQUIRED`.
+
+## 8. Feature activation
+
+`VITE_INK_SYNC=true` at web build time (default off) → `hello.syncEnabled` → native coordinator enabled. When disabled: capture and local persistence work exactly as before, no sync requests are issued, no restore happens, no sync-based deletion. Local-only behavior is covered by the unchanged `ReaderInkIntegrationTest` paths plus the store tests. Enable only in disposable qualification environments.
+
+## 9. Residual limitations / manual checklist
+
+- **BLOCKED in this environment:** the BOOX cannot open an HTTPS origin reachable from the test stack (LAN proxy unreachable from the device, host port bound to loopback), so the live device→server TCP leg of the integrated scenario was replayed byte-exactly through adb + the real server instead. A full live round-trip on-device remains for a session with proper TLS reachability.
+- Physical pen/eraser/palm checks on the sync path: `MANUAL_REQUIRED` (no pen input used; all device input was synthetic MotionEvent/commitRaw).
+- Conflict-resolution UX (choose local/remote) is not built; conflicts are visible and preserved.
+- Restore is per-page on page-accept/retry, not a realtime feed; a page synced elsewhere won't appear until re-fetched.
+- `MAX_OP_ATTEMPTS=5` then explicit retry; no background service (by design).
+- Account deletion semantics unchanged; native scope data is retained (destructive cleanup deliberately disabled this increment).
+
+## 10. Engineering decision
+
+`NO_GO_REMOTE_SYNC_DISABLED` — the local-only application is safe and fully regression-tested, all critical software durability invariants are demonstrated by real-PostgreSQL and on-device tests, but remote synchronization remains experimental and disabled by default: the live device↔server leg and physical pen qualification are still open (see §9), so it is not fully qualified for general enablement.
+
+## 11. Production code footprint
+
+Branch adds ~6 100 lines total (32 files, incl. tests/driver/docs). Production (non-test) additions: `packages/contracts/src/ink.ts` (221), server `ink/` (639) + `http/body.ts` (141) + migration (124), native `InkSyncStore.kt` (962), `InkSyncCoordinator.kt` (205), `InkAnnotationCodec.kt` (310), `InkMessages`/`ReaderInk` modifications (~200), web `inkSyncTransport.ts` (150) + bridge/api/UI modifications (~150). No new dependencies. One authoritative local store per scope. Persistence boundaries: exactly two (native SQLite; PostgreSQL) — no third copy exists in the WebView.
+
+Commits: `b25b55c` (server foundation), `f080540` (native+web), `8643501` (e2e + fix).
