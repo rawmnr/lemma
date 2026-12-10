@@ -58,6 +58,9 @@ class AudioBridgeInstrumentedTest : TestCase() {
     private lateinit var bridge: AudioBridge
     private lateinit var capture: NativeAudioCapture
 
+    /** The fixture sets this once the page it loaded is the one under test. */
+    private var navigationStarted = false
+
     override fun setUp() {
         super.setUp()
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -91,6 +94,20 @@ class AudioBridgeInstrumentedTest : TestCase() {
             webView.settings.javaScriptEnabled = true
             webView.settings.allowFileAccess = false
             webView.webViewClient = object : WebViewClient() {
+                // Mirrors MainActivity's production hook: a main-frame document
+                // navigation cancels the capture and invalidates the page whose
+                // replies are now dead.
+                override fun onPageStarted(
+                    view: WebView,
+                    url: String?,
+                    favicon: android.graphics.Bitmap?,
+                ) {
+                    super.onPageStarted(view, url, favicon)
+                    if (!navigationStarted) return
+                    capture.cancelAll()
+                    bridge.onPageNavigated()
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest,
@@ -273,5 +290,82 @@ class AudioBridgeInstrumentedTest : TestCase() {
             before,
             summary()?.optInt("received") ?: 0,
         )
+    }
+
+    /**
+     * A real main-frame reload during a native capture: the recording must never
+     * reach the page, the replies bound to the replaced document are dead, and
+     * the same channel still serves the new document afterwards.
+     */
+    fun testReloadDuringCaptureDropsTheRecordingAndKeepsTheChannelUsable() {
+        val sinks = Collections.synchronizedList(mutableListOf<AudioBridge.Sink>())
+        openPage { sink -> sinks.add(sink) }
+        navigationStarted = true
+
+        post("""{"v":1,"type":"start","requestId":"rt-op3"}""")
+        val started = awaitSummary(20_000) { it.optInt("started") == 1 }
+        assertEquals("the capture did not start: $started", 1, started?.optInt("started"))
+        // A sink exists once the page has posted a control envelope.
+        val firstPageSink = sinks.firstOrNull()
+        assertNotNull("the page never reached the channel", firstPageSink)
+        Thread.sleep(1_000)
+
+        // Mark the current document so the wait below cannot mistake it for the
+        // reloaded one, then reload while the shell is recording.
+        probe("(() => { window.__stalePage = true; return { ok: true }; })()")
+        instrumentation.runOnMainSync { webView.reload() }
+
+        // The new document is up: it received nothing from the cancelled capture.
+        val deadline = SystemClock.elapsedRealtime() + 20_000
+        var fresh = false
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val state = probe(
+                "({ fresh: typeof window.__stalePage === 'undefined'," +
+                    " ready: typeof window.lemmaPost === 'function' })",
+            )
+            if (state?.optBoolean("fresh") == true && state.optBoolean("ready")) {
+                fresh = true
+                break
+            }
+            Thread.sleep(100)
+        }
+        assertTrue("the page was never replaced by a new document", fresh)
+        val afterReload = summary()
+        assertNotNull(afterReload)
+        assertEquals(
+            "the cancelled capture must not reach the new document: $afterReload",
+            0,
+            afterReload!!.optInt("started"),
+        )
+        assertEquals(0, afterReload.getInt("chunkCount"))
+        assertTrue(
+            "the cancelled capture must not deliver: $afterReload",
+            afterReload.isNull("ended"),
+        )
+
+        // The reply bound to the replaced document is dead.
+        val before = afterReload.optInt("received")
+        firstPageSink!!.send(AudioMessages.Out.Failed("rt-op3", AudioMessages.Code.CANCELLED))
+        Thread.sleep(300)
+        assertEquals(
+            "a reply from the replaced document must not reach the page",
+            before,
+            summary()?.optInt("received") ?: 0,
+        )
+
+        // The channel still works for the new document.
+        post("""{"v":1,"type":"start","requestId":"rt-op4"}""")
+        val restarted = awaitSummary(20_000) { it.optInt("started") == 1 }
+        assertEquals("the channel stopped serving the page", 1, restarted?.optInt("started"))
+        Thread.sleep(1_000)
+        post("""{"v":1,"type":"stop","requestId":"rt-op4"}""")
+        val done = awaitSummary(20_000) { it.opt("ended") is JSONObject }
+        assertNotNull("the new capture never completed: $done", done)
+        assertEquals(
+            "the new capture must deliver its own bytes",
+            (done!!.getJSONObject("ended")).getInt("bytes"),
+            done.getInt("total"),
+        )
+        assertTrue(done.getInt("total") > 1_000)
     }
 }

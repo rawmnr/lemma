@@ -581,7 +581,13 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         wv.webViewClient =
-            LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError, ::onFirstPageFinished)
+            LemmaWebViewClient(
+                { currentOrigin ?: origin },
+                ::onBlockedNavigation,
+                ::onMainFrameError,
+                ::onFirstPageFinished,
+                ::onMainFrameNavigation,
+            )
         wv.webChromeClient =
             LemmaWebChromeClient(::onWebPermissionRequest, ::onWebPermissionRequestCanceled)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
@@ -598,7 +604,19 @@ class MainActivity : Activity() {
         Toast.makeText(this, R.string.navigation_blocked, Toast.LENGTH_SHORT).show()
     }
 
+    /**
+     * A main-frame document navigation replaced the page (or the load failed):
+     * no capture may keep the microphone, no runtime request may stay pending,
+     * and replies bound to the previous document are dead.
+     */
+    private fun onMainFrameNavigation() {
+        cancelPendingPermissionRequest()
+        nativeAudio?.cancelAll()
+        audioBridge?.onPageNavigated()
+    }
+
     private fun onMainFrameError(description: String) {
+        onMainFrameNavigation()
         errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
         errorView.visibility = View.VISIBLE
         readerInk?.setUiActive(false)
@@ -682,9 +700,18 @@ class MainActivity : Activity() {
         private val onBlocked: (String) -> Unit,
         private val onMainFrameError: (String) -> Unit,
         private val onFirstPageFinished: () -> Unit,
+        private val onMainFrameNavigation: () -> Unit,
     ) : WebViewClient() {
 
         private var firstFinishPending = true
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            // A main-frame document navigation (reload, back, same-origin link,
+            // retry) destroys the page a capture may belong to. Same-document
+            // SPA navigation never reaches this hook.
+            onMainFrameNavigation()
+        }
 
         override fun onPageFinished(view: WebView, url: String?) {
             super.onPageFinished(view, url)

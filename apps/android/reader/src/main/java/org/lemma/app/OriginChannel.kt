@@ -43,12 +43,18 @@ internal class OriginChannel<T>(
     private val log: (String) -> Unit,
 ) {
 
-    /** Latest reply proxy of the current attachment; used for native-initiated messages. */
+    /** Latest reply proxy of the current page; used for native-initiated messages. */
     private var latest: JavaScriptReplyProxy? = null
     private var attachedTo: String? = null
 
-    /** Bumped on every attach/detach so replies of a previous page are dead. */
-    private var attachment = 0L
+    /** Bumped on attach/detach; a listener of an older registration is ignored. */
+    private var registration = 0L
+
+    /**
+     * Bumped on attach/detach *and* on same-origin document navigation, so a
+     * reply captured from a page that has since been replaced is dead.
+     */
+    private var page = 0L
 
     val attached: Boolean get() = attachedTo != null
 
@@ -59,8 +65,9 @@ internal class OriginChannel<T>(
             log("WebMessageListener unsupported on this WebView; channel '$channel' disabled")
             return false
         }
-        attachment += 1
-        val bound = attachment
+        registration += 1
+        val boundRegistration = registration
+        page += 1
         WebViewCompat.addWebMessageListener(
             webView, channel, setOf(allowedOrigin),
             object : WebViewCompat.WebMessageListener {
@@ -86,12 +93,12 @@ internal class OriginChannel<T>(
                     }
                     parse(raw).fold(
                         onSuccess = { parsed ->
-                            if (attachment != bound || attachedTo == null) {
+                            if (registration != boundRegistration || attachedTo == null) {
                                 log("Dropped '$channel' message from a detached channel")
                                 return
                             }
                             latest = replyProxy
-                            onMessage(parsed, replyFor(replyProxy, bound))
+                            onMessage(parsed, replyFor(replyProxy, page))
                         },
                         onFailure = { log("Rejected malformed '$channel' message: ${it.message}") },
                     )
@@ -111,18 +118,29 @@ internal class OriginChannel<T>(
         attach()
     }
 
-    /** Posts through the latest reply proxy of the current attachment, if any. */
+    /** Posts through the latest reply proxy of the current page, if any. */
     fun post(out: String) {
         val proxy = latest
         if (proxy == null) {
             log("Dropped native '$channel' message (channel not opened by the page yet)")
             return
         }
-        replyFor(proxy, attachment).post(out)
+        replyFor(proxy, page).post(out)
+    }
+
+    /**
+     * A main-frame document navigation (reload, back, same-origin link) replaced
+     * the page without detaching the listener: replies bound to the previous
+     * document are now dead, while the registration keeps serving the new one.
+     */
+    fun invalidatePage() {
+        page += 1
+        latest = null
     }
 
     fun detach() {
-        attachment += 1
+        registration += 1
+        page += 1
         if (attachedTo != null) {
             WebViewCompat.removeWebMessageListener(webView, channel)
             attachedTo = null
@@ -131,8 +149,8 @@ internal class OriginChannel<T>(
     }
 
     /** A reply that only works while the attachment it belongs to is current. */
-    private fun replyFor(proxy: JavaScriptReplyProxy, bound: Long): PageReply = PageReply { raw ->
-        if (bound != attachment || attachedTo == null) {
+    private fun replyFor(proxy: JavaScriptReplyProxy, boundPage: Long): PageReply = PageReply { raw ->
+        if (boundPage != page || attachedTo == null) {
             log("Dropped native '$channel' message for a closed page attachment")
         } else {
             try {

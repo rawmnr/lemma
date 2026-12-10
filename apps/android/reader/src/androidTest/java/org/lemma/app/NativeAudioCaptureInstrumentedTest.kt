@@ -252,6 +252,50 @@ class NativeAudioCaptureInstrumentedTest : TestCase() {
         capture.shutdown()
     }
 
+    /**
+     * A stale operation must not release the live one. After A is cancelled and
+     * B owns the recorder, the entry points a delayed recorder callback for A
+     * reaches cannot clear B's timer, stop B's recorder, delete B's file or send
+     * A's code to B's sink.
+     */
+    fun testStaleOperationCannotReleaseANewerCapture() {
+        val capture = capture()
+        capture.start("itest-capA", sink)
+        assertTrue("A did not start", awaitStarted(5_000, "itest-capA"))
+        Thread.sleep(400)
+        capture.cancel("itest-capA")
+        awaitCancelled("itest-capA")
+
+        val queued = posted.size
+        capture.start("itest-capB", sink)
+        assertTrue("B did not start", awaitStarted(5_000, "itest-capB"))
+        Thread.sleep(600)
+
+        // The stale side effects that a queued A error/cancel would trigger.
+        capture.cancel("itest-capA")
+        capture.failRequest("itest-capA", AudioMessages.Code.FAILED)
+        Thread.sleep(300)
+
+        assertTrue(
+            "a stale operation must not report anything: ${snapshot().drop(queued)}",
+            snapshot().drop(queued).none {
+                it is AudioMessages.Out.Failed &&
+                    (it.requestId == "itest-capA" || it.code == AudioMessages.Code.FAILED)
+            },
+        )
+
+        // B still records and still ends through the normal delivery path.
+        Thread.sleep(1_000)
+        capture.stop("itest-capB")
+        val terminal = awaitTerminal(10_000, from = queued)
+        assertTrue("B was disturbed: ${snapshot().drop(queued)}", terminal is AudioMessages.Out.Ended)
+        val ended = terminal as AudioMessages.Out.Ended
+        assertEquals("itest-capB", ended.requestId)
+        assertTrue("B produced no audio", ended.bytes > 1_000)
+        assertNoRecordingLeft()
+        capture.shutdown()
+    }
+
     /** Capture is refused while the reader is not the visible foreground surface. */
     fun testCaptureIsRefusedOutsideTheForegroundReader() {
         var foreground = false

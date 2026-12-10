@@ -103,6 +103,29 @@ class AudioCaptureStateTest {
     }
 
     @Test
+    fun `a delayed callback for A cannot release or deliver into capture B`() {
+        // A finishes (or is cancelled) and B starts before A's queued recorder
+        // error is dispatched: every side effect of A must be refused.
+        val state = AudioCaptureState()
+        val a = state.claim("A")!!
+        state.permitted(a)
+        state.finalizing(a)
+        assertTrue(state.release(a))
+
+        val b = state.claim("B")!!
+        state.permitted(b)
+
+        // release(A) is what fail(A)/discard(A) gate on.
+        assertFalse(state.release(a))
+        assertFalse(state.deliveryCurrent(a.token))
+        assertFalse(state.finalizing(a))
+        // B is untouched: still recording, and its own delivery stays current.
+        assertTrue(state.owns("B"))
+        assertTrue(state.finalizing(b))
+        assertTrue(state.deliveryCurrent(b.token))
+    }
+
+    @Test
     fun `permission results for a non-awaiting operation change nothing`() {
         val state = AudioCaptureState()
         val op = state.claim("op-1")!!

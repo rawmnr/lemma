@@ -50,5 +50,8 @@ internal class AudioBridge(
     /** Retargets the channel after a server-origin change (previous origin is detached first). */
     fun retarget(origin: String) = channel.retarget(origin)
 
+    /** A main-frame document navigation (reload, back, same-origin link) replaced the page. */
+    fun onPageNavigated() = channel.invalidatePage()
+
     fun detach() = channel.detach()
 }

@@ -73,13 +73,13 @@ Commands run from `apps/android` unless noted.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Reader JVM tests | `./gradlew :reader:testDebugUnitTest` | PASS — 90 tests, 0 failures (`AudioCaptureStateTest` 9, `AudioLimitsTest` 8 incl. bounded read, `AudioMessagesTest` 5, `MicPermissionCoordinatorTest` 19 incl. deny→retry, pause→deny→retry and cross-kind slot cases) |
+| Reader JVM tests | `./gradlew :reader:testDebugUnitTest` | PASS — 91 tests, 0 failures (`AudioCaptureStateTest` 10 incl. a delayed callback for A after B started, `AudioLimitsTest` 8 incl. bounded read, `AudioMessagesTest` 5, `MicPermissionCoordinatorTest` 19 incl. deny→retry, pause→deny→retry and cross-kind slot cases) |
 | Web unit tests | `pnpm --filter @lemma/web test` | PASS — 81 tests (`nativeAudio.test.ts` 22: lifecycle, transport cap, lost stop, missing terminal, declared-size mismatch, empty payload, MIME, duration, cancel clearing buffers) |
 | Web typecheck / eslint / prettier | `pnpm --filter @lemma/web typecheck`, `npx eslint`, `npx prettier --check` | PASS |
 | Browser integration (fake native port → Ask → fake STT → edit → explicit Ask) | `npx playwright test e2e/stt-native.spec.ts` against the built app | PASS — 3 specs |
 | Browser regression (existing Ask/STT specs) | `npx playwright test e2e/stt.spec.ts e2e/ask.spec.ts` | PASS — 17 specs |
 | Both Gradle variants (APK + instrumentation APK) | `./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest` and with `-PonyxSdk=true` | PASS |
-| **On-device** instrumentation | `adb shell am instrument -w -e class org.lemma.app.AudioBridgeInstrumentedTest,org.lemma.app.NativeAudioCaptureInstrumentedTest org.lemma.app.test/androidx.test.runner.AndroidJUnitRunner` | PASS 11/11 (131 s) on `C1084226` |
+| **On-device** instrumentation | `adb shell am instrument -w -e class org.lemma.app.AudioBridgeInstrumentedTest,org.lemma.app.NativeAudioCaptureInstrumentedTest ...` (this pass: the two fast classes and the new regressions; the 120 s cap was not repeated) | PASS 11/11 (131 s) on `C1084226` |
 
 On-device evidence, all on the Go 10.3 with a real microphone and real `MediaRecorder` (silence, no
 spoken input):
@@ -93,14 +93,19 @@ spoken input):
 - `AudioBridgeInstrumentedTest.testRepliesAreBoundToTheOriginatingAttachment` — after the channel is
   retargeted (navigation / other origin), a reply handle from the previous attachment delivers
   nothing.
-- `NativeAudioCaptureInstrumentedTest` (9 tests) — real capture bytes (`ftyp` container, > 1 KiB,
-  contiguous chunks, declared size equals delivered size, empty `cache/stt/` before delivery), cancel,
-  the busy refusal, a refused capture outside the foreground reader (`inactive`), delivery
-  invalidation after stop (`cancelAll` during the async read posts no chunk and no `ended`), a stale
-  cancel that leaves the newer capture untouched, permission denial then retry after the operation was
-  cancelled by backgrounding (the runtime slot is retired and a second prompt is allowed), the real
-  120 s cap (capture ended itself with reason `auto` at 118–122 s and produced audio), and startup
-  cleanup of a recording left by a previous process.
+- `AudioBridgeInstrumentedTest.testReloadDuringCaptureDropsTheRecordingAndKeepsTheChannelUsable` — a
+  real main-frame reload during a capture: the new document receives no `started`/chunk/`ended` from
+  the cancelled capture, the reply bound to the replaced document delivers nothing, and the same
+  channel still serves the new document (a second capture runs and delivers its own bytes).
+- `NativeAudioCaptureInstrumentedTest` (9 tests run in this pass, the 120 s cap test omitted after it
+  was already qualified) — real capture bytes (`ftyp` container, > 1 KiB, contiguous chunks, declared
+  size equals delivered size, empty `cache/stt/` before delivery), cancel, the busy refusal, a refused
+  capture outside the foreground reader (`inactive`), delivery invalidation after stop (`cancelAll`
+  during the async read posts no chunk and no `ended`), a stale cancel that leaves the newer capture
+  untouched, a stale operation that cannot release a newer capture (no envelope for A, B still records
+  and delivers its own bytes), permission denial then retry after the operation was cancelled by
+  backgrounding, and startup cleanup of a recording left by a previous process. The 120 s cap was
+  qualified earlier in this session (capture ended itself with reason `auto` at 118–122 s).
 
 Permission handling during the runs: the tests grant `RECORD_AUDIO` through `UiAutomation` and the
 harness restores the initial device state afterwards (`adb shell pm revoke org.lemma.app

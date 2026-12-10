@@ -171,50 +171,16 @@ internal class NativeAudioCapture(
             AudioLimits.FILE_PREFIX + op.id + "-" + op.token + AudioLimits.FILE_SUFFIX,
         )
         file.delete()
-        val rec = MediaRecorder()
-        try {
-            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            rec.setAudioSamplingRate(AudioLimits.SAMPLE_RATE)
-            rec.setAudioEncodingBitRate(AudioLimits.BIT_RATE)
-            rec.setAudioChannels(AudioLimits.CHANNELS)
+        // Construction, configuration, listeners and start() all sit inside the
+        // same error boundary, so a recorder that cannot even be constructed
+        // still fails the operation instead of escaping.
+        val rec = try {
+            startRecorder(op, file)
         } catch (e: Exception) {
-            log("Native recorder could not be configured: $e")
-            releaseQuietly(rec)
-            file.delete()
-            fail(op, AudioMessages.Code.UNSUPPORTED)
-            return
+            log("Native recorder could not be started: $e")
+            null
         }
-        // Bounds are enforced three times over: our own timer, the recorder's
-        // own limits and the bounded read below. Recorder limit hints are
-        // optional; a device that rejects them still records within our cap.
-        try {
-            rec.setMaxDuration(AudioLimits.MAX_DURATION_MS.toInt())
-            rec.setMaxFileSize(AudioLimits.MAX_AUDIO_BYTES.toLong())
-        } catch (e: Exception) {
-            log("Native recorder limits not accepted: $e")
-        }
-        rec.setOnInfoListener { _, what, _ ->
-            if (
-                what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
-                what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
-            ) {
-                main.post { finish(op, AudioMessages.REASON_AUTO) }
-            }
-        }
-        rec.setOnErrorListener { _, what, extra ->
-            log("Native recorder error what=$what extra=$extra")
-            main.post { fail(op, AudioMessages.Code.FAILED) }
-            true
-        }
-        try {
-            rec.setOutputFile(file.absolutePath)
-            rec.prepare()
-            rec.start()
-        } catch (e: Exception) {
-            log("Native capture could not start: $e")
-            releaseQuietly(rec)
+        if (rec == null) {
             file.delete()
             fail(op, AudioMessages.Code.UNSUPPORTED)
             return
@@ -227,6 +193,55 @@ internal class NativeAudioCapture(
         main.postDelayed(runnable, AudioLimits.MAX_DURATION_MS)
         log("Native capture started '${op.id}'")
         sink.send(AudioMessages.Out.Started(op.id))
+    }
+
+    /**
+     * Builds, configures and starts the recorder for [op]. Any failure is
+     * reported to the caller, which fails the operation; the listeners are
+     * installed only once the recorder exists and are detached in
+     * [releaseQuietly] before every teardown.
+     */
+    private fun startRecorder(op: AudioCaptureState.Op, file: File): MediaRecorder {
+        val rec = MediaRecorder()
+        try {
+            rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            rec.setAudioSamplingRate(AudioLimits.SAMPLE_RATE)
+            rec.setAudioEncodingBitRate(AudioLimits.BIT_RATE)
+            rec.setAudioChannels(AudioLimits.CHANNELS)
+            // Bounds are enforced three times over: our own timer, the recorder's
+            // own limits and the bounded read below. Recorder limit hints are
+            // optional; a device that rejects them still records within our cap.
+            try {
+                rec.setMaxDuration(AudioLimits.MAX_DURATION_MS.toInt())
+                rec.setMaxFileSize(AudioLimits.MAX_AUDIO_BYTES.toLong())
+            } catch (e: Exception) {
+                log("Native recorder limits not accepted: $e")
+            }
+            rec.setOnInfoListener { _, what, _ ->
+                if (
+                    what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
+                    what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
+                ) {
+                    main.post { finish(op, AudioMessages.REASON_AUTO) }
+                }
+            }
+            rec.setOnErrorListener { _, what, extra ->
+                log("Native recorder error what=$what extra=$extra")
+                // Ownership is rechecked in fail(): a delayed error for an
+                // operation that no longer owns the recorder releases nothing.
+                main.post { fail(op, AudioMessages.Code.FAILED) }
+                true
+            }
+            rec.setOutputFile(file.absolutePath)
+            rec.prepare()
+            rec.start()
+            return rec
+        } catch (e: Exception) {
+            releaseQuietly(rec)
+            throw e
+        }
     }
 
     /** Stops the capture for [op] and delivers it; the cap ends it the same way. */
@@ -318,10 +333,15 @@ internal class NativeAudioCapture(
         }
     }
 
-    /** Releases the operation and drops its recording (delivery included). */
+    /**
+     * Releases the operation and drops its recording (delivery included). Only
+     * the operation that still owns the capture may do any of it: a stale cancel
+     * or a delayed recorder callback for an older operation returns here and
+     * leaves the live recorder, timer, file and reply sink untouched.
+     */
     private fun discard(op: AudioCaptureState.Op, notify: Boolean) {
+        if (!state.release(op)) return
         val awaiting = op.phase == AudioCaptureState.Phase.AWAITING_PERMISSION
-        state.release(op)
         clearCap()
         val rec = recorder
         val file = output
@@ -340,9 +360,13 @@ internal class NativeAudioCapture(
         if (notify) sink.send(AudioMessages.Out.Failed(op.id, AudioMessages.Code.CANCELLED))
     }
 
-    /** Releases [op] and reports [code] to the page that started it. */
+    /**
+     * Releases [op] and reports [code] to the page that started it. Like
+     * [discard], a stale operation returns immediately: a delayed recorder error
+     * for capture A can never clear capture B's timer, recorder, file or sink.
+     */
     private fun fail(op: AudioCaptureState.Op, code: AudioMessages.Code) {
-        state.release(op)
+        if (!state.release(op)) return
         clearCap()
         val rec = recorder
         val file = output
@@ -363,9 +387,21 @@ internal class NativeAudioCapture(
         cap = null
     }
 
+    /**
+     * Detaches the recorder's callbacks first, so a late error or info event
+     * cannot reach [fail]/[finish] for an operation that no longer owns the
+     * microphone, then releases it.
+     */
     private fun releaseQuietly(rec: MediaRecorder?) {
+        if (rec == null) return
         try {
-            rec?.release()
+            rec.setOnInfoListener(null)
+            rec.setOnErrorListener(null)
+        } catch (_: Exception) {
+            // Notifying listeners are not detachable on every implementation.
+        }
+        try {
+            rec.release()
         } catch (_: Exception) {
         }
     }
