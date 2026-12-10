@@ -1,9 +1,9 @@
 # P1.3-B — Native audio capture (BOOX push-to-talk)
 
-**Status:** `P1_3_B_SOFTWARE_READY`, `BOOX_HARDWARE_PARTIAL` (capture, transport, lifecycle and cap verified on device; the deployed end-to-end flow is environment-`BLOCKED`)
+**Status:** `P1_3_B_HARDWARE_QUALIFIED` (deployed end-to-end dictation verified on the physical device; real speech recognition quality remains `BLOCKED` on a real provider)
 **Branch:** `p1/native-audio` (PR #14)
 **Device / firmware under test:** BOOX Go 10.3 (`Go103`), `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`
-**Session dates:** 2026-12-10 (implementation), 2026-12-10 (review corrections)
+**Session dates:** 2026-12-10 (implementation), 2026-12-10 (review corrections), 2026-12-10 (deployed device qualification)
 
 ## Why
 
@@ -110,14 +110,44 @@ data is touched.
 
 ## Not verified (remaining gates)
 
-| Gate | Status | Why |
+| Gate | Status | Evidence |
 | --- | --- | --- |
-| Native capture → deployed `POST /api/stt/transcribe` → editable transcription → explicit Ask **on the device** | **BLOCKED (environment)** | The deployed flow needs the Docker/Postgres qualification stack plus an HTTPS origin the debug build trusts; the Docker engine was unavailable in this session and the maintainer was unavailable. Not a product gap: the same page code path is covered by the fake-port browser specs and the same endpoint by P1.3-A's suites. Steps below. |
-| Real speech recognition quality | **BLOCKED** | No real STT provider configured and no spoken input (explicitly out of scope). |
+| Native capture → deployed `POST /api/stt/transcribe` → editable transcription → explicit Ask **on the device** | **PASS_DEVICE** | See "Deployed device qualification" below |
+| Real speech recognition quality | **BLOCKED** | The configured route is the deterministic fake (`whisper-fake`); no real provider and no spoken input (explicitly out of scope) |
 
-Everything else the previous revision listed as manual is now automated on the device: permission
-denial and retry, background/navigation cancellation, delivery fencing, the busy refusal and the
-120 s cap.
+Everything else previously listed as manual is now automated on the device: permission denial and
+retry, background/navigation cancellation, delivery fencing, the busy refusal and the 120 s cap, and
+the deployed end-to-end flow itself was run on the hardware (above).
+
+## Deployed device qualification (2026-12-10)
+
+Stack: `docker compose --env-file .env -f deploy/compose.yaml -f deploy/compose.test.yaml up -d`
+(postgres, app, worker, fake provider), HTTPS reverse proxy on `8443` -> `127.0.0.1:3000`,
+`adb reverse tcp:8443 tcp:8443`, debug `:reader` build with `apps/android/prefill.local` pointing at
+`https://127.0.0.1:8443` and the disposable account `learner-a-1796802332@boox-qual.test` (owner of
+two published lessons). Route `speech_to_text` -> `whisper-fake` on the deterministic fake provider;
+`margin_tutoring` -> the same fake provider.
+
+TLS: the throwaway local CA was **bundled into the debug APK only** (`src/debug/res/raw` trust
+anchor, removed after the run). The device trust store was not touched, no lock screen was created,
+no browser setting was loosened and release trust is unchanged.
+
+Driven over the debug WebView's CDP endpoint (`adb forward`), which is debug-only and already part of
+the qualification harness; no pen or spoken input was used.
+
+| Step | Observed |
+| --- | --- |
+| Prefill sign-in through the shell | `LemmaReader: Prefill sign-in HTTP 200`, Home page rendered as the disposable learner |
+| Dictation left running (automatic cap) | `Native capture '...' delivered: 967181 bytes, 120001 ms, reason=auto`; the transcription landed in the editable input |
+| Provider-down control (`docker compose stop fake-provider`, same dictation) | explicit `The transcription provider failed - try again.` and nothing inserted, so the text can only come from the server -> provider path |
+| Dictation, manual stop (~3 s) | `Native capture '...' delivered: 24965 bytes, 3142 ms, reason=manual`; input filled with the provider's deterministic transcription `Pourquoi le ciel est-il bleu ?` plus the note "review and edit before asking. Nothing is submitted until you press Ask" |
+| Learner edit then explicit Ask | question edited to `Pourquoi le ciel est-il bleu, exactement ?`, submitted once; the same block's history records that **edited** question as `Succeeded` with the tutor answer (`Margin tutor answer: the total energy stays constant in a closed system.`) |
+| Temporary recordings | `adb shell run-as org.lemma.app ls cache/stt` empty after every capture |
+
+Cleanup: `adb reverse`/`forward` removed, the temporary CA bundle and debug trust-anchor edit
+reverted (plain debug APK reinstalled), `prefill.local` restored to the LAN URL, `RECORD_AUDIO`
+revoked back to the device's initial denied state. No firmware, TLS or personal data change; the
+stack runs on loopback/LAN only.
 
 ## Consolidated manual checklist (one maintainer session)
 
