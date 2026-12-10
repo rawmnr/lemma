@@ -324,18 +324,48 @@ internal class ReaderInk(
             is InkAnnotationSync.Restore.Invalid -> refuse(result.reason)
             is InkAnnotationSync.Restore.Ok -> {
                 sheet = result.sheet
-                dirty = result.sheet.strokes.isNotEmpty()
+                dirty = true
                 ink.sheet = result.sheet
                 ink.refreshInk()
-                scope.record(name, result.meta)
-                persistCurrent()
-                log.event("Restored ${result.sheet.strokes.size} strokes from the server for ${key.page}")
-                bridge.post(
-                    InkMessages.Out.Restored(
-                        message.documentId, message.revisionId, message.layoutId, message.pageId,
-                        message.transfer, accepted = true, reason = null,
-                    ),
+                // The server already holds exactly this state, so nothing is owed and
+                // nothing is re-emitted: the page is persisted and only then
+                // acknowledged, and an accepted empty page really deletes the local ink.
+                val settled = result.meta.copy(
+                    queuedEmitSeq = result.meta.emitSeq,
+                    committedEmitSeq = result.meta.emitSeq,
+                    clearPending = false,
                 )
+                scope.record(name, settled)
+                persistMeta(name, "accepted restore")
+                val revision = store?.submit(key, Sheet.Snapshot(result.sheet))
+                if (revision == null) {
+                    refuse("this page has no durable storage yet")
+                    return
+                }
+                dirty = false
+                var unsubscribe: (() -> Unit)? = null
+                var settledOnce = false
+                unsubscribe = store?.observe(key) { state ->
+                    if (settledOnce) return@observe
+                    val failed = state.failed
+                    val durable = state.durableRevision >= revision
+                    if (!failed && !durable) return@observe
+                    settledOnce = true
+                    unsubscribe?.invoke()
+                    watchers.remove(name)
+                    log.event("Restored ${result.sheet.strokes.size} strokes from the server for ${key.page}")
+                    if (failed || !scope.usable) {
+                        refuse("the restored page could not be stored on this device")
+                        return@observe
+                    }
+                    bridge.post(
+                        InkMessages.Out.Restored(
+                            message.documentId, message.revisionId, message.layoutId, message.pageId,
+                            message.transfer, accepted = true, reason = null,
+                        ),
+                    )
+                }
+                watchers[name] = { unsubscribe?.invoke() }
             }
         }
     }
@@ -387,17 +417,31 @@ internal class ReaderInk(
         if (account == null || message.accountId != account) return
         val target = InkScope.outboxFile(filesDir, origin, account)
         executor.execute {
-            var ok = false
-            try {
+            // AtomicFile discipline: fsync + verified replacement, and a failure keeps
+            // the previous mirror instead of deleting the only unsent copy.
+            val ok = try {
                 target.parentFile?.mkdirs()
-                val temp = java.io.File(target.parentFile, "${target.name}.tmp")
-                temp.writeText(message.json, Charsets.UTF_8)
-                ok = temp.renameTo(target)
-                log.event("Outbox mirror for ${account.take(6)}: ${message.json.length} chars (${if (ok) "stored" else "rename failed"})")
+                val bytes = message.json.toByteArray(Charsets.UTF_8)
+                val atomic = android.util.AtomicFile(target)
+                val stream = atomic.startWrite()
+                try {
+                    stream.write(bytes)
+                    stream.fd.sync()
+                    atomic.finishWrite(stream)
+                    target.exists() && target.length() == bytes.size.toLong()
+                } catch (e: Exception) {
+                    try {
+                        atomic.failWrite(stream)
+                    } catch (cleanup: Exception) {
+                        if (cleanup !== e) e.addSuppressed(cleanup)
+                    }
+                    false
+                }
             } catch (e: Exception) {
                 log.event("Outbox mirror for ${account.take(6)} could not be stored: ${e.message}")
+                false
             }
-            if (!ok) target.delete()
+            if (ok) log.event("Outbox mirror for ${account.take(6)}: ${message.json.length} chars stored")
             mainHandler.post { bridge.post(InkMessages.Out.OutboxStashed(ok)) }
         }
     }

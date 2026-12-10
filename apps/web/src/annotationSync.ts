@@ -368,11 +368,7 @@ export function applyPageSnapshot(
   const resolved = defaultEnv(env);
   const records = listInkRecords(accountId, env);
   const now = resolved.now();
-  const emitSeq = options.emitSeq ?? 0;
-  if (emitSeq > 0) {
-    const key = `${accountId}|${pageKeyOf(scope)}`;
-    answered.set(key, Math.max(answered.get(key) ?? 0, emitSeq));
-  }
+  const emitSeq = options.complete ? options.emitSeq ?? 0 : 0;
   const seenNativeIds = new Set<string>();
 
   for (const annotation of annotations) {
@@ -463,6 +459,11 @@ export function applyPageSnapshot(
   }
 
   writeInkRecords(accountId, records, env);
+  if (emitSeq > 0) {
+    // Recorded only after the snapshot is durable, and only for a complete one.
+    const key = `${accountId}|${pageKeyOf(scope)}`;
+    answered.set(key, Math.max(answered.get(key) ?? 0, emitSeq));
+  }
   return records.filter(
     (record) =>
       sameScope(record, scope) && (isDirty(record) || record.inflight),
@@ -474,21 +475,23 @@ export function committedEmitSeq(
   accountId: string,
   scope: InkPageScope,
   env: Partial<Env> = {},
+  options: { acceptedEmitSeq?: number } = {},
 ): number {
   if (!accountId) return 0;
   const records = listInkRecords(accountId, env).filter((record) =>
     sameScope(record, scope),
   );
   const answeredSeq = answered.get(`${accountId}|${pageKeyOf(scope)}`) ?? 0;
-  if (records.length === 0) return answeredSeq;
-  const uncommitted = records.filter((record) => !serverAcked(record));
-  if (uncommitted.length === 0) {
-    return Math.max(answeredSeq, ...records.map((record) => record.emitSeq));
-  }
-  return Math.max(
-    0,
-    Math.min(...uncommitted.map((record) => record.emitSeq)) - 1,
-  );
+  const accepted = options.acceptedEmitSeq ?? 0;
+  // A page is committed only when the whole page state is: no record is dirty,
+  // conflicted, blocked or in flight, and every record was acknowledged for the
+  // exact content it holds. A missing record is never evidence of success.
+  const converged =
+    records.every(
+      (record) =>
+        serverAcked(record) && !isDirty(record) && record.inflight === null,
+    ) && accepted > 0 && answeredSeq >= accepted;
+  return converged ? accepted : 0;
 }
 
 /** The server stored (or tombstoned) this record's current state. */
@@ -914,6 +917,7 @@ export async function restorePageInk(
       continue;
     }
     if (record) {
+      if (annotation.seq < record.seq) continue;
       record.payload = annotation.payload;
       record.anchor = annotation.payload.anchor;
       record.seq = annotation.seq;

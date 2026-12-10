@@ -16,7 +16,9 @@ import org.lemma.hardwarelab.PageKey
  *  - unreadable metadata is tracked as uncertain and never treated as clean, so
  *    sign-out keeps the scope instead of deleting data it cannot reason about.
  *
- * Kept free of Android types so the fencing rules are unit-testable off-device.
+ * Every transition is synchronized: the ledger is touched from the main thread and
+ * from the writer executor, and the clear/new-capture path must not race an older
+ * callback. Kept free of Android types so the fencing rules are unit-testable.
  */
 internal class InkPageLedger(
     val origin: String,
@@ -43,6 +45,7 @@ internal class InkPageLedger(
     }
 
     /** Current metadata of one page; unreadable storage is uncertain, never "clean". */
+    @Synchronized
     fun meta(name: String): InkPageMeta {
         metas[name]?.let { return it }
         val stored = writer?.read(name)
@@ -55,11 +58,13 @@ internal class InkPageLedger(
     fun uncertain(name: String): Boolean = uncertain.contains(name)
 
     /** Local capture on this page: the scope must be preserved until it is committed. */
+    @Synchronized
     fun localChange(name: String) {
         if (!closed) touched.add(name)
     }
 
     /** Explicit Clear: new identity plus a durable clear intent, before the page is saved. */
+    @Synchronized
     fun clearedPage(name: String): InkPageMeta {
         val cleared = meta(name).cleared()
         if (!closed) {
@@ -69,11 +74,13 @@ internal class InkPageLedger(
         return cleared
     }
 
+    @Synchronized
     fun record(name: String, meta: InkPageMeta) {
         if (!closed) metas[name] = meta
     }
 
     /** The web app durably queued snapshot [seq]; false when the sequence is not ours. */
+    @Synchronized
     fun queued(name: String, seq: Long): Boolean {
         if (closed) return false
         val next = meta(name).withQueued(seq) ?: return false
@@ -82,6 +89,7 @@ internal class InkPageLedger(
     }
 
     /** The server committed snapshot [seq]; false when the sequence is not ours. */
+    @Synchronized
     fun committed(name: String, seq: Long): Boolean {
         if (closed) return false
         val next = meta(name).withCommitted(seq) ?: return false
@@ -112,6 +120,7 @@ internal class InkPageLedger(
      * value (not a captured snapshot) is what keeps a late worker from overwriting a
      * newer generation. Returns false when the write failed or the scope is closed.
      */
+    @Synchronized
     fun persist(name: String): Boolean {
         if (closed) return false
         val value = metas[name] ?: return true

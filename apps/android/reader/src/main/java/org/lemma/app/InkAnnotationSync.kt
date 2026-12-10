@@ -310,7 +310,16 @@ internal object InkAnnotationSync {
                 earliest = if (earliest == 0L) doc.createdAtMs else minOf(earliest, doc.createdAtMs)
             }
         }
-        if (collected.isEmpty()) return Restore.Invalid("Restore carried no strokes.")
+        if (collected.isEmpty()) {
+            // A complete, empty transfer is a real page state: the server holds no
+            // annotation for it. It is applied so a clean cached page can be
+            // reconciled with a remote deletion instead of resurrecting its ink.
+            val emptyAt = if (earliest > 0) earliest else nowMs.coerceAtLeast(0L)
+            return Restore.Ok(
+                Sheet(),
+                meta.copy(anchors = anchors, createdAtMs = emptyAt, updatedAtMs = emptyAt, signature = ""),
+            )
+        }
         val history = collected
             .sortedWith(compareBy({ it.first }, { it.second.id }))
             .map { it.second }

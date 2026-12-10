@@ -992,11 +992,11 @@ describe("durable handoff, recovery and session fencing", () => {
       env(server, store),
     );
     // Queued on this device only: the shell may not drop its copy yet.
-    expect(committedEmitSeq(account, scope, { storage: store })).toBe(0);
-
+    expect(committedEmitSeq(account, scope, { storage: store }, { acceptedEmitSeq: 1 })).toBe(0);
+    // An offline queue write is not a commitment.
     server.goOnline();
     await syncInk(account, env(server, store));
-    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+    expect(committedEmitSeq(account, scope, { storage: store }, { acceptedEmitSeq: 1 })).toBe(1);
   });
 
   it("keeps a page uncommitted while one of its annotations is still unsent", async () => {
@@ -1013,7 +1013,7 @@ describe("durable handoff, recovery and session fencing", () => {
       { complete: true, emitSeq: 2 },
       env(server, store),
     );
-    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+    expect(committedEmitSeq(account, scope, { storage: store }, { acceptedEmitSeq: 2 })).toBe(0);
 
     // One of them is refused permanently: the page still owes snapshot 2.
     const records = listInkRecords(account, { storage: store });
@@ -1025,7 +1025,7 @@ describe("durable handoff, recovery and session fencing", () => {
     );
     server.goOnline();
     await syncInk(account, env(server, store));
-    expect(committedEmitSeq(account, scope, { storage: store })).toBe(1);
+    expect(committedEmitSeq(account, scope, { storage: store }, { acceptedEmitSeq: 2 })).toBe(0);
   });
 
   it("recovers unsent operations after browser storage is wiped by a server switch", async () => {
@@ -1116,7 +1116,7 @@ describe("durable handoff, recovery and session fencing", () => {
     );
     await syncInk(account, env(server, store));
     expect(server.submitted).toHaveLength(applied);
-    expect(committedEmitSeq(account, scope, { storage: store })).toBe(3);
+    expect(committedEmitSeq(account, scope, { storage: store }, { acceptedEmitSeq: 3 })).toBe(3);
   });
 
   it("stops a drain on logout and ignores its delayed acknowledgement", async () => {

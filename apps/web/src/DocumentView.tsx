@@ -597,11 +597,14 @@ function Reader({
           }
           try {
             sendOutboxStash({ accountId, json: exportOutbox(accountId) });
-            const committed = committedEmitSeq(accountId, scope);
+            // Only a proven, fully converged page is committed. A stale, rejected or
+            // stopped drain, a missing acknowledgement or an incomplete snapshot
+            // reports nothing, so the shell keeps its copy.
+            const committed = committedEmitSeq(accountId, scope, {}, {
+              acceptedEmitSeq: complete ? message.emitSeq : 0,
+            });
             if (committed > 0)
               sendCommitted({ ...scope, accountId, emitSeq: committed });
-            else if (complete)
-              sendCommitted({ ...scope, accountId, emitSeq: message.emitSeq });
           } catch {
             /* bridge closed: the next page open recomputes the same watermark */
           }

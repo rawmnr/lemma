@@ -3,6 +3,7 @@ package org.lemma.app
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import java.io.File
@@ -308,9 +309,12 @@ class InkAnnotationSyncTest {
     }
 
     @Test
-    fun rejectsAnEmptyOrDuplicatedRestore() {
-        assertTrue(restore(emptyList()) is InkAnnotationSync.Restore.Invalid)
-        assertTrue(restore(listOf(restoreDoc("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", pagePayload(1L)))) is InkAnnotationSync.Restore.Invalid)
+    fun acceptsACompleteEmptyRestoreAndRejectsDuplicates() {
+        // A page the server holds no annotation for is a real state, not an error.
+        assertTrue(restore(emptyList()) is InkAnnotationSync.Restore.Ok)
+        val empty = restore(listOf(restoreDoc("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", pagePayload(1L))))
+        assertTrue(empty is InkAnnotationSync.Restore.Ok)
+        assertTrue((empty as InkAnnotationSync.Restore.Ok).sheet.strokes.isEmpty())
         val duplicate = listOf(
             restoreDoc("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", pagePayload(1L, restoredStroke("s1", "pen", 0, 0.1, 0.1))),
             restoreDoc("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", pagePayload(2L, restoredStroke("s1", "pen", 0, 0.1, 0.1))),
@@ -400,9 +404,11 @@ class InkAnnotationSyncTest {
         val cleared = meta.cleared()
         assertTrue(cleared.clearPending)
         assertTrue(cleared.uncommitted)
-        assertEquals(7L, cleared.emitSeq)
+        assertEquals(8L, cleared.emitSeq)
         assertEquals(4L, cleared.epoch)
-        assertTrue(cleared.copy(emitSeq = 8).withCommitted(8)!!.settled)
+        assertTrue(cleared.copy(emitSeq = 9).withCommitted(9)!!.settled)
+        // A clear reserves a snapshot slot: an older acknowledgement cannot clear it.
+        assertFalse(cleared.withCommitted(cleared.emitSeq - 1)!!.settled)
         assertEquals(0, meta.cleared().anchors.size)
     }
 

@@ -64,6 +64,9 @@ internal data class InkPageMeta(
 
     /** Explicit Clear: new ink identity, no carried-over anchors, and a durable clear intent. */
     fun cleared(): InkPageMeta = copy(
+        // The clear reserves a snapshot slot: an acknowledgement of an *older*
+        // sequence can never clear the intent, only a snapshot after the clear.
+        emitSeq = emitSeq + 1,
         epoch = epoch + 1,
         createdAtMs = 0,
         updatedAtMs = 0,
