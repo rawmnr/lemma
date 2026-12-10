@@ -20,6 +20,14 @@ internal object InkScope {
     fun accountDir(filesDir: File, origin: String, accountId: String): File =
         File(originDir(filesDir, origin), sha256(accountId))
 
+    /**
+     * Annotation identity/delivery metadata for one account scope. It sits beside
+     * the page files (same scope, same wipe) but in its own directory, so page
+     * reads and writes never see it.
+     */
+    fun metaDir(filesDir: File, origin: String, accountId: String): File =
+        File(accountDir(filesDir, origin, accountId), "meta")
+
     private fun sha256(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }

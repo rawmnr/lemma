@@ -20,10 +20,21 @@ CHECKs, owner-only FORCE RLS) plus an idempotent `app.ink_operations` log. Clien
 applies them only at that sequence, so repeats return the recorded acknowledgement and stale or
 conflicting destructive writes are refused. The web app owns a durable, account-scoped outbox
 and all network work; native remains the capture source and only posts typed `annotations`
-envelopes and applies an acknowledged `restore` envelope for the same page identity when it
-holds no local ink. Do not start CRDTs, WebSocket or realtime synchronization, a new service,
-handwriting recognition, vision inference, OCR, a generic JavaScript bridge, an ink-engine
-rewrite, or P2.
+envelopes once a page is durably stored, and applies an acknowledged `restore` envelope (in
+chunks, atomically, `last`-flagged) for the same page identity when it holds no local ink.
+
+Three invariants are not negotiable in this increment: a snapshot that cannot be expressed
+within the aligned transport limits is refused whole and visibly, never truncated (a clipped
+snapshot reads as a deletion); every operation is persisted complete before its first send and
+replayed with the same `opId`, with the server's fingerprint and recorded outcome deciding
+applied/stale/rejected so a replayed refusal is never read as success; and a rebase onto newer
+server state happens only on exact stroke/sample prefix equality, otherwise both states are
+kept and the failure is visible. Local ink the web app has not durably queued is preserved
+across logout, revocation and account switching inside the origin/account scope, and is never
+synchronized under another identity.
+
+Do not start CRDTs, WebSocket or realtime synchronization, a new service, handwriting
+recognition, vision inference, OCR, a generic JavaScript bridge, an ink-engine rewrite, or P2.
 
 P1.1-A is software-qualified, P1.1-B is browser-qualified, P1.1-C is software-ready
 (`P1_1_C_SOFTWARE_READY`), P1.2-A and P1.2-B are merged (PR #10), P1.3-A is merged from
@@ -39,9 +50,11 @@ pagination, Ask, offline, revocation, isolation and the microphone permission ga
 on-device; the WebView audio source fails on this firmware and pen/eraser/palm/panel-refresh
 checks remain manual. Real speech recognition quality remains BLOCKED: the configured route is
 the deterministic fake provider and no spoken input was used. P1.2-D1 is verified by real
-PostgreSQL integration tests, deterministic client-protocol tests and 23 on-device
-instrumentation tests on the connected Go 10.3; no physical pen input was used for it, so its
-pen-level checks stay `MANUAL_REQUIRED`. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md)
+PostgreSQL integration tests, deterministic client-protocol tests, a checked-in native fixture
+that the shell encoder, the outbox and the server all replay byte for byte, and 24 on-device
+instrumentation tests on the connected Go 10.3 (including a synthetic stroke driven through
+durable persistence, the typed channel and the `synced` acknowledgement); no physical pen input
+was used for it, so its pen-level checks stay `MANUAL_REQUIRED`. The [conditional phase decision](docs/adr/0001-conditional-p1-0-transition.md)
 still sets `P0_SOFTWARE_READY` and `P0_HARDWARE_CONDITIONAL`. P1.0 limitations and physical
 BOOX qualification remain open.
 

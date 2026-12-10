@@ -3,6 +3,7 @@ package org.lemma.app
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import org.lemma.hardwarelab.AtomicPageWriter
 import org.lemma.hardwarelab.Backend
@@ -63,6 +64,19 @@ internal class ReaderInk(
     private var blocks: List<Block> = emptyList()
     private var generation = 0L
 
+    // Annotation identity/delivery state, per page identity (P1.2-D1).
+    private var metaWriter: InkMetaWriter? = null
+    private val pageMeta = ConcurrentHashMap<String, InkPageMeta>()
+
+    /** Pages with local ink this shell has not seen durably accepted by the web app. */
+    private val localChanges = ConcurrentHashMap.newKeySet<String>()
+
+    /** Snapshots handed to the bridge whose `synced` confirmation is still missing. */
+    private var pendingEmits = 0
+    private var durableWatch: (() -> Unit)? = null
+    private var restoreBuffer = mutableListOf<InkMessages.RestoreDoc>()
+    private var restoreKey: PageKey? = null
+
     private var resumed = false
     private var focused = false
     private var uiActive = true
@@ -92,6 +106,7 @@ internal class ReaderInk(
             is InkMessages.In.Panel -> onPanel(message.open)
             is InkMessages.In.Logout -> onLogout(message.accountId)
             is InkMessages.In.Restore -> onRestore(message)
+            is InkMessages.In.Synced -> onSynced(message)
         }
     }
 
@@ -110,6 +125,12 @@ internal class ReaderInk(
                 executor,
                 { r -> mainHandler.post(r) },
             )
+            metaWriter = AtomicInkMetaWriter(InkScope.metaDir(filesDir, origin, message.accountId))
+            pageMeta.clear()
+            localChanges.clear()
+            pendingEmits = 0
+            restoreBuffer = mutableListOf()
+            restoreKey = null
             log.event("Ink scope set for account ${InkScope.accountDir(filesDir, origin, message.accountId).name} on $origin")
         }
         if (message.documentId != documentId || message.revisionId != revisionId) {
@@ -178,41 +199,62 @@ internal class ReaderInk(
         backend.clearPage(ink)
         ink.geometry = null
         val gen = ++generation
-        store.loadAsync(key) { result ->
-            if (gen != generation) {
-                log.event("Stale saved-page load rejected for ${key.page}")
-                return@loadAsync
+        val name = InkPageMetaStore.name(key)
+        val writer = metaWriter
+        val account = accountId
+        // Annotation identity/delivery state is read on the writer thread with the
+        // sheet, so a page switch never reads two different generations of a page.
+        executor.execute {
+            val saved = writer?.read(name) ?: InkPageMeta()
+            mainHandler.post {
+                if (gen != generation) return@post
+                if (accountId != account) return@post
+                pageMeta[name] = saved
+                store.loadAsync(key) { result ->
+                    if (gen != generation) {
+                        log.event("Stale saved-page load rejected for ${key.page}")
+                        return@loadAsync
+                    }
+                    val restored = result.getOrElse { error ->
+                        log.event("Stored page ${key.page} unreadable (${error.message}); starting empty, durable file untouched")
+                        bridge.post(InkMessages.Out.Error("Saved ink for this page could not be read; existing file was not modified."))
+                        Sheet()
+                    }
+                    sheet = restored
+                    dirty = false
+                    pageKey = key
+                    blocks = newBlocks
+                    ink.sheet = restored
+                    ink.geometry = geometry
+                    backend.updatePage(key, ink, geometry)
+                    updateEligibility()
+                    log.event("Page ${key.page} accepted: ${restored.strokes.size} restored strokes, ${newBlocks.size} blocks, page ${geometry.page} in view px; backend ${backend.effective}")
+                    bridge.post(InkMessages.Out.PageAccepted(key.page))
+                    bridge.post(InkMessages.Out.InkState(true, "backend=${backend.effective}"))
+                    if (restored.strokes.isNotEmpty()) {
+                        // A snapshot lost to a closed bridge or a killed process is
+                        // repaired here: the page is already durable, so re-emitting
+                        // cannot invent or lose ink, and unchanged content is a no-op
+                        // for the web outbox.
+                        if (saved.unconfirmed) localChanges.add(name)
+                        emitAnnotations(key, Sheet.Snapshot(restored), newBlocks)
+                    }
+                }
             }
-            val restored = result.getOrElse { error ->
-                log.event("Stored page ${key.page} unreadable (${error.message}); starting empty, durable file untouched")
-                bridge.post(InkMessages.Out.Error("Saved ink for this page could not be read; existing file was not modified."))
-                Sheet()
-            }
-            sheet = restored
-            dirty = false
-            pageKey = key
-            blocks = newBlocks
-            ink.sheet = restored
-            ink.geometry = geometry
-            backend.updatePage(key, ink, geometry)
-            updateEligibility()
-            log.event("Page ${key.page} accepted: ${restored.strokes.size} restored strokes, ${newBlocks.size} blocks, page ${geometry.page} in view px; backend ${backend.effective}")
-            bridge.post(InkMessages.Out.PageAccepted(key.page))
-            bridge.post(InkMessages.Out.InkState(true, "backend=${backend.effective}"))
         }
     }
 
     /**
-     * Applies server-acknowledged annotations (P1.2-D1). Only for the exact page
-     * identity currently open and only when this page holds no local ink, so a
-     * restore can never overwrite work captured on this device and ink is never
-     * relocated onto another layout identity.
+     * Applies server-acknowledged annotations (P1.2-D1), in chunks. Only for the
+     * exact page identity currently open, only when this page holds no local ink,
+     * and only when the final chunk arrives: a partial restore is never applied,
+     * so a dropped chunk can never look like a shorter (i.e. deleting) page. Ink
+     * is never relocated onto another layout identity.
      */
     private fun onRestore(message: InkMessages.In.Restore) {
         val key = pageKey
         val account = accountId
-        val currentStore = store
-        if (key == null || account == null || currentStore == null) return
+        if (key == null || account == null) return
         if (message.documentId != documentId || message.revisionId != revisionId) return
         val target = InkGeometry.pageKey(
             message.documentId, message.revisionId, message.layoutId, message.pageId,
@@ -223,18 +265,71 @@ internal class ReaderInk(
         }
         if (sheet.strokes.isNotEmpty()) {
             log.event("Restore ignored for ${key.page}: local ink already present")
+            restoreBuffer = mutableListOf()
+            restoreKey = null
             return
         }
-        val restored = InkAnnotationSync.restore(message.docs) ?: run {
-            log.event("Restore for ${key.page} carried no usable stroke")
-            return
+        if (restoreKey != key) {
+            restoreBuffer = mutableListOf()
+            restoreKey = key
         }
-        sheet = restored
-        dirty = true
-        ink.sheet = restored
-        ink.refreshInk()
-        persistCurrent()
-        log.event("Restored ${restored.strokes.size} strokes from the server for ${key.page}")
+        restoreBuffer.addAll(message.docs)
+        if (!message.last) return
+        val docs = restoreBuffer
+        restoreBuffer = mutableListOf()
+        restoreKey = null
+        val name = InkPageMetaStore.name(key)
+        val current = metaOf(name)
+        when (val restored = InkAnnotationSync.restore(docs, current, System.currentTimeMillis())) {
+            is InkAnnotationSync.Restore.Invalid -> {
+                // All-or-nothing: nothing is applied and nothing is deleted; the
+                // device state stays exactly as it was.
+                log.event("Restore for ${key.page} rejected: ${restored.reason}")
+                bridge.post(InkMessages.Out.Error("Server ink was not restored: ${restored.reason}"))
+            }
+            is InkAnnotationSync.Restore.Ok -> {
+                sheet = restored.sheet
+                dirty = true
+                ink.sheet = restored.sheet
+                ink.refreshInk()
+                pageMeta[name] = restored.meta
+                localChanges.add(name)
+                persistCurrent()
+                log.event("Restored ${restored.sheet.strokes.size} strokes from the server for ${key.page}")
+            }
+        }
+    }
+
+    /**
+     * The web app durably queued snapshot [InkMessages.In.Synced.emitSeq] of one
+     * page. Only an acknowledgement for the exact page identity is accepted, and
+     * the marker only ever moves forward.
+     */
+    private fun onSynced(message: InkMessages.In.Synced) {
+        if (message.documentId != documentId || message.revisionId != revisionId) return
+        val key = InkGeometry.pageKey(
+            message.documentId, message.revisionId, message.layoutId, message.pageId,
+        ) ?: return
+        val name = InkPageMetaStore.name(key)
+        val writer = metaWriter ?: return
+        val current = metaOf(name)
+        val confirmed = current.confirmed(message.emitSeq)
+        pageMeta[name] = confirmed
+        if (confirmed.emitSeq <= confirmed.ackedEmitSeq && confirmed.signature == current.signature) {
+            localChanges.remove(name)
+        }
+        pendingEmits = (pendingEmits - 1).coerceAtLeast(0)
+        if (confirmed == current) return
+        val account = accountId
+        executor.execute {
+            if (accountId != account) return@execute
+            try {
+                writer.write(name, confirmed)
+            } catch (e: Exception) {
+                log.event("Annotation state for ${key.page} could not be recorded: ${e.message}")
+            }
+        }
+        log.event("Snapshot ${message.emitSeq} of ${key.page} accepted by the web app")
     }
 
     private fun onLeave() {
@@ -260,27 +355,64 @@ internal class ReaderInk(
             return
         }
         backend.resetCapture {
+            val key = pageKey
             sheet.clear()
             dirty = true
+            if (key != null) {
+                // A new epoch: ink drawn after an explicit Clear is a new annotation
+                // identity, so a deleted annotation is never resurrected by new ink
+                // that happens to land on the same anchor.
+                val name = InkPageMetaStore.name(key)
+                pageMeta[name] = metaOf(name).cleared()
+                localChanges.add(name)
+            }
             ink.refreshInk()
             persistCurrent()
             log.event("Explicit Clear: sheet cleared and persisted for ${pageKey?.page}")
         }
     }
 
+    /**
+     * Sign-out clears local ink only when this account has nothing left to
+     * synchronize. Ink the web app has not durably queued stays on disk, isolated
+     * in this account's scope, so a later sign-in of the *same* account can still
+     * deliver it; it is never read or sent under another identity.
+     */
     private fun onLogout(targetAccountId: String?) {
         val account = targetAccountId ?: accountId
-        suspendAll("logout", persist = false)
+        val hadUnqueued = dirty
+        val scopeOrigin = origin
+        val writer = metaWriter
+        // Persist before deciding what to keep: the sheet is durable first, so a
+        // preserved scope always holds the strokes it is preserved for.
+        suspendAll("logout")
+        val pending = hadUnqueued ||
+            pendingEmits > 0 ||
+            localChanges.isNotEmpty() ||
+            pageMeta.values.any { it.unconfirmed }
         val root = InkScope.inkRoot(filesDir)
         val dir = if (account != null) {
-            InkScope.accountDir(filesDir, origin, account)
+            InkScope.accountDir(filesDir, scopeOrigin, account)
         } else {
-            InkScope.originDir(filesDir, origin)
+            InkScope.originDir(filesDir, scopeOrigin)
         }
-        val wiped = InkScope.wipeUnder(root, dir)
-        executor.execute { InkScope.wipeUnder(root, dir) }
-        log.event("Logout: local ink wipe for scope ${dir.name} on $origin ${if (wiped) "done" else "REFUSED (path guard)"}")
-        bridge.post(InkMessages.Out.InkState(false, "signed out"))
+        executor.execute {
+            val unconfirmed = if (pending) 1 else writer?.unconfirmed()?.size ?: 0
+            if (unconfirmed > 0) {
+                log.event("Logout: keeping local ink for ${dir.name} on $scopeOrigin ($unconfirmed page(s) not synchronized)")
+            } else {
+                val wiped = InkScope.wipeUnder(root, dir)
+                log.event("Logout: local ink wipe for scope ${dir.name} on $scopeOrigin ${if (wiped) "done" else "REFUSED (path guard)"}")
+            }
+            mainHandler.post { bridge.post(InkMessages.Out.InkState(false, "signed out")) }
+        }
+        metaWriter = null
+        pageMeta.clear()
+        localChanges.clear()
+        pendingEmits = 0
+        durableWatch = null
+        restoreBuffer = mutableListOf()
+        restoreKey = null
     }
 
     private fun suspendPage(persist: Boolean = true) {
@@ -308,6 +440,7 @@ internal class ReaderInk(
     /** Called on the main thread for every committed stroke (pen or eraser). */
     fun onStroke(stroke: Stroke) {
         dirty = true
+        pageKey?.let { localChanges.add(InkPageMetaStore.name(it)) }
         persistCurrent()
         if (stroke.tool == Tool.PEN && blocks.isNotEmpty()) {
             // Resolve only the newly committed stroke so earlier annotations on
@@ -322,6 +455,13 @@ internal class ReaderInk(
         persistCurrent()
         suspendAll("server origin changed")
         origin = newOrigin
+        // A different origin is a different scope: cached identity and delivery
+        // state from the previous server must never be reused.
+        metaWriter = null
+        pageMeta.clear()
+        localChanges.clear()
+        pendingEmits = 0
+        durableWatch = null
     }
 
     fun onResume() {
@@ -366,35 +506,135 @@ internal class ReaderInk(
         val key = pageKey ?: return
         val currentStore = store ?: return
         val snapshot = Sheet.Snapshot(sheet)
+        val pageBlocks = blocks
+        // Queued is not durable. The shell reports a page to the web app only once
+        // the engine confirms this exact revision is on disk, so a snapshot the
+        // device never stored can never be treated as the authoritative copy.
         val revision = currentStore.submit(key, snapshot)
         dirty = false
+        localChanges.add(InkPageMetaStore.name(key))
         log.event("Persistence ${key.page} r$revision queued (${sheet.strokes.size} strokes)")
-        emitAnnotations(key, snapshot)
+        awaitDurable(key, revision, snapshot, pageBlocks)
+    }
+
+    /** Waits for the engine's durable confirmation of exactly [revision], then emits. */
+    private fun awaitDurable(
+        key: PageKey,
+        revision: Long,
+        snapshot: Sheet.Snapshot,
+        pageBlocks: List<Block>,
+    ) {
+        val currentStore = store ?: return
+        durableWatch?.invoke()
+        val account = accountId
+        var unsubscribe: (() -> Unit)? = null
+        var settled = false
+        unsubscribe = currentStore.observe(key) { state ->
+            if (settled) return@observe
+            if (state.failed) {
+                settled = true
+                unsubscribe?.invoke()
+                if (durableWatch === unsubscribe) durableWatch = null
+                if (pageKey == key) dirty = true
+                val reason = state.error?.message ?: "unknown storage error"
+                log.event("Persistence ${key.page} r$revision FAILED: $reason")
+                bridge.post(
+                    InkMessages.Out.Error(
+                        "Ink could not be saved on this device ($reason). It stays in memory and is retried; nothing was deleted.",
+                    ),
+                )
+                return@observe
+            }
+            if (state.durableRevision < revision) return@observe
+            settled = true
+            unsubscribe?.invoke()
+            if (durableWatch === unsubscribe) durableWatch = null
+            if (accountId != account) return@observe
+            emitAnnotations(key, snapshot, pageBlocks)
+        }
+        durableWatch = unsubscribe
     }
 
     /**
      * Hands the page's annotation payloads to the web app, which owns the durable
-     * outbox and the network. This runs after the local durable submit, never
-     * before a stroke is committed, and its failure cannot affect capture: the
-     * device copy is already authoritative.
+     * outbox and the network. Runs on the writer thread, off the capture path, and
+     * its failure cannot affect capture: the device copy is authoritative. A page
+     * that cannot be expressed within the transport limits is refused whole and
+     * reported, never clipped.
      */
-    private fun emitAnnotations(key: PageKey, snapshot: Sheet.Snapshot) {
+    private fun emitAnnotations(key: PageKey, snapshot: Sheet.Snapshot, pageBlocks: List<Block>) {
         val account = accountId ?: return
-        val docs = try {
-            InkAnnotationSync.build(key, account, origin, snapshot, blocks, System.currentTimeMillis())
-        } catch (e: Exception) {
-            log.event("Annotation payload build failed for ${key.page}: ${e.message}")
-            return
+        val scopeOrigin = origin
+        val writer = metaWriter ?: return
+        val name = InkPageMetaStore.name(key)
+        executor.execute {
+            val base = pageMeta[name] ?: writer.read(name)
+            val built = InkAnnotationSync.build(
+                key,
+                account,
+                scopeOrigin,
+                snapshot,
+                pageBlocks,
+                base,
+                System.currentTimeMillis(),
+            )
+            when (built) {
+                is InkAnnotationSync.Build.Invalid -> {
+                    log.event("Annotations ${key.page} NOT synchronized (whole page kept): ${built.reason}")
+                    mainHandler.post {
+                        bridge.post(
+                            InkMessages.Out.Error(
+                                "This page's ink is kept on the device but not synchronized: ${built.reason}",
+                            ),
+                        )
+                    }
+                }
+                is InkAnnotationSync.Build.Ok -> {
+                    pageMeta[name] = built.meta
+                    try {
+                        // Intent is durable before delivery: a restart resends the same
+                        // snapshot number instead of inventing a second identity.
+                        writer.write(name, built.meta)
+                    } catch (e: Exception) {
+                        log.event("Annotation state for ${key.page} could not be recorded: ${e.message}")
+                        mainHandler.post {
+                            bridge.post(
+                                InkMessages.Out.Error(
+                                    "Ink sync state could not be saved on this device (${e.message}); nothing was sent.",
+                                ),
+                            )
+                        }
+                        return@execute
+                    }
+                    mainHandler.post {
+                        if (accountId != account || origin != scopeOrigin) {
+                            log.event("Annotation snapshot ${built.meta.emitSeq} of ${key.page} dropped: identity changed before delivery")
+                            return@post
+                        }
+                        pendingEmits += 1
+                        bridge.post(
+                            InkMessages.Out.Annotations(
+                                key.document,
+                                key.revision,
+                                key.layout,
+                                key.page,
+                                complete = true,
+                                emitSeq = built.meta.emitSeq,
+                                docs = built.docs.map { InkMessages.Out.Doc(it.id, it.payload) },
+                            ),
+                        )
+                        log.event("Annotations ${key.page}: ${built.docs.size} payload(s), snapshot ${built.meta.emitSeq} for synchronization")
+                    }
+                }
+            }
         }
-        bridge.post(
-            InkMessages.Out.Annotations(
-                key.document,
-                key.revision,
-                key.layout,
-                key.page,
-                docs.map { InkMessages.Out.Doc(it.id, it.payload) },
-            ),
-        )
-        log.event("Annotations ${key.page}: ${docs.size} payload(s) for synchronization")
+    }
+
+    /** Cached annotation state of one page, read once from disk when first needed. */
+    private fun metaOf(name: String): InkPageMeta {
+        pageMeta[name]?.let { return it }
+        val loaded = metaWriter?.read(name) ?: InkPageMeta()
+        pageMeta[name] = loaded
+        return loaded
     }
 }

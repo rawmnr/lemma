@@ -12,6 +12,10 @@ changing the capture engine or the reader geometry. P1.2-C already persisted eac
 page sheet on the device; this increment adds a private server copy and a durable
 synchronization protocol on top of the same local capture source.
 
+The single rule that shapes every decision below: **a snapshot the client could
+not fully express is never sent, and an operation the server refused is never
+reported as applied.** Losing ink is worse than refusing a write.
+
 ## Annotation contract (version 1)
 
 `packages/contracts/src/ink.ts` is the single contract, shared by the server, the
@@ -20,9 +24,16 @@ web app and (by mirroring) the Android shell.
 An **annotation** is one independently versioned ink unit on one page of one
 immutable document revision. Identity is
 (owner, document, revision, layout, page, annotation id): the id is
-client-generated, stable, and derived natively from
-`lemma-ink|1|origin|account|document|revision|layout|page|anchor`, so ink can
-never be read or written under another owner, document, revision, layout or page.
+client-generated and stable, and can never be read or written under another
+owner, document, revision, layout or page.
+
+The native shell derives a fresh id from
+`lemma-ink|1|origin|account|document|revision|layout|page|anchor|epoch`, but it
+keeps the id it already published (or the id the server restored) in per-page
+metadata, so re-emits and restored server ids keep the exact same identity. An
+explicit Clear bumps the **epoch**: ink drawn afterwards is a new annotation, so
+a tombstoned identity is never resurrected. The server refuses a `put` against a
+tombstone for the same reason.
 
 The payload preserves what the capture engine recorded:
 
@@ -34,7 +45,13 @@ The payload preserves what the capture engine recorded:
   replays strokes in the recorded sequence even when they are split across
   annotations (erasing is order-dependent),
 - the semantic anchor: one block id, or the page itself,
-- capture timestamps.
+- capture timestamps: `createdAtMs` is bound to the annotation identity and the
+  server keeps the earliest one it has seen, `updatedAtMs` advances only when the
+  content actually changed.
+
+An anchor whose ink was fully erased stays an **empty-strokes payload**, never a
+missing annotation: a snapshot that merely omitted it would read as an explicit
+deletion.
 
 ONYX view-pixel `sourcePoint`s are deliberately not synchronized: they are
 layout-relative and would relocate ink on another layout. Eraser operations are
@@ -42,10 +59,24 @@ ordinary strokes in the ordered history, so a restoring client replays the same
 history through the same deterministic erase rule instead of trusting a second,
 divergent erase model.
 
-Bounds (mirrored by CHECK constraints and by the Android builder):
-256 strokes per annotation, 4096 samples per stroke, 24 000 samples per
-annotation, 512 KiB per payload, 32 operations per batch, 400 listed annotations
-per read.
+### Bounds (one alignment, four layers)
+
+| Limit                        | Value                   | Enforced by                              |
+| ---------------------------- | ----------------------- | ---------------------------------------- |
+| strokes per annotation       | 256                     | contract, server, native builder         |
+| samples per stroke           | 4096                    | contract, server, native builder         |
+| samples per annotation       | 24 000                  | contract, server, native builder         |
+| bytes per annotation payload | 128 KiB                 | contract, native builder, DB CHECK       |
+| whole-page snapshot          | 192 KiB                 | contract, native builder, bridge message |
+| restore chunk                | 160 KiB, 16 annotations | contract, web chunker, native envelope   |
+| operation batch              | 1 MiB, 32 operations    | contract, server (before JSON parsing)   |
+| listed annotations per read  | 32                      | contract, server, client paging          |
+
+Every one of these is a **hard failure, never a truncation**. The native builder
+returns a refusal (surfaced to the learner and logged) instead of clipping
+strokes or samples, and the web app rejects an unencodable payload instead of
+queueing a lossy one. A clipped snapshot would read as a partial page, and a
+partial page is a deletion.
 
 ### Operations
 
@@ -54,12 +85,24 @@ Synchronization is an idempotent operation log, not a realtime protocol:
 - `put` carries the latest full snapshot of one annotation;
 - `delete` is an explicit tombstone of one annotation.
 
-Each operation carries a client-generated `opId` (idempotent acknowledgement) and
-a `baseSeq` — the server sequence the client last acknowledged, `0` for
-"never synchronized". The server applies an operation only when `baseSeq` equals
-the row's current `seq`, and every applied operation increments that sequence by
-exactly one. Deletes keep the row as a tombstone with `payload = NULL`, so a
-deletion survives client restarts and cannot be silently resurrected.
+Each operation carries a client-generated `opId` and a `baseSeq` — the server
+sequence the client last acknowledged, `0` for "never synchronized". The server
+applies an operation only when `baseSeq` equals the row's current `seq`, and every
+applied operation increments that sequence by exactly one.
+
+Acknowledgements are the server's verdicts, never a client-side interpretation:
+`outcome` is `applied`, `stale` or `rejected`, plus `replayed` and the recorded
+`annotationId`. The server fingerprints the canonical request (SHA-256 over the
+whole operation), stores it with the operation log row, and:
+
+- a repeated `opId` with the same fingerprint is answered with its **original
+  outcome and sequence** (`replayed: true`) and changes nothing;
+- a repeated `opId` with different content is `rejected` and changes nothing;
+- a `stale` (older `baseSeq`) or `rejected` operation is stored as such, so a
+  lost acknowledgement can never turn a refusal into a success on replay.
+
+The web app keys on `outcome`, so `replayed: true` with `outcome: "stale"` stays a
+refusal.
 
 ## Persistence
 
@@ -70,121 +113,161 @@ Migration `apps/server/migrations/0010_ink_annotations.sql`:
   pin `(document_id, owner_id)` to `app.documents` and `(revision_id, owner_id)`
   to `app.document_revisions` (adding the missing `(id, owner_id)` unique key),
   so an annotation can only reference this owner's immutable published revision.
-  CHECK constraints bound the layout/page identity shape, the payload size and the
-  tombstone invariant (`deleted` ⇔ `payload IS NULL`).
+  CHECK constraints bound the layout/page identity shape, the payload size
+  (`octet_length(payload::text) <= 163840`) and the tombstone invariant
+  (`deleted` ⇔ `payload IS NULL`).
 - `app.ink_operations` — the idempotency log keyed by `(owner_id, op_id)` with the
-  acknowledgement it produced (`outcome`, `result_seq`, `reason`). The row is
-  claimed before the ink is applied, so a repeated op is answered from the log and
-  a concurrent repeat serializes on the unique key instead of applying twice.
+  fingerprint of the request and the acknowledgement it produced (`outcome`,
+  `result_seq`, `reason`). The row is claimed before the ink is applied, so a
+  repeated op is answered from the log and a concurrent repeat serializes on the
+  unique key instead of applying twice.
 - Owner-only `FORCE ROW LEVEL SECURITY` on both tables (admin isolation included),
   explicit per-table grants, `DELETE` granted to nobody.
 
 Server-side validation on every operation: authenticated session, account not
-disabled (`lockUserBanned`), document/revision ownership, the annotation id bound
-to its page identity, the payload against the shared contract (geometry, tool,
-sample bounds, size) and optimistic concurrency through `baseSeq`.
+disabled (`lockUserBanned`), document/revision ownership (composite identity, not
+a bare foreign key), a **semantic block anchor checked against the immutable
+revision AST** (`app.document_revisions.ast->blocks`), the annotation id bound to
+its page identity, the payload against the shared contract, and optimistic
+concurrency through `baseSeq`. Request bodies are bounded (1 MiB) and read with a
+deadline **before** JSON parsing, so an oversized body is `413 REQUEST_TOO_LARGE`
+rather than a parse error over unbounded memory.
 
 ## Synchronization
 
-The native engine stays the local capture source. After a page's sheet is durably
-submitted, `ReaderInk` hands the web app the page's annotation payloads over the
-existing typed `window.lemmaInk` channel (new `annotations` envelope; the new
-`restore` envelope goes the other way). The web app owns the network:
+### Native shell (capture source)
 
-- `apps/web/src/annotationSync.ts` — a durable, account-scoped outbox in
-  `localStorage` under one key (`lemma-ink-annotations:v1`), with every record
-  bound to its owning account and its in-flight operation id.
-- States: `local` (pending), `syncing` (in flight), `synced` (acknowledged),
-  `failed` (refused or blocked). The reader shows a minimal status line and an
-  explicit **Retry ink sync** action, next to the existing Clear ink control.
-- Retries reuse the same `opId`, so a lost acknowledgement converges instead of
-  duplicating ink; a transport failure keeps the record pending, and a revoked
-  session (`401`/`403`) blocks it until an explicit retry or the next sign-in.
-- A stale acknowledgement marks the record `failed` and never overwrites newer
-  state. Explicit retry rebases a `put` only when the local snapshot is a
-  prefix-superset of the server's stroke list; a destructive operation is never
-  rebased over newer ink.
-- Logout, revocation and account switching preserve pending private ink: records
-  keep their account id, the sync loop only ever reads the current account's
-  records, and nothing is synchronized under another identity.
-- Restoration: on `pageAccepted` the web app reads the acknowledged annotations of
-  that exact document/revision, filters to the exact layout/page, records them as
-  already-synchronized and posts them to native as a `restore` envelope. Native
-  applies them only when the page identity matches and the page holds no local
-  ink, so a restore never overwrites work captured on the device and ink is never
-  relocated onto another layout identity. Ink the server already holds for a page
-  this client never touched is never tombstoned by this client.
-- Everything above is off the ink path: enqueueing is synchronous storage work
-  after the durable local submit, and network work happens in `syncInk`.
+`apps/android/reader` still owns capture and local durability; nothing was added
+to the ink path.
 
-Clear ink stays explicit: the cleared sheet produces an empty page snapshot, which
-the outbox turns into tombstones for the annotations this client created. Tutor
-conversations are untouched and independent of annotation lifecycle.
+- A page is reported to the web app only after `PageStore` confirms **that exact
+  revision** is durable. A queued write is not a durable write.
+- Per-page metadata (`InkPageMetaStore`: epoch, `createdAtMs`, `updatedAtMs`,
+  content signature, `emitSeq`, `ackedEmitSeq`, anchor → annotation id) is written
+  with the same durability rules as page files (explicit `fd.sync()`, verified
+  replacement, throws on failure) **before** the snapshot is handed over, so a
+  restart resends the same snapshot instead of inventing a second identity.
+- Every snapshot carries `complete` and a monotonic `emitSeq`; the web app answers
+  `synced{emitSeq}` once it is durably queued, and only that acknowledgement
+  advances `ackedEmitSeq`.
+- A snapshot whose bridge message was dropped (channel not opened yet), or that a
+  process kill interrupted, is re-emitted when the page is opened again: the page
+  is already durable, so re-emitting cannot invent ink, and unchanged content is a
+  no-op for the outbox.
+- Storage failures are explicit: the emit is skipped, the learner sees an error,
+  and the page stays dirty for the next submit. A metadata write failure also
+  skips the emit rather than sending state the device could not record.
+- Sign-out clears local ink **only when this account has nothing left to
+  synchronize** (no local changes, no unconfirmed snapshot, no metadata marker).
+  Otherwise the account scope stays on disk, isolated under
+  `ink/<sha256(origin)>/<sha256(account)>`, and a later sign-in of the same account
+  delivers it. It is never read or sent under another identity.
+
+### Web app (durable outbox and network)
+
+`apps/web/src/annotationSync.ts` — a durable, account-scoped outbox in
+`localStorage` under one key (`lemma-ink-annotations:v2`), with every record bound
+to its owning account.
+
+- **Immutable operations.** The complete operation (op id, annotation id,
+  `baseSeq`, payload) is persisted before its first send and resent byte for byte
+  with the same op id. A lost acknowledgement is a replay, not a new write.
+- **Serialized and fenced.** One drain per account; an acknowledgement is applied
+  only to the record holding that exact in-flight operation (op id and annotation
+  id), and the recorded outcome is authoritative.
+- **Edits during an in-flight request survive.** The desired state is separate
+  from the in-flight operation; the drain loops until no work remains (bounded per
+  round, resumable), so ink committed while a request was open is sent next.
+- **Exact-prefix rebase only.** A retry rebases onto the current server sequence
+  only when every server stroke appears identically (id, tool, order, and each
+  sample's coordinates, time and pressure) at the same index in the local history,
+  and the local capture time is not newer than the server's. Otherwise both states
+  are preserved (`remote` copy kept), the record is `failed` with a visible
+  message, and nothing is overwritten. Conservative refusal over merge.
+- **No inference from partial state.** A snapshot marked `complete: false` never
+  deletes anything; tombstones come only from a complete snapshot that no longer
+  contains a locally-known native annotation (an explicit Clear, which is a new
+  epoch on the device).
+- **Restoration is paged and chunked.** The client reads one page identity with a
+  keyset cursor until `nextAfter` is null (never a silently short first page),
+  records what it read as already-synchronized, and hands it to native in chunks
+  that fit one bridge message, the last one flagged `last`. Native applies the page
+  atomically only when the final chunk arrives and the sheet is empty; an invalid
+  chunk is refused whole and reported.
+- **Errors are visible.** A storage (quota) failure raises `InkStorageError`, the
+  reader shows it, and no `synced` acknowledgement is sent for a snapshot the
+  device could not queue. Revoked sessions block instead of retrying under another
+  identity.
+- **Reload after awaits.** Every asynchronous completion re-reads the current
+  records and the current authenticated scope before writing, so a stale snapshot
+  is never written back over newer state, and asynchronous work is fenced by the
+  account generation.
+- Restoration and pending work are retried on `online` and by an explicit
+  **Retry ink sync** action (which also retries a restore that failed offline).
+
+Clear ink stays explicit: the cleared sheet is a complete, empty page snapshot
+plus a new device epoch, which the outbox turns into tombstones for the
+annotations this client holds. Tutor conversations are untouched and independent
+of annotation lifecycle.
 
 ## Verification record (this branch)
 
-Automated, deterministic:
+Automated, deterministic (all commands run in this session):
 
-- `packages/contracts` — 27 tests (12 new): payload versioning, sample bounds and
-  finiteness, duplicate stroke ids, tool enum, byte ceiling, operation union and
-  batch bounds.
-- `apps/server` — 15 new integration tests against **real PostgreSQL** (throwaway
+- `packages/contracts` — 27 tests: payload versioning, sample bounds and
+  finiteness, duplicate stroke ids, tool enum, byte ceilings, empty-strokes
+  payloads, the operation union, the `applied|stale|rejected` + `replayed`
+  acknowledgement and the page listing cursor.
+- `apps/server` — 21 ink integration tests against **real PostgreSQL** (throwaway
   database and roles, reviewed migrations 0001–0007 + 0010): first put and update
-  at the acknowledged sequence, repeated `opId` returning the recorded
-  acknowledgement without a second application, stale put refused with the newer
-  row intact, destructive operation refused at a newer sequence, tombstone
-  convergence, explicit rewrite after deletion, several independent annotations
-  on one page, mixed batch ordering, foreign document revision rejected,
-  annotation id relocation rejected, malformed geometry rejected at the boundary,
-  cross-owner isolation (reads empty, writes rejected), disabled account (`403`
-  `OWNER_DISABLED`) and the read-path parameter guard. Whole server suite with
-  `TEST_DATABASE_URL` set: 229 tests, 0 failures.
-- `apps/web` — 102 vitest tests (30 new/updated: 17 outbox, 4 bridge): capture → durable local
-  persistence → acknowledgement → reload, offline capture across a simulated
-  process restart with the same operation id, lost acknowledgement converging
-  through the duplicate acknowledgement, several annotations per page, newer
-  version of an acknowledged annotation, tombstones for cleared ink, no tombstone
-  for server-origin ink, stale write refused, retry rebasing only a
-  prefix-superset, destructive retry refused, server rejection not retried,
-  revoked session blocking, cross-account isolation (nothing submitted, first
-  account's ink preserved), server restore filtered to the exact layout/page,
-  restore never overwriting unsynced local ink, status summary, and `tsc
-  --noEmit` clean.
-- `apps/android` — `:reader:testDebugUnitTest` 103 JVM tests, 0 failures (12 new
-  in `InkAnnotationSyncTest`): semantic anchoring (single block vs page, ambiguity
-  falls back to the page), preserved samples/time/pressure, stable
-  anchor-and-page-scoped ids (distinct per layout, revision, account and origin),
-  empty page producing no payload, stroke ceilings keeping the newest strokes,
-  restore replaying the ordered history through the same erase rule (including a
-  page-level eraser restored from a different annotation than the stroke it
-  erases), malformed restored strokes dropped, typed/bounded `restore` envelope (unknown version,
-  missing payload, too many annotations), and the `annotations` envelope
-  including the empty case that becomes tombstones. The unchanged lab module still
-  passes its own 41 JVM tests.
-- Both Gradle variants still assemble (`assembleDebug`, `assembleDebugAndroidTest`
-  baseline and `-PonyxSdk=true`) and the reader instrumentation APK installs.
+  at the acknowledged sequence, replay answered from the log, reused op id with
+  different content refused, a recorded refusal replayed as that refusal,
+  malformed geometry rejected at the boundary, oversized body rejected before
+  parsing, several independent annotations with complete paging, AST block-anchor
+  validation, foreign revision rejected, id relocation rejected, tombstone
+  convergence, no resurrection, cross-owner isolation, disabled account, read-path
+  guards, **the shared native fixture applied and read back byte for byte on a
+  fresh client**, and capture time preserved against a later writer. Whole server
+  suite: 235 tests, of which one pre-existing run-lifecycle timing test
+  (`advances disabled-owner reconciliation past over 25 settled runs`) flaked once
+  under full-suite load and passes twice in isolation; nothing in this increment
+  touches that code path.
+- `apps/web` — 107 vitest tests, 22 of them for the outbox: immutable operation
+  persisted before sending, restart recovery, lost acknowledgement (applied /
+  stale / rejected), reused id, edits during an in-flight request, concurrent
+  drains, storage failure (no `synced`), incomplete snapshot never deleting,
+  stable timestamps, account isolation, revocation, resurrection refusal, paged
+  restore and chunking, deletion of restored ink, exact-prefix rebase in both
+  directions, remote-delete refusal, restore retry, scope separation, status
+  summary, and **the shared native fixture drained as immutable operations with
+  nothing resent on a second drain**.
+- `apps/android` — `:reader:testDebugUnitTest` 21 annotation tests (of 112 reader
+  JVM tests): semantic anchoring, preserved samples/time/pressure, stable
+  anchor/page/epoch identity, empty page as a complete empty snapshot, published
+  ids reused and emptied anchors kept as empty payloads, stable capture timestamps
+  with `updatedAtMs` advancing only on change, refusals for oversized groups,
+  samples, page cardinality and bridge budget (no truncation anywhere), erase-rule
+  replay, strict restore (invalid stroke, duplicates, empty), chunked restore
+  envelope, `synced` envelope, metadata codec round trip, page-name scoping, and
+  **the shared fixture reproduced by the shell encoder**.
+- The fixture itself is checked in at `fixtures/ink/native-annotation-payload.json`
+  and is the same file all three tiers read: the native test proves the encoder
+  still produces it, the server test posts it and restores it byte for byte on a
+  fresh client, the web test drains it through the outbox. That is the
+  native → durable outbox → PostgreSQL → fresh-client path, on synthetic ink,
+  without a human.
 - ADB-driven on the connected physical BOOX Go 10.3 (`C1084226`, `Go103`,
-  firmware `2026-05-19_22-31_4.2-rel_0519_c76f35cef`):
-  `:reader:connectedDebugAndroidTest` — see the run log below.
-
-Recorded in this session:
-
-```
-$ ./gradlew :reader:connectedDebugAndroidTest --console=plain
-Starting 23 tests on Go103 - 12
-Go103 - 12 Tests 23/23 completed. (0 skipped) (0 failed)
-Finished 23 tests on Go103 - 12
-BUILD SUCCESSFUL in 2m 52s
-```
-
-23/23 instrumentation tests pass on the connected device (`org.lemma.app` debug
-variant, synthetic MotionEvents through the real WebView channel). They cover the
-P1.2-C surface (touch routing, coordinate transforms, persistence across page
-navigation and simulated process restart, origin/account isolation, explicit
-Clear, origin restriction) and now run with the annotation builder and the two new
-envelopes compiled into the shell. The annotation payload paths themselves are
-covered by the JVM tests above; driving pen strokes into them on the device would
-require the physical pen, which this session did not use.
+  firmware `2026-05-19_22-31_4.2-rel_0519_c76f35cef`): 24
+  `:reader:connectedDebugAndroidTest` tests pass, including a new
+  `testNativeSnapshotReachesTheChannelAndTheAcknowledgementIsRecorded` that drives
+  a synthetic stroke through the real capture path, waits for the durable
+  confirmation, asserts the `annotations` envelope (`complete`, `emitSeq`,
+  anchor, vectors) arriving in a real WebView page, asserts the metadata file
+  records the page's `synced` acknowledgement, and asserts that sign-out then wipes
+  the acknowledged scope. The existing P1.2-C surface (touch routing, coordinate
+  transforms, persistence across navigation and simulated process restart,
+  origin/account isolation, explicit Clear, origin restriction) still passes, with
+  the logout semantics updated to "preserve what is not yet synchronized".
 
 Also verified: `assembleDebug` + `assembleDebugAndroidTest` for the baseline and
 `-PonyxSdk=true` variants, `npx vite build` for the web app, `tsc --noEmit` for web
@@ -193,10 +276,11 @@ and server, and `eslint` clean on `apps/web/src`, `apps/server/src` and
 (`--end-of-line crlf`, because this checkout is CRLF; the repository-wide
 `format:check` also flags untouched files on a Windows checkout).
 
-Not claimed: physical pen input for this increment (the automated on-device
-checks drive synthetic MotionEvents through the real WebView channel), real
-network conditions beyond the local stack, and multi-device concurrent editing
-beyond the stale/conflict paths above.
+Not claimed: physical pen input for this increment (the automated on-device checks
+drive synthetic strokes through the real capture path and the real WebView
+channel), real network conditions beyond the local stack, multi-device concurrent
+editing beyond the stale/conflict paths above, and the manual panel-refresh and
+palm-rejection checks below.
 
 ## Manual qualification checklist
 
@@ -204,30 +288,35 @@ To be completed by the maintainer in a later session with the device connected.
 Automation must never substitute for this list.
 
 1. [ ] `MANUAL_REQUIRED` — Draw two strokes on two different blocks and one in the
-   margin of a lesson page; expect three annotations on that page (two block
-   anchors, one page anchor) and `Ink pending (N)` briefly, then no pending
-   indicator. Confirm in the server with
-   `select id, layout_id, page_id, seq, deleted from app.ink_annotations where owner_id = '<id>'`.
+       margin of a lesson page; expect three annotations on that page (two block
+       anchors, one page anchor), a brief `Ink pending (N)` and then no pending
+       indicator. Confirm in the server with
+       `select id, layout_id, page_id, seq, deleted from app.ink_annotations where owner_id = '<id>'`.
 2. [ ] `MANUAL_REQUIRED` — Enable airplane mode, draw, force-stop the app, relaunch,
-   disable airplane mode: expect the ink restored locally and the pending
-   annotations acknowledged without duplicate strokes.
+       disable airplane mode: expect the ink restored locally and the pending
+       annotations acknowledged without duplicate strokes.
 3. [ ] `MANUAL_REQUIRED` — Press **Clear ink** (2 steps): expect the ink gone on the
-   device and the page's annotations tombstoned on the server (`deleted = true`),
-   with the tutor conversations on that lesson untouched.
-4. [ ] `MANUAL_REQUIRED` — Sign out, sign in as a second learner, open the same
-   lesson: expect no ink from the first account, and confirm the first account's
-   pending ink was preserved (not synchronized, not exposed).
+       device and the page's annotations tombstoned on the server (`deleted = true`),
+       with the tutor conversations on that lesson untouched. Draw again on the same
+       block afterwards: expect a _new_ annotation id, never the deleted one.
+4. [ ] `MANUAL_REQUIRED` — Sign out with unsynchronized ink (airplane mode), sign in
+       as a second learner, open the same lesson: expect no ink from the first
+       account, and after signing back in as the first learner expect the pending ink
+       still there and then synchronized.
 5. [ ] `MANUAL_REQUIRED` — Confirm a fresh authorized client restores the
-   acknowledged annotations of a page it has never opened on that device.
+       acknowledged annotations of a page it has never opened on that device.
 6. [ ] `MANUAL_REQUIRED` — Physical eraser (if the stylus provides one) and palm
-   rejection: strokes and eraser operations synchronize as recorded, without
-   relocating ink.
+       rejection: strokes and eraser operations synchronize as recorded, without
+       relocating ink.
+7. [ ] `MANUAL_REQUIRED` — Draw while the network is slow (or the server is
+       stopped) and keep drawing: capture must stay responsive, the status line must
+       report the pending work, and the ink must arrive in one piece after recovery.
 
 ## Boundaries
 
 No CRDT, no WebSocket or realtime protocol, no new service, no handwriting
 recognition, vision inference, OCR or P2 work. The capture engine, the reader
-geometry, Ask and native audio are unchanged: the only native changes are one
-payload builder, two typed envelopes and the controller hooks. No generic
-JavaScript bridge was introduced. Raw audio is untouched and still never
-persisted.
+geometry, Ask and native audio are unchanged: the native additions are one payload
+builder, one metadata file per page, two typed envelopes plus one acknowledgement
+envelope, and the controller wiring. No generic JavaScript bridge was introduced.
+Raw audio is untouched and still never persisted.

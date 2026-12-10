@@ -12,6 +12,9 @@ import org.lemma.hardwarelab.InkView
 import org.lemma.hardwarelab.LabLog
 import org.lemma.hardwarelab.Point
 import org.lemma.hardwarelab.Sample
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.lemma.hardwarelab.Tool
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -27,6 +30,32 @@ import java.util.concurrent.atomic.AtomicReference
  * isolation, scoped logout wipe, explicit Clear, and selection resolution.
  */
 class ReaderInkIntegrationTest : TestCase() {
+
+    companion object {
+        /** Test page that stands in for the web app: it records native envelopes and
+         *  acknowledges every annotation snapshot with `synced`. */
+        private val PAGE = """
+            <html><body><script>
+              window.__received = [];
+              window.lemmaInk.addEventListener("message", function (event) {
+                window.__received.push(event.data);
+                var msg;
+                try { msg = JSON.parse(event.data); } catch (e) { return; }
+                if (msg.type === "annotations") {
+                  window.lemmaInk.postMessage(JSON.stringify({
+                    v: 1, type: "synced",
+                    documentId: msg.documentId, revisionId: msg.revisionId,
+                    layoutId: msg.layoutId, pageId: msg.pageId,
+                    emitSeq: msg.emitSeq
+                  }));
+                }
+              });
+              // Native replies are only possible once the page has posted: register
+              // the port the way the web app does on mount. `panel:false` is a no-op.
+              window.lemmaInk.postMessage(JSON.stringify({ v: 1, type: "panel", open: false }));
+            </script></body></html>
+        """.trimIndent()
+    }
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private lateinit var testRoot: File
@@ -241,18 +270,199 @@ class ReaderInkIntegrationTest : TestCase() {
         onMain { restarted.onMessage(InkMessages.In.Clear) }
         assertEquals(0, onMain { restartedInk.sheet.strokes.size })
 
-        // 7. Scoped logout wipes user-1 on originA even after Leave cleared active accountId,
-        //    while leaving user-2 / originB scopes untouched.
+        // 7. Sign-out keeps ink the web app never confirmed, wipes a scope with
+        //    nothing left to synchronize, and never touches another account.
         val user2Dir = InkScope.accountDir(testRoot, originA, "user-2")
+        val user3Dir = InkScope.accountDir(testRoot, originA, "user-3")
         onMain {
             user2Dir.mkdirs()
             File(user2Dir, "keep.json").writeText("{}")
+            // A scope whose ink was fully synchronized has nothing to preserve.
+            user3Dir.mkdirs()
+            File(user3Dir, "keep.json").writeText("{}")
             restarted.onMessage(InkMessages.In.Leave)
             restarted.onMessage(InkMessages.In.Logout("user-1"))
         }
-        waitUntil("user-1 directory wiped on logout") { !user1Dir.exists() }
+        Thread.sleep(500)
+        assertTrue(
+            "ink the web app never confirmed must stay on the device for this account",
+            user1Dir.exists(),
+        )
         assertTrue("user-2 directory must remain untouched", File(user2Dir, "keep.json").exists())
+        onMain {
+            restarted.onMessage(InkMessages.In.Hello("user-3", "doc-9", "rev-9"))
+            restarted.onMessage(pageMsg("page-3"))
+        }
+        waitUntil("user-3 page accepted") { restartedInk.inputEligible }
+        onMain {
+            restarted.onMessage(InkMessages.In.Leave)
+            restarted.onMessage(InkMessages.In.Logout("user-3"))
+        }
+        waitUntil("a synchronized scope is wiped on logout") { !user3Dir.exists() }
         onMain { restarted.onDestroy() }
+    }
+
+    /**
+     * The synchronization pipeline, on device: a synthetic pen stroke becomes a
+     * durable page, the shell emits a complete annotation snapshot over the typed
+     * channel only once that page is durable, the page (standing in for the web
+     * app) answers with `synced`, and that acknowledgement is what makes the scope
+     * safe to wipe on sign-out.
+     */
+    fun testNativeSnapshotReachesTheChannelAndTheAcknowledgementIsRecorded() {
+        val origin = "https://a.example"
+        val log = LabLog()
+        val controllerRef = AtomicReference<ReaderInk>(null)
+
+        // The bridge is attached *before* the page loads, exactly like the reader
+        // shell does, so the page sees window.lemmaInk from its first script.
+        val webView = onMain {
+            WebView(context).apply {
+                settings.javaScriptEnabled = true
+                webViewClient = object : android.webkit.WebViewClient() {
+                    override fun onPageFinished(view: WebView, url: String) = Unit
+                }
+            }
+        }
+        val bridge = onMain {
+            InkBridge(webView, origin, { message -> controllerRef.get()?.onMessage(message) }, { log.event(it) })
+                .also { it.attach() }
+        }
+        onMain { webView.loadDataWithBaseURL("$origin/", PAGE, "text/html", "utf-8", null) }
+        var bridgeReady = false
+        val bridgeDeadline = System.currentTimeMillis() + 15_000
+        while (!bridgeReady && System.currentTimeMillis() < bridgeDeadline) {
+            Thread.sleep(100)
+            bridgeReady = (evalJs(webView, "typeof window.lemmaInk") ?: "").contains("object")
+        }
+        assertTrue("the page exposes the typed channel", bridgeReady)
+        Thread.sleep(300)
+
+        val pageDir = InkScope.accountDir(testRoot, origin, "user-1")
+        val stageRef = AtomicReference<InkStage>(null)
+        val inkRef = AtomicReference<InkView>(null)
+        onMain {
+            val stage = InkStage(context)
+            val content = View(context)
+            lateinit var controller: ReaderInk
+            val view = InkView(context, log) { stroke -> controller.onStroke(stroke) }
+            view.inputEligible = false
+            stage.attach(content, view)
+            stage.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            stage.layout(0, 0, 1000, 2000)
+            controller = ReaderInk(testRoot, stage, bridge, log, origin)
+            stageRef.set(stage)
+            controllerRef.set(controller)
+            inkRef.set(view)
+            controller.start()
+            controller.onResume()
+            controller.onWindowFocus(true)
+            controller.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 ready for capture") { inkRef.get().inputEligible && inkRef.get().geometry != null }
+
+        // One synthetic stroke inside block b1, committed through the same path the
+        // digitizer uses.
+        onMain {
+            val view = inkRef.get()
+            if (view.nativeCandidate) {
+                val geometry = checkNotNull(view.geometry)
+                val start = Point(400f, 200f)
+                val end = Point(600f, 220f)
+                view.commitRaw(
+                    Tool.PEN,
+                    mutableListOf(
+                        Sample(geometry.normalize(start), 100L, 0.5f, start),
+                        Sample(geometry.normalize(end), 116L, 0.5f, end),
+                    ),
+                )
+            } else {
+                val stage = checkNotNull(stageRef.get())
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, 200f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, 600f, 220f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, 220f))
+            }
+        }
+        assertEquals(1, onMain { inkRef.get().sheet.strokes.size })
+
+        // `ready` is posted first; the assertion is about the annotation snapshot.
+        fun snapshots(): List<JSONObject> = received(webView)
+            .map { JSONObject(it) }
+            .filter { it.optString("type") == "annotations" }
+        var snapshots = snapshots()
+        val messageDeadline = System.currentTimeMillis() + 15_000
+        while (snapshots.isEmpty() && System.currentTimeMillis() < messageDeadline) {
+            Thread.sleep(100)
+            snapshots = snapshots()
+        }
+        assertTrue("annotation snapshot reaches the web channel", snapshots.isNotEmpty())
+        val envelope = snapshots.first()
+        assertEquals("annotations", envelope.getString("type"))
+        assertTrue("a snapshot is only emitted once the page is durable", envelope.getBoolean("complete"))
+        assertEquals(1L, envelope.getLong("emitSeq"))
+        assertEquals("page-1", envelope.getString("pageId"))
+        val annotation = envelope.getJSONArray("annotations").getJSONObject(0)
+        val payload = annotation.getJSONObject("payload")
+        assertEquals(InkAnnotationSync.VERSION, payload.getInt("version"))
+        assertEquals("block", payload.getJSONObject("anchor").getString("kind"))
+        assertEquals("b1", payload.getJSONObject("anchor").getString("blockId"))
+        val samples = payload.getJSONArray("strokes").getJSONObject(0).getJSONArray("samples")
+        assertEquals(0.1, samples.getJSONArray(0).getDouble(1), 1e-3)
+        // MotionEvent fixtures carry zero timestamps; the raw path records real ms.
+        assertEquals(if (inkRef.get().nativeCandidate) 100L else 0L, samples.getJSONArray(0).getLong(2))
+        if (inkRef.get().nativeCandidate) {
+            assertEquals(0.5, samples.getJSONArray(0).getDouble(3), 1e-3)
+        } else {
+            assertTrue("the synthetic MotionEvent path records no digitizer pressure", samples.getJSONArray(0).isNull(3))
+        }
+
+        // The page's `synced` reply is the only record that makes the scope safe to
+        // wipe: with it, sign-out clears the account directory.
+        val metaFile = File(
+            InkScope.metaDir(testRoot, origin, "user-1"),
+            InkPageMetaStore.name(
+                checkNotNull(InkGeometry.pageKey("doc-1", "rev-1", "rev1-layout", "page-1")),
+            ) + ".json",
+        )
+        assertTrue("annotation state is durable on the device", metaFile.exists())
+        var acked = false
+        val ackDeadline = System.currentTimeMillis() + 15_000
+        while (!acked && System.currentTimeMillis() < ackDeadline) {
+            Thread.sleep(100)
+            acked = InkPageMetaCodec.decode(metaFile.readText())?.let { it.emitSeq <= it.ackedEmitSeq } == true
+        }
+        assertTrue("the page's acknowledgement is recorded on the device", acked)
+        onMain { controllerRef.get().onMessage(InkMessages.In.Logout("user-1")) }
+        waitUntil("an acknowledged scope is wiped on logout") { !pageDir.exists() }
+        onMain { controllerRef.get().onDestroy() }
+    }
+
+    /** Runs [script] on the WebView thread from the test thread and returns its value. */
+    private fun evalJs(webView: WebView, script: String): String? {
+        val raw = AtomicReference<String>(null)
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            webView.evaluateJavascript(script) { value ->
+                raw.set(value)
+                latch.countDown()
+            }
+        }
+        if (!latch.await(10, TimeUnit.SECONDS)) return null
+        return raw.get()
+    }
+
+    /** Envelopes the page received from the shell, decoded from its own record. */
+    private fun received(webView: WebView): List<String> {
+        val value = evalJs(webView, "JSON.stringify(window.__received)") ?: return emptyList()
+        // evaluateJavascript answers with a JSON string literal holding the array.
+        val inner = (JSONTokener(value).nextValue() as? String) ?: return emptyList()
+        if (inner.isBlank() || inner == "[]") return emptyList()
+        val array = JSONArray(inner)
+        return (0 until array.length()).map { array.getString(it) }
     }
 
     fun testWebViewBridgeOnlyInjectedForConfiguredOrigin() {

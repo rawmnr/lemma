@@ -17,11 +17,13 @@ import org.json.JSONObject
 internal object InkMessages {
 
     const val VERSION = 1
-    const val MAX_MESSAGE_BYTES = 256 * 1024
+
+    /** Mirrors the web bridge limit: one page snapshot or restore chunk always fits. */
+    const val MAX_MESSAGE_BYTES = 192 * 1024
     const val MAX_BLOCKS = 512
     const val MAX_ID_CHARS = 128
     const val MAX_TEXT_CHARS = 200
-    const val MAX_ANNOTATIONS = InkAnnotationSync.MAX_ANNOTATIONS
+    const val MAX_RESTORE_ANNOTATIONS = InkAnnotationSync.MAX_RESTORE_ANNOTATIONS
 
     /** Block box is page-normalized [left, top, right, bottom] in 0..1. */
     data class BlockMsg(val id: String, val text: String, val box: List<Double>)
@@ -57,14 +59,25 @@ internal object InkMessages {
         /** Explicit sign-out: the scoped local ink is wiped (mirrors browser-storage cleanup). */
         data class Logout(val accountId: String? = null) : In
 
-        /** P1.2-D1: acknowledged server annotations for one exact page identity.
-         *  Applied only when the page matches and holds no local ink. */
+        /** P1.2-D1: acknowledged server annotations for one exact page identity, in
+         *  chunks. Applied only when the page matches, holds no local ink, and the
+         *  chunk marked [last] arrives: a partial restore is never applied. */
         data class Restore(
             val documentId: String,
             val revisionId: String,
             val layoutId: String,
             val pageId: String,
             val docs: List<RestoreDoc>,
+            val last: Boolean,
+        ) : In
+
+        /** P1.2-D1: the web app durably queued native snapshot [emitSeq] of this page. */
+        data class Synced(
+            val documentId: String,
+            val revisionId: String,
+            val layoutId: String,
+            val pageId: String,
+            val emitSeq: Long,
         ) : In
     }
 
@@ -79,12 +92,16 @@ internal object InkMessages {
         data class InkState(val enabled: Boolean, val reason: String?) : Out
         data class Error(val message: String) : Out
 
-        /** P1.2-D1: local annotation payloads of the current page (empty after a Clear). */
+        /** P1.2-D1: local annotation payloads of the current page. [complete] is true
+         *  only when the shell encoded the whole page, so the receiver never infers a
+         *  deletion from a partial snapshot; [emitSeq] is echoed back as `synced`. */
         data class Annotations(
             val documentId: String,
             val revisionId: String,
             val layoutId: String,
             val pageId: String,
+            val complete: Boolean,
+            val emitSeq: Long,
             val docs: List<Doc>,
         ) : Out
 
@@ -118,6 +135,7 @@ internal object InkMessages {
             "panel" -> In.Panel(root.optBoolean("open", false))
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
             "restore" -> parseRestore(root)
+            "synced" -> parseSynced(root)
             else -> throw Reject("unknown type '${root.optString("type")}'")
         }
     }
@@ -125,7 +143,9 @@ internal object InkMessages {
     /** Bounded, typed restore envelope: unknown shapes never reach the engine. */
     private fun parseRestore(root: JSONObject): In {
         val array = root.optJSONArray("annotations") ?: throw Reject("annotations missing")
-        if (array.length() > MAX_ANNOTATIONS) throw Reject("more than $MAX_ANNOTATIONS annotations")
+        if (array.length() > MAX_RESTORE_ANNOTATIONS) {
+            throw Reject("more than $MAX_RESTORE_ANNOTATIONS annotations in one chunk")
+        }
         val docs = (0 until array.length()).map { index ->
             val entry = array.optJSONObject(index) ?: throw Reject("annotation $index is not an object")
             val payload = entry.optJSONObject("payload")
@@ -149,6 +169,20 @@ internal object InkMessages {
             id(root, "layoutId"),
             id(root, "pageId"),
             docs,
+            root.optBoolean("last", false),
+        )
+    }
+
+    /** Bounded confirmation envelope: echoes back the snapshot number it accepted. */
+    private fun parseSynced(root: JSONObject): In {
+        val emitSeq = root.optLong("emitSeq", -1L)
+        if (emitSeq < 0) throw Reject("emitSeq missing or negative")
+        return In.Synced(
+            id(root, "documentId"),
+            id(root, "revisionId"),
+            id(root, "layoutId"),
+            id(root, "pageId"),
+            emitSeq,
         )
     }
 
@@ -223,6 +257,8 @@ internal object InkMessages {
             .put("v", VERSION).put("type", "annotations")
             .put("documentId", out.documentId).put("revisionId", out.revisionId)
             .put("layoutId", out.layoutId).put("pageId", out.pageId)
+            .put("complete", out.complete)
+            .put("emitSeq", out.emitSeq)
             .put("annotations", JSONArray(out.docs.map { doc ->
                 JSONObject().put("id", doc.id).put("payload", doc.payload)
             }))

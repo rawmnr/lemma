@@ -20,6 +20,51 @@ const MIGRATIONS_DIR = join(
 
 const superUrl = process.env["TEST_DATABASE_URL"];
 
+/**
+ * Deterministic synthetic-pen fixture emitted by the native encoder
+ * (apps/android/reader) and replayed here, so the shell, the outbox and the
+ * server agree on the exact bytes: vectors, tools, order, timestamps, anchor.
+ */
+interface NativeFixture {
+  page: {
+    documentId: string;
+    revisionId: string;
+    layoutId: string;
+    pageId: string;
+  };
+  annotations: {
+    annotationId: string;
+    payload: {
+      version: 1;
+      anchor: { kind: "page" } | { kind: "block"; blockId: string };
+      strokes: {
+        id: string;
+        tool: "pen" | "eraser";
+        order: number;
+        samples: unknown[];
+      }[];
+      createdAtMs: number;
+      updatedAtMs: number;
+    };
+  }[];
+}
+
+const NATIVE_FIXTURE: NativeFixture = JSON.parse(
+  readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+      "..",
+      "..",
+      "fixtures",
+      "ink",
+      "native-annotation-payload.json",
+    ),
+    "utf8",
+  ),
+) as NativeFixture;
+
 function connString(
   url: URL,
   database: string,
@@ -31,6 +76,42 @@ function connString(
   if (user !== undefined) u.username = encodeURIComponent(user);
   if (password !== undefined) u.password = encodeURIComponent(password);
   return u.toString();
+}
+
+interface AckBody {
+  acks?: {
+    opId: string;
+    annotationId: string;
+    outcome: string;
+    seq: number;
+    reason: string | null;
+    replayed: boolean;
+  }[];
+  error?: string;
+  message?: string;
+}
+
+interface PageBody {
+  annotations?: {
+    id: string;
+    seq: number;
+    deleted: boolean;
+    layoutId: string;
+    pageId: string;
+    payload: {
+      version: number;
+      anchor: { kind: "page" } | { kind: "block"; blockId: string };
+      strokes: {
+        id: string;
+        tool: string;
+        order: number;
+        samples: unknown[];
+      }[];
+      createdAtMs: number;
+      updatedAtMs: number;
+    } | null;
+  }[];
+  nextAfter?: string | null;
 }
 
 describe.skipIf(!superUrl)(
@@ -89,8 +170,8 @@ describe.skipIf(!superUrl)(
         values,
       );
 
-    // The session stub reads the mutable variables so one app instance can be
-    // exercised as two accounts and as a disabled/banned account.
+    // The session stub reads mutable state so one app instance can be exercised as
+    // two accounts (isolation) and as a disabled account.
     let currentUser: string | null = ownerId;
 
     function stubAuth(): Auth {
@@ -135,6 +216,17 @@ describe.skipIf(!superUrl)(
 
     let inkApp: ReturnType<typeof createApp>;
 
+    const penStrokes = (count = 1) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `stroke-${index}`,
+        tool: "pen" as const,
+        order: index,
+        samples: [
+          [0.1 + index * 0.01, 0.2, 0, 0.55],
+          [0.18 + index * 0.01, 0.26, 9, 0.6],
+        ],
+      }));
+
     const putOp = (
       overrides: Partial<{
         opId: string;
@@ -142,39 +234,24 @@ describe.skipIf(!superUrl)(
         annotationId: string;
         layoutId: string;
         pageId: string;
-        samples: unknown;
+        documentId: string;
+        revisionId: string;
+        payload: Record<string, unknown>;
       }> = {},
     ) => ({
       opId: overrides.opId ?? randomUUID(),
       kind: "put" as const,
       ...page,
+      documentId: overrides.documentId ?? page.documentId,
+      revisionId: overrides.revisionId ?? page.revisionId,
       layoutId: overrides.layoutId ?? page.layoutId,
       pageId: overrides.pageId ?? page.pageId,
       annotationId: overrides.annotationId ?? annotationId,
       baseSeq: overrides.baseSeq ?? 0,
-      payload: {
+      payload: overrides.payload ?? {
         version: 1,
         anchor: { kind: "block" as const, blockId },
-        strokes: [
-          {
-            id: "stroke-1",
-            tool: "pen" as const,
-            order: 0,
-            samples: overrides.samples ?? [
-              [0.12, 0.2, 0, 0.55],
-              [0.18, 0.26, 9, 0.6],
-            ],
-          },
-          {
-            id: "stroke-2",
-            tool: "eraser" as const,
-            order: 1,
-            samples: [
-              [0.15, 0.23, 0, null],
-              [0.2, 0.3, 7, null],
-            ],
-          },
-        ],
+        strokes: penStrokes(),
         createdAtMs: 1_000,
         updatedAtMs: 2_000,
       },
@@ -200,36 +277,37 @@ describe.skipIf(!superUrl)(
       });
       return {
         status: response.status,
-        body: (await response.json()) as {
-          acks?: {
-            opId: string;
-            annotationId: string;
-            outcome: string;
-            seq: number;
-            reason: string | null;
-          }[];
-          error?: string;
-        },
+        body: (await response.json()) as AckBody,
       };
     };
 
-    const list = async (document = documentId, revision = revisionId) => {
-      const response = await inkApp.request(
-        `/api/ink/annotations?documentId=${document}&revisionId=${revision}`,
-      );
+    const pageQuery = (scope = page, extra = "") =>
+      `/api/ink/annotations?documentId=${scope.documentId}&revisionId=${scope.revisionId}&layoutId=${scope.layoutId}&pageId=${scope.pageId}${extra}`;
+
+    const list = async (scope = page, extra = "") => {
+      const response = await inkApp.request(pageQuery(scope, extra));
       return {
         status: response.status,
-        body: (await response.json()) as {
-          annotations?: {
-            id: string;
-            seq: number;
-            deleted: boolean;
-            layoutId: string;
-            pageId: string;
-            payload: { strokes: { id: string }[] } | null;
-          }[];
-        },
+        body: (await response.json()) as PageBody,
       };
+    };
+
+    /** Reads every page of one page identity, proving nothing is truncated. */
+    const listAll = async (scope = page) => {
+      const all: NonNullable<PageBody["annotations"]> = [];
+      let after: string | null = null;
+      for (let guard = 0; guard < 40; guard += 1) {
+        const extra =
+          after === null
+            ? "&limit=5"
+            : `&limit=5&after=${encodeURIComponent(after)}`;
+        const result = await list(scope, extra);
+        expect(result.status).toBe(200);
+        all.push(...(result.body.annotations ?? []));
+        after = result.body.nextAfter ?? null;
+        if (after === null) return all;
+      }
+      throw new Error("pagination did not terminate");
     };
 
     beforeAll(async () => {
@@ -308,7 +386,6 @@ describe.skipIf(!superUrl)(
         "lemma-test-ink-app",
       );
 
-      // The ink fixture needs an owner user plus one immutable published revision.
       const superOwner = new Client({
         connectionString: connString(parsed, dbName),
       });
@@ -324,6 +401,7 @@ describe.skipIf(!superUrl)(
       } finally {
         await superOwner.end();
       }
+      // One immutable published revision whose AST contains exactly one block id.
       await asOwner(
         `INSERT INTO app.agent_runs (id, owner_id, run_type, idempotency_key, request)
        VALUES ($1, $2, 'diagnostic', $3, $4)`,
@@ -381,8 +459,7 @@ describe.skipIf(!superUrl)(
     it("requires an authenticated session", async () => {
       currentUser = null;
       try {
-        const result = await post([putOp()]);
-        expect(result.status).toBe(401);
+        expect((await post([putOp()])).status).toBe(401);
       } finally {
         currentUser = ownerId;
       }
@@ -395,115 +472,180 @@ describe.skipIf(!superUrl)(
         outcome: "applied",
         seq: 1,
         annotationId,
+        replayed: false,
       });
 
-      const listed = await list();
-      expect(listed.status).toBe(200);
-      expect(listed.body.annotations).toHaveLength(1);
-      expect(listed.body.annotations?.[0]).toMatchObject({
+      const listed = await listAll();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
         id: annotationId,
         seq: 1,
         deleted: false,
-        layoutId: page.layoutId,
-        pageId: page.pageId,
       });
-      expect(
-        listed.body.annotations?.[0]?.payload?.strokes.map((s) => s.id),
-      ).toEqual(["stroke-1", "stroke-2"]);
+      expect(listed[0]?.payload?.strokes.map((s) => s.id)).toEqual([
+        "stroke-0",
+      ]);
 
       const second = await post([putOp({ baseSeq: 1 })]);
       expect(second.body.acks?.[0]).toMatchObject({
         outcome: "applied",
         seq: 2,
       });
-      expect((await list()).body.annotations?.[0]?.seq).toBe(2);
+      expect((await listAll())[0]?.seq).toBe(2);
     });
 
-    it("returns the recorded acknowledgement for a repeated operation id", async () => {
+    it("replays an applied operation from the log without applying it twice", async () => {
       const opId = randomUUID();
-      const first = await post([putOp({ opId, baseSeq: 2 })]);
+      const op = putOp({ opId, baseSeq: 2 });
+      const first = await post([op]);
       expect(first.body.acks?.[0]).toMatchObject({
         outcome: "applied",
         seq: 3,
+        replayed: false,
       });
-      const replay = await post([putOp({ opId, baseSeq: 2 })]);
+      const replay = await post([op]);
       expect(replay.status).toBe(200);
       expect(replay.body.acks?.[0]).toMatchObject({
-        outcome: "duplicate",
+        outcome: "applied",
         seq: 3,
+        replayed: true,
       });
-      // No second application: the stored sequence did not advance again.
-      expect((await list()).body.annotations?.[0]?.seq).toBe(3);
+      expect((await listAll())[0]?.seq).toBe(3);
+    });
+
+    it("rejects a reused operation id carrying different content", async () => {
+      const opId = randomUUID();
+      const first = putOp({ opId, baseSeq: 3 });
+      expect((await post([first])).body.acks?.[0]).toMatchObject({
+        outcome: "applied",
+        seq: 4,
+      });
+      // Same id, different bytes (an extra stroke): must never be applied again.
+      const mutated = putOp({
+        opId,
+        baseSeq: 3,
+        payload: {
+          version: 1,
+          anchor: { kind: "block", blockId },
+          strokes: penStrokes(2),
+          createdAtMs: 1_000,
+          updatedAtMs: 3_000,
+        },
+      });
+      const reused = await post([mutated]);
+      expect(reused.body.acks?.[0]).toMatchObject({
+        outcome: "rejected",
+        seq: 0,
+        replayed: true,
+        reason: "Operation id reused with different content.",
+      });
+      const stored = (await listAll())[0]!;
+      expect(stored.seq).toBe(4);
+      expect(stored.payload?.strokes).toHaveLength(1);
+    });
+
+    it("replays a recorded stale or rejected refusal as that refusal, never as success", async () => {
+      const staleOp = putOp({ baseSeq: 1 });
+      const staleFirst = await post([staleOp]);
+      expect(staleFirst.body.acks?.[0]).toMatchObject({
+        outcome: "stale",
+        seq: 4,
+        replayed: false,
+      });
+      const staleReplay = await post([staleOp]);
+      expect(staleReplay.body.acks?.[0]).toMatchObject({
+        outcome: "stale",
+        seq: 4,
+        replayed: true,
+      });
+
+      const rejectedOp = putOp({
+        documentId: randomUUID(),
+        revisionId: randomUUID(),
+      });
+      expect((await post([rejectedOp])).body.acks?.[0]).toMatchObject({
+        outcome: "rejected",
+        replayed: false,
+      });
+      const rejectedReplay = await post([rejectedOp]);
+      expect(rejectedReplay.body.acks?.[0]).toMatchObject({
+        outcome: "rejected",
+        replayed: true,
+        reason: "Unknown document revision for this account.",
+      });
     });
 
     it("refuses a stale write and keeps the newer stored version", async () => {
       const stale = await post([putOp({ baseSeq: 1 })]);
-      expect(stale.status).toBe(200);
       expect(stale.body.acks?.[0]).toMatchObject({
         outcome: "stale",
-        seq: 3,
+        seq: 4,
         reason: "Newer annotation version on the server.",
       });
-      expect((await list()).body.annotations?.[0]?.seq).toBe(3);
+      expect((await listAll())[0]?.seq).toBe(4);
     });
 
     it("refuses a destructive operation aimed at a newer version", async () => {
-      const conflicting = await post([deleteOp(2)]);
+      const conflicting = await post([deleteOp(3)]);
       expect(conflicting.body.acks?.[0]).toMatchObject({
         outcome: "stale",
-        seq: 3,
+        seq: 4,
       });
-      const kept = await list();
-      expect(kept.body.annotations?.[0]?.deleted).toBe(false);
-      expect(kept.body.annotations?.[0]?.payload).not.toBeNull();
+      const kept = (await listAll())[0]!;
+      expect(kept.deleted).toBe(false);
+      expect(kept.payload).not.toBeNull();
     });
 
     it("tombstones at the acknowledged sequence and converges on repeats", async () => {
-      const removed = await post([deleteOp(3)]);
+      const removed = await post([deleteOp(4)]);
       expect(removed.body.acks?.[0]).toMatchObject({
         outcome: "applied",
-        seq: 4,
+        seq: 5,
       });
-      const listed = await list();
-      expect(listed.body.annotations?.[0]).toMatchObject({
-        seq: 4,
-        deleted: true,
-      });
-      expect(listed.body.annotations?.[0]?.payload).toBeNull();
+      const listed = (await listAll())[0]!;
+      expect(listed).toMatchObject({ seq: 5, deleted: true });
+      expect(listed.payload).toBeNull();
 
-      const again = await post([deleteOp(4)]);
+      const again = await post([deleteOp(5)]);
       expect(again.body.acks?.[0]).toMatchObject({
         outcome: "applied",
-        seq: 4,
-      });
-      expect((await list()).body.annotations?.[0]?.seq).toBe(4);
-    });
-
-    it("restores a later client from the server after deletion, then accepts an explicit rewrite", async () => {
-      const rewrite = await post([putOp({ baseSeq: 4 })]);
-      expect(rewrite.body.acks?.[0]).toMatchObject({
-        outcome: "applied",
         seq: 5,
       });
-      const listed = await list();
-      expect(listed.body.annotations?.[0]).toMatchObject({
-        seq: 5,
-        deleted: false,
-      });
-      expect(listed.body.annotations?.[0]?.payload?.strokes).toHaveLength(2);
+      expect((await listAll())[0]?.seq).toBe(5);
     });
 
-    it("keeps several independent annotations on one page", async () => {
-      const second = randomUUID();
-      const result = await post([putOp({ annotationId: second })]);
-      expect(result.body.acks?.[0]).toMatchObject({
-        outcome: "applied",
-        seq: 1,
+    it("never resurrects a tombstoned annotation", async () => {
+      const resurrect = await post([putOp({ baseSeq: 5 })]);
+      expect(resurrect.body.acks?.[0]).toMatchObject({
+        outcome: "rejected",
+        seq: 0,
+        reason:
+          "Annotation is deleted; new ink needs a new annotation identity.",
       });
-      const listed = await list();
-      expect(listed.body.annotations?.map((a) => a.id).sort()).toEqual(
-        [annotationId, second].sort(),
-      );
+      expect((await listAll())[0]).toMatchObject({ deleted: true, seq: 5 });
+    });
+
+    it("keeps several independent annotations on one page and pages the listing completely", async () => {
+      const ids: string[] = [];
+      for (let index = 0; index < 12; index += 1) {
+        const id = randomUUID();
+        ids.push(id);
+        const result = await post([putOp({ annotationId: id })]);
+        expect(result.body.acks?.[0]).toMatchObject({
+          outcome: "applied",
+          seq: 1,
+        });
+      }
+      const all = await listAll();
+      expect(all).toHaveLength(13); // 12 new + the tombstoned original
+      for (const id of ids) expect(all.some((a) => a.id === id)).toBe(true);
+      // A default page is bounded and advertises more: nothing is silently lost.
+      const firstPage = await list(page);
+      expect(firstPage.body.annotations).toHaveLength(13);
+      expect(firstPage.body.nextAfter).toBeNull();
+      const limited = await list(page, "&limit=5");
+      expect(limited.body.annotations).toHaveLength(5);
+      expect(limited.body.nextAfter).not.toBeNull();
     });
 
     it("applies a mixed batch in request order", async () => {
@@ -518,15 +660,52 @@ describe.skipIf(!superUrl)(
         "stale",
         "applied",
       ]);
-      expect(result.body.acks?.map((a) => a.seq)).toEqual([1, 5, 6]);
+      // The third operation is a repeated tombstone at its acknowledged version:
+      // converged, so it stays at 5 instead of bumping the sequence again.
+      expect(result.body.acks?.map((a) => a.seq)).toEqual([1, 5, 5]);
+    });
+
+    it("validates the block anchor against the immutable revision AST", async () => {
+      const unknownBlock = await post([
+        putOp({
+          annotationId: randomUUID(),
+          payload: {
+            version: 1,
+            anchor: { kind: "block", blockId: randomUUID() },
+            strokes: penStrokes(),
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+          },
+        }),
+      ]);
+      expect(unknownBlock.body.acks?.[0]).toMatchObject({
+        outcome: "rejected",
+        reason: "Block anchor is not part of this revision.",
+      });
+      const pageAnchor = await post([
+        putOp({
+          annotationId: randomUUID(),
+          payload: {
+            version: 1,
+            anchor: { kind: "page" },
+            strokes: penStrokes(),
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+          },
+        }),
+      ]);
+      expect(pageAnchor.body.acks?.[0]).toMatchObject({
+        outcome: "applied",
+        seq: 1,
+      });
     });
 
     it("rejects an operation pinned to another owner's document revision", async () => {
-      const foreign = {
-        ...putOp({ annotationId: randomUUID() }),
+      const foreign = putOp({
+        annotationId: randomUUID(),
         documentId: randomUUID(),
         revisionId: randomUUID(),
-      };
+      });
       const result = await post([foreign]);
       expect(result.body.acks?.[0]).toMatchObject({
         outcome: "rejected",
@@ -543,24 +722,50 @@ describe.skipIf(!superUrl)(
       });
     });
 
-    it("rejects malformed geometry and oversized payloads at the boundary", async () => {
+    it("rejects malformed geometry before anything is stored", async () => {
       const outside = await post([
-        putOp({ samples: [[1.5, 0.2, 0, 0.5]] as unknown }),
+        putOp({
+          annotationId: randomUUID(),
+          payload: {
+            version: 1,
+            anchor: { kind: "page" },
+            strokes: [
+              {
+                id: "s-x",
+                tool: "pen",
+                order: 0,
+                samples: [[1.5, 0.2, 0, 0.5]],
+              },
+            ],
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+          },
+        }),
       ]);
       expect(outside.status).toBe(400);
       expect(outside.body.error).toBe("VALIDATION_ERROR");
+      expect((await post([])).status).toBe(400);
+    });
 
-      const empty = await post([]);
-      expect(empty.status).toBe(400);
+    it("bounds the request body before parsing it", async () => {
+      const response = await inkApp.request("/api/ink/operations", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+        },
+        body: JSON.stringify({ ops: [], padding: "x".repeat(1_100_000) }),
+      });
+      expect(response.status).toBe(413);
+      expect(((await response.json()) as { error: string }).error).toBe(
+        "REQUEST_TOO_LARGE",
+      );
     });
 
     it("isolates owners: another account sees nothing and cannot write", async () => {
       currentUser = otherOwnerId;
       try {
-        const listed = await list();
-        expect(listed.status).toBe(200);
-        expect(listed.body.annotations).toEqual([]);
-
+        expect((await list(page)).body.annotations).toEqual([]);
         const write = await post([putOp({ annotationId: randomUUID() })]);
         expect(write.body.acks?.[0]).toMatchObject({
           outcome: "rejected",
@@ -572,8 +777,6 @@ describe.skipIf(!superUrl)(
     });
 
     it("refuses to synchronize for a disabled account", async () => {
-      // lockUserBanned reads the account row, so the disable is applied for real
-      // and restored afterwards.
       const admin = new Client({
         connectionString: connString(new URL(superUrl!), dbName),
       });
@@ -595,11 +798,125 @@ describe.skipIf(!superUrl)(
       }
     });
 
-    it("requires document and revision ids on the read path", async () => {
-      const response = await inkApp.request(
-        "/api/ink/annotations?documentId=nope",
+    it("restores a deterministic native snapshot byte for byte on a fresh client", async () => {
+      const nativePage = {
+        documentId,
+        revisionId,
+        layoutId: "layout-native",
+        pageId: "page-native",
+      };
+      const expected = NATIVE_FIXTURE.annotations.map((annotation) => ({
+        id: annotation.annotationId,
+        payload: {
+          ...annotation.payload,
+          anchor:
+            annotation.payload.anchor.kind === "block"
+              ? { kind: "block" as const, blockId }
+              : { kind: "page" as const },
+        },
+      }));
+      const ops = expected.map((annotation) =>
+        putOp({
+          annotationId: annotation.id,
+          layoutId: nativePage.layoutId,
+          pageId: nativePage.pageId,
+          payload: annotation.payload,
+        }),
       );
-      expect(response.status).toBe(400);
+
+      const applied = await post(ops);
+      expect(applied.status).toBe(200);
+      expect(applied.body.acks?.map((ack) => ack.outcome)).toEqual([
+        "applied",
+        "applied",
+      ]);
+      expect(applied.body.acks?.map((ack) => ack.seq)).toEqual([1, 1]);
+
+      // A fresh authorized client (a new app instance, no local state) reads the
+      // page back and gets the native vectors unchanged.
+      const freshClient = buildApp();
+      const listed = await freshClient.request(pageQuery(nativePage));
+      expect(listed.status).toBe(200);
+      const body = (await listed.json()) as PageBody;
+      expect(body.nextAfter).toBeNull();
+      const restored = (body.annotations ?? []).map((annotation) => ({
+        id: annotation.id,
+        payload: annotation.payload,
+      }));
+      expect(restored).toHaveLength(expected.length);
+      for (const annotation of expected) {
+        const stored = restored.find(
+          (candidate) => candidate.id === annotation.id,
+        );
+        expect(stored?.payload).toStrictEqual(annotation.payload);
+      }
+
+      // Replaying the identical operations (a lost acknowledgement) is answered from
+      // the operation log and changes nothing.
+      const replay = await post(ops);
+      expect(
+        replay.body.acks?.every(
+          (ack) => ack.replayed && ack.outcome === "applied",
+        ),
+      ).toBe(true);
+      const afterReplay = await list(nativePage);
+      expect(
+        afterReplay.body.annotations?.map((annotation) => annotation.seq),
+      ).toEqual([1, 1]);
+    });
+
+    it("keeps the earliest capture time when a later writer re-sends an annotation", async () => {
+      const scope = {
+        documentId,
+        revisionId,
+        layoutId: "layout-time",
+        pageId: "page-time",
+      };
+      const id = randomUUID();
+      const payload = {
+        version: 1 as const,
+        anchor: { kind: "page" as const },
+        strokes: penStrokes(),
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_500,
+      };
+      const first = await post([
+        putOp({ annotationId: id, ...scope, payload }),
+      ]);
+      expect(first.body.acks?.[0]).toMatchObject({
+        outcome: "applied",
+        seq: 1,
+      });
+
+      const later = await post([
+        putOp({
+          annotationId: id,
+          ...scope,
+          baseSeq: 1,
+          payload: {
+            ...payload,
+            strokes: penStrokes(2),
+            createdAtMs: 1_700_000_900_000,
+            updatedAtMs: 1_700_000_900_000,
+          },
+        }),
+      ]);
+      expect(later.body.acks?.[0]).toMatchObject({
+        outcome: "applied",
+        seq: 2,
+      });
+      const stored = (await list(scope)).body.annotations?.[0];
+      // Capture time belongs to the identity: a late writer cannot move it forward.
+      expect(stored?.payload?.createdAtMs).toBe(1_700_000_000_000);
+      expect(stored?.payload?.strokes).toHaveLength(2);
+    });
+
+    it("requires a complete page identity and a valid cursor on the read path", async () => {
+      const missing = await inkApp.request(
+        `/api/ink/annotations?documentId=${documentId}&revisionId=${revisionId}`,
+      );
+      expect(missing.status).toBe(400);
+      expect((await list(page, "&after=not-a-uuid")).status).toBe(400);
     });
   },
 );

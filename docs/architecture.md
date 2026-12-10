@@ -34,11 +34,16 @@ acknowledged `baseSeq`. `app.ink_annotations` pins the identity with composite
 foreign keys to the immutable revision, applies owner-only FORCE RLS, and bumps
 `seq` only when the operation's `baseSeq` matches, so a stale write or a
 conflicting deletion is refused rather than silently overwriting newer ink;
-`app.ink_operations` records each acknowledgement so a repeated operation returns
-the original result instead of applying twice. The web app keeps the durable
-account-scoped outbox and does all network work; native only posts page
-annotation snapshots and applies an acknowledged `restore` envelope for the same
-page identity when it holds no local ink. No CRDT, realtime channel or second
+`app.ink_operations` records the canonical fingerprint of each request and the
+acknowledgement it produced, so a repeated operation returns its original result
+instead of applying twice and a reused operation id with different content is
+refused. The web app keeps the durable account-scoped outbox and does all network
+work; native posts a page's annotation snapshot only once that page is durably
+stored, numbers the snapshot, and applies an acknowledged `restore` envelope in
+chunks, atomically, for the same page identity when it holds no local ink. Limits
+(payload, page snapshot, restore chunk, batch, request body) are aligned across
+contract, native builder, bridge, client and server, and exceeding one is a
+visible refusal rather than a truncation. No CRDT, realtime channel or second
 service exists: the protocol is an idempotent log with optimistic concurrency.
 
 ## Learner state (P2)

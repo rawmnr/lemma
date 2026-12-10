@@ -30,9 +30,11 @@ declare global {
   }
 }
 
+/** One bridge message must stay bounded; the contract bounds are shared with native. */
+export const MAX_MESSAGE_CHARS = 192 * 1024;
+
 const VERSION = 1;
 const MAX_BLOCKS = 512;
-const MAX_MESSAGE_CHARS = 256 * 1024;
 
 export interface InkBlockMsg {
   id: string;
@@ -75,6 +77,18 @@ export type InkInMessage =
       pageId: string;
       /** Server-acknowledged annotations for exactly this page identity. */
       annotations: NativeAnnotationMsg[];
+      /** True on the final chunk: native applies the accumulated page atomically. */
+      last: boolean;
+    }
+  | {
+      v: 1;
+      type: "synced";
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+      /** The native snapshot number this client durably accepted. */
+      emitSeq: number;
     };
 
 /** One annotation as the native side emits/accepts it; `payload` is validated by annotationSync. */
@@ -98,6 +112,10 @@ export type InkOutMessage =
       revisionId: string;
       layoutId: string;
       pageId: string;
+      /** True when the shell encoded the whole page (nothing was dropped). */
+      complete: boolean;
+      /** Monotonic per page snapshot number, echoed back by `sendSynced`. */
+      emitSeq: number;
       /** Local annotation snapshots of the current page (P1.2-D1). */
       annotations: NativeAnnotationMsg[];
     };
@@ -112,7 +130,12 @@ export function inkBridgeAvailable(): boolean {
 function post(message: InkInMessage): void {
   if (!inkBridgeAvailable()) return;
   const raw = JSON.stringify(message);
-  if (raw.length > MAX_MESSAGE_CHARS) return;
+  if (raw.length > MAX_MESSAGE_CHARS) {
+    // Never drop an envelope silently: the caller must surface it.
+    throw new RangeError(
+      `The '${message.type}' message exceeds the ${MAX_MESSAGE_CHARS}-character bridge limit.`,
+    );
+  }
   try {
     window.lemmaInk?.postMessage(raw);
   } catch {
@@ -259,6 +282,7 @@ export interface RestoreInput {
   layoutId: string;
   pageId: string;
   annotations: NativeAnnotationMsg[];
+  last: boolean;
 }
 
 /**
@@ -268,14 +292,22 @@ export interface RestoreInput {
  * ink is never relocated onto another layout identity.
  */
 export function sendRestore(input: RestoreInput): void {
+  // The caller chunks the page (see restoreChunks): this function never clips a
+  // chunk, it refuses one that would not fit instead.
   const annotations: NativeAnnotationMsg[] = [];
   for (const annotation of input.annotations) {
-    if (typeof annotation.id !== "string" || !annotation.id) continue;
-    if (!annotation.payload || typeof annotation.payload !== "object") continue;
+    if (typeof annotation.id !== "string" || !annotation.id) {
+      throw new Error("restore chunk carries an annotation without an id");
+    }
+    if (!annotation.payload || typeof annotation.payload !== "object") {
+      throw new Error("restore chunk carries an annotation without a payload");
+    }
     annotations.push({ id: annotation.id, payload: annotation.payload });
-    if (annotations.length >= MAX_NATIVE_ANNOTATIONS) break;
   }
-  if (annotations.length === 0) return;
+  if (annotations.length > MAX_NATIVE_ANNOTATIONS) {
+    throw new Error("restore chunk is larger than the bridge allows");
+  }
+  if (annotations.length === 0 && !input.last) return;
   post({
     v: VERSION,
     type: "restore",
@@ -284,6 +316,25 @@ export function sendRestore(input: RestoreInput): void {
     layoutId: input.layoutId,
     pageId: input.pageId,
     annotations,
+    last: input.last,
+  });
+}
+
+/**
+ * Confirms that this client durably accepted native snapshot `emitSeq`. The
+ * shell uses it to know which local ink is safe to drop on logout.
+ */
+export function sendSynced(
+  input: Omit<RestoreInput, "annotations" | "last"> & { emitSeq: number },
+): void {
+  post({
+    v: VERSION,
+    type: "synced",
+    documentId: input.documentId,
+    revisionId: input.revisionId,
+    layoutId: input.layoutId,
+    pageId: input.pageId,
+    emitSeq: input.emitSeq,
   });
 }
 
@@ -337,6 +388,15 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
       const ids = ["documentId", "revisionId", "layoutId", "pageId"] as const;
       if (!ids.every((key) => typeof msg[key] === "string" && msg[key]))
         return null;
+      if (typeof msg["complete"] !== "boolean") return null;
+      const emitSeq = msg["emitSeq"];
+      if (
+        typeof emitSeq !== "number" ||
+        !Number.isInteger(emitSeq) ||
+        emitSeq < 0
+      ) {
+        return null;
+      }
       if (!Array.isArray(msg["annotations"])) return null;
       if (msg["annotations"].length > MAX_NATIVE_ANNOTATIONS) return null;
       const annotations: NativeAnnotationMsg[] = [];
@@ -352,6 +412,7 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
         }
         annotations.push({ id: candidate.id, payload: candidate.payload });
       }
+      if (JSON.stringify(annotations).length > MAX_MESSAGE_CHARS) return null;
       return {
         v: 1,
         type: "annotations",
@@ -359,6 +420,8 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
         revisionId: msg["revisionId"] as string,
         layoutId: msg["layoutId"] as string,
         pageId: msg["pageId"] as string,
+        complete: msg["complete"] as boolean,
+        emitSeq,
         annotations,
       };
     }

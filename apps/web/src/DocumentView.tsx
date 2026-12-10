@@ -28,14 +28,15 @@ import {
   sendLeave,
   sendPage,
   sendRestore,
+  sendSynced,
   inkScopeToken,
 } from "./inkBridge";
 import { inkAnnotationPayloadSchema } from "@lemma/contracts";
 import {
   applyPageSnapshot,
   inkSyncSummary,
-  listInkRecords,
   pageKeyOf,
+  restoreChunks,
   restorePageInk,
   retryInkSync,
   syncInk,
@@ -196,7 +197,19 @@ function Reader({
   // Annotation synchronization status (P1.2-D1): local/syncing/synced/failed
   // counts plus an explicit retry. Network work never runs on the ink path.
   const [inkSync, setInkSync] = useState<InkSyncSummary | null>(null);
+  // Restore bookkeeping: a page is only marked restored after a successful
+  // fetch, a failed restore stays pending for the next reconnect or retry, and
+  // every async continuation is fenced by the authenticated reading scope.
+  const syncGeneration = useRef(0);
   const restoredPages = useRef(new Set<string>());
+  const restoringPages = useRef(new Set<string>());
+  const pendingRestore = useRef<{
+    documentId: string;
+    revisionId: string;
+    layoutId: string;
+    pageId: string;
+  } | null>(null);
+  const retryRestore = useRef<(() => void) | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null,
   );
@@ -397,35 +410,18 @@ function Reader({
     const accountId = me?.id;
     if (!shellInk || !accountId || !layout || !documentId || !revisionId)
       return;
-    const refresh = () => setInkSync(inkSyncSummary(accountId));
+    const layoutToken = inkScopeToken(layout.id, 128);
+    if (!layoutToken) return;
+    const generation = (syncGeneration.current += 1);
+    const live = () => syncGeneration.current === generation;
+    const refresh = () => {
+      if (live()) setInkSync(inkSyncSummary(accountId));
+    };
     refresh();
-    return onInkOut((message) => {
-      if (message.type === "annotations") {
-        const annotations: NativeAnnotation[] = [];
-        for (const entry of message.annotations) {
-          const parsed = inkAnnotationPayloadSchema.safeParse(entry.payload);
-          if (parsed.success) {
-            annotations.push({ id: entry.id, payload: parsed.data });
-          }
-        }
-        applyPageSnapshot(
-          accountId,
-          {
-            documentId: message.documentId,
-            revisionId: message.revisionId,
-            layoutId: message.layoutId,
-            pageId: message.pageId,
-          },
-          annotations,
-        );
-        refresh();
-        void syncInk(accountId).then(refresh);
-        return;
-      }
-      if (message.type !== "pageAccepted") return;
-      const layoutToken = inkScopeToken(layout.id, 128);
-      const pageToken = inkScopeToken(message.page, 128);
-      if (!layoutToken || !pageToken) return;
+    restoredPages.current = new Set();
+    pendingRestore.current = null;
+
+    const restoreFor = async (pageToken: string) => {
       const scope = {
         documentId,
         revisionId,
@@ -433,25 +429,119 @@ function Reader({
         pageId: pageToken,
       };
       const key = pageKeyOf(scope);
-      if (restoredPages.current.has(key)) return;
-      restoredPages.current.add(key);
-      void restorePageInk(accountId, scope).then((restored) => {
+      if (restoredPages.current.has(key) || restoringPages.current.has(key)) {
+        return;
+      }
+      restoringPages.current.add(key);
+      try {
+        const restored = await restorePageInk(accountId, scope);
+        if (!live()) return;
         refresh();
-        if (restored.length > 0) {
-          sendRestore({ ...scope, annotations: restored });
+        if (restored.error) {
+          // Not restored: keep it pending so a reconnect or an explicit retry
+          // can try again, and never pretend the page is complete.
+          pendingRestore.current = scope;
+          setInkNote(`Ink restore pending: ${restored.error}`);
+          return;
         }
-      });
+        pendingRestore.current = null;
+        restoredPages.current.add(key);
+        for (const chunk of restoreChunks(restored.annotations)) {
+          try {
+            sendRestore({ ...scope, ...chunk });
+          } catch (error) {
+            setInkNote(
+              error instanceof Error
+                ? error.message
+                : "Restored ink could not be handed to the reader.",
+            );
+            return;
+          }
+        }
+      } finally {
+        restoringPages.current.delete(key);
+      }
+    };
+    retryRestore.current = () => {
+      const pending = pendingRestore.current;
+      if (pending) void restoreFor(pending.pageId);
+    };
+
+    const unsubscribe = onInkOut((message) => {
+      if (message.type === "annotations") {
+        if (
+          message.documentId !== documentId ||
+          message.revisionId !== revisionId
+        ) {
+          return;
+        }
+        const scope = {
+          documentId,
+          revisionId,
+          layoutId: message.layoutId,
+          pageId: message.pageId,
+        };
+        const annotations: NativeAnnotation[] = [];
+        let complete = message.complete;
+        for (const entry of message.annotations) {
+          const parsed = inkAnnotationPayloadSchema.safeParse(entry.payload);
+          if (parsed.success)
+            annotations.push({ id: entry.id, payload: parsed.data });
+          else complete = false;
+        }
+        if (complete !== message.complete) {
+          setInkNote(
+            "Some ink could not be read back from the reader; nothing was deleted.",
+          );
+        }
+        try {
+          applyPageSnapshot(accountId, scope, annotations, { complete });
+        } catch (error) {
+          // Never acknowledge a snapshot this device could not record.
+          setInkNote(
+            error instanceof Error
+              ? error.message
+              : "Ink could not be queued on this device.",
+          );
+          return;
+        }
+        refresh();
+        try {
+          sendSynced({ ...scope, emitSeq: message.emitSeq });
+        } catch {
+          /* bridge closed mid-navigation: the outbox already holds the ink */
+        }
+        void syncInk(accountId).then((result) => {
+          refresh();
+          if (result.failed) {
+            setInkNote("Ink is saved on this device but not yet synchronized.");
+          }
+        });
+        return;
+      }
+      if (message.type === "pageAccepted") {
+        const pageToken = inkScopeToken(message.page, 128);
+        if (pageToken) void restoreFor(pageToken);
+      }
     });
+
+    const onOnline = () => retryRestore.current?.();
+    window.addEventListener("online", onOnline);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("online", onOnline);
+      syncGeneration.current += 1;
+    };
   }, [shellInk, me?.id, layout, documentId, revisionId]);
 
-  // Reconnect: retry whatever the outbox still holds for this account.
+  // Pending work is retried whenever the connection returns or the reader
+  // mounts, whether or not the outbox looks empty at that instant.
   useEffect(() => {
     const accountId = me?.id;
     if (!shellInk || !accountId) return;
-    if (listInkRecords(accountId).length === 0) return;
     const refresh = () => setInkSync(inkSyncSummary(accountId));
     const retry = () => {
-      void syncInk(accountId).then(refresh);
+      void syncInk(accountId).then(() => refresh());
     };
     window.addEventListener("online", retry);
     retry();
@@ -665,6 +755,9 @@ function Reader({
               onClick={() => {
                 if (!me?.id) return;
                 const accountId = me.id;
+                // An explicit retry covers both directions: pending writes and a
+                // restore that never reached this page.
+                retryRestore.current?.();
                 void retryInkSync(accountId).then(() =>
                   setInkSync(inkSyncSummary(accountId)),
                 );

@@ -1,7 +1,7 @@
 import {
   inkAnnotationAckResponseSchema,
-  inkAnnotationListSchema,
   inkAnnotationOpRequestSchema,
+  inkAnnotationPageSchema,
 } from "@lemma/contracts";
 import type {
   AccountCreateInput,
@@ -10,9 +10,9 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
-  InkAnnotation,
   InkAnnotationAck,
   InkAnnotationOp,
+  InkAnnotationPage,
   ModelInput,
   ModelSummary,
   PasswordResetInput,
@@ -188,14 +188,28 @@ export const inkApi = {
     });
     return inkAnnotationAckResponseSchema.parse(response).acks;
   },
-  /** Every annotation of one immutable revision the account owns (tombstones included). */
-  list: async (
-    documentId: string,
-    revisionId: string,
-  ): Promise<InkAnnotation[]> => {
-    const query = new URLSearchParams({ documentId, revisionId });
+  /**
+   * One page of one immutable revision (tombstones included). Callers follow
+   * `nextAfter` until it is null: a page is bounded, never silently truncated.
+   */
+  listPage: async (
+    scope: {
+      documentId: string;
+      revisionId: string;
+      layoutId: string;
+      pageId: string;
+    },
+    after: string | null = null,
+  ): Promise<InkAnnotationPage> => {
+    const query = new URLSearchParams({
+      documentId: scope.documentId,
+      revisionId: scope.revisionId,
+      layoutId: scope.layoutId,
+      pageId: scope.pageId,
+    });
+    if (after !== null) query.set("after", after);
     const response = await request<unknown>(`/api/ink/annotations?${query}`);
-    return inkAnnotationListSchema.parse(response).annotations;
+    return inkAnnotationPageSchema.parse(response);
   },
 };
 

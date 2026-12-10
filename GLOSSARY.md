@@ -23,10 +23,13 @@ A configured choice of model for a particular kind of learning task. An unavaila
 A durable record of one bounded, authorized agent task, its lifecycle and its committed result. It is separate from any provider transcript or job-delivery attempt. _Avoid_: chat session.
 
 **Annotation**:
-One independently versioned ink unit for one page of one immutable document revision, identified by owner, document, revision, layout, page and a stable annotation id. It preserves the ordered stroke history (vector samples, pen or eraser tool, time and pressure when available) and its semantic anchor. Ink is never relocated onto another layout identity. _Avoid_: drawing, note.
+One independently versioned ink unit for one page of one immutable document revision, identified by owner, document, revision, layout, page and a stable annotation id. It preserves the ordered stroke history (vector samples, pen or eraser tool, time and pressure when available) and its semantic anchor. An empty-strokes annotation means "this anchor has no visible ink", not "deleted". Ink is never relocated onto another layout identity. _Avoid_: drawing, note.
 
 **Annotation operation**:
-One idempotent `put` or `delete` of a single annotation, carrying a client operation id and the server sequence the client last acknowledged. Repeats return the recorded acknowledgement; a stale sequence is refused. _Avoid_: patch, delta, event.
+One idempotent `put` or `delete` of a single annotation, carrying a client operation id and the server sequence the client last acknowledged. The server fingerprints the request and records the outcome it produced; a repeat returns that recorded outcome, and a stale sequence is refused. _Avoid_: patch, delta, event.
+
+**Annotation epoch**:
+A per-page counter the shell bumps on an explicit Clear, so ink drawn afterwards is a new annotation identity and a tombstoned annotation is never resurrected. _Avoid_: version, generation.
 
 **Annotation outbox**:
-The durable, account-scoped queue of not-yet-acknowledged annotation operations. It survives restarts and outages, is preserved across logout but never synchronized under another account, and never blocks ink capture. _Avoid_: cache, buffer.
+The durable, account-scoped queue of not-yet-acknowledged annotation operations. Each complete operation is stored before its first send and resent with the same operation id, so a lost acknowledgement is a replay rather than a second write. It survives restarts and outages, is preserved across logout but never synchronized under another account, and never blocks ink capture. _Avoid_: cache, buffer.

@@ -65,8 +65,10 @@ CREATE TABLE IF NOT EXISTS app.ink_annotations (
   CONSTRAINT ink_annotations_payload_check CHECK (
     (deleted AND payload IS NULL) OR (NOT deleted AND payload IS NOT NULL)
   ),
+  -- jsonb::text is looser than the compact client JSON (it adds spaces), so this
+  -- ceiling is the contract's 128 KiB payload bound plus that expansion.
   CONSTRAINT ink_annotations_payload_size_check CHECK (
-    payload IS NULL OR octet_length(payload::text) <= 524288
+    payload IS NULL OR octet_length(payload::text) <= 163840
   ),
   CONSTRAINT ink_annotations_document_owner_fk
     FOREIGN KEY (document_id, owner_id) REFERENCES app.documents(id, owner_id)
@@ -86,6 +88,9 @@ CREATE TABLE IF NOT EXISTS app.ink_operations (
   op_id         uuid NOT NULL,
   annotation_id uuid NOT NULL,
   kind          text NOT NULL CHECK (kind IN ('put', 'delete')),
+  -- SHA-256 of the canonical operation request: a reused id must carry the same
+  -- bytes, or it is refused instead of acknowledged as the earlier operation.
+  fingerprint   text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
   outcome       text NOT NULL CHECK (outcome IN ('applied', 'duplicate', 'stale', 'rejected')),
   result_seq    integer NOT NULL DEFAULT 0 CHECK (result_seq >= 0),
   reason        text,

@@ -288,6 +288,7 @@ describe("annotation envelopes (P1.2-D1)", () => {
       layoutId: "layout-a",
       pageId: "page-1",
       annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+      last: true,
     });
     const messages = port.posted.map((raw) => JSON.parse(raw) as unknown);
     expect(messages).toHaveLength(1);
@@ -297,19 +298,23 @@ describe("annotation envelopes (P1.2-D1)", () => {
       layoutId: "layout-a",
       pageId: "page-1",
       annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
+      last: true,
     });
   });
 
-  it("sends nothing when there is no restorable annotation", () => {
+  it("refuses an invalid restore chunk instead of silently dropping it", () => {
     const port = fakePort();
     installWindow(port);
-    sendRestore({
-      documentId: "d",
-      revisionId: "r",
-      layoutId: "layout-a",
-      pageId: "page-1",
-      annotations: [{ id: "", payload: null }],
-    });
+    expect(() =>
+      sendRestore({
+        documentId: "d",
+        revisionId: "r",
+        layoutId: "layout-a",
+        pageId: "page-1",
+        annotations: [{ id: "", payload: null }],
+        last: true,
+      }),
+    ).toThrow(/without an id/);
     expect(port.posted).toEqual([]);
   });
 
@@ -326,6 +331,8 @@ describe("annotation envelopes (P1.2-D1)", () => {
         revisionId: "r",
         layoutId: "layout-a",
         pageId: "page-1",
+        complete: true,
+        emitSeq: 3,
         annotations: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", payload }],
       }),
     );
@@ -360,6 +367,8 @@ describe("annotation envelopes (P1.2-D1)", () => {
         revisionId: "r",
         layoutId: "layout-a",
         pageId: "page-1",
+        complete: true,
+        emitSeq: 5,
         annotations: [{ id: "x", payload: null }],
       }),
     );

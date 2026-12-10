@@ -1,0 +1,93 @@
+{
+  "note": "Deterministic synthetic-pen fixture emitted by InkAnnotationSync.build (apps/android/reader) and replayed by the server and web suites. documentId/revisionId and the block anchor id are substituted by the consumer for its own seeded document; the vectors, tools, order, timestamps and anchor kind are asserted byte for byte.",
+  "accountId": "account-1",
+  "origin": "https://lemma.example",
+  "annotations": [
+    {
+      "payload": {
+        "strokes": [
+          {
+            "id": "s1",
+            "tool": "pen",
+            "samples": [
+              [
+                0.15000000596046448,
+                0.15000000596046448,
+                0,
+                0.5
+              ],
+              [
+                0.17000000178813934,
+                0.17000000178813934,
+                8,
+                0.5
+              ]
+            ],
+            "order": 0
+          },
+          {
+            "id": "s2",
+            "tool": "pen",
+            "samples": [
+              [
+                0.20000000298023224,
+                0.15000000596046448,
+                16,
+                0.5
+              ],
+              [
+                0.2199999988079071,
+                0.17000000178813934,
+                24,
+                0.5
+              ]
+            ],
+            "order": 2
+          }
+        ],
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000000000,
+        "anchor": {
+          "blockId": "block-a",
+          "kind": "block"
+        },
+        "version": 1
+      },
+      "annotationId": "da9b3e89-757f-37d8-bba1-650e1306374a"
+    },
+    {
+      "payload": {
+        "strokes": [
+          {
+            "id": "e1",
+            "tool": "eraser",
+            "samples": [
+              [
+                0.15000000596046448,
+                0.15000000596046448,
+                9,
+                null
+              ]
+            ],
+            "order": 1
+          }
+        ],
+        "createdAtMs": 1700000000000,
+        "updatedAtMs": 1700000000000,
+        "anchor": {
+          "kind": "page"
+        },
+        "version": 1
+      },
+      "annotationId": "c8bb8031-ad9c-30b1-9b85-0f4507e84f24"
+    }
+  ],
+  "epoch": 0,
+  "page": {
+    "revisionId": "bbbbbbbb-2222-4222-8222-222222222222",
+    "documentId": "aaaaaaaa-1111-4111-8111-111111111111",
+    "pageId": "page-1",
+    "layoutId": "layout-a"
+  },
+  "emitSeq": 1
+}
