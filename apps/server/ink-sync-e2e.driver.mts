@@ -28,7 +28,7 @@
  * phases run over adb between these two invocations.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -86,7 +86,6 @@ async function setup(): Promise<State> {
   };
   const superClient = new Client({ connectionString: superUrl });
   await superClient.connect();
-  const parsed = new URL(superUrl);
   await superClient.query(`CREATE DATABASE ${dbName}`);
   for (const [key, role] of Object.entries(roles)) {
     await superClient.query(`CREATE ROLE ${role} LOGIN PASSWORD '${passwords[key as keyof typeof passwords]}'`);

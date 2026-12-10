@@ -121,6 +121,12 @@ internal class InkSyncCoordinator(
                         if (r.applied) onStatus(null, "synced", "Annotations synchronized.")
                         else onStatus(null, "conflict", "Server refused an operation ($r.outcome); both versions are preserved.")
                     }
+                    // A response that is missing or malformed for some ops of this
+                    // request must not strand them in-flight forever: send them
+                    // back to pending so the next drain replays them verbatim.
+                    if (store.opsInFlight(reqId).isNotEmpty()) {
+                        store.transportFailed(reqId, "missing or malformed ack")
+                    }
                 } else {
                     val failed = store.transportFailed(reqId, "transport")
                     for ((_, nowFailed) in failed) {

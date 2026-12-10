@@ -872,12 +872,17 @@ internal class InkSyncStore private constructor(
     ).firstOrNull()?.getLong(0) ?: 1
 
     /**
-     * An annotation has an unresolved SUBMITTED operation only while one is
-     * in-flight; a merely frozen `pending` op (e.g. the process died between
-     * freezing and sending) is re-sent by the next drain instead of blocking.
+     * An annotation has an UNRESOLVED operation while any op for it is
+     * pending, in-flight or failed. A dependent op (e.g. a delete after a put)
+     * must never be frozen while an earlier op for the same annotation is
+     * unresolved: a put whose ACK was lost may already be committed remotely,
+     * and a delete frozen against the stale base would be refused or, worse,
+     * built on a wrong base. The unresolved op is replayed verbatim by the
+     * next drain; only its acknowledgement (which advances base_seq) unlocks
+     * the dependent freeze against the acknowledged base.
      */
     private fun hasOpenOp(annotationId: String): Boolean = query(
-        "SELECT COUNT(*) FROM ops WHERE annotation_id=? AND status='inflight'",
+        "SELECT COUNT(*) FROM ops WHERE annotation_id=? AND status IN ('pending','inflight','failed')",
         arrayOf(annotationId),
     ).firstOrNull()?.getLong(0) ?: 0 > 0
 

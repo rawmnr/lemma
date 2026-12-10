@@ -141,7 +141,8 @@ class InkSyncCoordinatorTest {
             for (ann in anns.values.filter { it.page == key }) {
                 if (out.size >= maxOps) break
                 if (!ann.dirty || ann.state == "conflict") continue
-                if (ops.values.any { it.annId == ann.id && it.status == "inflight" }) continue
+                // ANY unresolved op (pending/inflight/failed) blocks a dependent freeze.
+                if (ops.values.any { it.annId == ann.id && it.status in listOf("pending", "inflight", "failed") }) continue
                 if (ann.deleted && ann.baseSeq == 0L) { ann.dirty = false; continue }
                 val opId = UUID.randomUUID().toString()
                 val req = if (ann.deleted) {
@@ -419,6 +420,77 @@ class InkSyncCoordinatorTest {
         assertTrue(ann.deleted)
         assertFalse(ann.dirty)
         assertEquals(4L, ann.baseSeq)
+    }
+
+    /** The single frozen op inside a submitted batch envelope, as canonical JSON. */
+    private fun opJson(envelope: String): String =
+        JSONObject(envelope).getJSONArray("ops").getJSONObject(0).toString()
+
+    @Test
+    fun lostAckThenRestartThenClearReplaysPutVerbatimThenDeletesOnAckedBase() {
+        val h = Harness()
+        h.coordinator.setEnabled(true)
+        h.capture(h.stroke("s1", 0.2f, 0.2f))
+        h.coordinator.onPageAccepted(h.key, h.blocks)
+        val (reqId1, requestJson1) = h.submitted.single()
+        val op1 = JSONObject(requestJson1).getJSONArray("ops").getJSONObject(0)
+        assertEquals("put", op1.getString("kind"))
+        val frozenPutBytes = opJson(requestJson1)
+        // The server commits the op but the ACK is lost: transport failure.
+        h.coordinator.onTransportResponse(reqId1, false, null)
+        // The drain re-sends the EXACT frozen put bytes under a fresh reqId.
+        val (reqId2, requestJson2) = h.submitted.last()
+        assertEquals(frozenPutBytes, opJson(requestJson2))
+        assertTrue(reqId2 != reqId1)
+        // Simulated restart: a brand-new coordinator over the same store resets
+        // in-flight ops and drains again — still the exact put bytes.
+        val restarted = InkSyncCoordinator(h.store, h.direct, h.transport,
+            { _, _, _ -> }) { }
+        restarted.setEnabled(true)
+        assertEquals(frozenPutBytes, opJson(h.submitted.last().second))
+        // Clear after the restart: the tombstone is recorded, but NO delete may
+        // be frozen while the put is unresolved.
+        h.store.clearPage(h.key, System.currentTimeMillis())
+        restarted.onRetry(h.key)
+        assertTrue(h.submitted.all { req ->
+            JSONObject(req.second).getJSONArray("ops").getJSONObject(0).getString("kind") == "put"
+        })
+        assertEquals(frozenPutBytes, opJson(h.submitted.last().second))
+        // The replayed put is acknowledged with the server's recorded seq.
+        val replayReqId = h.submitted.last().first
+        restarted.onTransportResponse(replayReqId, true, ackBody(op1.getString("opId"), op1.getString("annotationId"), "applied", 3))
+        val ann = h.store.annotations(h.key).single()
+        assertEquals(3L, ann.baseSeq)
+        assertTrue(ann.deleted)
+        assertTrue(ann.dirty) // tombstone not yet acknowledged
+        // Now the delete is frozen against the ACKNOWLEDGED base.
+        restarted.onRetry(h.key)
+        val last = h.submitted.last()
+        val op2 = JSONObject(last.second).getJSONArray("ops").getJSONObject(0)
+        assertEquals("delete", op2.getString("kind"))
+        assertEquals(3L, op2.getLong("baseSeq"))
+        assertEquals(op1.getString("annotationId"), op2.getString("annotationId"))
+        // Ack the delete: the tombstone settles.
+        restarted.onTransportResponse(last.first, true, ackBody(op2.getString("opId"), op2.getString("annotationId"), "applied", 4))
+        val settled = h.store.annotations(h.key).single()
+        assertTrue(settled.deleted)
+        assertFalse(settled.dirty)
+        assertEquals(4L, settled.baseSeq)
+    }
+
+    @Test
+    fun responseMissingAnAckDoesNotStrandTheOpInFlight() {
+        val h = Harness()
+        h.coordinator.setEnabled(true)
+        h.capture(h.stroke("s1", 0.2f, 0.2f))
+        h.coordinator.onPageAccepted(h.key, h.blocks)
+        val (reqId1, requestJson1) = h.submitted.single()
+        // A 200-shaped response with an empty ack list: the op must go back to
+        // pending and be replayed, not stranded in-flight.
+        h.coordinator.onTransportResponse(reqId1, true, JSONObject().put("acks", JSONArray()).toString())
+        val (reqId2, requestJson2) = h.submitted.last()
+        assertTrue(reqId2 != reqId1)
+        assertEquals(opJson(requestJson1), opJson(requestJson2))
     }
 
     private fun remotePage(): JSONArray = JSONArray().put(JSONObject()

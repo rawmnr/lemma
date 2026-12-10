@@ -25,9 +25,12 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Exercises synthetic MotionEvent strokes, CSS->view->normalized coordinate
  * transforms (including scroll offsets), navigation & process-restart persistence
- * via the P1.2-D1 v2 SQLite sync store (InkSyncStore), stale async page loads,
- * origin & account isolation, scoped logout RETENTION (v2 keeps durable data),
- * explicit Clear, and selection resolution.
+ * via the P1.2-D1 v2 SQLite sync store (InkSyncStore, syncEnabled=true), stale
+ * async page loads, origin & account isolation, scoped logout RETENTION on the
+ * sync path (v2 keeps durable data), explicit Clear, and selection resolution.
+ * `testDefaultOffUsesQualifiedPageStoreAndNeverSyncs` covers the DEFAULT-OFF
+ * boundary: with syncEnabled=false the qualified P1.2-C PageStore path serves
+ * persistence and no sync traffic/store ever exists.
  */
 class ReaderInkIntegrationTest : TestCase() {
 
@@ -129,7 +132,7 @@ class ReaderInkIntegrationTest : TestCase() {
         //    In 2x view px, the page rect is [0, -200, 1000, 1800].
         //    Block b1 is normalized y in [0.1..0.3] -> view y in [0..400].
         onMain {
-            controller.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            controller.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1", syncEnabled = true))
             controller.onMessage(pageMsg("page-1", listOf(0.0, -100.0, 500.0, 900.0), scrollY = 100.0))
         }
         waitUntil("page-1 geometry ready") { ink.inputEligible && ink.geometry != null }
@@ -195,7 +198,7 @@ class ReaderInkIntegrationTest : TestCase() {
         onMain { controller.onDestroy() }
         val (_, restarted, restartedInk) = createController(originA)
         onMain {
-            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1", syncEnabled = true))
             restarted.onMessage(pageMsg("page-1"))
         }
         waitUntil("page-1 stroke restored after simulated restart") {
@@ -226,7 +229,7 @@ class ReaderInkIntegrationTest : TestCase() {
 
         // 5. Account isolation: user-2 on originA sees empty page-1, and originB user-1 sees empty page-1.
         onMain {
-            restarted.onMessage(InkMessages.In.Hello("user-2", "doc-1", "rev-1"))
+            restarted.onMessage(InkMessages.In.Hello("user-2", "doc-1", "rev-1", syncEnabled = true))
             restarted.onMessage(pageMsg("page-1"))
         }
         waitUntil("user-2 sees empty page-1") {
@@ -234,7 +237,7 @@ class ReaderInkIntegrationTest : TestCase() {
         }
         onMain {
             restarted.onOriginChanged(originB)
-            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1", syncEnabled = true))
             restarted.onMessage(pageMsg("page-1"))
         }
         waitUntil("originB user-1 sees empty page-1") {
@@ -244,7 +247,7 @@ class ReaderInkIntegrationTest : TestCase() {
         // 6. Explicit Clear clears user-1 on originA and persists the empty sheet.
         onMain {
             restarted.onOriginChanged(originA)
-            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1"))
+            restarted.onMessage(InkMessages.In.Hello("user-1", "doc-1", "rev-1", syncEnabled = true))
             restarted.onMessage(pageMsg("page-1"))
         }
         waitUntil("user-1 page-1 restored before clear") { restartedInk.sheet.strokes.size == 1 }
@@ -272,6 +275,147 @@ class ReaderInkIntegrationTest : TestCase() {
             user1Dir.exists() && File(user1Dir, InkSyncStore.DB_NAME).exists(),
         )
         assertTrue("user-2 directory must remain untouched", File(user2Dir, "keep.json").exists())
+        onMain { restarted.onDestroy() }
+    }
+
+    /**
+     * Default-off (VITE_INK_SYNC unset) safety proof: with `hello.syncEnabled`
+     * false the controller must use the qualified P1.2-C PageStore path only —
+     * a per-page AtomicFile JSON, no `annotations.db`, no legacy migration, no
+     * syncRequest/syncStatus bridge traffic, no restore, and P1.2-C logout
+     * wipe semantics.
+     */
+    fun testDefaultOffUsesQualifiedPageStoreAndNeverSyncs() {
+        val origin = "https://a.example"
+        val wv = onMain { WebView(context).apply { settings.javaScriptEnabled = true } }
+        val log = LabLog()
+        val (stage, controller, ink) = onMain {
+            val s = InkStage(context)
+            val c = View(context)
+            lateinit var rInk: ReaderInk
+            val bridge = InkBridge(wv, origin, { msg -> rInk.onMessage(msg) }, { log.event(it) })
+            bridge.attach()
+            val iv = InkView(context, log) { stroke -> rInk.onStroke(stroke) }
+            iv.inputEligible = false
+            s.attach(c, iv)
+            s.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            s.layout(0, 0, 1000, 2000)
+            rInk = ReaderInk(testRoot, s, bridge, log, origin)
+            rInk.start()
+            rInk.onResume()
+            rInk.onWindowFocus(true)
+            Triple(s, rInk, iv)
+        }
+        // The test page records every native→web message type it receives.
+        val pageReady = CountDownLatch(1)
+        onMain {
+            wv.webViewClient = object : android.webkit.WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) { pageReady.countDown() }
+            }
+            wv.loadDataWithBaseURL(
+                "$origin/",
+                """
+                <html><body><script>
+                window.__out = [];
+                window.lemmaInk.addEventListener('message', (e) => {
+                  window.__out.push(JSON.parse(e.data).type);
+                });
+                </script></body></html>
+                """.trimIndent(),
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+        assertTrue(pageReady.await(10, TimeUnit.SECONDS))
+
+        fun outTypes(): List<String> {
+            val resRef = AtomicReference<String?>(null)
+            val latch = CountDownLatch(1)
+            onMain {
+                wv.evaluateJavascript("JSON.stringify(window.__out || [])") { res ->
+                    resRef.set(res)
+                    latch.countDown()
+                }
+            }
+            assertTrue(latch.await(5, TimeUnit.SECONDS))
+            val raw = resRef.get()?.trim('"')?.replace("\\\"", "\"") ?: "[]"
+            val arr = org.json.JSONArray(raw)
+            return List(arr.length()) { arr.getString(it) }
+        }
+
+        // Default-off session: no syncEnabled flag (defaults to false).
+        onMain {
+            controller.onMessage(InkMessages.In.Hello("user-off", "doc-1", "rev-1"))
+            controller.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 ready (default-off)") { ink.inputEligible && ink.geometry != null }
+
+        onMain {
+            if (ink.nativeCandidate) {
+                val g = checkNotNull(ink.geometry)
+                ink.commitRaw(
+                    Tool.PEN,
+                    mutableListOf(
+                        Sample(g.normalize(Point(400f, 200f)), 100L, 0.5f, Point(400f, 200f)),
+                        Sample(g.normalize(Point(600f, 220f)), 116L, 0.5f, Point(600f, 220f)),
+                    ),
+                )
+            } else {
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, 400f, 200f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, 600f, 220f))
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, 600f, 220f))
+            }
+        }
+        assertEquals(1, onMain { ink.sheet.strokes.size })
+
+        val userDir = InkScope.accountDir(testRoot, origin, "user-off")
+        val page1Key = PageKey("doc-1", "rev-1", "rev1-layout", "page-1")
+        // P1.2-C persistence: the per-page AtomicFile JSON exists; NO SQLite store.
+        waitUntil("page-1 persisted as PageStore JSON") { File(userDir, page1Key.fileName()).exists() }
+        assertEquals(1, org.lemma.hardwarelab.AtomicPageWriter(userDir).load(page1Key).strokes.size)
+        assertFalse(
+            "default-off mode must never create the experimental SQLite store",
+            File(userDir, InkSyncStore.DB_NAME).exists(),
+        )
+
+        // Simulated restart: the stroke restores from the PageStore file.
+        onMain { controller.onDestroy() }
+        val (_, restarted, restartedInk) = createController(origin)
+        onMain {
+            restarted.onMessage(InkMessages.In.Hello("user-off", "doc-1", "rev-1"))
+            restarted.onMessage(pageMsg("page-1"))
+        }
+        waitUntil("page-1 stroke restored from PageStore after restart") {
+            restartedInk.sheet.strokes.size == 1 && restartedInk.inputEligible
+        }
+        assertFalse("still no SQLite store after restart", File(userDir, InkSyncStore.DB_NAME).exists())
+
+        // Sync transport messages are inert when disabled: no crash, no traffic.
+        onMain {
+            restarted.onMessage(InkMessages.In.SyncResponse("req-x", true, "{\"acks\":[]}"))
+            restarted.onMessage(InkMessages.In.SyncRetry)
+        }
+
+        // Explicit Clear persists the empty sheet through the PageStore path.
+        onMain { restarted.onMessage(InkMessages.In.Clear) }
+        assertEquals(0, onMain { restartedInk.sheet.strokes.size })
+        waitUntil("clear persisted to the PageStore file") {
+            org.lemma.hardwarelab.AtomicPageWriter(userDir).load(page1Key).strokes.isEmpty()
+        }
+        assertFalse("clear must not create the SQLite store", File(userDir, InkSyncStore.DB_NAME).exists())
+
+        // No sync request/status ever crossed the bridge.
+        val types = outTypes()
+        assertFalse("no syncRequest may be posted in default-off mode", types.contains("syncRequest"))
+        assertFalse("no syncStatus may be posted in default-off mode", types.contains("syncStatus"))
+
+        // P1.2-C sign-out semantics: the local scope is wiped.
+        onMain { restarted.onMessage(InkMessages.In.Logout("user-off")) }
+        waitUntil("logout wipes the local scope (P1.2-C behavior)") { !userDir.exists() }
         onMain { restarted.onDestroy() }
     }
 

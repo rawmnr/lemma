@@ -109,7 +109,13 @@ describe("inkBridge availability", () => {
       { v: 1, type: "clear" },
       { v: 1, type: "logout" },
       { v: 1, type: "logout", accountId: "u1" },
-      { v: 1, type: "syncResponse", reqId: "req-1", ok: true, body: '{"acks":[]}' },
+      {
+        v: 1,
+        type: "syncResponse",
+        reqId: "req-1",
+        ok: true,
+        body: '{"acks":[]}',
+      },
       { v: 1, type: "syncResponse", reqId: "req-2", ok: false, body: null },
       { v: 1, type: "syncRetry" },
     ]);
@@ -291,13 +297,36 @@ describe("decodeOut", () => {
       message: "preserved",
     });
     expect(
-      decodeOut(JSON.stringify({ v: 1, type: "syncRequest", reqId: "r", kind: "eval", body: "x" })),
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "syncRequest",
+          reqId: "r",
+          kind: "eval",
+          body: "x",
+        }),
+      ),
     ).toBeNull();
     expect(
-      decodeOut(JSON.stringify({ v: 1, type: "syncRequest", reqId: "r", kind: "submitOps" })),
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "syncRequest",
+          reqId: "r",
+          kind: "submitOps",
+        }),
+      ),
     ).toBeNull();
     expect(
-      decodeOut(JSON.stringify({ v: 1, type: "syncStatus", page: 3, state: "synced", message: null })),
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "syncStatus",
+          page: 3,
+          state: "synced",
+          message: null,
+        }),
+      ),
     ).toBeNull();
   });
 

@@ -161,7 +161,9 @@ export type InkAnnotationOp = z.infer<typeof inkAnnotationOpSchema>;
 export const inkAnnotationOpRequestSchema = z.strictObject({
   ops: z.array(inkAnnotationOpSchema).min(1).max(MAX_ANNOTATION_OPS),
 });
-export type InkAnnotationOpRequest = z.infer<typeof inkAnnotationOpRequestSchema>;
+export type InkAnnotationOpRequest = z.infer<
+  typeof inkAnnotationOpRequestSchema
+>;
 
 /**
  * Outcomes are the server's verdicts, never a client-side interpretation:
@@ -193,6 +195,9 @@ export type InkAnnotationAck = z.infer<typeof inkAnnotationAckSchema>;
 export const inkAnnotationAckResponseSchema = z.strictObject({
   acks: z.array(inkAnnotationAckSchema),
 });
+export type InkAnnotationAckResponse = z.infer<
+  typeof inkAnnotationAckResponseSchema
+>;
 
 /** One synchronized annotation as stored on the server (tombstones included). */
 export const inkAnnotationSchema = z.strictObject({

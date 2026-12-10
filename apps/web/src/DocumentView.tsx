@@ -32,7 +32,7 @@ import {
 import { startInkSyncTransport } from "./inkSyncTransport";
 
 /** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
-const INK_SYNC_ENABLED = import.meta.env.VITE_INK_SYNC === "true";
+const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
 
 type Block = DocumentAst["blocks"][number];
 
@@ -419,8 +419,7 @@ function Reader({
         setSyncStatus({ state: message.state, message: message.message });
         if (message.state === "conflict" || message.state === "error") {
           setInkNote(
-            message.message ??
-              "Annotation synchronization needs attention.",
+            message.message ?? "Annotation synchronization needs attention.",
           );
         }
       }
@@ -618,7 +617,8 @@ function Reader({
         {shellInk && INK_SYNC_ENABLED && syncStatus && (
           <span className="ink-sync-status" aria-live="polite">
             Sync: {syncStatus.state}
-            {(syncStatus.state === "conflict" || syncStatus.state === "error") && (
+            {(syncStatus.state === "conflict" ||
+              syncStatus.state === "error") && (
               <button className="secondary" onClick={() => sendSyncRetry()}>
                 Retry sync
               </button>

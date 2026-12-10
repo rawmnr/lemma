@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.util.concurrent.Executors
+import org.lemma.hardwarelab.AtomicPageWriter
 import org.lemma.hardwarelab.Backend
 import org.lemma.hardwarelab.Block
 import org.lemma.hardwarelab.Bounds
@@ -11,6 +12,7 @@ import org.lemma.hardwarelab.InkView
 import org.lemma.hardwarelab.LabLog
 import org.lemma.hardwarelab.PageGeometry
 import org.lemma.hardwarelab.PageKey
+import org.lemma.hardwarelab.PageStore
 import org.lemma.hardwarelab.Point
 import org.lemma.hardwarelab.Sheet
 import org.lemma.hardwarelab.Stroke
@@ -28,10 +30,15 @@ import org.lemma.hardwarelab.select
  *  - page identity comes from the trusted same-origin web app and is sanitized
  *    into an immutable [PageKey] (document/revision/layout/page);
  *  - every sheet is persisted under `filesDir/ink/<sha256(origin)>/<sha256(account)>`
- *    via [InkScope], so origins and accounts are isolated on disk; durable
- *    persistence and all synchronization state live in ONE transactional
- *    SQLite store per scope ([InkSyncStore], P1.2-D1 v2), coordinated by
- *    [InkSyncCoordinator] behind the experimental sync flag;
+ *    via [InkScope], so origins and accounts are isolated on disk. The
+ *    DEFAULT-OFF path is the qualified P1.2-C [PageStore]/[AtomicPageWriter]
+ *    file persistence, byte-identical to main; the experimental P1.2-D1 v2
+ *    path (ONE transactional SQLite store per scope, [InkSyncStore],
+ *    coordinated by [InkSyncCoordinator]) is opened ONLY when the web app
+ *    sends `hello.syncEnabled=true`. With sync disabled no [InkSyncStore]
+ *    is ever opened — no SQLite file, no legacy migration, no coordinator,
+ *    hence no remote annotation requests, no restore and no sync-driven
+ *    cleanup, and sign-out wipes the local scope exactly as P1.2-C did;
  *  - a page switch persists the old sheet, suspends capture (stale callbacks
  *    are sealed/rejected by the engine) and asynchronously restores the new
  *    one, discarding stale loads with a generation counter;
@@ -56,7 +63,7 @@ internal class ReaderInk(
     private var accountId: String? = null
     private var documentId: String? = null
     private var revisionId: String? = null
-    private var store: InkSyncStore? = null
+    private var persistence: PagePersistence? = null
     private var sync: InkSyncCoordinator? = null
 
     private var pageKey: PageKey? = null
@@ -76,6 +83,41 @@ internal class ReaderInk(
         // direct intersection with block bounds (marginLeft = 1 disables the
         // lab's margin-note branch).
         const val MARGIN_LEFT = 1f
+    }
+
+    /**
+     * The narrow persistence boundary. The DEFAULT-OFF implementation wraps
+     * the qualified P1.2-C [PageStore]; the experimental implementation wraps
+     * the P1.2-D1 v2 [InkSyncStore] and is only ever constructed when the
+     * web app explicitly enabled sync for this session.
+     */
+    private sealed interface PagePersistence {
+        fun submit(key: PageKey, snapshot: Sheet.Snapshot, blocks: List<Block>): Long
+        fun loadAsync(key: PageKey, complete: (Result<Sheet>) -> Unit)
+        fun clear(key: PageKey, nowMs: Long)
+    }
+
+    /** P1.2-C qualified local persistence (AtomicFile JSON per page). */
+    private inner class LegacyPagePersistence(private val delegate: PageStore) : PagePersistence {
+        override fun submit(key: PageKey, snapshot: Sheet.Snapshot, blocks: List<Block>): Long =
+            delegate.submit(key, snapshot)
+        override fun loadAsync(key: PageKey, complete: (Result<Sheet>) -> Unit) =
+            delegate.loadAsync(key, complete)
+        override fun clear(key: PageKey, nowMs: Long) {
+            // Clear = persist the empty sheet; PageStore.submit is thread-safe and enqueues.
+            delegate.submit(key, Sheet.Snapshot(Sheet()))
+        }
+    }
+
+    /** P1.2-D1 v2 experimental authoritative store (SQLite). Store calls must run on the worker. */
+    private inner class SyncPagePersistence(val store: InkSyncStore) : PagePersistence {
+        override fun submit(key: PageKey, snapshot: Sheet.Snapshot, blocks: List<Block>): Long =
+            store.submit(key, snapshot, blocks)
+        override fun loadAsync(key: PageKey, complete: (Result<Sheet>) -> Unit) =
+            store.loadAsync(key, complete)
+        override fun clear(key: PageKey, nowMs: Long) {
+            executor.execute { store.clearPage(key, nowMs) }
+        }
     }
 
     /** Requests the ONYX raw path when this build carries the SDK; otherwise Android MotionEvent. */
@@ -110,19 +152,47 @@ internal class ReaderInk(
             bridge.post(InkMessages.Out.InkState(false, "signed out"))
             return
         }
-        if (message.accountId != accountId) {
+        if (message.accountId != accountId || message.syncEnabled != syncEnabled) {
             persistCurrent()
             suspendPage()
             accountId = message.accountId
-            val scopeDir = InkScope.accountDir(filesDir, origin, message.accountId)
+            syncEnabled = message.syncEnabled
+            openScope(message.accountId, message.syncEnabled)
+        }
+        if (message.documentId != documentId || message.revisionId != revisionId) {
+            // New reading anchor: the next page message re-keys persistence.
+            persistCurrent()
+            suspendPage()
+            documentId = message.documentId
+            revisionId = message.revisionId
+        }
+        bridge.post(InkMessages.Out.Ready(org.lemma.hardwarelab.OnyxInk.available))
+    }
+
+    /**
+     * Opens the per-scope persistence. This is the whole default-off isolation
+     * boundary: with `enableSync=false` the experimental [InkSyncStore] is
+     * never opened (no SQLite file, no legacy migration, no coordinator), so
+     * the qualified P1.2-C [PageStore] path serves local persistence and no
+     * remote annotation traffic can exist. With `enableSync=true` the
+     * experimental store + coordinator are created for this scope only.
+     */
+    private fun openScope(account: String, enableSync: Boolean) {
+        // Tear down any previous scope's coordinator first; with sync disabled
+        // there is never one. The previous store handle is dropped with it.
+        sync?.setEnabled(false)
+        sync = null
+        persistence = null
+        val scopeDir = InkScope.accountDir(filesDir, origin, account)
+        if (enableSync) {
             val newStore = InkSyncStore.open(
                 scopeDir,
                 origin,
-                message.accountId,
+                account,
                 executor,
                 { r -> mainHandler.post(r) },
             )
-            store = newStore
+            persistence = SyncPagePersistence(newStore)
             val transport = object : InkSyncCoordinator.Transport {
                 override fun submitOps(reqId: String, requestJson: String) {
                     bridge.post(InkMessages.Out.SyncRequest(reqId, "submitOps", requestJson))
@@ -140,27 +210,21 @@ internal class ReaderInk(
                 },
                 { log.event(it) },
             )
-            sync?.setEnabled(message.syncEnabled)
-            log.event("Ink scope set for account ${scopeDir.name} on $origin (sync ${if (message.syncEnabled) "enabled" else "disabled"})")
-        } else if (sync != null && message.syncEnabled != syncEnabled) {
-            syncEnabled = message.syncEnabled
-            sync?.setEnabled(message.syncEnabled)
+            sync?.setEnabled(true)
+            log.event("Ink scope set for account ${scopeDir.name} on $origin (experimental sync ENABLED)")
+        } else {
+            persistence = LegacyPagePersistence(
+                PageStore(AtomicPageWriter(scopeDir), executor, { r -> mainHandler.post(r) }),
+            )
+            log.event("Ink scope set for account ${scopeDir.name} on $origin (sync disabled: P1.2-C PageStore persistence)")
         }
-        if (message.documentId != documentId || message.revisionId != revisionId) {
-            // New reading anchor: the next page message re-keys persistence.
-            persistCurrent()
-            suspendPage()
-            documentId = message.documentId
-            revisionId = message.revisionId
-        }
-        bridge.post(InkMessages.Out.Ready(org.lemma.hardwarelab.OnyxInk.available))
     }
 
     private fun onPage(message: InkMessages.In.Page) {
         val document = documentId
         val revision = revisionId
         val scope = accountId
-        val currentStore = store
+        val currentStore = persistence
         if (document == null || revision == null || scope == null || currentStore == null) {
             bridge.post(InkMessages.Out.Error("page message before a session (hello) was accepted"))
             return
@@ -204,7 +268,7 @@ internal class ReaderInk(
         switchPage(currentStore, key, geometry, newBlocks)
     }
 
-    private fun switchPage(store: InkSyncStore, key: PageKey, geometry: PageGeometry, newBlocks: List<Block>) {
+    private fun switchPage(store: PagePersistence, key: PageKey, geometry: PageGeometry, newBlocks: List<Block>) {
         persistCurrent()
         // Suspend capture while identity/geometry change; the engine seals the
         // old session so stale vendor callbacks are rejected.
@@ -253,9 +317,11 @@ internal class ReaderInk(
     }
 
     /** Explicit Clear: the engine drains+seals the active capture session first, so no
-     *  pre-Clear vendor callback can commit after the wipe. The wipe and the durable
-     *  deletion obligations (tombstones) are ONE SQLite transaction ([InkSyncStore.clearPage]),
-     *  so a crash between Clear and the visible wipe cannot lose the sync obligation. */
+     *  pre-Clear vendor callback can commit after the wipe. With sync enabled the wipe
+     *  and the durable deletion obligations (tombstones) are ONE SQLite transaction
+     *  ([InkSyncStore.clearPage]), so a crash between Clear and the visible wipe cannot
+     *  lose the sync obligation; with sync disabled the qualified P1.2-C path simply
+     *  persists the empty sheet. */
     private fun onClear() {
         val key = pageKey
         if (key == null) {
@@ -266,26 +332,47 @@ internal class ReaderInk(
             sheet.clear()
             dirty = false
             ink.refreshInk()
-            val currentStore = store
-            if (currentStore != null) {
-                executor.execute { currentStore.clearPage(key, System.currentTimeMillis()) }
+            val current = persistence
+            if (current != null) {
+                current.clear(key, System.currentTimeMillis())
+                val what = if (current is SyncPagePersistence) {
+                    "deletion recorded durably for ${key.page}"
+                } else {
+                    "empty sheet persisted for ${key.page}"
+                }
+                log.event("Explicit Clear: sheet cleared and $what")
             }
-            log.event("Explicit Clear: sheet cleared and deletion recorded durably for ${key.page}")
         }
     }
 
     /**
      * Explicit sign-out: stop synchronization and remove the ink from the visible
-     * reader. P1.2-D1 v2 RETAINS the durable native annotation data in its
-     * origin/account scope (automatic destructive cleanup is disabled for this
-     * increment); it is never exposed to another account and resumes only after
-     * authentication as the original owner.
+     * reader. With the experimental sync path active, P1.2-D1 v2 RETAINS the
+     * durable native annotation data in its origin/account scope (automatic
+     * destructive cleanup is disabled for that path); it is never exposed to
+     * another account and resumes only after authentication as the original
+     * owner. With sync disabled (the default), the qualified P1.2-C behavior
+     * is preserved exactly: the local origin/account scope is wiped on sign-out.
      */
     private fun onLogout(targetAccountId: String?) {
+        val account = targetAccountId ?: accountId
+        val wasSync = persistence is SyncPagePersistence
         syncEnabled = false
         sync?.setEnabled(false)
         suspendAll("logout", persist = true)
-        log.event("Logout: ink hidden and sync stopped for scope ${InkScope.accountDir(filesDir, origin, targetAccountId ?: accountId ?: "").name} on $origin; durable data retained")
+        if (wasSync) {
+            log.event("Logout: ink hidden and sync stopped for scope ${InkScope.accountDir(filesDir, origin, account ?: "").name} on $origin; durable data retained (experimental sync path)")
+        } else {
+            val root = InkScope.inkRoot(filesDir)
+            val dir = if (account != null) {
+                InkScope.accountDir(filesDir, origin, account)
+            } else {
+                InkScope.originDir(filesDir, origin)
+            }
+            val wiped = InkScope.wipeUnder(root, dir)
+            executor.execute { InkScope.wipeUnder(root, dir) }
+            log.event("Logout: local ink wipe for scope ${dir.name} on $origin ${if (wiped) "done" else "REFUSED (path guard)"} (sync disabled: P1.2-C behavior)")
+        }
         bridge.post(InkMessages.Out.InkState(false, "signed out"))
     }
 
@@ -309,7 +396,7 @@ internal class ReaderInk(
         accountId = null
         documentId = null
         revisionId = null
-        store = null
+        persistence = null
         log.event("Ink suspended: $reason")
     }
 
@@ -372,10 +459,11 @@ internal class ReaderInk(
     private fun persistCurrent() {
         if (!dirty) return
         val key = pageKey ?: return
-        val currentStore = store ?: return
-        // One store transaction commits the lossless sheet AND derives the
-        // annotation groups/sync obligations; queued on the writer thread so
-        // no disk I/O ever blocks stylus input.
+        val currentStore = persistence ?: return
+        // With sync enabled, one store transaction commits the lossless sheet
+        // AND derives the annotation groups/sync obligations; with sync
+        // disabled, the qualified P1.2-C PageStore write runs. Either way the
+        // write is queued on the writer thread so no disk I/O blocks stylus input.
         val revision = currentStore.submit(key, Sheet.Snapshot(sheet), blocks)
         dirty = false
         log.event("Persistence ${key.page} r$revision queued (${sheet.strokes.size} strokes)")

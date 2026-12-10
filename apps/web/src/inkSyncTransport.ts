@@ -61,7 +61,13 @@ function chunked(annotationsJson: string): string[] {
   for (const annotation of all) {
     const piece = JSON.stringify(annotation);
     if (current.length > 0 && currentSize + piece.length > MAX_CHUNK_CHARS) {
-      chunks.push(JSON.stringify({ index: chunks.length, count: 0, annotations: current }));
+      chunks.push(
+        JSON.stringify({
+          index: chunks.length,
+          count: 0,
+          annotations: current,
+        }),
+      );
       current = [];
       currentSize = 0;
     }
@@ -69,26 +75,36 @@ function chunked(annotationsJson: string): string[] {
     currentSize += piece.length;
   }
   if (current.length > 0 || chunks.length === 0) {
-    chunks.push(JSON.stringify({ index: chunks.length, count: 0, annotations: current }));
+    chunks.push(
+      JSON.stringify({ index: chunks.length, count: 0, annotations: current }),
+    );
   }
   if (chunks.length > MAX_TRANSFER_CHUNKS) {
     throw new Error("Remote page exceeds the transfer chunk limit.");
   }
   // Patch the real count into every chunk.
   return chunks.map((chunk) => {
-    const envelope = JSON.parse(chunk) as { index: number; count: number; annotations: unknown[] };
+    const envelope = JSON.parse(chunk) as {
+      index: number;
+      count: number;
+      annotations: unknown[];
+    };
     envelope.count = chunks.length;
     return JSON.stringify(envelope);
   });
 }
 
-async function relay(message: Extract<InkOutMessage, { type: "syncRequest" }>): Promise<void> {
+async function relay(
+  message: Extract<InkOutMessage, { type: "syncRequest" }>,
+): Promise<void> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     if (message.kind === "submitOps") {
       // The body is the native-frozen {"ops":[…]} batch, sent verbatim.
-      const body = JSON.parse(message.body) as Parameters<typeof inkApi.submitOps>[0];
+      const body = JSON.parse(message.body) as Parameters<
+        typeof inkApi.submitOps
+      >[0];
       const acks = await inkApi.submitOps(body);
       sendSyncResponse(message.reqId, true, JSON.stringify(acks));
     } else {

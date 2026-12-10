@@ -125,7 +125,14 @@ export function sendHello(
   revisionId: string,
   syncEnabled = false,
 ): void {
-  post({ v: VERSION, type: "hello", accountId, documentId, revisionId, syncEnabled });
+  post({
+    v: VERSION,
+    type: "hello",
+    accountId,
+    documentId,
+    revisionId,
+    syncEnabled,
+  });
 }
 
 export interface PageGeometryInput {
@@ -313,7 +320,13 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
         typeof msg["body"] !== "string"
       )
         return null;
-      return { v: 1, type: "syncRequest", reqId: msg["reqId"], kind, body: msg["body"] };
+      return {
+        v: 1,
+        type: "syncRequest",
+        reqId: msg["reqId"],
+        kind,
+        body: msg["body"],
+      };
     }
     case "syncStatus":
       return typeof msg["state"] === "string" &&

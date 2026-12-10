@@ -84,7 +84,13 @@ describe("inkSyncTransport (stateless relay)", () => {
           pageId: "p",
           annotationId: "ann-1",
           baseSeq: 0,
-          payload: { version: 1, anchor: { kind: "page" }, strokes: [], createdAtMs: 1, updatedAtMs: 1 },
+          payload: {
+            version: 1,
+            anchor: { kind: "page" },
+            strokes: [],
+            createdAtMs: 1,
+            updatedAtMs: 1,
+          },
         },
       ],
     };
@@ -100,7 +106,10 @@ describe("inkSyncTransport (stateless relay)", () => {
     await vi.waitFor(() => expect(port.posted.length).toBe(1));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
     expect(url).toBe("/api/ink/operations");
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("include");
@@ -133,13 +142,22 @@ describe("inkSyncTransport (stateless relay)", () => {
       pageId: "p",
       seq: 1,
       deleted: false,
-      payload: { version: 1, anchor: { kind: "page" }, strokes: [], createdAtMs: 1, updatedAtMs: 1 },
+      payload: {
+        version: 1,
+        anchor: { kind: "page" },
+        strokes: [],
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      },
       updatedAt: new Date(0).toISOString(),
     });
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        jsonResponse({ annotations: [annotation(1), annotation(2)], nextAfter: "ann-2" }),
+        jsonResponse({
+          annotations: [annotation(1), annotation(2)],
+          nextAfter: "ann-2",
+        }),
       )
       .mockResolvedValueOnce(
         jsonResponse({ annotations: [annotation(3)], nextAfter: null }),
@@ -168,7 +186,11 @@ describe("inkSyncTransport (stateless relay)", () => {
     expect(secondUrl).toContain("after=ann-2");
 
     const response = JSON.parse(port.posted[0]!) as Record<string, unknown>;
-    expect(response).toMatchObject({ type: "syncResponse", reqId: "req-9", ok: true });
+    expect(response).toMatchObject({
+      type: "syncResponse",
+      reqId: "req-9",
+      ok: true,
+    });
     const chunk = JSON.parse(response["body"] as string) as {
       index: number;
       count: number;

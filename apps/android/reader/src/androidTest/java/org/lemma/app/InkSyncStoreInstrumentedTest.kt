@@ -227,6 +227,60 @@ class InkSyncStoreInstrumentedTest : TestCase() {
         assertEquals(3L, op2.getLong("baseSeq"))
     }
 
+    /**
+     * Review-mandated dependency-defect scenario: frozen put → server commit →
+     * lost ACK → restart → Clear → exact put replay → delete using the
+     * acknowledged base. While the put is unresolved (pending after the lost
+     * ACK), no delete may be frozen for the same annotation.
+     */
+    fun testLostAckRestartClearReplaysPutVerbatimThenDeletesOnAckedBase() {
+        val store = openStore()
+        store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
+        val frozen1 = store.freezeOps(key, 32, 2000L)
+        assertEquals(1, frozen1.size)
+        val op1 = JSONObject(frozen1[0].requestJson)
+        assertEquals("put", op1.getString("kind"))
+        store.markInFlight(listOf(frozen1[0].opId), "req-1")
+        // Server commits the op, the ACK is lost: transport failure, not permanent.
+        val failed = store.transportFailed("req-1", "lost ack")
+        assertEquals(1, failed.size)
+        assertFalse(failed[0].second)
+        // "Restart": abandon + reopen the same database file, then reset in-flight.
+        val reopened = openStore()
+        reopened.resetInflight()
+        // Explicit Clear after the restart.
+        reopened.clearPage(key, 2500L)
+        assertTrue(reopened.loadSheet(key)!!.strokes.isEmpty())
+        // No delete (and no second put) may be frozen while the put is unresolved.
+        assertTrue(reopened.freezeOps(key, 32, 2600L).isEmpty())
+        // The pending put is replayed with EXACTLY the frozen bytes.
+        val replay = reopened.pendingOpsFor(key)
+        assertEquals(1, replay.size)
+        assertEquals(frozen1[0].opId, replay[0].opId)
+        assertEquals(frozen1[0].requestJson, replay[0].requestJson)
+        // The replay is acknowledged with the server's recorded sequence.
+        reopened.markInFlight(listOf(replay[0].opId), "req-2")
+        reopened.applyAck("req-2", ack(op1.getString("opId"), op1.getString("annotationId"), "applied", 3), 3000L)
+        val ann = reopened.annotations(key).single()
+        assertEquals(3L, ann.baseSeq)
+        assertTrue(ann.deleted)
+        assertTrue(ann.dirty) // tombstone not yet acknowledged
+        // Now the delete is frozen against the ACKNOWLEDGED base.
+        val frozen2 = reopened.freezeOps(key, 32, 3500L)
+        assertEquals(1, frozen2.size)
+        val op2 = JSONObject(frozen2[0].requestJson)
+        assertEquals("delete", op2.getString("kind"))
+        assertEquals(3L, op2.getLong("baseSeq"))
+        assertEquals(op1.getString("annotationId"), op2.getString("annotationId"))
+        // Ack the delete: settled tombstone.
+        reopened.markInFlight(listOf(frozen2[0].opId), "req-3")
+        reopened.applyAck("req-3", ack(op2.getString("opId"), op2.getString("annotationId"), "applied", 4), 4000L)
+        val settled = reopened.annotations(key).single()
+        assertTrue(settled.deleted)
+        assertFalse(settled.dirty)
+        assertEquals(4L, settled.baseSeq)
+    }
+
     fun testClearThenNewInkGetsNewIdentityNoResurrection() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
