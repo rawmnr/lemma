@@ -2,6 +2,12 @@ import type { Context } from "hono";
 import type { z } from "zod";
 import { apiErrorSchema } from "@lemma/contracts";
 
+import {
+  BodyReadError,
+  MAX_JSON_BODY_BYTES,
+  readBoundedJson,
+} from "./body.js";
+
 /** Statuses the public API emits (Hono's c.json needs literal status types). */
 export type HttpStatus =
   400 | 401 | 403 | 404 | 408 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504;
@@ -48,15 +54,48 @@ export function defaultErrorHandler(err: Error, c: Context): Response {
 export type ParseResult<T> =
   { ok: true; value: T } | { ok: false; response: Response };
 
-/** Parses a JSON request body against a shared Zod schema (strict by default). */
+/**
+ * Parses a JSON request body against a shared Zod schema (strict by default).
+ * The body is streamed under a hard byte cap and deadline and only parsed once
+ * fully read, so oversized uploads are rejected with 413 before JSON.parse.
+ */
 export async function parseBody<S extends z.ZodTypeAny>(
   c: Context,
   schema: S,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<ParseResult<z.infer<S>>> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
-  } catch {
+    raw = await readBoundedJson(c.req.raw.body, c.req.raw.signal, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyReadError) {
+      if (err.reason === "too_large") {
+        return {
+          ok: false,
+          response: httpError(
+            c,
+            413,
+            "PAYLOAD_TOO_LARGE",
+            `The request body exceeds the ${maxBytes}-byte limit.`,
+          ),
+        };
+      }
+      if (err.reason === "timeout") {
+        return {
+          ok: false,
+          response: httpError(
+            c,
+            408,
+            "REQUEST_TIMEOUT",
+            "The request body was not received in time.",
+          ),
+        };
+      }
+      return {
+        ok: false,
+        response: httpError(c, 400, "REQUEST_ABORTED", "The request was aborted."),
+      };
+    }
     return {
       ok: false,
       response: httpError(
