@@ -369,3 +369,157 @@ describe("resolveSelection", () => {
     expect(resolveSelection([], valid)).toEqual({ kind: "none" });
   });
 });
+
+describe("decodeOut selection snapshot (P1.2-D2)", () => {
+  const blockId = "44444444-4444-4444-8444-444444444444";
+  const snapshot = {
+    pageKey: {
+      documentId: "11111111-1111-4111-8111-111111111111",
+      revisionId: "22222222-2222-4222-8222-222222222222",
+      layoutId: "boox-go103-v1-scientific-v1",
+      pageId: "page-1",
+    },
+    blocks: [blockId],
+    strokes: [
+      {
+        id: "s1",
+        tool: "pen",
+        order: 0,
+        samples: [
+          [0.1, 0.2, 0, 0.5],
+          [0.2, 0.3, 8, null],
+        ],
+      },
+    ],
+  };
+
+  it("decodes a selection with a well-formed snapshot", () => {
+    const decoded = decodeOut(
+      JSON.stringify({
+        v: 1,
+        type: "selection",
+        blocks: [blockId],
+        strokes: 1,
+        snapshot,
+      }),
+    );
+    expect(decoded).toEqual({
+      v: 1,
+      type: "selection",
+      blocks: [blockId],
+      strokes: 1,
+      snapshot,
+    });
+  });
+
+  it("still decodes the legacy bare selection without a snapshot", () => {
+    expect(
+      decodeOut(
+        JSON.stringify({ v: 1, type: "selection", blocks: ["a"], strokes: 1 }),
+      ),
+    ).toEqual({ v: 1, type: "selection", blocks: ["a"], strokes: 1 });
+  });
+
+  it("rejects malformed snapshots", () => {
+    const cases: unknown[] = [
+      { ...snapshot, pageKey: { ...snapshot.pageKey, documentId: "nope" } },
+      { ...snapshot, pageKey: { ...snapshot.pageKey, layoutId: "UPPER" } },
+      { ...snapshot, blocks: [] },
+      { ...snapshot, blocks: Array.from({ length: 9 }, (_, i) => `b${i}`) },
+      {
+        ...snapshot,
+        strokes: [
+          {
+            id: "s1",
+            tool: "pen",
+            order: 0,
+            samples: [[1.5, 0.1, null, null]],
+          },
+        ],
+      },
+      {
+        ...snapshot,
+        strokes: [
+          {
+            id: "s1",
+            tool: "brush",
+            order: 0,
+            samples: [[0.1, 0.1, null, null]],
+          },
+        ],
+      },
+      {
+        ...snapshot,
+        strokes: [
+          { id: "s1", tool: "pen", order: 0, samples: [[0.1, 0.1, -1, null]] },
+        ],
+      },
+      {
+        ...snapshot,
+        strokes: [
+          {
+            id: "s1",
+            tool: "pen",
+            order: 0,
+            samples: [[0.1, 0.1, null, null]],
+          },
+          {
+            id: "s1",
+            tool: "pen",
+            order: 1,
+            samples: [[0.2, 0.2, null, null]],
+          },
+        ],
+      },
+      {
+        ...snapshot,
+        strokes: Array.from({ length: 65 }, (_, i) => ({
+          id: `s${i}`,
+          tool: "pen",
+          order: i,
+          samples: [[0.5, 0.5, null, null]],
+        })),
+      },
+    ];
+    for (const bad of cases) {
+      expect(
+        decodeOut(
+          JSON.stringify({
+            v: 1,
+            type: "selection",
+            blocks: [blockId],
+            strokes: 1,
+            snapshot: bad,
+          }),
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it("rejects a snapshot exceeding the byte cap", () => {
+    const big = {
+      ...snapshot,
+      strokes: [
+        {
+          id: "s1",
+          tool: "pen",
+          order: 0,
+          samples: Array.from({ length: 4096 }, () => [
+            0.123456, 0.654321, 123456, 0.987654,
+          ]),
+        },
+      ],
+    };
+    expect(
+      decodeOut(
+        JSON.stringify({
+          v: 1,
+          type: "selection",
+          blocks: [blockId],
+          strokes: 1,
+          snapshot: big,
+        }),
+      ),
+    ).toBeNull();
+  });
+});

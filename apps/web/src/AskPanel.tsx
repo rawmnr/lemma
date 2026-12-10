@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
+  AskAttachment,
   AskInteraction,
   DocumentAst,
   RunDetail,
@@ -23,6 +24,12 @@ import { formatDate, shortId } from "./format";
 
 import { VoiceRecorderError, type Recording, type VoiceRecorder } from "./stt";
 import { createVoiceRecorder } from "./voice";
+
+import type { SelectionSnapshotMsg } from "./inkBridge";
+import type { CropResult } from "./selectionCrop";
+import { signSnapshot } from "./snapshotSign";
+
+import type { InkSelectionSnapshot } from "@lemma/contracts";
 
 import { TextWithMath } from "./DocumentView";
 
@@ -85,12 +92,18 @@ export function AskPanel({
   revisionId,
   block,
   offline,
+  inkSnapshot,
+  renderCrop,
   onClose,
 }: {
   documentId: string;
   revisionId: string;
   block: Block;
   offline?: boolean;
+  /** P1.2-D2: immutable snapshot of the natively selected strokes (shell only). */
+  inkSnapshot?: SelectionSnapshotMsg | null;
+  /** P1.2-D2: renders the deterministic visual crop for a snapshot. */
+  renderCrop?: (snapshot: SelectionSnapshotMsg) => Promise<CropResult | null>;
   onClose: () => void;
 }) {
   // The panel is keyed by the full anchor (document/revision/block) in the
@@ -99,15 +112,25 @@ export function AskPanel({
   const previousTurnCountRef = useRef(0);
   const anchorKey = `${documentId}/${revisionId}/${block.id}`;
   const [question, setQuestion] = useState("");
+  // P1.2-D2 attachment state: the derived crop of the selected ink, the signed
+  // snapshot (signature computed over the canonical JSON at attach time) and
+  // whether the learner removed the handwriting attachment (removal never
+  // erases the original annotation on the page).
+  const [crop, setCrop] = useState<CropResult | null>(null);
+  const [signedSnapshot, setSignedSnapshot] =
+    useState<InkSelectionSnapshot | null>(null);
+  const [inkRemoved, setInkRemoved] = useState(false);
   // Stable idempotency key for the current logical submission, scoped to the
   // full conversation identity (anchor + conversation, standalone otherwise):
-  // reused across retries of the same question so a lost response can never
-  // duplicate a committed Ask. Cleared after successful admission, so a
-  // deliberately repeated identical question starts a new turn.
+  // reused across retries of the same question AND same attachments so a lost
+  // response can never duplicate a committed Ask. Cleared after successful
+  // admission, so a deliberately repeated identical submission starts a new
+  // turn.
   const [draft, setDraft] = useState<{
     scope: string;
     key: string;
     question: string;
+    attachments: string;
   } | null>(null);
   const [history, setHistory] = useState<AskInteraction[]>([]);
   const [conversations, setConversations] = useState<TutorConversation[]>([]);
@@ -361,6 +384,33 @@ export function AskPanel({
     };
   }, [anchorKey, activeConversationId]);
 
+  // P1.2-D2: render the deterministic crop for the current selection snapshot
+  // and compute the snapshot signature. Fenced like the voice scope: any
+  // anchor, conversation or selection change drops the previous crop and
+  // signature so stale visual context can never reach another conversation.
+  useEffect(() => {
+    setCrop(null);
+    setSignedSnapshot(null);
+    setInkRemoved(false);
+    if (!inkSnapshot) return;
+    let cancelled = false;
+    if (renderCrop) {
+      renderCrop(inkSnapshot)
+        .then((result) => {
+          if (!cancelled && result) setCrop(result);
+        })
+        .catch(() => undefined);
+    }
+    signSnapshot(inkSnapshot)
+      .then((signed) => {
+        if (!cancelled) setSignedSnapshot(signed);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [anchorKey, activeConversationId, inkSnapshot, renderCrop]);
+
   function voiceErrorMessage(err: unknown): string {
     if (err instanceof VoiceRecorderError) return err.message;
     if (err instanceof ApiError) {
@@ -489,6 +539,40 @@ export function AskPanel({
     setVoiceError("");
   }
 
+  // The attachments of the current submission: original ink snapshot, derived
+  // crop (only while the handwriting attachment is attached) and the raw STT
+  // transcription. Nothing is ever submitted hidden — the chips below show
+  // exactly what will be sent.
+  const attachments: AskAttachment[] = [];
+  if (signedSnapshot && !inkRemoved) {
+    attachments.push({ kind: "ink", snapshot: signedSnapshot });
+    if (crop) {
+      attachments.push({
+        kind: "image",
+        mime: "image/png",
+        dataBase64: crop.dataBase64,
+        width: crop.width,
+        height: crop.height,
+        sha256: crop.sha256,
+      });
+    }
+  }
+  if (rawTranscription !== null) {
+    attachments.push({ kind: "transcription", text: rawTranscription });
+  }
+  const attachmentKey = attachments
+    .map((attachment) =>
+      attachment.kind === "ink"
+        ? `ink:${attachment.snapshot.signature}`
+        : attachment.kind === "image"
+          ? `image:${attachment.sha256}`
+          : `transcription:${attachment.text.length}:${attachment.text.slice(0, 64)}`,
+    )
+    .join("|");
+  // Handwritten-only submission is an explicit action: with no typed question
+  // the attached context alone makes the Ask submittable.
+  const canSubmit = question.trim().length > 0 || attachments.length > 0;
+
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
     detail?.conversation.state === "inconsistent";
@@ -523,7 +607,7 @@ export function AskPanel({
   async function submit() {
     const trimmed = question.trim();
     if (
-      !trimmed ||
+      !canSubmit ||
       submitting ||
       pendingActive ||
       conversationBusy ||
@@ -532,13 +616,18 @@ export function AskPanel({
     )
       return;
     // The idempotency key is scoped to the full conversation identity, so the
-    // same question text in another conversation never replays this turn.
+    // same question text in another conversation never replays this turn; the
+    // attachment fingerprint is part of the logical payload, so changed
+    // attachment content never replays under the same key either.
     const scope = `${anchorKey}#${activeConversationId ?? "standalone"}`;
     const key =
-      draft && draft.scope === scope && draft.question === trimmed
+      draft &&
+      draft.scope === scope &&
+      draft.question === trimmed &&
+      draft.attachments === attachmentKey
         ? draft.key
         : crypto.randomUUID();
-    setDraft({ scope, key, question: trimmed });
+    setDraft({ scope, key, question: trimmed, attachments: attachmentKey });
     setSubmitting(true);
     setError("");
     try {
@@ -551,6 +640,7 @@ export function AskPanel({
         ...(activeConversationId === null
           ? {}
           : { conversationId: activeConversationId }),
+        ...(attachments.length === 0 ? {} : { attachments }),
       });
       // The admission response is authoritative: the turn is committed (or
       // the same logical submission was replayed). Clear the draft key so a
@@ -710,10 +800,54 @@ export function AskPanel({
               )}
           </div>
         )}
+        {inkSnapshot && (
+          <div className="ask-attachments" data-testid="ask-attachments">
+            <div className="ask-attachment" data-testid="ask-ink-attachment">
+              <span className="muted small">
+                Handwriting attached: {inkSnapshot.strokes.length}{" "}
+                {inkSnapshot.strokes.length === 1 ? "stroke" : "strokes"} on{" "}
+                {inkSnapshot.blocks.length}{" "}
+                {inkSnapshot.blocks.length === 1 ? "block" : "blocks"}
+                {inkRemoved ? " — removed from this question" : ""}
+              </span>
+              {!inkRemoved && crop && (
+                <img
+                  className="ask-crop-preview"
+                  src={`data:image/png;base64,${crop.dataBase64}`}
+                  alt="Crop of the selected passage with your handwriting"
+                  data-testid="ask-crop-preview"
+                />
+              )}
+              {!inkRemoved && !crop && (
+                <span className="muted small">Rendering preview…</span>
+              )}
+              {inkRemoved ? (
+                <button
+                  className="secondary small"
+                  data-testid="ask-reattach-ink"
+                  onClick={() => setInkRemoved(false)}
+                >
+                  Reattach handwriting
+                </button>
+              ) : (
+                <button
+                  className="secondary small"
+                  data-testid="ask-remove-ink"
+                  onClick={() => setInkRemoved(true)}
+                >
+                  Remove attachment
+                </button>
+              )}
+            </div>
+            <p className="muted small">
+              Removing the attachment never erases your ink on the page.
+            </p>
+          </div>
+        )}
         <button
           onClick={() => void submit()}
           disabled={
-            !question.trim() ||
+            !canSubmit ||
             submitting ||
             pendingActive ||
             conversationBusy ||
@@ -820,6 +954,14 @@ export function AskPanel({
                 >
                   {index + 1}. {turn.question}
                 </p>
+                {(turn.attachments ?? []).length > 0 && (
+                  <p className="muted small" data-testid="ask-turn-attachments">
+                    Attached:{" "}
+                    {(turn.attachments ?? [])
+                      .map((attachment) => attachment.kind)
+                      .join(", ")}
+                  </p>
+                )}
                 {turn.answer ? (
                   <div
                     className="ask-answer-body"
@@ -867,6 +1009,17 @@ export function AskPanel({
                         : ""}
                     </p>
                     <p className="ask-question-full">{item.question}</p>
+                    {(item.attachments ?? []).length > 0 && (
+                      <p
+                        className="muted small"
+                        data-testid="ask-history-attachments"
+                      >
+                        Attached:{" "}
+                        {(item.attachments ?? [])
+                          .map((attachment) => attachment.kind)
+                          .join(", ")}
+                      </p>
+                    )}
                     {item.answer ? (
                       <div
                         className="ask-answer-body"

@@ -52,16 +52,18 @@ export const MAX_OPERATION_BATCH_BYTES = 1024 * 1024;
 /** Page-scoped read page size (the client pages until `nextAfter` is null). */
 export const MAX_LISTED_ANNOTATIONS = 32;
 
-const identifier = z
+export const identifierSchema = z
   .string()
   .min(1)
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/, "Expected an identifier of [A-Za-z0-9_-]");
-const pageScope = z
+const identifier = identifierSchema;
+export const pageScopeSchema = z
   .string()
   .min(1)
   .max(128)
   .regex(/^[a-z0-9-]+$/, "Expected a sanitized page identity token");
+const pageScope = pageScopeSchema;
 
 /** [page-normalized x, page-normalized y, ms since stroke start, pressure]. */
 const unit = z.number().finite().min(0).max(1);

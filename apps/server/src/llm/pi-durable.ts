@@ -5,7 +5,11 @@ import {
 import { mkdir } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  ImageContent,
+  TextContent,
+} from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   Harness,
@@ -62,6 +66,52 @@ export interface AskRunInput {
   question: string;
   documentTitle: string;
   block: DocumentAst["blocks"][number];
+  /**
+   * P1.2-D2: accepted attachments of this turn. `ink` is the immutable vector
+   * snapshot (delivered inside the text payload — bounded JSON), `image` is
+   * the derived crop delivered as a native Pi image content block.
+   */
+  ink?: unknown;
+  image?: { dataBase64: string; mimeType: string } | null;
+}
+
+/**
+ * Builds the durable submission content for one ask turn. With an image
+ * attachment the content is the native Pi multimodal shape
+ * `[{type:"text",…},{type:"image",…}]` (never serialized into the text);
+ * without one it stays the plain JSON string used since P1.2-A.
+ */
+function askContent(
+  input: AskRunInput,
+  textPart: string,
+  model: { input: readonly string[] },
+): string | (TextContent | ImageContent)[] {
+  if (!input.image) return textPart;
+  if (!model.input.includes("image")) {
+    // Fail closed: never let an image silently reach a text-only model.
+    throw new ProviderCallError(
+      "VISION_NOT_SUPPORTED",
+      "The routed model does not support image input.",
+    );
+  }
+  return [
+    { type: "text", text: textPart },
+    {
+      type: "image",
+      data: input.image.dataBase64,
+      mimeType: input.image.mimeType,
+    },
+  ];
+}
+
+/** The text part of an ask turn: question + resolved block (+ ink snapshot). */
+function askTextPart(input: AskRunInput): string {
+  return JSON.stringify({
+    question: input.question,
+    documentTitle: input.documentTitle,
+    block: input.block,
+    ...(input.ink === undefined ? {} : { ink: input.ink }),
+  });
 }
 
 /**
@@ -227,13 +277,11 @@ export async function runDurableConversationTurn(
       .submit(
         {
           type: "input",
-          content: firstTurn
-            ? JSON.stringify({
-                question: input.question,
-                documentTitle: input.documentTitle,
-                block: input.block,
-              })
-            : input.question,
+          content: askContent(
+            input,
+            firstTurn ? askTextPart(input) : input.question,
+            model,
+          ),
           requestId: runId,
           // Turns are serialized at admission; a busy conversation here means
           // a stale/duplicate dispatch, which must fail rather than queue.
@@ -475,11 +523,7 @@ export async function runDurableAsk(
       .submit(
         {
           type: "input",
-          content: JSON.stringify({
-            question: input.question,
-            documentTitle: input.documentTitle,
-            block: input.block,
-          }),
+          content: askContent(input, askTextPart(input), model),
           requestId: runId,
         },
         context,

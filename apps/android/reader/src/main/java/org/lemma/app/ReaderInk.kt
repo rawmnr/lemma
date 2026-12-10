@@ -435,7 +435,28 @@ internal class ReaderInk(
             // Resolve only the newly committed stroke so earlier annotations on
             // other blocks never bleed into an unwanted ambiguity prompt.
             val selection = select(sheet, blocks, MARGIN_LEFT, setOf(stroke.id))
-            bridge.post(InkMessages.Out.Selection(selection.blocks.map { it.id }, selection.strokes.size))
+            // P1.2-D2: attach the bounded immutable snapshot of the selected
+            // original strokes (page-normalized vectors + immutable page
+            // identity) so the web app can attach it to one contextual Ask.
+            // Oversized selections fall back to the bare form (snapshot = null).
+            val key = pageKey
+            val snapshot = if (key != null) {
+                SelectionSnapshotCodec.build(
+                    key,
+                    selection.blocks.map { it.id },
+                    selection.strokes,
+                    sheet,
+                )
+            } else {
+                null
+            }
+            bridge.post(
+                InkMessages.Out.Selection(
+                    selection.blocks.map { it.id },
+                    selection.strokes.size,
+                    snapshot,
+                ),
+            )
         }
     }
 

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
@@ -29,7 +29,15 @@ import {
   requestCancelRun,
   type RunRepo,
 } from "../runs/runs-service.js";
-import { createContextualAsk, listBlockInteractions } from "./ask-service.js";
+import {
+  createContextualAsk,
+  getConversationDetail,
+  getRunAttachment,
+  listBlockInteractions,
+  startConversation,
+} from "./ask-service.js";
+import { canonicalJson } from "../ink/fingerprint.js";
+import { makePng } from "../testing/png.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -204,6 +212,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     close: () => Promise<void>;
   };
   let fastModelId: string;
+  let visionModelId: string;
   let deadModelId: string;
 
   const asApp = async (
@@ -376,12 +385,14 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0007_documents.sql",
       "0008_ask.sql",
       "0009_tutor_conversations.sql",
+      "0011_ask_attachments.sql",
     ]) {
       await apply(file);
     }
     // Idempotent re-run of the additive ask migration.
     await apply("0008_ask.sql");
     await apply("0009_tutor_conversations.sql");
+    await apply("0011_ask_attachments.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
@@ -425,7 +436,11 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
     fake = await startFakeProvider();
 
-    const seed = async (name: string, baseUrl: string) => {
+    const seed = async (
+      name: string,
+      baseUrl: string,
+      capabilities = '{"text":true,"image":false,"tools":true,"structured":false}',
+    ) => {
       const providerId = randomUUID();
       await asAdmin(
         `INSERT INTO app.provider_connections
@@ -437,7 +452,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
         `INSERT INTO app.models
          (id, provider_connection_id, model_id, display_name, capabilities, output_limit, enabled)
          VALUES ('${modelId}', '${providerId}', 'probe-model', 'Probe',
-                 '{"text":true,"image":false,"tools":true,"structured":false}'::jsonb, 128, true)`,
+                 '${capabilities}'::jsonb, 128, true)`,
       );
       const context = `lemma:v1:provider-secret:${providerId}:api_key`;
       const payload = envelope.seal("test-api-key", context);
@@ -450,6 +465,11 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       return modelId;
     };
     fastModelId = await seed("ask-fake", `${fake.url}/v1`);
+    visionModelId = await seed(
+      "ask-fake-vision",
+      `${fake.url}/v1`,
+      '{"text":true,"image":true,"tools":true,"structured":false}',
+    );
     deadModelId = await seed("ask-dead", "http://127.0.0.1:1/v1");
     for (const role of [
       "general_reasoning",
@@ -747,6 +767,473 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     for (const interaction of interactions) {
       expect(interaction.answer).toBeNull();
       expect(["failed", "cancelled"]).toContain(interaction.status);
+    }
+  });
+
+  // ----- P1.2-D2 multimodal attachments -----
+
+  const mmSnapshot = (
+    documentId: string,
+    revisionId: string,
+    blockId: string,
+    overrides: Record<string, unknown> = {},
+  ) => {
+    const { signature: signatureOverride, ...rest } = overrides;
+    const base = {
+      pageKey: {
+        documentId,
+        revisionId,
+        layoutId: "boox-go103-v1",
+        pageId: "page-1",
+      },
+      blocks: [blockId],
+      strokes: [
+        {
+          id: "stroke-1",
+          tool: "pen" as const,
+          order: 0,
+          samples: [
+            [0.1, 0.2, 0, 0.5],
+            [0.2, 0.3, 8, null],
+          ] as [number, number, number | null, number | null][],
+        },
+      ],
+      ...rest,
+    };
+    return {
+      ...base,
+      signature:
+        typeof signatureOverride === "string"
+          ? signatureOverride
+          : createHash("sha256").update(canonicalJson(base)).digest("hex"),
+    };
+  };
+
+  const mmImage = (width = 64, height = 48) => {
+    const png = makePng(width, height);
+    return {
+      kind: "image" as const,
+      mime: "image/png" as const,
+      dataBase64: png.toString("base64"),
+      width,
+      height,
+      sha256: createHash("sha256").update(png).digest("hex"),
+    };
+  };
+
+  const attachmentRows = (runId: string, owner: string) =>
+    asApp(
+      `SELECT kind, mime, sha256, size_bytes,
+              octet_length(data) AS data_len,
+              payload IS NOT NULL AS has_payload
+       FROM app.ask_attachments WHERE run_id = '${runId}' ORDER BY kind`,
+      { "app.principal_id": owner },
+    );
+
+  it("admits a multimodal ask (ink + crop + transcription) and delivers it to the provider", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    await setRoute("margin_tutoring", visionModelId);
+    try {
+      const snapshot = mmSnapshot(document.id, document.revisionId, block.id);
+      const image = mmImage();
+      const transcription = {
+        kind: "transcription" as const,
+        text: "is my derivation right",
+      };
+      const key = randomUUID();
+      const bodiesBefore = fake.bodies().length;
+      const { run, created } = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: key,
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "Is my derivation right?",
+          attachments: [{ kind: "ink", snapshot }, image, transcription],
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      expect(created).toBe(true);
+
+      // Same key + identical payload converges on the same run; a reused key
+      // with changed attachment bytes is rejected.
+      const replay = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: key,
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "Is my derivation right?",
+          attachments: [{ kind: "ink", snapshot }, image, transcription],
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      expect(replay.created).toBe(false);
+      expect(replay.run.id).toBe(run.id);
+      await expect(
+        createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            idempotencyKey: key,
+            documentId: document.id,
+            revisionId: document.revisionId,
+            blockId: block.id,
+            question: "Is my derivation right?",
+            attachments: [
+              { kind: "ink", snapshot },
+              mmImage(32, 32),
+              transcription,
+            ],
+          },
+          MAX_RUN_SECONDS,
+          5,
+        ),
+      ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED" });
+
+      await handleOwn(run.id);
+      const after = await readRun(run.id, owner);
+      expect(after.status).toBe("succeeded");
+
+      // The provider received a native image block and a text part carrying
+      // the question, the resolved block and the original ink vectors.
+      const askBodies = fake.bodies().slice(bodiesBefore);
+      const askBody = askBodies[askBodies.length - 1] as {
+        messages: { role: string; content?: unknown }[];
+      };
+      const user = askBody.messages.find((m) => m.role === "user");
+      expect(Array.isArray(user?.content)).toBe(true);
+      const parts = user!.content as Array<Record<string, unknown>>;
+      const imagePart = parts.find((p) => p["type"] === "image_url") as {
+        image_url: { url: string };
+      };
+      expect(imagePart.image_url.url).toBe(
+        `data:image/png;base64,${image.dataBase64}`,
+      );
+      const text = String(parts.find((p) => p["type"] === "text")?.["text"]);
+      expect(text).toContain("Is my derivation right?");
+      expect(text).toContain("stroke-1");
+      expect(text).toContain("Total energy remains constant");
+
+      // Attachments are persisted immutably, one row per kind, before ack.
+      const rows = (await attachmentRows(run.id, owner)) as Array<{
+        kind: string;
+        mime: string;
+        size_bytes: number;
+        data_len: number | null;
+        has_payload: boolean;
+      }>;
+      expect(rows).toHaveLength(3);
+      const byKind = Object.fromEntries(rows.map((r) => [r.kind, r]));
+      expect(byKind["image"]!.data_len).toBe(makePng(64, 48).length);
+      expect(byKind["ink"]!.has_payload).toBe(true);
+      expect(byKind["transcription"]!.mime).toBe("text/plain");
+
+      // DTOs expose the attachment summaries; the persisted crop is
+      // fetchable by the owner only.
+      const interactions = await listBlockInteractions(
+        repo,
+        principalOf(owner),
+        document.id,
+        block.id,
+        document.revisionId,
+      );
+      expect(interactions[0]!.attachments).toHaveLength(3);
+      expect(interactions[0]!.attachments.map((a) => a.kind).sort()).toEqual([
+        "image",
+        "ink",
+        "transcription",
+      ]);
+      const fetched = await getRunAttachment(
+        repo,
+        principalOf(owner),
+        run.id,
+        "image",
+      );
+      expect(fetched?.data?.toString("base64")).toBe(image.dataBase64);
+      const other = ownerId();
+      await createUser(other);
+      expect(
+        await getRunAttachment(repo, principalOf(other), run.id, "image"),
+      ).toBeNull();
+    } finally {
+      await setRoute("margin_tutoring", fastModelId);
+    }
+  });
+
+  it("supports a handwritten-only submission with no typed question", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "equation")!;
+    const snapshot = mmSnapshot(document.id, document.revisionId, block.id);
+    const { run } = await createContextualAsk(
+      repo,
+      principalOf(owner),
+      {
+        idempotencyKey: randomUUID(),
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+        question: "",
+        attachments: [{ kind: "ink", snapshot }],
+      },
+      MAX_RUN_SECONDS,
+      5,
+    );
+    await handleOwn(run.id);
+    expect((await readRun(run.id, owner)).status).toBe("succeeded");
+    const interactions = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+      document.revisionId,
+    );
+    expect(interactions[0]!.question).toBe("");
+    expect(interactions[0]!.attachments.map((a) => a.kind)).toEqual(["ink"]);
+    expect(interactions[0]!.answer?.text).toBeTruthy();
+    // Empty question without any attachment is still rejected.
+    await expect(
+      createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "  ",
+        },
+        MAX_RUN_SECONDS,
+        5,
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("fails explicitly with VISION_NOT_SUPPORTED when the routed model lacks image input", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks[0]!;
+    // fastModelId is routed and has capabilities.image = false.
+    const { run } = await createContextualAsk(
+      repo,
+      principalOf(owner),
+      {
+        idempotencyKey: randomUUID(),
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+        question: "Look at this crop.",
+        attachments: [mmImage()],
+      },
+      MAX_RUN_SECONDS,
+      5,
+    );
+    await handleOwn(run.id);
+    const after = await readRun(run.id, owner);
+    expect(after.status).toBe("failed");
+    expect(after.error_code).toBe("VISION_NOT_SUPPORTED");
+    const interactions = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+      document.revisionId,
+    );
+    // The submitted context is retained on the failed turn; no answer is published.
+    expect(interactions[0]!.answer).toBeNull();
+    expect(interactions[0]!.attachments.map((a) => a.kind)).toEqual(["image"]);
+  });
+
+  it("rejects malformed, inconsistent or mismatched attachments", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const base = {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    };
+    const ask = (attachments: unknown[], question = "q") =>
+      createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          ...base,
+          idempotencyKey: randomUUID(),
+          question,
+          attachments,
+        } as never,
+        MAX_RUN_SECONDS,
+        5,
+      );
+    // Not a PNG.
+    const notPngBytes = Buffer.from("definitely not a png........");
+    await expect(
+      ask([
+        {
+          ...mmImage(),
+          dataBase64: notPngBytes.toString("base64"),
+          sha256: createHash("sha256").update(notPngBytes).digest("hex"),
+        },
+      ]),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // sha256 mismatch.
+    await expect(
+      ask([{ ...mmImage(), sha256: "f".repeat(64) }]),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // Declared dimensions do not match the PNG header.
+    await expect(
+      ask([{ ...mmImage(64, 48), width: 32, height: 48 }]),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // Ink snapshot page identity does not match the ask anchor revision.
+    await expect(
+      ask([
+        {
+          kind: "ink",
+          snapshot: mmSnapshot(document.id, randomUUID(), block.id),
+        },
+      ]),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ATTACHMENT_ANCHOR_MISMATCH",
+    });
+    // Snapshot references a block that is not in this revision.
+    await expect(
+      ask([
+        {
+          kind: "ink",
+          snapshot: mmSnapshot(document.id, document.revisionId, randomUUID()),
+        },
+      ]),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // Snapshot does not include the primary anchor block.
+    const otherBlock = document.ast.blocks.find((b) => b.id !== block.id)!;
+    await expect(
+      ask([
+        {
+          kind: "ink",
+          snapshot: mmSnapshot(document.id, document.revisionId, otherBlock.id),
+        },
+      ]),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "ATTACHMENT_ANCHOR_MISMATCH",
+    });
+    // Snapshot signature does not match its content.
+    await expect(
+      ask([
+        {
+          kind: "ink",
+          snapshot: mmSnapshot(document.id, document.revisionId, block.id, {
+            signature: "c".repeat(64),
+          }),
+        },
+      ]),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // No contextual_ask run was admitted by any rejected submission.
+    const runs = await asApp(
+      `SELECT count(*)::int AS n FROM app.agent_runs WHERE owner_id = '${owner}' AND run_type = 'contextual_ask'`,
+      { "app.principal_id": owner },
+    );
+    expect(Number((runs[0] as { n: number }).n)).toBe(0);
+  });
+
+  it("delivers a multimodal first turn and a text follow-up in one conversation", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "equation")!;
+    await setRoute("margin_tutoring", visionModelId);
+    try {
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const snapshot = mmSnapshot(document.id, document.revisionId, block.id);
+      const image = mmImage(48, 32);
+      const bodiesBefore = fake.bodies().length;
+      const turn1 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "What is wrong in my note?",
+          conversationId: conversation.id,
+          attachments: [{ kind: "ink", snapshot }, image],
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(turn1.run.id);
+      expect((await readRun(turn1.run.id, owner)).status).toBe("succeeded");
+
+      const turn2 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "And why?",
+          conversationId: conversation.id,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(turn2.run.id);
+      expect((await readRun(turn2.run.id, owner)).status).toBe("succeeded");
+
+      const bodies = fake.bodies().slice(bodiesBefore);
+      expect(bodies).toHaveLength(2);
+      const firstUser = (
+        bodies[0] as { messages: { role: string; content?: unknown }[] }
+      ).messages.find((m) => m.role === "user");
+      expect(Array.isArray(firstUser?.content)).toBe(true);
+      // Second provider call: the durable transcript replays the first turn
+      // (image included exactly once) plus the new text-only follow-up.
+      const secondMessages = (
+        bodies[1] as { messages: { role: string; content?: unknown }[] }
+      ).messages;
+      const images = secondMessages
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+        .filter((p) => (p as Record<string, unknown>)["type"] === "image_url");
+      expect(images).toHaveLength(1);
+      const lastUser = secondMessages.filter((m) => m.role === "user").at(-1);
+      expect(lastUser?.content).toBe("And why?");
+
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.turns).toHaveLength(2);
+      expect(detail!.turns[0]!.attachments.map((a) => a.kind).sort()).toEqual([
+        "image",
+        "ink",
+      ]);
+      expect(detail!.turns[1]!.attachments).toEqual([]);
+      expect(detail!.turns[0]!.answer?.text).toBeTruthy();
+      expect(detail!.turns[1]!.answer?.text).toBeTruthy();
+    } finally {
+      await setRoute("margin_tutoring", fastModelId);
     }
   });
 });

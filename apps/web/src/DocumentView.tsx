@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -28,8 +29,10 @@ import {
   sendLeave,
   sendPage,
   sendSyncRetry,
+  type SelectionSnapshotMsg,
 } from "./inkBridge";
 import { startInkSyncTransport } from "./inkSyncTransport";
+import { renderSelectionCrop, type CropResult } from "./selectionCrop";
 
 /** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
 const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
@@ -183,6 +186,11 @@ function Reader({
   // in a desktop browser because window.lemmaInk does not exist there).
   const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
   const [inkNote, setInkNote] = useState<string | null>(null);
+  // P1.2-D2: the immutable snapshot of the selected strokes, fenced to the
+  // current document/revision (cleared on any anchor or page change).
+  const [inkSnapshot, setInkSnapshot] = useState<SelectionSnapshotMsg | null>(
+    null,
+  );
   const [confirmClear, setConfirmClear] = useState(false);
   const [syncStatus, setSyncStatus] = useState<{
     state: string;
@@ -200,6 +208,7 @@ function Reader({
   // stale selection so Ask state can never leak across anchors.
   useEffect(() => {
     setSelectedBlockId(null);
+    setInkSnapshot(null);
   }, [documentId, revisionId]);
   const page = layout && position.layoutId === layout.id ? position.page : 0;
   const readingKey = layout ? `lemma-reading:${layout.id}` : "";
@@ -388,21 +397,36 @@ function Reader({
 
   // Native selection results: exactly one block opens the existing Ask panel;
   // several are an explicit ambiguity the learner resolves; zero is a note.
+  // P1.2-D2: a selection event may carry the immutable stroke snapshot; it is
+  // accepted only when it is fenced to this exact document/revision anchor.
   useEffect(() => {
     if (!shellInk) return;
     return onInkOut((message) => {
       if (message.type === "selection") {
         const valid = new Set(ast.blocks.map((block) => block.id));
         const resolution = resolveSelection(message.blocks, valid);
+        const snapshot =
+          message.snapshot &&
+          message.snapshot.pageKey.documentId === documentId &&
+          message.snapshot.pageKey.revisionId === revisionId
+            ? message.snapshot
+            : null;
         if (resolution.kind === "single") {
           setInkCandidates(null);
           setInkNote(null);
+          setInkSnapshot(
+            snapshot && snapshot.blocks.includes(resolution.blockId)
+              ? snapshot
+              : null,
+          );
           setSelectedBlockId(resolution.blockId);
         } else if (resolution.kind === "ambiguous") {
           setInkCandidates(resolution.blockIds);
           setInkNote(null);
+          setInkSnapshot(snapshot);
         } else {
           setInkCandidates(null);
+          setInkSnapshot(null);
           setInkNote("No text block matched that ink selection.");
         }
       } else if (message.type === "inkState") {
@@ -426,10 +450,12 @@ function Reader({
     });
   }, [shellInk, ast]);
 
-  // Stale ink results and pending Clear confirmation must never survive a page or anchor switch.
+  // Stale ink results, snapshots and pending Clear confirmation must never
+  // survive a page or anchor switch.
   useEffect(() => {
     setInkCandidates(null);
     setInkNote(null);
+    setInkSnapshot(null);
     setConfirmClear(false);
   }, [documentId, revisionId, page]);
 
@@ -490,6 +516,39 @@ function Reader({
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;
+
+  // P1.2-D2: renders the deterministic crop for a selection snapshot from the
+  // frozen page element (the visible article), never a live screenshot.
+  const renderSelectionCropCallback = useCallback(
+    async (snapshot: SelectionSnapshotMsg): Promise<CropResult | null> => {
+      const el = articleRef.current;
+      if (!el || !documentId || !revisionId) return null;
+      if (
+        snapshot.pageKey.documentId !== documentId ||
+        snapshot.pageKey.revisionId !== revisionId
+      )
+        return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      try {
+        return await renderSelectionCrop({
+          article: el,
+          pageRect: {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          },
+          blockIds: snapshot.blocks.filter((id) => blocksById.has(id)),
+          strokes: snapshot.strokes,
+        });
+      } catch (error) {
+        console.warn("selection crop failed", error);
+        return null;
+      }
+    },
+    [blocksById, documentId, revisionId],
+  );
 
   const hasScrollableXAncestor = (target: EventTarget | null): boolean => {
     let node = target instanceof HTMLElement ? target : null;
@@ -659,6 +718,10 @@ function Reader({
                 onClick={() => {
                   setSelectedBlockId(id);
                   setInkCandidates(null);
+                  // Keep the stroke snapshot only if it covers the chosen anchor.
+                  setInkSnapshot((prev) =>
+                    prev && prev.blocks.includes(id) ? prev : null,
+                  );
                 }}
               >
                 {block ? blockExcerpt(block) : id}
@@ -722,7 +785,19 @@ function Reader({
           revisionId={revisionId}
           block={selectedBlock}
           {...(offline === undefined ? {} : { offline })}
-          onClose={() => setSelectedBlockId(null)}
+          inkSnapshot={
+            inkSnapshot &&
+            inkSnapshot.pageKey.documentId === documentId &&
+            inkSnapshot.pageKey.revisionId === revisionId &&
+            inkSnapshot.blocks.includes(selectedBlock.id)
+              ? inkSnapshot
+              : null
+          }
+          renderCrop={renderSelectionCropCallback}
+          onClose={() => {
+            setSelectedBlockId(null);
+            setInkSnapshot(null);
+          }}
         />
       )}
     </>

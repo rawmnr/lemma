@@ -5,6 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   diagnosticResultSchema,
   documentAstSchema,
+  providerCapabilitiesSchema,
   type DocumentAst,
 } from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
@@ -39,6 +40,7 @@ import {
   resolveAuthorizedBlockTx,
   storeAnswerMessage,
 } from "../ask/ask-service.js";
+import { loadAskAttachment } from "../ask/attachments.js";
 import {
   claimRun,
   finalizeRun,
@@ -159,6 +161,8 @@ export async function handleDiagnosticJob(
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
     committedAnswers: number;
+    ink: unknown;
+    image: { dataBase64: string; mimeType: string } | null;
   } | null = null;
   if (askRun && askRequest) {
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
@@ -185,7 +189,23 @@ export async function handleDiagnosticJob(
         `);
         committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
       }
-      return { ...block, conversationId, committedAnswers };
+      // P1.2-D2: load only the attachments belonging to this accepted turn
+      // (revalidated here: the run must still be owner-authorized).
+      const ink = await loadAskAttachment(tx, runId, ownerId, "ink");
+      const image = await loadAskAttachment(tx, runId, ownerId, "image");
+      return {
+        ...block,
+        conversationId,
+        committedAnswers,
+        ink: ink?.payload ?? null,
+        image:
+          image?.data != null
+            ? {
+                dataBase64: image.data.toString("base64"),
+                mimeType: image.mime,
+              }
+            : null,
+      };
     });
     if (resolved.kind !== "ok") {
       await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
@@ -197,6 +217,8 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
+      ink: resolved.ink,
+      image: resolved.image,
     };
   }
 
@@ -258,6 +280,16 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "PROVIDER_DISABLED");
     return;
   }
+  // P1.2-D2: a multimodal turn needs a routed model whose probed capabilities
+  // actually include image input. Missing vision capability is an explicit
+  // failure — never a silent fallback to a cloud model and never a silent
+  // omission of the attached crop.
+  const capabilities = providerCapabilitiesSchema.parse(model.capabilities);
+  const visionCapable = capabilities.image === true;
+  if (askContext?.image && !visionCapable) {
+    await finalizePostClaim(ctx, job, owner, runId, "VISION_NOT_SUPPORTED");
+    return;
+  }
   let apiKey: string | null = null;
   if (provider.keyless !== true) {
     if (!secret) {
@@ -287,6 +319,7 @@ export async function handleDiagnosticJob(
       model.outputLimit && model.outputLimit > 0
         ? model.outputLimit
         : ctx.diagnosticMaxOutputTokens,
+    vision: visionCapable,
   };
 
   const controller = new AbortController();

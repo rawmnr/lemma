@@ -1,0 +1,342 @@
+import { expect, test } from "@playwright/test";
+
+import { scientificLesson } from "./fixtures/scientific-lesson";
+
+/**
+ * P1.2-D2 multimodal Ask e2e. The Android shell is replaced by a deterministic
+ * in-page fake of `window.lemmaInk` (labeled mock, not hardware): it only
+ * delivers the typed selection envelope the shell would send, now carrying the
+ * immutable stroke snapshot. Everything else — snapshot validation, block
+ * resolution, crop rendering, the composer, the explicit submit payload — is
+ * the production code path.
+ */
+
+const documentId = scientificLesson.id;
+const revisionId = scientificLesson.revisionId;
+const blockA = "10000000-0000-4000-8000-000000000002"; // paragraph with $E = mc^2$
+const runId = "40000000-0000-4000-8000-000000000009";
+
+const snapshot = {
+  pageKey: {
+    documentId,
+    revisionId,
+    layoutId: "scientific-v1-boox-go103-v1",
+    pageId: "page-1",
+  },
+  blocks: [blockA],
+  strokes: [
+    {
+      id: "stroke-1",
+      tool: "pen",
+      order: 0,
+      samples: [
+        [0.2, 0.3, 0, 0.5],
+        [0.25, 0.35, 8, 0.6],
+        [0.3, 0.4, 16, null],
+      ],
+    },
+  ],
+};
+
+function meRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route("**/api/me", (route) =>
+    route.fulfill({
+      json: {
+        id: "reader",
+        name: "Learner",
+        email: "reader@lemma.test",
+        role: "learner",
+      },
+    }),
+  );
+}
+
+function documentRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route(`**/api/documents/${documentId}`, (route) =>
+    route.fulfill({ json: scientificLesson }),
+  );
+}
+
+function interactionsRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route("**/api/ask/interactions**", (route) =>
+    route.fulfill({ json: [] }),
+  );
+}
+
+function conversationsRoute(
+  context: import("@playwright/test").BrowserContext,
+) {
+  return context.route("**/api/ask/conversations**", (route) =>
+    route.fulfill({ json: [] }),
+  );
+}
+
+function askSubmitRoute(
+  context: import("@playwright/test").BrowserContext,
+  calls: Record<string, unknown>[],
+) {
+  return context.route("**/api/ask", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = JSON.parse(route.request().postData() ?? "{}") as Record<
+      string,
+      unknown
+    >;
+    calls.push(body);
+    return route.fulfill({
+      status: 201,
+      json: {
+        id: runId,
+        documentId,
+        revisionId,
+        blockId: blockA,
+        question: String(body["question"] ?? ""),
+        attachments: (body["attachments"] ?? []) as unknown,
+        status: "queued",
+        answer: null,
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:00.000Z",
+        completedAt: null,
+      },
+    });
+  });
+}
+
+function runDetailRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route(`**/api/runs/${runId}`, (route) =>
+    route.fulfill({
+      status: 200,
+      json: {
+        id: runId,
+        status: "succeeded",
+        runType: "contextual_ask",
+        createdAt: "2026-12-10T10:00:00.000Z",
+        providerName: "fake",
+        modelName: "lemma-fake-vision",
+        startedAt: "2026-12-10T10:00:01.000Z",
+        completedAt: "2026-12-10T10:00:05.000Z",
+        result: { text: "The derivation is correct." },
+        errorCode: null,
+        usage: null,
+      },
+    }),
+  );
+}
+
+/** Installs the fake native ink port and returns an emitter for outbound envelopes. */
+async function installFakeInkPort(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    const listeners: ((event: { data: unknown }) => void)[] = [];
+    (window as unknown as Record<string, unknown>)["lemmaInk"] = {
+      postMessage: () => undefined,
+      addEventListener: (
+        _type: string,
+        listener: (event: { data: unknown }) => void,
+      ) => {
+        listeners.push(listener);
+      },
+      removeEventListener: (
+        _type: string,
+        listener: (event: { data: unknown }) => void,
+      ) => {
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+      },
+    };
+    (window as unknown as Record<string, unknown>)["__emitInk"] = (
+      message: unknown,
+    ) => {
+      for (const listener of [...listeners]) {
+        listener({ data: JSON.stringify(message) });
+      }
+    };
+  });
+}
+
+async function emitSelection(
+  page: import("@playwright/test").Page,
+  message: Record<string, unknown>,
+) {
+  await page.evaluate((msg) => {
+    (window as unknown as Record<string, unknown>)["__emitInk"](msg);
+  }, message);
+}
+
+test("native ink selection attaches snapshot + crop and submits them explicitly", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  const calls: Record<string, unknown>[] = [];
+  askSubmitRoute(context, calls);
+  runDetailRoute(context);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const layoutBefore = await reader.getAttribute("data-layout-id");
+  const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  await expect(block).toBeVisible();
+  const geometryBefore = await block.getAttribute("data-geometry");
+
+  // The native shell reports the committed stroke with its immutable snapshot.
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot,
+  });
+
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+  // The attachment chip is visible and inspectable; the crop preview renders.
+  await expect(panel.getByTestId("ask-ink-attachment")).toContainText(
+    "1 stroke",
+  );
+  const preview = panel.getByTestId("ask-crop-preview");
+  await expect(preview).toBeVisible();
+  const src = await preview.getAttribute("src");
+  expect(src).toMatch(/^data:image\/png;base64,iVBOR/); // real PNG magic
+
+  // No layout/pagination regression from opening the panel with attachments.
+  expect(await reader.getAttribute("data-layout-id")).toBe(layoutBefore);
+  expect(await block.getAttribute("data-geometry")).toBe(geometryBefore);
+
+  await panel.getByLabel("Your question").fill("Is my note right?");
+  await panel.getByTestId("ask-submit").click();
+  await expect(panel.getByTestId("ask-answer-text")).toContainText(
+    "The derivation is correct.",
+  );
+
+  expect(calls).toHaveLength(1);
+  const body = calls[0]!;
+  expect(body["question"]).toBe("Is my note right?");
+  const attachments = body["attachments"] as Array<Record<string, unknown>>;
+  expect(attachments.map((a) => a["kind"]).sort()).toEqual(["image", "ink"]);
+  const ink = attachments.find((a) => a["kind"] === "ink") as {
+    snapshot: Record<string, unknown>;
+  };
+  expect(ink.snapshot["signature"]).toMatch(/^[0-9a-f]{64}$/);
+  expect(ink.snapshot["blocks"]).toEqual([blockA]);
+  const image = attachments.find((a) => a["kind"] === "image") as Record<
+    string,
+    unknown
+  >;
+  expect(image["mime"]).toBe("image/png");
+  expect(String(image["dataBase64"])).toMatch(/^iVBOR/);
+  expect(image["sha256"]).toMatch(/^[0-9a-f]{64}$/);
+  expect(Number(image["width"])).toBeGreaterThan(0);
+  expect(Number(image["height"])).toBeGreaterThan(0);
+});
+
+test("handwritten-only submission works; removing the attachment disables it", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  const calls: Record<string, unknown>[] = [];
+  askSubmitRoute(context, calls);
+  runDetailRoute(context);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(
+    reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
+  ).toBeVisible();
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot,
+  });
+
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByTestId("ask-crop-preview")).toBeVisible();
+  // Nothing typed: with the handwriting attached the Ask is submittable.
+  await expect(panel.getByTestId("ask-submit")).toBeEnabled();
+  await panel.getByTestId("ask-submit").click();
+  await expect(calls).toHaveLength(1);
+  expect(calls[0]!["question"]).toBe("");
+  expect(
+    (calls[0]!["attachments"] as Array<unknown>).map(
+      (a) => (a as Record<string, unknown>)["kind"],
+    ),
+  ).toContain("ink");
+
+  // Removing the attachment (without touching the page ink) makes an empty
+  // question unsubmittable and drops the attachment from the payload.
+  await page.reload();
+  await expect(
+    reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
+  ).toBeVisible();
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot,
+  });
+  await expect(panel.getByTestId("ask-ink-attachment")).toBeVisible();
+  await panel.getByTestId("ask-remove-ink").click();
+  await expect(panel.getByTestId("ask-crop-preview")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-submit")).toBeDisabled();
+  await panel.getByLabel("Your question").fill("Typed only now");
+  await panel.getByTestId("ask-submit").click();
+  await expect(calls).toHaveLength(2);
+  expect(calls[1]!["attachments"]).toBeUndefined();
+});
+
+test("a selection snapshot fenced to another revision is ignored", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  askSubmitRoute(context, []);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(
+    reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
+  ).toBeVisible();
+
+  // Stale snapshot: different revision than the open anchor.
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot: {
+      ...snapshot,
+      pageKey: {
+        ...snapshot.pageKey,
+        revisionId: "99999999-9999-4999-8999-999999999999",
+      },
+    },
+  });
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
+  // A bare legacy selection (no snapshot) still opens Ask without attachments.
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+  });
+  await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-submit")).toBeDisabled(); // empty question, no attachments
+});

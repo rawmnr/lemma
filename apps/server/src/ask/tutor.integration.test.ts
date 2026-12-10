@@ -390,10 +390,12 @@ describe.skipIf(!superUrl)(
         "0007_documents.sql",
         "0008_ask.sql",
         "0009_tutor_conversations.sql",
+        "0011_ask_attachments.sql",
       ]) {
         await apply(file);
       }
       await apply("0009_tutor_conversations.sql");
+      await apply("0011_ask_attachments.sql");
 
       appClient = new Client({ connectionString: appUrl });
       await appClient.connect();
