@@ -6,7 +6,8 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-const BINARY = /\.(png|jpe?g|gif|ico|webp|apk|jar|keystore|woff2?|ttf|otf|zip|db|sqlite|pdf)$/i;
+const BINARY =
+  /\.(png|jpe?g|gif|ico|webp|apk|jar|keystore|woff2?|ttf|otf|zip|db|sqlite|pdf)$/i;
 
 const files = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
   .split("\0")
