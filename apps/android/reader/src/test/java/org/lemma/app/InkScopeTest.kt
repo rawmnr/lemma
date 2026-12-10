@@ -52,4 +52,24 @@ class InkScopeTest {
         // non-existent inside-root path is a no-op success
         assertTrue(InkScope.wipeUnder(root, File(root, "nope")))
     }
+
+    @Test
+    fun syncTreeIsIsolatedFromTheLegacyWipeTree() {
+        val filesDir = temp.newFolder("files3")
+        val legacy = InkScope.accountDir(filesDir, "https://a.example", "user-1")
+        val sync = InkScope.syncAccountDir(filesDir, "https://a.example", "user-1")
+        // same origin/account scoping, hashed names
+        assertNotEquals(legacy, sync)
+        assertTrue(sync.name.matches(Regex("[0-9a-f]{64}")))
+        // the sync tree lives OUTSIDE the legacy ink root...
+        assertFalse(sync.canonicalFile.toPath().startsWith(InkScope.inkRoot(filesDir).canonicalFile.toPath()))
+        // ...so the qualified P1.2-C logout wipe can never delete it
+        sync.mkdirs()
+        File(sync, "annotations.db").writeText("pending-bytes")
+        assertFalse("wipeUnder must refuse the sync tree", InkScope.wipeUnder(InkScope.inkRoot(filesDir), sync))
+        assertTrue(File(sync, "annotations.db").exists())
+        // and origin/account isolation holds there too
+        assertNotEquals(sync, InkScope.syncAccountDir(filesDir, "https://a.example", "user-2"))
+        assertNotEquals(sync, InkScope.syncAccountDir(filesDir, "https://b.example", "user-1"))
+    }
 }

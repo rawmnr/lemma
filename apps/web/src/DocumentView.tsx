@@ -27,7 +27,12 @@ import {
   sendPanel,
   sendLeave,
   sendPage,
+  sendSyncRetry,
 } from "./inkBridge";
+import { startInkSyncTransport } from "./inkSyncTransport";
+
+/** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
+const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
 
 type Block = DocumentAst["blocks"][number];
 
@@ -179,6 +184,10 @@ function Reader({
   const [inkCandidates, setInkCandidates] = useState<string[] | null>(null);
   const [inkNote, setInkNote] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<{
+    state: string;
+    message: string | null;
+  } | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
     null,
   );
@@ -282,9 +291,16 @@ function Reader({
   // when leaving the document view or switching anchor (not on page flips).
   useEffect(() => {
     if (!shellInk || !documentId || !revisionId) return;
-    sendHello(me?.id ?? null, documentId, revisionId);
+    sendHello(me?.id ?? null, documentId, revisionId, INK_SYNC_ENABLED);
     return () => sendLeave();
   }, [shellInk, documentId, revisionId, me?.id]);
+
+  // Stateless relay for native-owned sync requests (P1.2-D1 v2). Holds no
+  // durable state; cancelled on unmount/navigation.
+  useEffect(() => {
+    if (!shellInk || !INK_SYNC_ENABLED) return;
+    return startInkSyncTransport();
+  }, [shellInk]);
 
   // Report page geometry (CSS px, viewport-relative so scroll is included)
   // and the page-normalized block boxes whenever the page, layout, scroll or article
@@ -399,6 +415,13 @@ function Reader({
         }
       } else if (message.type === "error") {
         setInkNote(message.message);
+      } else if (message.type === "syncStatus") {
+        setSyncStatus({ state: message.state, message: message.message });
+        if (message.state === "conflict" || message.state === "error") {
+          setInkNote(
+            message.message ?? "Annotation synchronization needs attention.",
+          );
+        }
       }
     });
   }, [shellInk, ast]);
@@ -591,6 +614,17 @@ function Reader({
               Clear ink
             </button>
           ))}
+        {shellInk && INK_SYNC_ENABLED && syncStatus && (
+          <span className="ink-sync-status" aria-live="polite">
+            Sync: {syncStatus.state}
+            {(syncStatus.state === "conflict" ||
+              syncStatus.state === "error") && (
+              <button className="secondary" onClick={() => sendSyncRetry()}>
+                Retry sync
+              </button>
+            )}
+          </span>
+        )}
       </nav>
       <div className="reader-measure" aria-hidden="true" inert>
         <div className="reader-flow document" ref={flow}>
