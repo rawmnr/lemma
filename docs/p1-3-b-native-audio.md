@@ -1,9 +1,9 @@
 # P1.3-B — Native audio capture (BOOX push-to-talk)
 
-**Status:** `P1_3_B_SOFTWARE_READY`, `BOOX_HARDWARE_PARTIAL` (capture verified on device, end-to-end delivery not run in this session)
-**Branch:** `p1/native-audio`
+**Status:** `P1_3_B_SOFTWARE_READY`, `BOOX_HARDWARE_PARTIAL` (capture, transport, lifecycle and cap verified on device; the deployed end-to-end flow is environment-`BLOCKED`)
+**Branch:** `p1/native-audio` (PR #14)
 **Device / firmware under test:** BOOX Go 10.3 (`Go103`), `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`
-**Session date:** 2026-12-10
+**Session dates:** 2026-12-10 (implementation), 2026-12-10 (review corrections)
 
 ## Why
 
@@ -24,17 +24,18 @@ native MediaRecorder (AAC/m4a, 16 kHz, mono, 64 kbps)
 
 | Layer | Change |
 | --- | --- |
-| Shell capture | `NativeAudioCapture` — one `MediaRecorder` capture at a time, exact configuration proven by the on-device probe, temporary file in `cacheDir/stt/`, deleted on every termination path |
-| Shell channel | `AudioBridge` (`window.lemmaAudio`) plus `OriginChannel`, the shared narrow channel both typed ports are now built on (`InkBridge` keeps its API and lost its duplicated plumbing) |
-| Shell permission | `MicPermissionCoordinator` gained a native branch so the WebView flow and native capture share the single in-flight runtime `RECORD_AUDIO` slot |
-| Shell lifecycle | `MainActivity` cancels capture on pause, navigation, server switch and destroy; deletes stale recordings at startup |
-| Page capture | `nativeAudio.ts` (`NativeAudioRecorder`) implements the same `VoiceRecorder` surface as the browser recorder; `voice.ts` picks native capture inside the shell and the browser `MediaRecorder` everywhere else |
+| Shell capture | `NativeAudioCapture` — one `MediaRecorder` capture at a time at the configuration the on-device probe proved, temporary file in `cacheDir/stt/`, deleted on every termination path |
+| Shell lifecycle | `AudioCaptureState` — the pure state machine that fences the *whole* capture (permission wait, recording, finalization, delivery) and invalidates an in-flight delivery on cancel, backgrounding, navigation, origin change and destroy |
+| Shell channel | `AudioBridge` (`window.lemmaAudio`) and `OriginChannel`, the shared narrow channel both typed ports are now built on; every admitted message carries a `PageReply` bound to its own page attachment |
+| Shell permission | `MicPermissionCoordinator` owns the single in-flight runtime `RECORD_AUDIO` slot for both requester kinds and retires it on the callback, always |
+| Shell lifecycle hooks | `MainActivity` cancels capture on pause, settings screen, page navigation, server switch and destroy; deletes stale recordings at startup; refuses capture outside the visible foreground reader |
+| Page capture | `nativeAudio.ts` (`NativeAudioRecorder`) implements the same `VoiceRecorder` surface as the browser recorder, with start/terminal deadlines and exact terminal validation; `voice.ts` picks native capture inside the shell and the browser `MediaRecorder` everywhere else |
 | Page flow | `AskPanel` unchanged apart from `createVoiceRecorder()`: same operation tokens, same anchor/conversation scoping, same stale-result fencing, same editable transcription, same explicit Ask |
 
 Envelope contract (`AudioMessages`): page → shell `start`/`stop`/`cancel` with a `[A-Za-z0-9_-]`
 operation token; shell → page `started`, ordered `chunk` (≤ 64 KiB base64) and one terminal
 `ended` (mime, duration, bytes, reason `manual`/`auto`) or `failed`
-(`denied`, `unsupported`, `busy`, `failed`, `cancelled`, `too_large`).
+(`denied`, `unsupported`, `busy`, `failed`, `cancelled`, `too_large`, `inactive`).
 
 ## Security model
 
@@ -42,10 +43,11 @@ operation token; shell → page `started`, ordered `chunk` (≤ 64 KiB base64) a
   whose origin is exactly the configured server origin; subframes and foreign origins are rejected
   before parsing. No `@JavascriptInterface` and no callable native method exist.
 - Every incoming envelope is version-checked, size-capped (512 chars) and type-checked; operation
-  tokens are restricted to a safe alphabet and are used verbatim in the temporary filename
-  (no path traversal).
-- Native → page messages use the reply proxy of the last accepted message: a page that never opened
-  the port receives nothing.
+  tokens are restricted to a safe alphabet and are used in the temporary filename together with the
+  capture token (no path traversal, no name collision between captures).
+- Native → page messages go through a reply bound to the attachment the operation was started on.
+  After a detach or retarget (other origin, navigation) that reply is dead, so a capture can never
+  deliver into a page that did not ask for it.
 - Raw audio is never uploaded by the shell, never stored, and never exposed as a file path or URL.
   The temporary recording is deleted before the last chunk is posted.
 - No TLS change, no bridge that executes JavaScript, no new dependency.
@@ -54,62 +56,68 @@ operation token; shell → page `started`, ordered `chunk` (≤ 64 KiB base64) a
 
 | Concern | Behaviour |
 | --- | --- |
-| Duration | hard cap 120 s (`AudioLimits.MAX_DURATION_MS`), identical to the browser cap and the server default; the cap ends the capture with reason `auto` |
-| Size | finished file capped at 4 MiB (120 s ≈ 960 KiB); page transport cap 4 MiB mirrored; server keeps its own byte/duration limits |
-| Concurrency | one capture at a time; a second `start` fails `busy` |
-| Permission | at most one runtime request in flight **across** WebView and native flows; a competing request is refused, never swapped in |
-| Cancel | recorder released, file deleted immediately, page discards already-received chunks |
-| Stale callbacks | delivery generation bump on cancel drops a stop that raced a cancel; the page fences by operation token so a late chunk or result cannot land in another capture |
-| Navigation / server switch | pending permission invalidated, capture cancelled, both channels retargeted to the new origin |
-| Backgrounding | `onPause` cancels capture and releases the microphone |
+| Duration | hard cap 120 s (`AudioLimits.MAX_DURATION_MS`), identical to the browser cap and the server default; enforced by our own timer, by `MediaRecorder.setMaxDuration` and by the info listener; the cap ends the capture with reason `auto` |
+| Size | finished file capped at 4 MiB (120 s ≈ 960 KiB) via `setMaxFileSize` and a bounded read that rejects an oversized payload *before* allocating it; page transport cap 4 MiB mirrored; server keeps its own limits |
+| Concurrency | one capture at a time from `start` until its delivery settled; a second `start` fails `busy` |
+| Permission | at most one runtime request in flight across WebView and native flows; a competing request is refused, never swapped in; the slot is retired by the callback alone, even when the operation was cancelled or the activity was backgrounded while the dialog was up |
+| Cancel | recorder released, file deleted immediately, delivery invalidated, page discards already-received chunks |
+| Stale callbacks | stop/cancel/permission results from an older operation are ignored; a stale cancel cannot touch a newer capture; the page fences by operation token |
+| Navigation / server switch / settings | pending permission invalidated, capture cancelled, both channels retargeted |
+| Backgrounding | `onPause` cancels capture and releases the microphone; a leading dialog is answered into nothing |
 | Process restart | leftover recordings in `cacheDir/stt/` are deleted at construction |
+| Page-side failure | `start` has a 60 s deadline, the terminal envelope 140 s; a failed `stop` post fails the capture instead of hanging; a declared size that does not match the decoded bytes, an empty payload, an unexpected container or an impossible duration is rejected before upload, and buffers are cleared on every path |
 
-## Verification (automated, this session)
+## Verification (automated)
 
 Commands run from `apps/android` unless noted.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Reader JVM tests (incl. 5 new `AudioLimitsTest`, 5 new `AudioMessagesTest`, 8 new coordinator cases) | `./gradlew :reader:testDebugUnitTest` | PASS — 77 reader JVM tests, 0 failures |
-| Web unit tests (11 new native-recorder cases) | `pnpm --filter @lemma/web test` | PASS — 70 tests |
-| Web typecheck / eslint / prettier | `pnpm --filter @lemma/web typecheck`, `npx eslint`, `npx prettier` | PASS |
-| Debug + instrumentation APK build | `./gradlew :reader:assembleDebug :reader:assembleDebugAndroidTest` | PASS |
-| **On-device** native capture (silence, no spoken input) | `adb shell am instrument -w -e class org.lemma.app.NativeAudioCaptureInstrumentedTest org.lemma.app.test/androidx.test.runner.AndroidJUnitRunner` | PASS 4/4 on `C1084226` |
+| Reader JVM tests | `./gradlew :reader:testDebugUnitTest` | PASS — 90 tests, 0 failures (`AudioCaptureStateTest` 9, `AudioLimitsTest` 8 incl. bounded read, `AudioMessagesTest` 5, `MicPermissionCoordinatorTest` 19 incl. deny→retry, pause→deny→retry and cross-kind slot cases) |
+| Web unit tests | `pnpm --filter @lemma/web test` | PASS — 81 tests (`nativeAudio.test.ts` 22: lifecycle, transport cap, lost stop, missing terminal, declared-size mismatch, empty payload, MIME, duration, cancel clearing buffers) |
+| Web typecheck / eslint / prettier | `pnpm --filter @lemma/web typecheck`, `npx eslint`, `npx prettier --check` | PASS |
+| Browser integration (fake native port → Ask → fake STT → edit → explicit Ask) | `npx playwright test e2e/stt-native.spec.ts` against the built app | PASS — 3 specs |
+| Browser regression (existing Ask/STT specs) | `npx playwright test e2e/stt.spec.ts e2e/ask.spec.ts` | PASS — 17 specs |
+| Both Gradle variants (APK + instrumentation APK) | `./gradlew testDebugUnitTest assembleDebug assembleDebugAndroidTest` and with `-PonyxSdk=true` | PASS |
+| **On-device** instrumentation | `adb shell am instrument -w -e class org.lemma.app.AudioBridgeInstrumentedTest,org.lemma.app.NativeAudioCaptureInstrumentedTest org.lemma.app.test/androidx.test.runner.AndroidJUnitRunner` | PASS 11/11 (131 s) on `C1084226` |
 
-On-device evidence (`NativeAudioCaptureInstrumentedTest`, real `MediaRecorder` on the Go 10.3):
+On-device evidence, all on the Go 10.3 with a real microphone and real `MediaRecorder` (silence, no
+spoken input):
 
-- `testSilenceCaptureProducesPlayableBytesAndCleansUp` — microphone opened, capture ran ~1.5 s,
-  terminal `ended` with `mimeType=audio/mp4`, `reason=manual`, duration inside 1.0–10.0 s; chunk
-  sequence contiguous from 0; concatenated base64 decoded to a non-empty payload (> 1000 bytes)
-  whose bytes 4–7 are `ftyp` (ISO base media container); declared byte count equals the delivered
-  count; `cacheDir/stt/` empty before delivery completes.
-- `testCancelReleasesMicrophoneAndDeletesTheRecording` — `cancel` yields exactly one `failed`
-  (`cancelled`) envelope and deletes the recording.
-- `testSecondCaptureIsRefusedWhileOneIsActive` — a second `start` fails `busy`; the first capture is
-  then cancelled cleanly.
-- `testStaleRecordingFromAPreviousProcessIsDeletedOnStartup` — a planted leftover recording is gone
-  after the capture controller is constructed.
+- `AudioBridgeInstrumentedTest.testPageDrivenCaptureRoundTrip` — a page served from the isolated
+  local HTTPS origin `https://appassets.androidplatform.net` drives `window.lemmaAudio` exactly as
+  the web app does: `started` arrived, the recording came back as contiguous chunks, the declared
+  byte count equalled the delivered bytes, the container was `audio/mp4`, the reason `manual` and the
+  duration plausible. This is the real WebMessageListener, real envelope parser, real capture and
+  real reply path — no mock.
+- `AudioBridgeInstrumentedTest.testRepliesAreBoundToTheOriginatingAttachment` — after the channel is
+  retargeted (navigation / other origin), a reply handle from the previous attachment delivers
+  nothing.
+- `NativeAudioCaptureInstrumentedTest` (9 tests) — real capture bytes (`ftyp` container, > 1 KiB,
+  contiguous chunks, declared size equals delivered size, empty `cache/stt/` before delivery), cancel,
+  the busy refusal, a refused capture outside the foreground reader (`inactive`), delivery
+  invalidation after stop (`cancelAll` during the async read posts no chunk and no `ended`), a stale
+  cancel that leaves the newer capture untouched, permission denial then retry after the operation was
+  cancelled by backgrounding (the runtime slot is retired and a second prompt is allowed), the real
+  120 s cap (capture ended itself with reason `auto` at 118–122 s and produced audio), and startup
+  cleanup of a recording left by a previous process.
 
-Permission handling during the run: the test grants `RECORD_AUDIO` through `UiAutomation` and the
+Permission handling during the runs: the tests grant `RECORD_AUDIO` through `UiAutomation` and the
 harness restores the initial device state afterwards (`adb shell pm revoke org.lemma.app
 android.permission.RECORD_AUDIO`; revoking inside the test kills the instrumented process, which the
 runner reports as a crash). This is an application permission only; no firmware, TLS or personal
 data is touched.
 
-## Not verified in this session (remaining gates)
+## Not verified (remaining gates)
 
 | Gate | Status | Why |
 | --- | --- | --- |
-| Native capture → `POST /api/stt/transcribe` → editable transcription → explicit Ask, end to end on the device | **BLOCKED** | The local qualification stack needs Docker (Postgres, server, fake provider); the Docker engine was unavailable in this session and the maintainer was unavailable for the HTTPS/CA setup. Steps below. |
-| Real speech recognition quality | **BLOCKED** | No real STT provider and no spoken input (explicitly out of scope for this session). |
-| WebView bridge round trip on device (page `start` → native `started`/chunks → page upload) | **MANUAL_REQUIRED** | Exercised by unit tests on both sides and by the native capture test; the full page↔shell path needs the stack above. |
-| Backgrounding/navigation cancel on device | **MANUAL_REQUIRED** | Covered by JVM/web tests and by code review of `onPause`/`loadServer`; not yet observed on hardware. |
-| 120 s automatic cap on device | **MANUAL_REQUIRED** | The cap path is unit-testable but a 120 s on-device capture was not run in this session. |
+| Native capture → deployed `POST /api/stt/transcribe` → editable transcription → explicit Ask **on the device** | **BLOCKED (environment)** | The deployed flow needs the Docker/Postgres qualification stack plus an HTTPS origin the debug build trusts; the Docker engine was unavailable in this session and the maintainer was unavailable. Not a product gap: the same page code path is covered by the fake-port browser specs and the same endpoint by P1.3-A's suites. Steps below. |
+| Real speech recognition quality | **BLOCKED** | No real STT provider configured and no spoken input (explicitly out of scope). |
 
-Software evidence for the unchanged links: the server already validates `audio/mp4` payloads with
-`ftyp` magic bytes (`apps/server/src/stt/audio.test.ts`), and the page upload path
-(`sttApi.transcribe` + `AskPanel.transcribeRecording`) is untouched by this increment and covered by
-the P1.3-A suites.
+Everything else the previous revision listed as manual is now automated on the device: permission
+denial and retry, background/navigation cancellation, delivery fencing, the busy refusal and the
+120 s cap.
 
 ## Consolidated manual checklist (one maintainer session)
 
@@ -119,8 +127,8 @@ debug build installed with `apps/android/prefill.local` pointing at the stack, d
 
 1. Open a lesson, select a paragraph, open Ask, press the microphone. Expect: OS/Android
    permission prompt on first use (grant it), then a live recording state.
-2. Stop after ~3 s. Expect the transcription in the editable input, not submitted; the provider
-   call hits the deterministic fake provider (server log shows one `POST /v1/audio/transcriptions`).
+2. Stop after ~3 s. Expect the transcription in the editable input, not submitted; the provider call
+   hits the deterministic fake provider (server log shows one `POST /v1/audio/transcriptions`).
 3. Edit the transcription and press Ask. Expect the answer for the edited question on the same
    block, with the original transcription still distinguishable.
 4. Press the microphone and immediately Cancel. Expect no transcription, no upload, and no file in
@@ -135,17 +143,17 @@ debug build installed with `apps/android/prefill.local` pointing at the stack, d
    transcription flow completes with reason `auto`.
 9. Switch the account (sign out/in) during a recording: no transcription lands in the other
    account, and no recording file remains.
-10. Confirm browser dictation is unchanged in a desktop browser on the same server (WebView path is
-    not selected there).
-11. Optional, real quality gate: configure a real Whisper-compatible provider, speak a short
-    sentence, verify a sensible transcription and the editable-then-submit flow.
+10. Confirm browser dictation is unchanged in a desktop browser on the same server (the shell port is
+    absent there, so the WebView/browser path is used).
+11. Real quality gate: configure a real Whisper-compatible provider, speak a short sentence, verify a
+    sensible transcription and the editable-then-submit flow.
 
-## Production LOC delta
+## Production LOC delta (whole PR)
 
 | Area | Production | Tests |
 | --- | --- | --- |
-| Android reader (Kotlin) | +774 / −104 across 8 files (`NativeAudioCapture` 301, `AudioMessages` 123, `OriginChannel` 108, `MainActivity` +82/−10, `AudioLimits` 54, `MicPermissionCoordinator` +52/−9, `AudioBridge` 39, `InkBridge` +15/−85) | +415 (`NativeAudioCaptureInstrumentedTest` 194, `AudioMessagesTest` 87, `MicPermissionCoordinatorTest` +77, `AudioLimitsTest` 57) |
-| Web (TypeScript) | +426 / −4 across 4 files (`nativeAudio.ts` 384, `voice.ts` 20, `stt.ts` +17/−1, `AskPanel.tsx` +5/−3) | +270 (`nativeAudio.test.ts`) |
+| Android reader (Kotlin) | +1106 / −161 across 9 files: `NativeAudioCapture` 380, `OriginChannel` 145, `AudioMessages` 126, `MicPermissionCoordinator` +105/−42, `MainActivity` +112/−34, `AudioCaptureState` 87, `AudioLimits` 74, `AudioBridge` 54, `InkBridge` +23/−85 | +1058 across 5 files: `NativeAudioCaptureInstrumentedTest` 364, `AudioBridgeInstrumentedTest` 277, `AudioCaptureStateTest` 113, `MicPermissionCoordinatorTest` +111/−11, `AudioLimitsTest` 88, `AudioMessagesTest` 87 |
+| Web (TypeScript) | +538 / −4 across 4 files: `nativeAudio.ts` 496, `voice.ts` 20, `stt.ts` +17/−1, `AskPanel.tsx` +5/−3 | +792: `nativeAudio.test.ts` 438, `e2e/stt-native.spec.ts` 354 |
 | Server / contracts / backend | 0 | 0 |
 
 No new dependency in any module.
