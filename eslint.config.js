@@ -21,7 +21,6 @@ const noE2eTestTimeoutOverride = {
     schema: [],
   },
   create(context) {
-    const source = context.sourceCode ?? context.getSourceCode();
     function calleeName(callee) {
       if (callee.type === "Identifier") return callee.name;
       if (
