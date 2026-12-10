@@ -39,10 +39,11 @@ import org.lemma.hardwarelab.LabLog
  * Hardening: navigation and network requests are restricted to the configured
  * origin, TLS errors always cancel, no file access, no unrestricted
  * JavaScript bridges, third-party cookies disabled, cleartext traffic
- * disabled by the manifest. The only page→native channel is the
- * origin-restricted typed ink port (P1.2-C, experimental ink overlay):
- * one WebMessageListener injected solely for the configured origin, with
- * every envelope validated by InkMessages — no callable native methods.
+ * disabled by the manifest. The only page→native channels are two
+ * origin-restricted typed ports: the ink port (P1.2-C, experimental ink
+ * overlay) and the audio capture port (P1.3-B, native push-to-talk), each
+ * injected solely for the configured origin, with every envelope validated by
+ * [InkMessages] / [AudioMessages] — no callable native methods.
  *
  * Remaining WebView security limitations (documented, not hidden):
  *  - shouldInterceptRequest does not observe redirect hops or requests issued
@@ -96,17 +97,25 @@ class MainActivity : Activity() {
     /** Typed, origin-restricted ink channel to the same-origin web app. */
     private var inkBridge: InkBridge? = null
 
+    /** Typed, origin-restricted native audio capture channel (P1.3-B). */
+    private var audioBridge: AudioBridge? = null
+
+    /** Native MediaRecorder capture that replaces the unusable WebView microphone. */
+    private var nativeAudio: NativeAudioCapture? = null
+
     private var readerInk: ReaderInk? = null
     private val inkLog = LabLog()
     private var activityResumed = false
 
-    /** Outstanding WebView audio permission request awaiting the runtime grant. */
+    /**
+     * Outstanding WebView audio permission request. Only needed to answer the
+     * page object itself: the identity of whichever requester owns the runtime
+     * request lives in [micFlow], so dropping this on pause cannot leak the
+     * runtime slot.
+     */
     private var pendingPermissionRequest: PermissionRequest? = null
 
-    /** The request the in-flight Android runtime permission request belongs to. */
-    private var runtimeInFlightFor: PermissionRequest? = null
-
-    /** One-runtime-request-in-flight coordinator for WebView media permissions. */
+    /** Single-runtime-request-in-flight coordinator for both requester kinds. */
     private val micFlow = MicPermissionCoordinator()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -206,6 +215,11 @@ class MainActivity : Activity() {
         // Lifecycle-safe permission cancellation: never leave a WebView grant
         // pending while the activity is not in the foreground.
         cancelPendingPermissionRequest()
+        // A capture cannot survive the app leaving the foreground: stop it and
+        // release the microphone now rather than recording unattended. The
+        // runtime slot, if a dialog is still up, stays with the coordinator so
+        // the eventual callback retires it instead of leaking it.
+        nativeAudio?.cancelAll()
         // Persist session cookies so sign-in survives process death.
         CookieManager.getInstance().flush()
         super.onPause()
@@ -213,8 +227,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         cancelPendingPermissionRequest()
+        nativeAudio?.shutdown()
         readerInk?.onDestroy()
         inkBridge?.detach()
+        audioBridge?.detach()
         webView?.destroy()
         webView = null
         super.onDestroy()
@@ -225,37 +241,78 @@ class MainActivity : Activity() {
         readerInk?.onWindowFocus(hasFocus)
     }
 
+    /**
+     * The runtime dialog answered. The coordinator retires the slot
+     * unconditionally, so a denied prompt, a backgrounded activity or a
+     * navigation can never leave it occupied; the outcome only reaches the
+     * requester that still owns the operation.
+     */
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
         if (requestCode == REQUEST_RECORD_AUDIO) {
-            val id = runtimeInFlightFor
-            runtimeInFlightFor = null
-            if (id != null) {
-                // Revalidate at callback time: the original request identity,
-                // its origin against the current configured origin, and the
-                // *actual* runtime permission state are all rechecked by the
-                // coordinator before anything is granted.
-                val audioGrantedNow =
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-                val decision = micFlow.onRuntimeResult(id, currentOrigin, audioGrantedNow)
-                val pending = pendingPermissionRequest
-                if (pending === id) {
-                    pendingPermissionRequest = null
-                    if (decision == MicPermissionCoordinator.WebDecision.GRANT) {
-                        pending.grant(pending.resources)
-                    } else {
-                        pending.deny()
+            val audioGrantedNow =
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+            val pending = pendingPermissionRequest
+            pendingPermissionRequest = null
+            when (val outcome = micFlow.onCallback(currentOrigin, audioGrantedNow)) {
+                is MicPermissionCoordinator.Outcome.WebGranted ->
+                    pending?.takeIf { request -> request === outcome.id }
+                        ?.let { it.grant(it.resources) }
+                is MicPermissionCoordinator.Outcome.WebDenied ->
+                    pending?.takeIf { request -> request === outcome.id }?.deny()
+                is MicPermissionCoordinator.Outcome.NativeGranted ->
+                    (outcome.id as? String)?.let {
+                        nativeAudio?.onPermissionResult(it, granted = true)
                     }
-                }
-                // If the page canceled the request meanwhile, there is nothing
-                // to answer; the runtime slot is already cleared above.
+                is MicPermissionCoordinator.Outcome.NativeDenied ->
+                    (outcome.id as? String)?.let {
+                        nativeAudio?.onPermissionResult(it, granted = false)
+                    }
+                null -> Unit // the operation was abandoned while the dialog was up
             }
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    /** True when the app holds the microphone runtime permission right now. */
+    private fun micPermissionGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Asks for RECORD_AUDIO on behalf of a native capture, through the same
+     * single-in-flight-runtime-request coordinator the WebView flow uses.
+     */
+    private fun requestNativeMicPermission(requestId: String) {
+        when (micFlow.onNativeRequest(requestId, micPermissionGranted())) {
+            MicPermissionCoordinator.NativeDecision.GRANT ->
+                nativeAudio?.onPermissionResult(requestId, granted = true)
+            MicPermissionCoordinator.NativeDecision.DENY_RUNTIME_BUSY ->
+                nativeAudio?.failRequest(requestId, AudioMessages.Code.BUSY)
+            MicPermissionCoordinator.NativeDecision.START_RUNTIME ->
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                    REQUEST_RECORD_AUDIO,
+                )
+        }
+    }
+
+    private fun onAudioMessage(message: AudioMessages.In, reply: AudioBridge.Sink) {
+        nativeAudio?.onMessage(message, reply)
+    }
+
+    /** True while the reader page, and only it, is the visible foreground surface. */
+    private fun readerEligible(): Boolean {
+        val stage = stage ?: return false
+        return activityResumed &&
+            stage.visibility == View.VISIBLE &&
+            configView.visibility != View.VISIBLE &&
+            webView != null
     }
 
     /** Denies any outstanding WebView permission request, if present. */
@@ -296,7 +353,6 @@ class MainActivity : Activity() {
             -> request.deny()
             MicPermissionCoordinator.WebDecision.START_RUNTIME -> {
                 pendingPermissionRequest = request
-                runtimeInFlightFor = request
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.RECORD_AUDIO),
@@ -317,6 +373,10 @@ class MainActivity : Activity() {
     }
 
     private fun showConfig() {
+        // Leaving the reader for the settings screen is a lifecycle loss: no
+        // capture may hold the microphone while the page is not the surface.
+        nativeAudio?.cancelAll()
+        micFlow.invalidate()
         errorView.visibility = View.GONE
         stage?.visibility = View.GONE
         readerInk?.setUiActive(false)
@@ -364,17 +424,21 @@ class MainActivity : Activity() {
     private fun loadServer(origin: String) {
         currentOrigin = origin
         // Navigation/server change invalidates any pending WebView media
-        // permission request; a late runtime callback then grants nothing.
+        // permission request; a late runtime callback then grants nothing. An
+        // in-flight native capture is dropped for the same reason.
         cancelPendingPermissionRequest()
+        nativeAudio?.cancelAll()
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
         stage?.visibility = View.VISIBLE
         stage?.bringToFront()
         configView.visibility = View.GONE
         readerInk?.setUiActive(true)
-        // The ink channel follows the configured origin; on a server switch the
-        // previous origin's port is detached and the local ink scope is suspended.
+        // The ink and audio channels follow the configured origin; on a server
+        // switch the previous origin's port is detached and the local ink scope
+        // is suspended.
         inkBridge?.retarget(origin)
+        audioBridge?.retarget(origin)
         readerInk?.onOriginChanged(origin)
         maybePrefillSignIn(origin) { wv.loadUrl("$origin/") }
     }
@@ -476,6 +540,20 @@ class MainActivity : Activity() {
             readerInk = ReaderInk(filesDir, inkStage, bridge, inkLog, origin)
             bridge.attach()
             readerInk?.start()
+            // P1.3-B: the WebView microphone path fails on this firmware, so the
+            // shell records natively and streams the bytes over its own narrow,
+            // origin-restricted channel. The page keeps the upload and the
+            // editable transcription.
+            val audio = AudioBridge(wv, origin, ::onAudioMessage) { inkLog.event(it) }
+            audioBridge = audio
+            audio.attach()
+            nativeAudio = NativeAudioCapture(
+                this,
+                permissionGranted = ::micPermissionGranted,
+                requestPermission = ::requestNativeMicPermission,
+                eligible = ::readerEligible,
+                log = { inkLog.event(it) },
+            )
             // Seed resumed/focus state: when created after the server config screen,
             // onResume() and onWindowFocusChanged(true) have already fired.
             if (activityResumed) readerInk?.onResume()
@@ -503,7 +581,13 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         wv.webViewClient =
-            LemmaWebViewClient({ currentOrigin ?: origin }, ::onBlockedNavigation, ::onMainFrameError, ::onFirstPageFinished)
+            LemmaWebViewClient(
+                { currentOrigin ?: origin },
+                ::onBlockedNavigation,
+                ::onMainFrameError,
+                ::onFirstPageFinished,
+                ::onMainFrameNavigation,
+            )
         wv.webChromeClient =
             LemmaWebChromeClient(::onWebPermissionRequest, ::onWebPermissionRequestCanceled)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
@@ -520,7 +604,19 @@ class MainActivity : Activity() {
         Toast.makeText(this, R.string.navigation_blocked, Toast.LENGTH_SHORT).show()
     }
 
+    /**
+     * A main-frame document navigation replaced the page (or the load failed):
+     * no capture may keep the microphone, no runtime request may stay pending,
+     * and replies bound to the previous document are dead.
+     */
+    private fun onMainFrameNavigation() {
+        cancelPendingPermissionRequest()
+        nativeAudio?.cancelAll()
+        audioBridge?.onPageNavigated()
+    }
+
     private fun onMainFrameError(description: String) {
+        onMainFrameNavigation()
         errorText.text = getString(R.string.load_error_format, currentOrigin ?: "", description)
         errorView.visibility = View.VISIBLE
         readerInk?.setUiActive(false)
@@ -604,9 +700,18 @@ class MainActivity : Activity() {
         private val onBlocked: (String) -> Unit,
         private val onMainFrameError: (String) -> Unit,
         private val onFirstPageFinished: () -> Unit,
+        private val onMainFrameNavigation: () -> Unit,
     ) : WebViewClient() {
 
         private var firstFinishPending = true
+
+        override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            // A main-frame document navigation (reload, back, same-origin link,
+            // retry) destroys the page a capture may belong to. Same-document
+            // SPA navigation never reaches this hook.
+            onMainFrameNavigation()
+        }
 
         override fun onPageFinished(view: WebView, url: String?) {
             super.onPageFinished(view, url)

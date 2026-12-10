@@ -1,22 +1,28 @@
 package org.lemma.app
 
 /**
- * Coordinates WebView media permission requests with the Android runtime
- * RECORD_AUDIO request.
+ * Coordinates WebView media permission requests and the shell's own native
+ * capture requests (P1.3-B) with the Android runtime RECORD_AUDIO request.
  *
  * Invariants:
- * - At most one runtime permission request is in flight. A competing WebView
- *   request is denied ([WebDecision.DENY_RUNTIME_BUSY]); it never replaces the
- *   original pending request, and the runtime request survives page
- *   cancellation of the original.
- * - On the runtime callback, the original request identity, its claimed
- *   origin (revalidated against the *current* configured origin) and the
- *   *actual* runtime permission state are all rechecked before granting.
- * - [invalidate] (server settings change / navigation) drops the pending WebView
- *   request; a late runtime callback then grants nothing.
+ * - At most one runtime permission request is in flight, across both kinds of
+ *   requester. A competing request is refused
+ *   ([WebDecision.DENY_RUNTIME_BUSY]/[NativeDecision.DENY_RUNTIME_BUSY]); it
+ *   never replaces the original pending request, and the runtime request
+ *   survives page cancellation of the original.
+ * - The in-flight slot owns the *identity* of the requester and is retired by
+ *   exactly one thing: the runtime callback ([onCallback]). Cancelling the
+ *   capture operation (backgrounding, navigation, page cancel) never leaves
+ *   the slot occupied, and a retired slot grants nothing on its own.
+ * - On the callback, the claimed origin is revalidated against the *current*
+ *   configured origin and the *actual* runtime permission state is checked
+ *   before anything is granted. A callback whose operation was abandoned
+ *   meanwhile returns null: the slot is freed and no capture or page grant
+ *   starts.
  *
  * Pure and JVM-testable: the activity adapts real
- * [android.webkit.PermissionRequest] objects to opaque ids.
+ * [android.webkit.PermissionRequest] objects and native capture operation
+ * tokens to opaque ids.
  */
 class MicPermissionCoordinator {
 
@@ -27,10 +33,31 @@ class MicPermissionCoordinator {
         DENY_RUNTIME_BUSY,
     }
 
-    private class Pending(val id: Any, val origin: String?, val resources: List<String>)
+    /** Outcome for the shell's own native capture requests (P1.3-B). */
+    enum class NativeDecision {
+        GRANT,
+        START_RUNTIME,
+        DENY_RUNTIME_BUSY,
+    }
 
-    private var pending: Pending? = null
-    private var runtimeInFlightFor: Any? = null
+    /** What the runtime callback must do; [id] is the original requester. */
+    sealed interface Outcome {
+
+        data class WebGranted(val id: Any) : Outcome
+        data class WebDenied(val id: Any) : Outcome
+        data class NativeGranted(val id: Any) : Outcome
+        data class NativeDenied(val id: Any) : Outcome
+    }
+
+    private class WebPending(val id: Any, val origin: String?, val resources: List<String>)
+
+    private var pendingWeb: WebPending? = null
+
+    /** Operation token of a native capture awaiting the runtime grant, if any. */
+    private var pendingNative: Any? = null
+
+    /** Identity of the requester that owns the in-flight runtime request. */
+    private var slotOwner: Any? = null
 
     /** Handles a new WebView permission request. */
     fun onWebRequest(
@@ -45,49 +72,85 @@ class MicPermissionCoordinator {
         ) {
             MicPermissionGate.Decision.GRANT -> WebDecision.GRANT
             MicPermissionGate.Decision.DENY -> WebDecision.DENY
-            MicPermissionGate.Decision.REQUEST_RUNTIME_PERMISSION -> {
-                if (runtimeInFlightFor != null) {
+            MicPermissionGate.Decision.REQUEST_RUNTIME_PERMISSION ->
+                if (!claimSlot(id)) {
                     WebDecision.DENY_RUNTIME_BUSY
                 } else {
-                    pending = Pending(id, origin, resources)
-                    runtimeInFlightFor = id
+                    pendingWeb = WebPending(id, origin, resources)
                     WebDecision.START_RUNTIME
                 }
-            }
         }
-    }
-
-    /** The page canceled request [id]; the runtime request stays in flight. */
-    fun onPageCanceled(id: Any) {
-        if (pending?.id == id) pending = null
     }
 
     /**
-     * The Android runtime permission result for request [id] arrived. The
-     * original request must still be pending, its origin must still match
-     * [configuredOrigin], and the runtime permission must actually be held
-     * now — otherwise nothing is granted.
+     * A native capture (not a WebView media request) needs RECORD_AUDIO. It
+     * shares the single runtime-request slot with the WebView flow.
      */
-    fun onRuntimeResult(id: Any, configuredOrigin: String?, runtimeGrantedNow: Boolean): WebDecision {
-        runtimeInFlightFor = null
-        val current = pending ?: return WebDecision.DENY
-        if (current.id != id) return WebDecision.DENY
-        pending = null
-        return if (
-            MicPermissionGate.decide(configuredOrigin, current.origin, current.resources.toTypedArray(), runtimeGrantedNow) ==
-                MicPermissionGate.Decision.GRANT
-        ) {
-            WebDecision.GRANT
-        } else {
-            WebDecision.DENY
-        }
+    fun onNativeRequest(id: Any, runtimeGranted: Boolean): NativeDecision {
+        if (runtimeGranted) return NativeDecision.GRANT
+        if (!claimSlot(id)) return NativeDecision.DENY_RUNTIME_BUSY
+        pendingNative = id
+        return NativeDecision.START_RUNTIME
     }
 
-    /** Server settings changed or navigation occurred: drop the pending WebView request. */
+    /**
+     * The Android runtime callback for [requestCode]. The slot is retired
+     * unconditionally, so a denied prompt, a backgrounded activity or a
+     * navigation can never leave it occupied; whatever the callback's own
+     * grant result is, it only reaches the operation that still owns it.
+     */
+    fun onCallback(configuredOrigin: String?, runtimeGrantedNow: Boolean): Outcome? {
+        val owner = slotOwner ?: return null
+        slotOwner = null
+        val web = pendingWeb
+        if (web != null && web.id === owner) {
+            pendingWeb = null
+            val granted =
+                MicPermissionGate.decide(
+                    configuredOrigin,
+                    web.origin,
+                    web.resources.toTypedArray(),
+                    runtimeGrantedNow,
+                ) == MicPermissionGate.Decision.GRANT
+            return if (granted) Outcome.WebGranted(web.id) else Outcome.WebDenied(web.id)
+        }
+        val native = pendingNative
+        if (native != null && native === owner) {
+            pendingNative = null
+            return if (runtimeGrantedNow) Outcome.NativeGranted(native) else Outcome.NativeDenied(native)
+        }
+        // The operation was abandoned while the dialog was up: the slot is free
+        // again and nothing is granted.
+        return null
+    }
+
+    /** The page canceled request [id]; a pending runtime request stays in flight. */
+    fun onPageCanceled(id: Any) {
+        if (pendingWeb?.id === id) pendingWeb = null
+    }
+
+    /**
+     * The native operation [id] was cancelled (backgrounding, navigation,
+     * panel close): drop the operation but keep the runtime slot occupied until
+     * the callback arrives, so a second request cannot start behind the live
+     * dialog and the callback still retires the slot.
+     */
+    fun onNativeAbandoned(id: Any) {
+        if (pendingNative === id) pendingNative = null
+    }
+
+    /** Server settings changed or navigation occurred: drop the pending operations. */
     fun invalidate() {
-        pending = null
+        pendingWeb = null
+        pendingNative = null
     }
 
     /** True while a runtime permission request is in flight. */
-    fun runtimeInFlight(): Boolean = runtimeInFlightFor != null
+    fun runtimeInFlight(): Boolean = slotOwner != null
+
+    private fun claimSlot(id: Any): Boolean {
+        if (slotOwner != null) return false
+        slotOwner = id
+        return true
+    }
 }

@@ -118,10 +118,12 @@ Evidence collected:
 
 Conclusion: the failure is **WebView-specific**. Native Android capture works on this device;
 Chromium 158's audio manager aborts capture because this BOOX firmware's audio policy exposes
-no selectable communication *input* device. There is no application-level fix (a production
-native audio bridge is explicitly out of scope for this increment); documented as a platform
-blocker for WebView STT on firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`. The manual
-stock-recorder/Chrome check below can confirm whether the vendor browser hits the same path.
+no selectable communication *input* device. There is no application-level fix inside the page;
+the follow-up increment P1.3-B therefore captures audio natively in the shell and hands the bytes
+to the page through an origin-restricted channel (report: [p1-3-b-native-audio.md](p1-3-b-native-audio.md)),
+so this remains a platform limitation for WebView `getUserMedia` on firmware
+`2026-05-19_22-31_4.2-rel_0519_c76f35ce8`, not for LEMMA dictation. The manual stock-recorder/Chrome
+check below can confirm whether the vendor browser hits the same path.
 
 ## Manual checklist (one person, one session)
 
@@ -131,6 +133,9 @@ stock-recorder/Chrome check below can confirm whether the vendor browser hits th
 4. Native eraser and palm rejection on fresh annotations; ambiguous margin annotation choice.
 5. GU partial / GC full refresh panel observation (photos), ghosting after page turns.
 6. Sustained read+ask session ≥10 min; then airplane mode: reopen downloaded lesson offline.
+7. Native dictation with the local stack (P1.3-B): capture → transcription in the editable input →
+   explicit Ask, cancel/background/navigation cleanup, permission deny-then-grant, and the
+   automatic 120 s cap. Full checklist: [p1-3-b-native-audio.md](p1-3-b-native-audio.md#consolidated-manual-checklist-one-maintainer-session).
 
 ## Cleanup performed / required
 

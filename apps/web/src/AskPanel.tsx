@@ -21,7 +21,8 @@ import {
 
 import { formatDate, shortId } from "./format";
 
-import { PushToTalkRecorder, VoiceRecorderError, type Recording } from "./stt";
+import { VoiceRecorderError, type Recording, type VoiceRecorder } from "./stt";
+import { createVoiceRecorder } from "./voice";
 
 import { TextWithMath } from "./DocumentView";
 
@@ -137,7 +138,7 @@ export function AskPanel({
   const [voiceError, setVoiceError] = useState("");
   const [sttStatus, setSttStatus] = useState<SttStatus | null>(null);
   const [rawTranscription, setRawTranscription] = useState<string | null>(null);
-  const recorderRef = useRef<PushToTalkRecorder | null>(null);
+  const recorderRef = useRef<VoiceRecorder | null>(null);
   const voiceAbortRef = useRef<AbortController | null>(null);
   const voiceOpRef = useRef(0);
   // Scope (anchor + conversation) a voice request belongs to; responses that
@@ -400,7 +401,8 @@ export function AskPanel({
     const scope = voiceScope();
     voiceScopeRef.current = scope;
     setVoiceError("");
-    const recorder = new PushToTalkRecorder();
+    // Native capture inside the Android shell, browser MediaRecorder elsewhere.
+    const recorder = createVoiceRecorder();
     recorderRef.current = recorder;
     setVoiceState("starting");
     try {
