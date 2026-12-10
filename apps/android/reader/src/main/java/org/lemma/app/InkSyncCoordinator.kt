@@ -37,7 +37,6 @@ internal class InkSyncCoordinator(
         fun fetchPage(reqId: String, queryJson: String)
     }
 
-    private val blocks = ConcurrentHashMap<PageKey, List<Block>>()
     @Volatile private var enabled = false
 
     /** reqId → page being restored, with the local revision the fetch was fenced against. */
@@ -58,7 +57,8 @@ internal class InkSyncCoordinator(
     }
 
     fun onPageAccepted(key: PageKey, pageBlocks: List<Block>) {
-        blocks[key] = pageBlocks
+        // Block geometry is persisted with the ink at capture time; the
+        // coordinator only needs the page identity here.
         if (!enabled) return
         executor.execute {
             if (store.pageNeedsRestore(key)) {
@@ -81,7 +81,7 @@ internal class InkSyncCoordinator(
     }
 
     fun onPageLeft(key: PageKey) {
-        blocks.remove(key)
+        // Nothing to clear: all durable state lives in the store.
     }
 
     /** Explicit retry control from the UI: reset failed ops of the current page and re-drain. */
@@ -184,7 +184,7 @@ internal class InkSyncCoordinator(
                 onStatus(key.page, "error", err)
                 continue
             }
-            store.freezeOps(key, blocks[key] ?: emptyList(), MAX_OPS_PER_BATCH, System.currentTimeMillis())
+            store.freezeOps(key, MAX_OPS_PER_BATCH, System.currentTimeMillis())
             val pending = store.pendingOpsFor(key)
             if (pending.isEmpty()) continue
             val reqId = UUID.randomUUID().toString()

@@ -128,11 +128,12 @@ class InkSyncCoordinatorTest {
             return anns.values.none { it.page == key } && ops.values.none { it.page == key }
         }
 
-        override fun freezeOps(key: PageKey, blocks: List<Block>, maxOps: Int, nowMs: Long): List<FrozenOp> {
+        override fun freezeOps(key: PageKey, maxOps: Int, nowMs: Long): List<FrozenOp> {
             val out = mutableListOf<FrozenOp>()
             val sheet = loadSheet(key)
+            val pageBlocks = blocks[k(key)] ?: emptyList()
             val groups = if (sheet != null) {
-                when (val b = InkAnnotationCodec.build(Sheet.Snapshot(sheet), blocks, emptyMap(), nowMs)) {
+                when (val b = InkAnnotationCodec.build(Sheet.Snapshot(sheet), pageBlocks, emptyMap(), nowMs)) {
                     is InkAnnotationCodec.Build.Ok -> b.groups.associateBy { it.anchor }
                     is InkAnnotationCodec.Build.Invalid -> return emptyList()
                 }

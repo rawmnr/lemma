@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 import org.lemma.hardwarelab.Block
+import org.lemma.hardwarelab.Bounds
 import org.lemma.hardwarelab.PageKey
 import org.lemma.hardwarelab.Sheet
 import org.lemma.hardwarelab.SheetCodec
@@ -85,7 +86,7 @@ internal interface InkSyncStoreApi {
     fun pageIsClean(key: PageKey): Boolean
     fun allPagesWithWork(): List<PageKey>
     fun pageNeedsRestore(key: PageKey): Boolean
-    fun freezeOps(key: PageKey, blocks: List<Block>, maxOps: Int, nowMs: Long): List<FrozenOp>
+    fun freezeOps(key: PageKey, maxOps: Int, nowMs: Long): List<FrozenOp>
     fun pendingOpsFor(key: PageKey): List<FrozenOp>
     fun resetInflight()
     fun markInFlight(opIds: List<String>, reqId: String)
@@ -120,6 +121,7 @@ internal class InkSyncStore private constructor(
               layout_id TEXT NOT NULL, page_id TEXT NOT NULL,
               sheet_json TEXT NOT NULL, local_rev INTEGER NOT NULL DEFAULT 1,
               sync_error TEXT,
+              blocks_json TEXT NOT NULL DEFAULT '[]',
               PRIMARY KEY(document_id, revision_id, layout_id, page_id)
             );
             CREATE TABLE IF NOT EXISTS annotations(
@@ -281,9 +283,19 @@ internal class InkSyncStore private constructor(
         try {
             val rev = pageRowRev(key) + 1
             val known = activeAnchors(key)
+            // The block map is captured WITH the ink, so a later freeze never
+            // depends on the coordinator still holding this page's geometry.
+            val blocksJson = JSONArray().also { arr ->
+                for (b in blocks) {
+                    arr.put(JSONObject().put("id", b.id).put("bounds", JSONArray(listOf(
+                        b.bounds.left.toDouble(), b.bounds.top.toDouble(),
+                        b.bounds.right.toDouble(), b.bounds.bottom.toDouble(),
+                    ))))
+                }
+            }.toString()
             when (val built = InkAnnotationCodec.build(snapshot, blocks, known, nowMs)) {
                 is InkAnnotationCodec.Build.Ok -> {
-                    upsertPage(key, sheetJson, rev, null)
+                    upsertPage(key, sheetJson, rev, null, blocksJson)
                     for (group in built.groups) {
                         upsertAnnotationFromGroup(key, group, nowMs)
                     }
@@ -293,7 +305,7 @@ internal class InkSyncStore private constructor(
                 is InkAnnotationCodec.Build.Invalid -> {
                     // The ink is durable; only the synchronization of this page
                     // is refused, visibly, never truncated.
-                    upsertPage(key, sheetJson, rev, built.reason)
+                    upsertPage(key, sheetJson, rev, built.reason, blocksJson)
                     db.setTransactionSuccessful()
                     return CommitOutcome(rev, built.reason)
                 }
@@ -307,7 +319,7 @@ internal class InkSyncStore private constructor(
         db.beginTransaction()
         try {
             val rev = pageRowRev(key) + 1
-            upsertPage(key, SheetCodec.encode(key, Sheet()), rev, null)
+            upsertPage(key, SheetCodec.encode(key, Sheet()), rev, null, pageRowBlocksJson(key))
             // Durable deletion intent: every active annotation of the page is
             // tombstoned in the same transaction that clears the sheet, so a
             // crash between Clear and the sheet wipe cannot lose the obligation.
@@ -371,11 +383,12 @@ internal class InkSyncStore private constructor(
      * one is frozen against the new base. Conflicted annotations are never
      * auto-retried. Returns the frozen, immutable request JSON per op.
      */
-    override fun freezeOps(key: PageKey, blocks: List<Block>, maxOps: Int, nowMs: Long): List<FrozenOp> {
+    override fun freezeOps(key: PageKey, maxOps: Int, nowMs: Long): List<FrozenOp> {
         val frozen = mutableListOf<FrozenOp>()
         db.beginTransaction()
         try {
             val sheet = loadSheet(key)
+            val blocks = pageRowBlocks(key)
             val known = activeAnchors(key)
             val built = if (sheet != null) {
                 InkAnnotationCodec.build(Sheet.Snapshot(sheet), blocks, known, nowMs)
@@ -646,7 +659,7 @@ internal class InkSyncStore private constructor(
         db.beginTransaction()
         try {
             val rev = pageRowRev(key) + 1
-            upsertPage(key, SheetCodec.encode(key, Sheet.Snapshot(sheet)), rev, null)
+            upsertPage(key, SheetCodec.encode(key, Sheet.Snapshot(sheet)), rev, null, pageRowBlocksJson(key))
             db.delete(
                 "ops",
                 "document_id=? AND revision_id=? AND layout_id=? AND page_id=?",
@@ -734,7 +747,7 @@ internal class InkSyncStore private constructor(
         arrayOf(key.document, key.revision, key.layout, key.page),
     ).firstOrNull()?.let { if (it.isNull(0)) null else it.getString(0) }
 
-    private fun insertPageRow(key: PageKey, sheetJson: String, rev: Long) {
+    private fun insertPageRow(key: PageKey, sheetJson: String, rev: Long, blocksJson: String = "[]") {
         val values = ContentValues().apply {
             put("document_id", key.document)
             put("revision_id", key.revision)
@@ -742,15 +755,17 @@ internal class InkSyncStore private constructor(
             put("page_id", key.page)
             put("sheet_json", sheetJson)
             put("local_rev", rev)
+            put("blocks_json", blocksJson)
         }
         db.insert("pages", null, values)
     }
 
-    private fun upsertPage(key: PageKey, sheetJson: String, rev: Long, syncError: String?) {
+    private fun upsertPage(key: PageKey, sheetJson: String, rev: Long, syncError: String?, blocksJson: String = "[]") {
         val values = ContentValues().apply {
             put("sheet_json", sheetJson)
             put("local_rev", rev)
             put("sync_error", syncError)
+            put("blocks_json", blocksJson)
         }
         val updated = db.update(
             "pages", values,
@@ -758,9 +773,44 @@ internal class InkSyncStore private constructor(
             arrayOf(key.document, key.revision, key.layout, key.page),
         )
         if (updated == 0) {
-            insertPageRow(key, sheetJson, rev)
+            insertPageRow(key, sheetJson, rev, blocksJson)
             if (syncError != null) upsertPageError(key, syncError)
         }
+    }
+
+    /** Raw stored block map, preserved across Clear/restore. */
+    private fun pageRowBlocksJson(key: PageKey): String = query(
+        "SELECT blocks_json FROM pages WHERE document_id=? AND revision_id=? AND layout_id=? AND page_id=?",
+        arrayOf(key.document, key.revision, key.layout, key.page),
+    ).firstOrNull()?.getString(0) ?: "[]"
+
+    /** The block map captured with the page's ink; [] for legacy imports. */
+    private fun pageRowBlocks(key: PageKey): List<Block> {
+        val json = pageRowBlocksJson(key)
+        val arr = try {
+            JSONArray(json)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val out = mutableListOf<Block>()
+        for (i in 0 until arr.length()) {
+            val entry = arr.optJSONObject(i) ?: continue
+            val bounds = entry.optJSONArray("bounds") ?: continue
+            if (bounds.length() != 4) continue
+            try {
+                out.add(Block(
+                    entry.getString("id"),
+                    "",
+                    Bounds(
+                        bounds.getDouble(0).toFloat(), bounds.getDouble(1).toFloat(),
+                        bounds.getDouble(2).toFloat(), bounds.getDouble(3).toFloat(),
+                    ),
+                ))
+            } catch (e: Exception) {
+                // An unusable stored block box must not break freezing; skip it.
+            }
+        }
+        return out
     }
 
     private fun upsertPageError(key: PageKey, error: String) {

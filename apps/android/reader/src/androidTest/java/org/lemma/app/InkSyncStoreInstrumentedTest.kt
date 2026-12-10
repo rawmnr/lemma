@@ -122,7 +122,7 @@ class InkSyncStoreInstrumentedTest : TestCase() {
     fun testFrozenOpSurvivesCrashBeforeSendAndIsResentVerbatim() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
-        val frozen = store.freezeOps(key, blocks, 32, 2000L)
+        val frozen = store.freezeOps(key, 32, 2000L)
         assertEquals(1, frozen.size)
         val original = frozen[0].requestJson
         // Crash after freezing, before any send.
@@ -140,7 +140,7 @@ class InkSyncStoreInstrumentedTest : TestCase() {
     fun testAppliedAckAdvancesBaseAtomicallyAndReplayedRefusalStaysRefusal() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
-        val frozen = store.freezeOps(key, blocks, 32, 2000L)
+        val frozen = store.freezeOps(key, 32, 2000L)
         val op = JSONObject(frozen[0].requestJson)
         store.markInFlight(listOf(frozen[0].opId), "req-1")
         val results = store.applyAck("req-1", ack(op.getString("opId"), op.getString("annotationId"), "applied", 1), 3000L)
@@ -153,7 +153,7 @@ class InkSyncStoreInstrumentedTest : TestCase() {
 
         // A stale outcome on a fresh op marks conflict and never advances the base.
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f), stroke("s2", 0.25f, 0.25f))), blocks, 4000L)
-        val frozen2 = store.freezeOps(key, blocks, 32, 5000L)
+        val frozen2 = store.freezeOps(key, 32, 5000L)
         val op2 = JSONObject(frozen2[0].requestJson)
         assertEquals(1L, op2.getLong("baseSeq"))
         store.markInFlight(listOf(frozen2[0].opId), "req-2")
@@ -162,13 +162,13 @@ class InkSyncStoreInstrumentedTest : TestCase() {
         assertEquals("conflict", ann.state)
         assertEquals(1L, ann.baseSeq)
         // Conflicted annotations are not auto-retried by freezeOps.
-        assertTrue(store.freezeOps(key, blocks, 32, 7000L).isEmpty())
+        assertTrue(store.freezeOps(key, 32, 7000L).isEmpty())
     }
 
     fun testAckForUnknownOrMismatchedOpIsIgnored() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
-        val frozen = store.freezeOps(key, blocks, 32, 2000L)
+        val frozen = store.freezeOps(key, 32, 2000L)
         store.markInFlight(listOf(frozen[0].opId), "req-1")
         val results = store.applyAck("req-1", ack(UUID.randomUUID().toString(), "other", "applied", 5), 3000L)
         assertTrue(results.isEmpty())
@@ -183,19 +183,19 @@ class InkSyncStoreInstrumentedTest : TestCase() {
     fun testEditDuringInFlightKeepsNewerStateAndNextOpUsesNewBase() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
-        val frozen1 = store.freezeOps(key, blocks, 32, 2000L)
+        val frozen1 = store.freezeOps(key, 32, 2000L)
         val op1 = JSONObject(frozen1[0].requestJson)
         store.markInFlight(listOf(frozen1[0].opId), "req-1")
         // New local edit while the op is in flight.
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f), stroke("s2", 0.25f, 0.25f))), blocks, 2500L)
         // No new op is frozen while the earlier one is in flight (serialized dependents).
-        assertTrue(store.freezeOps(key, blocks, 32, 2600L).isEmpty())
+        assertTrue(store.freezeOps(key, 32, 2600L).isEmpty())
         assertEquals(listOf(frozen1[0].opId), store.opsInFlight("req-1"))
         store.applyAck("req-1", ack(op1.getString("opId"), op1.getString("annotationId"), "applied", 1), 3000L)
         val ann = store.annotations(key).single()
         assertEquals(1L, ann.baseSeq)
         assertTrue(ann.dirty) // newer content preserved
-        val frozen2 = store.freezeOps(key, blocks, 32, 3500L)
+        val frozen2 = store.freezeOps(key, 32, 3500L)
         assertEquals(1, frozen2.size)
         val op2 = JSONObject(frozen2[0].requestJson)
         assertEquals(1L, op2.getLong("baseSeq"))
@@ -206,21 +206,21 @@ class InkSyncStoreInstrumentedTest : TestCase() {
     fun testClearWhilePutUnresolvedDefersDeleteUntilAck() {
         val store = openStore()
         store.commitPage(key, Sheet.Snapshot(sheetOf(stroke("s1", 0.2f, 0.2f))), blocks, 1000L)
-        val frozen1 = store.freezeOps(key, blocks, 32, 2000L)
+        val frozen1 = store.freezeOps(key, 32, 2000L)
         val op1 = JSONObject(frozen1[0].requestJson)
         store.markInFlight(listOf(frozen1[0].opId), "req-1")
         // Explicit Clear while the put is in flight.
         store.clearPage(key, 2500L)
         assertTrue(store.loadSheet(key)!!.strokes.isEmpty())
         // No delete op may be frozen while the put is unresolved.
-        assertTrue(store.freezeOps(key, blocks, 32, 2600L).isEmpty())
+        assertTrue(store.freezeOps(key, 32, 2600L).isEmpty())
         // Crash between Clear and the ack: obligations survive reopen.
         val reopened = openStore()
         assertTrue(reopened.annotations(key).single().deleted)
         assertTrue(reopened.annotations(key).single().dirty)
         // Ack the put: base becomes known; the delete is then frozen against it.
         reopened.applyAck("req-1", ack(op1.getString("opId"), op1.getString("annotationId"), "applied", 3), 3000L)
-        val frozen2 = reopened.freezeOps(key, blocks, 32, 3500L)
+        val frozen2 = reopened.freezeOps(key, 32, 3500L)
         assertEquals(1, frozen2.size)
         val op2 = JSONObject(frozen2[0].requestJson)
         assertEquals("delete", op2.getString("kind"))
@@ -323,7 +323,7 @@ class InkSyncStoreInstrumentedTest : TestCase() {
         assertEquals(InkAnnotationCodec.MAX_PAGE_ANNOTATIONS + 1, store.loadSheet(key)!!.strokes.size)
         assertEquals(outcome.syncError, store.pageSyncError(key))
         // No operations are frozen for an inexpressible page.
-        assertTrue(store.freezeOps(key, manyBlocks, 32, 2000L).isEmpty())
+        assertTrue(store.freezeOps(key, 32, 2000L).isEmpty())
     }
 
     // ---- coordinator over the real store -------------------------------------------
