@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MAX_NATIVE_AUDIO_BYTES,
+  MAX_NATIVE_RECORDING_MS,
   NativeAudioRecorder,
+  START_DEADLINE_MS,
   decodeNativeOut,
   nativeAudioAvailable,
 } from "./nativeAudio";
@@ -12,8 +14,10 @@ import { createVoiceRecorder } from "./voice";
 /** Test double for the shell's `window.lemmaAudio` WebMessageListener port. */
 class FakeAudioPort {
   readonly sent: Array<Record<string, unknown>> = [];
+  throwOnPost = false;
   private readonly listeners = new Set<(event: MessageEvent) => void>();
   postMessage(message: string) {
+    if (this.throwOnPost) throw new Error("channel closed");
     this.sent.push(JSON.parse(message) as Record<string, unknown>);
   }
   addEventListener(_type: "message", listener: (event: MessageEvent) => void) {
@@ -53,7 +57,36 @@ async function blobBytes(recording: { blob: Blob }): Promise<number[]> {
   return [...new Uint8Array(await recording.blob.arrayBuffer())];
 }
 
+/** Starts a capture and drives it into the recording state. */
+async function recording(fake: FakeAudioPort) {
+  const recorder = new NativeAudioRecorder();
+  const started = recorder.start();
+  const id = requestIdOf(fake);
+  fake.emit({ v: 1, type: "started", requestId: id });
+  await started;
+  return { recorder, id };
+}
+
+/** A complete, valid terminal sequence for `bytes`. */
+function ended(
+  id: string,
+  bytes: number[],
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    v: 1,
+    type: "ended",
+    requestId: id,
+    mimeType: "audio/mp4",
+    durationMs: 1_500,
+    bytes: bytes.length,
+    reason: "manual",
+    ...overrides,
+  };
+}
+
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -78,15 +111,14 @@ describe("native capture lifecycle", () => {
     const fake = port();
     const recorder = new NativeAudioRecorder();
     const started = recorder.start();
-    expect(fake.sent).toEqual([
-      { v: 1, type: "start", requestId: requestIdOf(fake) },
-    ]);
     const id = requestIdOf(fake);
+    expect(fake.sent).toEqual([{ v: 1, type: "start", requestId: id }]);
 
     fake.emit({ v: 1, type: "started", requestId: id });
     await started;
     expect(recorder.state).toBe("recording");
 
+    const bytes = [1, 2, 3, 4, 5];
     fake.emit({
       v: 1,
       type: "chunk",
@@ -101,47 +133,38 @@ describe("native capture lifecycle", () => {
       seq: 1,
       data: base64([4, 5]),
     });
-    fake.emit({
-      v: 1,
-      type: "ended",
-      requestId: id,
-      mimeType: "audio/mp4",
-      durationMs: 1_500.4,
-      bytes: 5,
-      reason: "manual",
-    });
+    fake.emit(ended(id, bytes, { durationMs: 1_500.4 }));
 
-    const recording = await recorder.resultPromise;
-    expect(await blobBytes(recording)).toEqual([1, 2, 3, 4, 5]);
-    expect(recording.mimeType).toBe("audio/mp4");
-    expect(recording.durationMs).toBe(1500);
-    expect(recording.reason).toBe("manual");
+    const result = await recorder.resultPromise;
+    expect(await blobBytes(result)).toEqual(bytes);
+    expect(result.mimeType).toBe("audio/mp4");
+    expect(result.durationMs).toBe(1500);
+    expect(result.reason).toBe("manual");
     expect(recorder.state).toBe("idle");
     expect(fake.listenerCount).toBe(0);
   });
 
   it("stops on request and reports the shell's automatic duration cap", async () => {
     const fake = port();
-    const recorder = new NativeAudioRecorder();
-    const started = recorder.start();
-    const id = requestIdOf(fake);
-    fake.emit({ v: 1, type: "started", requestId: id });
-    await started;
+    const { recorder, id } = await recording(fake);
 
     recorder.requestStop();
     expect(fake.sent.at(-1)).toEqual({ v: 1, type: "stop", requestId: id });
+    const bytes = [7, 7, 7];
     fake.emit({
       v: 1,
-      type: "ended",
+      type: "chunk",
       requestId: id,
-      mimeType: "audio/mp4",
-      durationMs: 120_000,
-      bytes: 0,
-      reason: "auto",
+      seq: 0,
+      data: base64(bytes),
     });
-    const recording = await recorder.resultPromise;
-    expect(recording.reason).toBe("auto");
-    expect(recording.blob.size).toBe(0);
+    fake.emit(
+      ended(id, bytes, { reason: "auto", durationMs: MAX_NATIVE_RECORDING_MS }),
+    );
+
+    const result = await recorder.resultPromise;
+    expect(result.reason).toBe("auto");
+    expect(await blobBytes(result)).toEqual(bytes);
   });
 
   it("ignores envelopes for another capture token", async () => {
@@ -179,6 +202,22 @@ describe("native capture failure paths", () => {
     expect(fake.listenerCount).toBe(0);
   });
 
+  it("reports a capture requested while the reader is not in the foreground", async () => {
+    const fake = port();
+    const recorder = new NativeAudioRecorder();
+    const started = recorder.start();
+    fake.emit({
+      v: 1,
+      type: "failed",
+      requestId: requestIdOf(fake),
+      code: "inactive",
+    });
+    await expect(started).rejects.toMatchObject({ code: "failed" });
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      message: expect.stringContaining("foreground") as unknown as string,
+    });
+  });
+
   it("cancels an in-flight capture, tells the shell and drops late audio", async () => {
     const fake = port();
     const recorder = new NativeAudioRecorder();
@@ -197,13 +236,29 @@ describe("native capture failure paths", () => {
     expect(recorder.state).toBe("idle");
   });
 
+  it("cancels a live capture, clearing the buffers it already received", async () => {
+    const fake = port();
+    const { recorder, id } = await recording(fake);
+    fake.emit({
+      v: 1,
+      type: "chunk",
+      requestId: id,
+      seq: 0,
+      data: base64([1, 2]),
+    });
+
+    recorder.cancel();
+    // A terminal envelope after the cancel cannot turn the dropped chunks into
+    // a recording.
+    fake.emit(ended(id, [1, 2]));
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      code: "cancelled",
+    });
+  });
+
   it("refuses an out-of-order chunk and releases the microphone", async () => {
     const fake = port();
-    const recorder = new NativeAudioRecorder();
-    const started = recorder.start();
-    const id = requestIdOf(fake);
-    fake.emit({ v: 1, type: "started", requestId: id });
-    await started;
+    const { recorder, id } = await recording(fake);
 
     fake.emit({
       v: 1,
@@ -220,11 +275,7 @@ describe("native capture failure paths", () => {
 
   it("drops a capture that exceeds the transport byte cap", async () => {
     const fake = port();
-    const recorder = new NativeAudioRecorder();
-    const started = recorder.start();
-    const id = requestIdOf(fake);
-    fake.emit({ v: 1, type: "started", requestId: id });
-    await started;
+    const { recorder, id } = await recording(fake);
 
     // Each chunk carries ~48 KiB decoded; enough of them exceed the cap.
     const chunk = "A".repeat(64 * 1024);
@@ -243,11 +294,128 @@ describe("native capture failure paths", () => {
     expect(fake.listenerCount).toBe(0);
   });
 
+  it("fails a stop that could not be posted instead of waiting for ever", async () => {
+    const fake = port();
+    const { recorder } = await recording(fake);
+    fake.throwOnPost = true;
+
+    recorder.requestStop();
+
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      message: expect.stringContaining(
+        "could not be stopped",
+      ) as unknown as string,
+    });
+    expect(recorder.state).toBe("idle");
+  });
+
+  it("rejects a capture whose start never arrives", async () => {
+    vi.useFakeTimers();
+    const fake = port();
+    const recorder = new NativeAudioRecorder();
+    const started = recorder.start();
+    started.catch(() => undefined);
+
+    await vi.advanceTimersByTimeAsync(START_DEADLINE_MS + 1);
+
+    await expect(started).rejects.toMatchObject({
+      message: expect.stringContaining("did not start") as unknown as string,
+    });
+    await expect(recorder.resultPromise).rejects.toBeInstanceOf(
+      VoiceRecorderError,
+    );
+    expect(fake.sent.at(-1)).toEqual({
+      v: 1,
+      type: "cancel",
+      requestId: requestIdOf(fake),
+    });
+  });
+
+  it("rejects a capture whose terminal envelope never arrives", async () => {
+    vi.useFakeTimers();
+    const fake = port();
+    const recorder = new NativeAudioRecorder();
+    const started = recorder.start();
+    const id = requestIdOf(fake);
+    fake.emit({ v: 1, type: "started", requestId: id });
+    await started;
+
+    await vi.advanceTimersByTimeAsync(MAX_NATIVE_RECORDING_MS + 21_000);
+
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      message: expect.stringContaining("did not finish") as unknown as string,
+    });
+    expect(recorder.state).toBe("idle");
+    expect(fake.listenerCount).toBe(0);
+  });
+
   it("reports native capture as unsupported when the port is missing", async () => {
     vi.stubGlobal("window", {});
     const recorder = new NativeAudioRecorder();
     await expect(recorder.start()).rejects.toMatchObject({
       code: "unsupported",
+    });
+  });
+});
+
+describe("native terminal validation", () => {
+  it.each([
+    ["an empty payload", () => ended("id", [], { bytes: 0 }), "empty"],
+    [
+      "a declared size that does not match the decoded bytes",
+      () => ended("id", [1, 2, 3], { bytes: 99 }),
+      "mismatch",
+    ],
+    [
+      "an unexpected container type",
+      () => ended("id", [1, 2, 3], { mimeType: "audio/webm" }),
+      "mime",
+    ],
+    [
+      "a non-positive duration",
+      () => ended("id", [1, 2, 3], { durationMs: 0 }),
+      "duration",
+    ],
+    [
+      "an absurd duration",
+      () => ended("id", [1, 2, 3], { durationMs: 10_000_000 }),
+      "duration",
+    ],
+  ])("rejects %s", async (_label, build) => {
+    const fake = port();
+    const { recorder, id } = await recording(fake);
+    fake.emit({
+      v: 1,
+      type: "chunk",
+      requestId: id,
+      seq: 0,
+      data: base64([1, 2, 3]),
+    });
+    const message = build();
+    fake.emit({ ...message, requestId: id, bytes: message["bytes"] as number });
+
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      code: "failed",
+    });
+    expect(recorder.state).toBe("idle");
+    expect(fake.listenerCount).toBe(0);
+  });
+
+  it("rejects a recording that is missing its last chunk", async () => {
+    const fake = port();
+    const { recorder, id } = await recording(fake);
+    fake.emit({
+      v: 1,
+      type: "chunk",
+      requestId: id,
+      seq: 0,
+      data: base64([1, 2, 3]),
+    });
+    // The shell declared six bytes but only three arrived.
+    fake.emit(ended(id, [1, 2, 3, 4, 5, 6]));
+
+    await expect(recorder.resultPromise).rejects.toMatchObject({
+      code: "failed",
     });
   });
 });

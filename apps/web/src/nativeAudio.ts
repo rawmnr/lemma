@@ -16,6 +16,14 @@
  * Raw audio is never persisted anywhere: the shell deletes its temporary file
  * before the last chunk is even posted.
  *
+ * Everything a capture depends on is validated here, because a shell-side
+ * failure must become a visible voice error rather than a silent hang or a
+ * truncated upload: the terminal envelope has to arrive within a bounded time,
+ * its declaration has to match the decoded bytes exactly, the payload has to be
+ * non-empty and inside the transport cap, and the MIME type and duration have
+ * to be ones this pipeline can actually transcribe. Buffers are cleared on
+ * every terminal path.
+ *
  * Outside the Android shell `window.lemmaAudio` is absent and `voice.ts` keeps
  * using the browser MediaRecorder.
  */
@@ -45,8 +53,20 @@ const VERSION = 1;
 /** Transport guard mirroring the shell's cap; the server enforces its own. */
 export const MAX_NATIVE_AUDIO_BYTES = 4 * 1024 * 1024;
 
+/** Must match the shell's capture cap (AudioLimits.MAX_DURATION_MS). */
+export const MAX_NATIVE_RECORDING_MS = 120_000;
+
+/** How long the shell may take to report the microphone live (dialog included). */
+export const START_DEADLINE_MS = 60_000;
+
+/** Slack after the cap before a missing terminal envelope counts as a failure. */
+export const TERMINAL_DEADLINE_MS = 20_000;
+
 /** Declared content type of the native recording; the server checks the magic bytes. */
 export const NATIVE_MIME_TYPE = "audio/mp4";
+
+/** Container types this module will hand to the transcription endpoint. */
+const ACCEPTED_MIME = new Set(["audio/mp4", "audio/m4a", "audio/x-m4a"]);
 
 type NativeOutMessage =
   | { v: 1; type: "started"; requestId: string }
@@ -135,6 +155,11 @@ function errorForCode(code: string): VoiceRecorderError {
         "unsupported",
         "This device could not start native audio capture.",
       );
+    case "inactive":
+      return new VoiceRecorderError(
+        "failed",
+        "Dictation needs the reader in the foreground.",
+      );
     case "cancelled":
       return new VoiceRecorderError("cancelled", "Recording cancelled.");
     case "too_large":
@@ -150,6 +175,13 @@ function errorForCode(code: string): VoiceRecorderError {
     default:
       return new VoiceRecorderError("failed", "Recording failed.");
   }
+}
+
+function unusableRecording(): VoiceRecorderError {
+  return new VoiceRecorderError(
+    "failed",
+    "The recording could not be used — try again.",
+  );
 }
 
 function base64Bytes(data: string): Uint8Array<ArrayBuffer> | null {
@@ -179,8 +211,10 @@ type NativeState = "idle" | "starting" | "recording" | "stopping";
  * A capture is identified by an operation token; every native envelope is
  * checked against it, so a chunk or result belonging to a cancelled capture is
  * dropped rather than assembled into the next one. Chunks must arrive in order
- * and within the byte cap. The shell owns the duration cap and ends the
- * capture itself with reason `auto`.
+ * and inside the cap, `start` and the terminal envelope both have deadlines,
+ * and a failed control post fails the capture instead of leaving the
+ * microphone open. The shell owns the duration cap and ends the capture itself
+ * with reason `auto`.
  */
 export class NativeAudioRecorder implements VoiceRecorder {
   state: NativeState = "idle";
@@ -197,6 +231,8 @@ export class NativeAudioRecorder implements VoiceRecorder {
   private settle!: (recording: Recording) => void;
   private reject!: (err: Error) => void;
   private settled = false;
+  private startTimer: ReturnType<typeof setTimeout> | null = null;
+  private terminalTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     this.started = new Promise<void>((resolve, reject) => {
@@ -225,7 +261,8 @@ export class NativeAudioRecorder implements VoiceRecorder {
 
   /**
    * Starts capture; resolves once the shell reports the microphone live, and
-   * rejects on permission/recorder failure or cancellation.
+   * rejects on permission/recorder failure, cancellation or a shell that never
+   * answers.
    */
   async start(): Promise<void> {
     if (this.state !== "idle") {
@@ -249,6 +286,17 @@ export class NativeAudioRecorder implements VoiceRecorder {
       this.fail(error);
       throw error;
     }
+    // Without this, a shell that never answers would leave the panel waiting
+    // on a microphone it may have opened.
+    this.startTimer = setTimeout(() => {
+      this.post({ v: VERSION, type: "cancel", requestId: this.id });
+      this.fail(
+        new VoiceRecorderError(
+          "failed",
+          "The microphone did not start — try again.",
+        ),
+      );
+    }, START_DEADLINE_MS);
     await this.started;
   }
 
@@ -256,7 +304,16 @@ export class NativeAudioRecorder implements VoiceRecorder {
   requestStop(): void {
     if (this.state !== "recording") return;
     this.state = "stopping";
-    this.post({ v: VERSION, type: "stop", requestId: this.id });
+    if (!this.post({ v: VERSION, type: "stop", requestId: this.id })) {
+      // The stop never reached the shell: end the capture here rather than
+      // waiting for a terminal envelope that cannot come.
+      this.fail(
+        new VoiceRecorderError(
+          "failed",
+          "The recording could not be stopped — try again.",
+        ),
+      );
+    }
   }
 
   /** Cancels the capture and discards any audio the shell already sent. */
@@ -264,6 +321,9 @@ export class NativeAudioRecorder implements VoiceRecorder {
     const wasActive = this.state !== "idle";
     if (wasActive)
       this.post({ v: VERSION, type: "cancel", requestId: this.id });
+    this.clearTimers();
+    this.chunks = [];
+    this.bytes = 0;
     this.detach();
     this.state = "idle";
     const error = new VoiceRecorderError("cancelled", "Recording cancelled.");
@@ -279,7 +339,7 @@ export class NativeAudioRecorder implements VoiceRecorder {
       this.port?.postMessage(JSON.stringify(message));
       return true;
     } catch {
-      /* channel closed mid-navigation */
+      // Channel closed mid-navigation.
       return false;
     }
   }
@@ -290,7 +350,19 @@ export class NativeAudioRecorder implements VoiceRecorder {
     switch (message.type) {
       case "started":
         if (this.state !== "starting") return; // cancelled meanwhile
+        this.clearStartTimer();
         this.state = "recording";
+        // The shell ends a capped capture itself; a silent shell must not keep
+        // the panel in a recording state for ever.
+        this.terminalTimer = setTimeout(() => {
+          this.post({ v: VERSION, type: "cancel", requestId: this.id });
+          this.fail(
+            new VoiceRecorderError(
+              "failed",
+              "The recording did not finish — try again.",
+            ),
+          );
+        }, MAX_NATIVE_RECORDING_MS + TERMINAL_DEADLINE_MS);
         this.startedOk();
         return;
       case "chunk":
@@ -323,7 +395,12 @@ export class NativeAudioRecorder implements VoiceRecorder {
         return;
       case "ended":
         if (this.state !== "recording" && this.state !== "stopping") return;
-        this.finish(message.mimeType, message.durationMs, message.reason);
+        this.finish(
+          message.mimeType,
+          message.durationMs,
+          message.bytes,
+          message.reason,
+        );
         return;
       case "failed":
         // Cancel already settled both promises locally.
@@ -333,28 +410,47 @@ export class NativeAudioRecorder implements VoiceRecorder {
     }
   }
 
+  /**
+   * Reassembles the declared recording. Settles only when the payload is
+   * exactly what the shell declared and within every bound; otherwise fails
+   * with a voice error and releases the microphone.
+   */
   private finish(
     mimeType: string,
     durationMs: number,
+    declaredBytes: number,
     reason: "manual" | "auto",
   ): void {
     if (this.settled) return;
     const slices: Uint8Array<ArrayBuffer>[] = [];
+    let total = 0;
     for (const chunk of this.chunks) {
       const bytes = base64Bytes(chunk);
       if (!bytes) {
-        this.fail(
-          new VoiceRecorderError(
-            "failed",
-            "The recording could not be assembled — try again.",
-          ),
-        );
+        this.fail(unusableRecording());
         return;
       }
+      total += bytes.length;
       slices.push(bytes);
     }
-    const type = mimeType || NATIVE_MIME_TYPE;
+    const type = mimeType.trim().toLowerCase();
+    const durationOk =
+      Number.isFinite(durationMs) &&
+      durationMs > 0 &&
+      durationMs <= MAX_NATIVE_RECORDING_MS + TERMINAL_DEADLINE_MS;
+    if (
+      total === 0 ||
+      total > MAX_NATIVE_AUDIO_BYTES ||
+      total !== declaredBytes ||
+      !ACCEPTED_MIME.has(type) ||
+      !durationOk
+    ) {
+      this.post({ v: VERSION, type: "cancel", requestId: this.id });
+      this.fail(unusableRecording());
+      return;
+    }
     this.settled = true;
+    this.clearTimers();
     this.chunks = [];
     this.bytes = 0;
     this.detach();
@@ -362,12 +458,13 @@ export class NativeAudioRecorder implements VoiceRecorder {
     this.settle({
       blob: new Blob(slices, { type }),
       mimeType: type,
-      durationMs: Math.max(0, Math.round(durationMs)),
+      durationMs: Math.round(durationMs),
       reason,
     });
   }
 
   private fail(error: VoiceRecorderError): void {
+    this.clearTimers();
     this.chunks = [];
     this.bytes = 0;
     this.detach();
@@ -376,6 +473,21 @@ export class NativeAudioRecorder implements VoiceRecorder {
     if (this.settled) return;
     this.settled = true;
     this.reject(error);
+  }
+
+  private clearStartTimer(): void {
+    if (this.startTimer !== null) {
+      clearTimeout(this.startTimer);
+      this.startTimer = null;
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearStartTimer();
+    if (this.terminalTimer !== null) {
+      clearTimeout(this.terminalTimer);
+      this.terminalTimer = null;
+    }
   }
 
   private detach(): void {
