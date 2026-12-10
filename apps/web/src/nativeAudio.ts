@@ -239,8 +239,6 @@ export class NativeAudioRecorder implements VoiceRecorder {
       this.startedOk = resolve;
       this.startedFailed = reject;
     });
-    // A capture that is cancelled or fails before it starts must not leave an
-    // unhandled rejection behind.
     this.started.catch(() => undefined);
     this.result = new Promise<Recording>((resolve, reject) => {
       this.settle = resolve;
@@ -349,7 +347,7 @@ export class NativeAudioRecorder implements VoiceRecorder {
     if (!message || message.requestId !== this.id) return;
     switch (message.type) {
       case "started":
-        if (this.state !== "starting") return; // cancelled meanwhile
+        if (this.state !== "starting") return;
         this.clearStartTimer();
         this.state = "recording";
         // The shell ends a capped capture itself; a silent shell must not keep
@@ -381,7 +379,6 @@ export class NativeAudioRecorder implements VoiceRecorder {
         }
         this.expectedSeq += 1;
         this.chunks.push(message.data);
-        // 3 decoded bytes per 4 base64 characters, rounded down.
         this.bytes += Math.floor((message.data.length * 3) / 4);
         if (this.bytes > MAX_NATIVE_AUDIO_BYTES) {
           this.post({ v: VERSION, type: "cancel", requestId: this.id });
@@ -403,7 +400,6 @@ export class NativeAudioRecorder implements VoiceRecorder {
         );
         return;
       case "failed":
-        // Cancel already settled both promises locally.
         if (this.settled) return;
         this.fail(errorForCode(message.code));
         return;
