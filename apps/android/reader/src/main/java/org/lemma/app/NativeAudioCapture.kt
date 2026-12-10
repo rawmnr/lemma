@@ -6,7 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import java.io.File
-import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
@@ -21,133 +21,155 @@ import java.util.concurrent.Executors
  * [AudioBridge]; the page still uploads them to the existing transcription
  * endpoint and owns the editable transcription.
  *
- * Invariants:
- * - At most one capture is active or awaiting the runtime permission; a
- *   competing `start` fails with [AudioMessages.Code.BUSY].
- * - Every terminal path (stop, cancel, duration cap, failure, navigation,
- *   backgrounding, shutdown) releases the recorder and deletes the temporary
- *   file. Raw audio is never retained; startup deletes leftovers from a
- *   previous process.
- * - A capture is delivered only while its delivery generation is current: a
- *   cancel between stop and delivery drops the chunks instead of landing in
- *   the next capture.
- * - Recording is capped at [AudioLimits.MAX_DURATION_MS] and the finished file
- *   at [AudioLimits.MAX_AUDIO_BYTES]; longer recordings end automatically with
- *   [AudioMessages.REASON_AUTO].
+ * Lifecycle (all of it fenced by [AudioCaptureState], see there):
+ * - one operation owns the microphone from `start` until its delivery settled;
+ *   a competing `start` fails [AudioMessages.Code.BUSY] and a stale
+ *   stop/cancel/permission result from another operation is ignored;
+ * - recording is bounded three ways: our own main-thread cap, the recorder's
+ *   `setMaxDuration`/`setMaxFileSize` hints and an info/error listener, plus
+ *   the finished file is read with a hard byte bound before any allocation;
+ * - every terminal path releases the recorder and deletes the temporary file;
+ *   raw audio is never retained and leftovers from a killed process are
+ *   deleted at startup;
+ * - cancellation, backgrounding, navigation, origin change and destroy release
+ *   the operation, which invalidates an in-flight delivery instead of letting
+ *   it land in a later page;
+ * - replies go through the [AudioBridge.Sink] captured with the operation, so
+ *   they can only reach the page attachment that started it.
  *
- * The class is Android-bound only because [MediaRecorder] is; the bounds,
- * chunking and envelope logic live in [AudioLimits]/[AudioMessages] and are
- * unit-tested on the JVM.
+ * The class is Android-bound only because [MediaRecorder] is; the lifecycle,
+ * bounds and chunking live in [AudioCaptureState]/[AudioLimits]/[AudioMessages]
+ * and are unit-tested on the JVM.
  */
 internal class NativeAudioCapture(
     context: Context,
-    private val post: (AudioMessages.Out) -> Unit,
     private val permissionGranted: () -> Boolean,
     private val requestPermission: (String) -> Unit,
+    private val eligible: () -> Boolean,
     private val log: (String) -> Unit,
     private val main: Handler = Handler(Looper.getMainLooper()),
-    private val io: Executor = Executors.newSingleThreadExecutor { r ->
+    private val io: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "lemma-audio").apply { isDaemon = true }
     },
 ) {
 
     private val dir = File(context.cacheDir, AudioLimits.DIRECTORY)
-
-    /** Operation token of the capture in progress, if any. */
-    private var active: String? = null
-
-    /** Operation token waiting for the RECORD_AUDIO runtime grant. */
-    private var awaitingPermission: String? = null
+    private val state = AudioCaptureState()
 
     private var recorder: MediaRecorder? = null
     private var output: File? = null
     private var startedAtMs = 0L
     private var cap: Runnable? = null
 
-    /** Bumped on cancel/shutdown; a stale delivery for an older value is dropped. */
-    private var delivery = 0L
+    /** Reply sink of the current operation; bound to the page that started it. */
+    private var sink: AudioBridge.Sink = AudioBridge.Sink.NONE
 
     init {
         cleanupStaleFiles()
     }
 
-    /** Handles one admitted control envelope from the page. */
-    fun onMessage(message: AudioMessages.In) {
+    /** Handles one admitted control envelope from the page it arrived on. */
+    fun onMessage(message: AudioMessages.In, reply: AudioBridge.Sink) {
         when (message) {
-            is AudioMessages.In.Start -> start(message.requestId)
+            is AudioMessages.In.Start -> start(message.requestId, reply)
             is AudioMessages.In.Stop -> stop(message.requestId)
             is AudioMessages.In.Cancel -> cancel(message.requestId)
         }
     }
 
-    fun start(requestId: String) {
+    fun start(requestId: String, reply: AudioBridge.Sink) {
         main.post {
-            if (active != null || awaitingPermission != null) {
+            val op = state.claim(requestId)
+            if (op == null) {
                 log("Rejected native capture start '$requestId': another capture is in flight")
-                post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.BUSY))
+                reply.send(AudioMessages.Out.Failed(requestId, AudioMessages.Code.BUSY))
+                return@post
+            }
+            sink = reply
+            if (!eligible()) {
+                fail(op, AudioMessages.Code.INACTIVE)
                 return@post
             }
             if (!permissionGranted()) {
                 // The activity owns the single runtime request slot; its
-                // callback comes back through [onPermissionResult].
-                awaitingPermission = requestId
+                // callback comes back through [onPermissionResult] and starts
+                // nothing if this operation was cancelled meanwhile.
                 requestPermission(requestId)
                 return@post
             }
-            begin(requestId)
+            begin(op)
         }
     }
 
     fun stop(requestId: String) {
-        main.post { finish(requestId, AudioMessages.REASON_MANUAL) }
+        main.post {
+            val op = state.current ?: return@post
+            if (op.id != requestId) return@post
+            finish(op, AudioMessages.REASON_MANUAL)
+        }
     }
 
+    /** Discards the capture for [requestId]; a cancel for any other operation is ignored. */
     fun cancel(requestId: String) {
-        main.post { discard(requestId, notify = true) }
+        main.post {
+            val op = state.current ?: return@post
+            if (op.id != requestId) return@post
+            discard(op, notify = true)
+        }
     }
 
-    /** Drops any in-flight capture without a page request (navigation, backgrounding). */
+    /** Drops the capture in progress without a page request (navigation, backgrounding). */
     fun cancelAll() {
         main.post {
-            awaitingPermission?.let { discard(it, notify = true) }
-            active?.let { discard(it, notify = true) }
+            val op = state.current ?: return@post
+            discard(op, notify = true)
         }
     }
 
     /** Runtime permission outcome for [requestId]; grants start the capture. */
     fun onPermissionResult(requestId: String, granted: Boolean) {
         main.post {
-            if (awaitingPermission != requestId) return@post
-            awaitingPermission = null
+            val op = state.current ?: return@post
+            if (!state.awaitingPermission(requestId)) return@post
             if (!granted) {
-                post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.DENIED))
+                fail(op, AudioMessages.Code.DENIED)
                 return@post
             }
-            begin(requestId)
+            begin(op)
         }
     }
 
     /** Fails a request the shell refused before touching the microphone. */
     fun failRequest(requestId: String, code: AudioMessages.Code) {
         main.post {
-            if (awaitingPermission == requestId) awaitingPermission = null
-            post(AudioMessages.Out.Failed(requestId, code))
+            val op = state.current ?: return@post
+            if (op.id != requestId) return@post
+            fail(op, code)
         }
     }
 
     /** Releases everything; the activity calls this from onDestroy. */
     fun shutdown() {
         main.post {
-            awaitingPermission = null
-            active?.let { discard(it, notify = false) }
-            cap = null
+            state.current?.let { discard(it, notify = false) }
+            state.releaseAll()
+            clearCap()
             cleanupStaleFiles()
+            io.shutdownNow()
         }
     }
 
-    private fun begin(requestId: String) {
+    private fun begin(op: AudioCaptureState.Op) {
+        if (!eligible()) {
+            fail(op, AudioMessages.Code.INACTIVE)
+            return
+        }
+        if (!state.permitted(op)) return
         dir.mkdirs()
-        val file = File(dir, AudioLimits.FILE_PREFIX + requestId + AudioLimits.FILE_SUFFIX)
+        val file = File(
+            dir,
+            AudioLimits.FILE_PREFIX + op.id + "-" + op.token + AudioLimits.FILE_SUFFIX,
+        )
         file.delete()
         val rec = MediaRecorder()
         try {
@@ -157,6 +179,36 @@ internal class NativeAudioCapture(
             rec.setAudioSamplingRate(AudioLimits.SAMPLE_RATE)
             rec.setAudioEncodingBitRate(AudioLimits.BIT_RATE)
             rec.setAudioChannels(AudioLimits.CHANNELS)
+        } catch (e: Exception) {
+            log("Native recorder could not be configured: $e")
+            releaseQuietly(rec)
+            file.delete()
+            fail(op, AudioMessages.Code.UNSUPPORTED)
+            return
+        }
+        // Bounds are enforced three times over: our own timer, the recorder's
+        // own limits and the bounded read below. Recorder limit hints are
+        // optional; a device that rejects them still records within our cap.
+        try {
+            rec.setMaxDuration(AudioLimits.MAX_DURATION_MS.toInt())
+            rec.setMaxFileSize(AudioLimits.MAX_AUDIO_BYTES.toLong())
+        } catch (e: Exception) {
+            log("Native recorder limits not accepted: $e")
+        }
+        rec.setOnInfoListener { _, what, _ ->
+            if (
+                what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
+                what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
+            ) {
+                main.post { finish(op, AudioMessages.REASON_AUTO) }
+            }
+        }
+        rec.setOnErrorListener { _, what, extra ->
+            log("Native recorder error what=$what extra=$extra")
+            main.post { fail(op, AudioMessages.Code.FAILED) }
+            true
+        }
+        try {
             rec.setOutputFile(file.absolutePath)
             rec.prepare()
             rec.start()
@@ -164,30 +216,33 @@ internal class NativeAudioCapture(
             log("Native capture could not start: $e")
             releaseQuietly(rec)
             file.delete()
-            post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.UNSUPPORTED))
+            fail(op, AudioMessages.Code.UNSUPPORTED)
             return
         }
-        active = requestId
         recorder = rec
         output = file
         startedAtMs = SystemClock.elapsedRealtime()
-        val runnable = Runnable { finish(requestId, AudioMessages.REASON_AUTO) }
+        val runnable = Runnable { finish(op, AudioMessages.REASON_AUTO) }
         cap = runnable
         main.postDelayed(runnable, AudioLimits.MAX_DURATION_MS)
-        log("Native capture started '$requestId'")
-        post(AudioMessages.Out.Started(requestId))
+        log("Native capture started '${op.id}'")
+        sink.send(AudioMessages.Out.Started(op.id))
     }
 
-    /** Stops the capture for [requestId] and delivers it; the cap ends it the same way. */
-    private fun finish(requestId: String, reason: String) {
-        if (active != requestId) return
-        val rec = recorder ?: return
+    /** Stops the capture for [op] and delivers it; the cap ends it the same way. */
+    private fun finish(op: AudioCaptureState.Op, reason: String) {
+        if (!state.finalizing(op)) return
+        clearCap()
+        val rec = recorder
         val file = output
         val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
-        active = null
         recorder = null
         output = null
-        clearCap()
+        if (rec == null) {
+            file?.delete()
+            fail(op, AudioMessages.Code.FAILED)
+            return
+        }
         val stopped = try {
             rec.stop()
             true
@@ -199,84 +254,108 @@ internal class NativeAudioCapture(
         releaseQuietly(rec)
         if (!stopped || file == null) {
             file?.delete()
-            post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.FAILED))
+            fail(op, AudioMessages.Code.FAILED)
             return
         }
-        deliver(requestId, file, elapsedMs, reason)
+        deliver(op, file, elapsedMs, reason)
     }
 
-    /** Reads the finished file off the main thread, then streams it to the page. */
-    private fun deliver(requestId: String, file: File, elapsedMs: Long, reason: String) {
-        val generation = delivery
+    /** Reads the finished file off the main thread within a hard bound, then streams it. */
+    private fun deliver(
+        op: AudioCaptureState.Op,
+        file: File,
+        elapsedMs: Long,
+        reason: String,
+    ) {
         io.execute {
             val bytes = try {
-                file.readBytes()
+                file.inputStream().use { AudioLimits.readBounded(it, AudioLimits.MAX_AUDIO_BYTES) }
             } catch (e: Exception) {
                 log("Native capture could not be read: $e")
                 null
             }
             // Raw audio is never retained, even if delivery is about to fail.
             file.delete()
+            val chunks = if (bytes == null) {
+                emptyList()
+            } else {
+                (0 until AudioLimits.chunkCount(bytes.size)).map { seq ->
+                    AudioLimits.base64(AudioLimits.chunk(bytes, seq))
+                }
+            }
             main.post {
-                if (generation != delivery) {
-                    log("Dropped stale native capture '$requestId'")
+                if (!state.deliveryCurrent(op.token)) {
+                    log("Dropped native capture '${op.id}': released before delivery")
                     return@post
                 }
                 if (bytes == null || !AudioLimits.withinSizeCap(bytes.size)) {
-                    log("Discarded native capture '$requestId' (${bytes?.size ?: 0} bytes)")
-                    post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.TOO_LARGE))
+                    log("Discarded native capture '${op.id}' (${bytes?.size ?: 0} bytes)")
+                    fail(
+                        op,
+                        if (bytes != null) AudioMessages.Code.TOO_LARGE else AudioMessages.Code.FAILED,
+                    )
                     return@post
                 }
-                for (seq in 0 until AudioLimits.chunkCount(bytes.size)) {
-                    post(
-                        AudioMessages.Out.Chunk(
-                            requestId,
-                            seq,
-                            AudioLimits.base64(AudioLimits.chunk(bytes, seq)),
-                        )
-                    )
+                val reply = sink
+                chunks.forEachIndexed { seq, data ->
+                    reply.send(AudioMessages.Out.Chunk(op.id, seq, data))
                 }
-                log(
-                    "Native capture '$requestId' delivered: ${bytes.size} bytes, " +
-                        "${elapsedMs} ms, reason=$reason"
-                )
-                post(
+                reply.send(
                     AudioMessages.Out.Ended(
-                        requestId,
+                        op.id,
                         AudioLimits.MIME_TYPE,
                         elapsedMs,
                         bytes.size,
                         reason,
                     )
                 )
+                state.release(op)
+                log(
+                    "Native capture '${op.id}' delivered: ${bytes.size} bytes, " +
+                        "$elapsedMs ms, reason=$reason"
+                )
             }
         }
     }
 
-    /** Releases the recorder and drops the recording. */
-    private fun discard(requestId: String, notify: Boolean) {
-        delivery += 1
-        if (awaitingPermission == requestId) {
-            awaitingPermission = null
-            if (notify) post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.CANCELLED))
-            return
-        }
-        if (active != requestId) return
+    /** Releases the operation and drops its recording (delivery included). */
+    private fun discard(op: AudioCaptureState.Op, notify: Boolean) {
+        val awaiting = op.phase == AudioCaptureState.Phase.AWAITING_PERMISSION
+        state.release(op)
+        clearCap()
         val rec = recorder
         val file = output
-        active = null
         recorder = null
         output = null
-        clearCap()
-        try {
-            rec?.stop()
-        } catch (_: Exception) {
-            // Already stopped or too short to stop; releasing is what matters.
+        if (!awaiting) {
+            try {
+                rec?.stop()
+            } catch (_: Exception) {
+                // Already stopped or too short to stop; releasing is what matters.
+            }
         }
         releaseQuietly(rec)
         file?.delete()
-        log("Native capture '$requestId' cancelled")
-        if (notify) post(AudioMessages.Out.Failed(requestId, AudioMessages.Code.CANCELLED))
+        log("Native capture '${op.id}' cancelled")
+        if (notify) sink.send(AudioMessages.Out.Failed(op.id, AudioMessages.Code.CANCELLED))
+    }
+
+    /** Releases [op] and reports [code] to the page that started it. */
+    private fun fail(op: AudioCaptureState.Op, code: AudioMessages.Code) {
+        state.release(op)
+        clearCap()
+        val rec = recorder
+        val file = output
+        recorder = null
+        output = null
+        try {
+            rec?.stop()
+        } catch (_: Exception) {
+        }
+        releaseQuietly(rec)
+        file?.delete()
+        sink.send(AudioMessages.Out.Failed(op.id, code))
+        log("Native capture '${op.id}' failed: ${code.wire}")
     }
 
     private fun clearCap() {

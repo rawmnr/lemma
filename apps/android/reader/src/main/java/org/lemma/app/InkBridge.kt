@@ -8,7 +8,9 @@ import android.webkit.WebView
  *
  * An instance of [OriginChannel]: `window.lemmaInk` exists solely for the
  * configured origin, every envelope is admitted by [InkMessages.parseIn], and
- * there is no callable native method.
+ * there is no callable native method. Ink replies are native-initiated state
+ * messages (ready, page accepted, selection, ink state, error), so they are
+ * posted through the current attachment of the channel.
  */
 internal class InkBridge(
     webView: WebView,
@@ -21,8 +23,14 @@ internal class InkBridge(
         const val CHANNEL = "lemmaInk"
     }
 
-    private val channel =
-        OriginChannel(webView, allowedOrigin, CHANNEL, InkMessages::parseIn, onMessage, log)
+    private val channel = OriginChannel(
+        webView,
+        allowedOrigin,
+        CHANNEL,
+        InkMessages::parseIn,
+        { message, _ -> onMessage(message) },
+        log,
+    )
 
     val attached: Boolean get() = channel.attached
 

@@ -1,5 +1,7 @@
 package org.lemma.app
 
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.util.Base64
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -44,6 +46,35 @@ class AudioLimitsTest {
         // 48 KiB raw is 64 KiB base64: small enough for one narrow port message.
         assertTrue(encoded.length <= 66 * 1024)
         assertArrayEquals(bytes, Base64.getDecoder().decode(encoded))
+    }
+
+    @Test
+    fun `bounded read returns the payload when it fits`() {
+        val payload = ByteArray(200_000) { (it % 97).toByte() }
+        val read = AudioLimits.readBounded(ByteArrayInputStream(payload), AudioLimits.MAX_AUDIO_BYTES)
+        assertArrayEquals(payload, read)
+    }
+
+    @Test
+    fun `bounded read rejects an oversized payload without allocating it`() {
+        val oversized = object : InputStream() {
+            var served = 0
+            override fun read(): Int = if (served >= 4_000) -1 else (served++).toInt()
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (served >= 4_000) return -1
+                val count = minOf(length, 4_000 - served)
+                served += count
+                return count
+            }
+        }
+        assertArrayEquals(null, AudioLimits.readBounded(oversized, 1_024))
+    }
+
+    @Test
+    fun `bounded read accepts an empty payload and lets the caller reject it`() {
+        val read = AudioLimits.readBounded(ByteArrayInputStream(ByteArray(0)), 1_024)
+        assertEquals(0, read?.size)
+        assertFalse(AudioLimits.withinSizeCap(read?.size ?: 0))
     }
 
     @Test

@@ -103,20 +103,19 @@ class MainActivity : Activity() {
     /** Native MediaRecorder capture that replaces the unusable WebView microphone. */
     private var nativeAudio: NativeAudioCapture? = null
 
-    /** Operation token of the native capture awaiting the RECORD_AUDIO grant. */
-    private var pendingNativeAudioRequest: String? = null
-
     private var readerInk: ReaderInk? = null
     private val inkLog = LabLog()
     private var activityResumed = false
 
-    /** Outstanding WebView audio permission request awaiting the runtime grant. */
+    /**
+     * Outstanding WebView audio permission request. Only needed to answer the
+     * page object itself: the identity of whichever requester owns the runtime
+     * request lives in [micFlow], so dropping this on pause cannot leak the
+     * runtime slot.
+     */
     private var pendingPermissionRequest: PermissionRequest? = null
 
-    /** The request the in-flight Android runtime permission request belongs to. */
-    private var runtimeInFlightFor: PermissionRequest? = null
-
-    /** One-runtime-request-in-flight coordinator for WebView media permissions. */
+    /** Single-runtime-request-in-flight coordinator for both requester kinds. */
     private val micFlow = MicPermissionCoordinator()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -217,9 +216,10 @@ class MainActivity : Activity() {
         // pending while the activity is not in the foreground.
         cancelPendingPermissionRequest()
         // A capture cannot survive the app leaving the foreground: stop it and
-        // release the microphone now rather than recording unattended.
+        // release the microphone now rather than recording unattended. The
+        // runtime slot, if a dialog is still up, stays with the coordinator so
+        // the eventual callback retires it instead of leaking it.
         nativeAudio?.cancelAll()
-        pendingNativeAudioRequest = null
         // Persist session cookies so sign-in survives process death.
         CookieManager.getInstance().flush()
         super.onPause()
@@ -228,7 +228,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         cancelPendingPermissionRequest()
         nativeAudio?.shutdown()
-        pendingNativeAudioRequest = null
         readerInk?.onDestroy()
         inkBridge?.detach()
         audioBridge?.detach()
@@ -242,6 +241,12 @@ class MainActivity : Activity() {
         readerInk?.onWindowFocus(hasFocus)
     }
 
+    /**
+     * The runtime dialog answered. The coordinator retires the slot
+     * unconditionally, so a denied prompt, a backgrounded activity or a
+     * navigation can never leave it occupied; the outcome only reaches the
+     * requester that still owns the operation.
+     */
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -251,31 +256,23 @@ class MainActivity : Activity() {
             val audioGrantedNow =
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
-            val id = runtimeInFlightFor
-            runtimeInFlightFor = null
-            if (id != null) {
-                // Revalidate at callback time: the original request identity,
-                // its origin against the current configured origin, and the
-                // *actual* runtime permission state are all rechecked by the
-                // coordinator before anything is granted.
-                val decision = micFlow.onRuntimeResult(id, currentOrigin, audioGrantedNow)
-                val pending = pendingPermissionRequest
-                if (pending === id) {
-                    pendingPermissionRequest = null
-                    if (decision == MicPermissionCoordinator.WebDecision.GRANT) {
-                        pending.grant(pending.resources)
-                    } else {
-                        pending.deny()
+            val pending = pendingPermissionRequest
+            pendingPermissionRequest = null
+            when (val outcome = micFlow.onCallback(currentOrigin, audioGrantedNow)) {
+                is MicPermissionCoordinator.Outcome.WebGranted ->
+                    pending?.takeIf { request -> request === outcome.id }
+                        ?.let { it.grant(it.resources) }
+                is MicPermissionCoordinator.Outcome.WebDenied ->
+                    pending?.takeIf { request -> request === outcome.id }?.deny()
+                is MicPermissionCoordinator.Outcome.NativeGranted ->
+                    (outcome.id as? String)?.let {
+                        nativeAudio?.onPermissionResult(it, granted = true)
                     }
-                }
-                // If the page canceled the request meanwhile, there is nothing
-                // to answer; the runtime slot is already cleared above.
-            }
-            val native = pendingNativeAudioRequest
-            if (native != null) {
-                pendingNativeAudioRequest = null
-                val granted = micFlow.onNativeResult(native, audioGrantedNow)
-                nativeAudio?.onPermissionResult(native, granted)
+                is MicPermissionCoordinator.Outcome.NativeDenied ->
+                    (outcome.id as? String)?.let {
+                        nativeAudio?.onPermissionResult(it, granted = false)
+                    }
+                null -> Unit // the operation was abandoned while the dialog was up
             }
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -296,19 +293,26 @@ class MainActivity : Activity() {
                 nativeAudio?.onPermissionResult(requestId, granted = true)
             MicPermissionCoordinator.NativeDecision.DENY_RUNTIME_BUSY ->
                 nativeAudio?.failRequest(requestId, AudioMessages.Code.BUSY)
-            MicPermissionCoordinator.NativeDecision.START_RUNTIME -> {
-                pendingNativeAudioRequest = requestId
+            MicPermissionCoordinator.NativeDecision.START_RUNTIME ->
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.RECORD_AUDIO),
                     REQUEST_RECORD_AUDIO,
                 )
-            }
         }
     }
 
-    private fun onAudioMessage(message: AudioMessages.In) {
-        nativeAudio?.onMessage(message)
+    private fun onAudioMessage(message: AudioMessages.In, reply: AudioBridge.Sink) {
+        nativeAudio?.onMessage(message, reply)
+    }
+
+    /** True while the reader page, and only it, is the visible foreground surface. */
+    private fun readerEligible(): Boolean {
+        val stage = stage ?: return false
+        return activityResumed &&
+            stage.visibility == View.VISIBLE &&
+            configView.visibility != View.VISIBLE &&
+            webView != null
     }
 
     /** Denies any outstanding WebView permission request, if present. */
@@ -349,7 +353,6 @@ class MainActivity : Activity() {
             -> request.deny()
             MicPermissionCoordinator.WebDecision.START_RUNTIME -> {
                 pendingPermissionRequest = request
-                runtimeInFlightFor = request
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.RECORD_AUDIO),
@@ -370,6 +373,10 @@ class MainActivity : Activity() {
     }
 
     private fun showConfig() {
+        // Leaving the reader for the settings screen is a lifecycle loss: no
+        // capture may hold the microphone while the page is not the surface.
+        nativeAudio?.cancelAll()
+        micFlow.invalidate()
         errorView.visibility = View.GONE
         stage?.visibility = View.GONE
         readerInk?.setUiActive(false)
@@ -420,7 +427,6 @@ class MainActivity : Activity() {
         // permission request; a late runtime callback then grants nothing. An
         // in-flight native capture is dropped for the same reason.
         cancelPendingPermissionRequest()
-        pendingNativeAudioRequest = null
         nativeAudio?.cancelAll()
         errorView.visibility = View.GONE
         val wv = ensureWebView(origin)
@@ -543,9 +549,9 @@ class MainActivity : Activity() {
             audio.attach()
             nativeAudio = NativeAudioCapture(
                 this,
-                post = { out -> audio.post(out) },
                 permissionGranted = ::micPermissionGranted,
                 requestPermission = ::requestNativeMicPermission,
+                eligible = ::readerEligible,
                 log = { inkLog.event(it) },
             )
             // Seed resumed/focus state: when created after the server config screen,

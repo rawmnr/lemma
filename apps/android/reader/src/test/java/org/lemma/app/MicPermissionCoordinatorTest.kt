@@ -2,9 +2,11 @@ package org.lemma.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.lemma.app.MicPermissionCoordinator.NativeDecision
+import org.lemma.app.MicPermissionCoordinator.Outcome
 import org.lemma.app.MicPermissionCoordinator.WebDecision
 
 class MicPermissionCoordinatorTest {
@@ -44,7 +46,7 @@ class MicPermissionCoordinatorTest {
             c.onWebRequest("a", origin, audio, origin, runtimeGranted = false),
         )
         assertTrue(c.runtimeInFlight())
-        assertEquals(WebDecision.GRANT, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertEquals(Outcome.WebGranted("a"), c.onCallback(origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
     }
 
@@ -52,7 +54,8 @@ class MicPermissionCoordinatorTest {
     fun `denies on callback when the runtime permission was denied`() {
         val c = MicPermissionCoordinator()
         c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = false))
+        assertEquals(Outcome.WebDenied("a"), c.onCallback(origin, runtimeGrantedNow = false))
+        assertFalse(c.runtimeInFlight())
     }
 
     @Test
@@ -60,8 +63,8 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
         assertEquals(
-            WebDecision.DENY,
-            c.onRuntimeResult("a", "https://other.example.org", runtimeGrantedNow = true),
+            Outcome.WebDenied("a"),
+            c.onCallback("https://other.example.org", runtimeGrantedNow = true),
         )
     }
 
@@ -70,7 +73,7 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
         // grantResults said granted, but the app no longer holds the permission.
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = false))
+        assertEquals(Outcome.WebDenied("a"), c.onCallback(origin, runtimeGrantedNow = false))
     }
 
     @Test
@@ -85,7 +88,7 @@ class MicPermissionCoordinatorTest {
             c.onWebRequest("b", origin, audio, origin, runtimeGranted = false),
         )
         // The original still answers its own callback.
-        assertEquals(WebDecision.GRANT, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertEquals(Outcome.WebGranted("a"), c.onCallback(origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
     }
 
@@ -105,7 +108,7 @@ class MicPermissionCoordinatorTest {
             c.onWebRequest("b", origin, audio, origin, runtimeGranted = false),
         )
         // A's callback arrives: nothing is granted (A was canceled), slot frees.
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertNull(c.onCallback(origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
         // A later request with the permission now held is granted directly.
         assertEquals(
@@ -115,10 +118,10 @@ class MicPermissionCoordinatorTest {
     }
 
     @Test
-    fun `runtime callback for an unknown id grants nothing`() {
+    fun `callback with nothing pending retires nothing and grants nothing`() {
         val c = MicPermissionCoordinator()
-        c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("zzz", origin, runtimeGrantedNow = true))
+        assertNull(c.onCallback(origin, runtimeGrantedNow = true))
+        assertFalse(c.runtimeInFlight())
     }
 
     @Test
@@ -126,7 +129,7 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
         c.invalidate() // server settings / navigation
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertNull(c.onCallback(origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
     }
 
@@ -142,16 +145,44 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-1", runtimeGranted = false))
         assertTrue(c.runtimeInFlight())
-        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertEquals(Outcome.NativeGranted("op-1"), c.onCallback(null, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
     }
 
     @Test
-    fun `native capture is not granted when the runtime permission was denied`() {
+    fun `native capture denial retires the slot so a retry can ask again`() {
+        val c = MicPermissionCoordinator()
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-1", runtimeGranted = false))
+        assertEquals(Outcome.NativeDenied("op-1"), c.onCallback(null, runtimeGrantedNow = false))
+        assertFalse(c.runtimeInFlight())
+        // Retry after the denial asks for the runtime permission again.
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-2", runtimeGranted = false))
+        assertEquals(Outcome.NativeGranted("op-2"), c.onCallback(null, runtimeGrantedNow = true))
+    }
+
+    @Test
+    fun `a capture abandoned by pause then denied still retires the runtime slot`() {
+        val c = MicPermissionCoordinator()
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-1", runtimeGranted = false))
+        // Backgrounding cancels the capture operation but not the dialog.
+        c.onNativeAbandoned("op-1")
+        assertTrue(c.runtimeInFlight())
+        // The user answers anyway: the slot is retired and nothing starts.
+        assertNull(c.onCallback(null, runtimeGrantedNow = true))
+        assertFalse(c.runtimeInFlight())
+        // Retry works, including a granted retry.
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-2", runtimeGranted = false))
+        assertEquals(Outcome.NativeGranted("op-2"), c.onCallback(null, runtimeGrantedNow = true))
+    }
+
+    @Test
+    fun `an abandoned capture whose callback is denied does not leak the slot either`() {
         val c = MicPermissionCoordinator()
         c.onNativeRequest("op-1", runtimeGranted = false)
-        assertFalse(c.onNativeResult("op-1", runtimeGrantedNow = false))
+        c.onNativeAbandoned("op-1")
+        assertNull(c.onCallback(null, runtimeGrantedNow = false))
         assertFalse(c.runtimeInFlight())
+        assertEquals(NativeDecision.START_RUNTIME, c.onNativeRequest("op-2", runtimeGranted = false))
     }
 
     @Test
@@ -162,7 +193,7 @@ class MicPermissionCoordinatorTest {
             WebDecision.DENY_RUNTIME_BUSY,
             c.onWebRequest("a", origin, audio, origin, runtimeGranted = false),
         )
-        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertEquals(Outcome.NativeGranted("op-1"), c.onCallback(null, runtimeGrantedNow = true))
         // The slot is free again for the WebView flow.
         assertEquals(
             WebDecision.GRANT,
@@ -175,7 +206,7 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onWebRequest("a", origin, audio, origin, runtimeGranted = false)
         assertEquals(NativeDecision.DENY_RUNTIME_BUSY, c.onNativeRequest("op-1", runtimeGranted = false))
-        assertEquals(WebDecision.GRANT, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
+        assertEquals(Outcome.WebGranted("a"), c.onCallback(origin, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
     }
 
@@ -184,9 +215,9 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onNativeRequest("op-1", runtimeGranted = false)
         assertEquals(NativeDecision.DENY_RUNTIME_BUSY, c.onNativeRequest("op-2", runtimeGranted = false))
-        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertEquals(Outcome.NativeGranted("op-1"), c.onCallback(null, runtimeGrantedNow = true))
         // The refused capture never inherits the grant.
-        assertFalse(c.onNativeResult("op-2", runtimeGrantedNow = true))
+        assertNull(c.onCallback(null, runtimeGrantedNow = true))
     }
 
     @Test
@@ -194,15 +225,7 @@ class MicPermissionCoordinatorTest {
         val c = MicPermissionCoordinator()
         c.onNativeRequest("op-1", runtimeGranted = false)
         c.invalidate() // navigation / backgrounding
-        assertFalse(c.onNativeResult("op-1", runtimeGrantedNow = true))
+        assertNull(c.onCallback(null, runtimeGrantedNow = true))
         assertFalse(c.runtimeInFlight())
-    }
-
-    @Test
-    fun `a web callback does not consume a native grant`() {
-        val c = MicPermissionCoordinator()
-        c.onNativeRequest("op-1", runtimeGranted = false)
-        assertEquals(WebDecision.DENY, c.onRuntimeResult("a", origin, runtimeGrantedNow = true))
-        assertTrue(c.onNativeResult("op-1", runtimeGrantedNow = true))
     }
 }

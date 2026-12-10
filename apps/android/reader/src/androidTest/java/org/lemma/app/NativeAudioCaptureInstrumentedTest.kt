@@ -13,12 +13,12 @@ import junit.framework.TestCase
  *
  * These drive the real [MediaRecorder] on the connected device (BOOX Go 10.3)
  * with no spoken input: silence still proves that the microphone opens, that
- * real bytes are produced, that the bounds and cleanup hold, and that the
- * capture ends through the expected terminal envelope. Speech recognition
- * quality is a separate qualification gate.
+ * real bytes are produced, that the bounds, lifecycle fencing and cleanup hold,
+ * and that the capture ends through the expected terminal envelope. Speech
+ * recognition quality is a separate qualification gate.
  *
- * The RECORD_AUDIO grant is applied through UiAutomation for the duration of
- * the run and restored afterwards; nothing else on the device is touched.
+ * The RECORD_AUDIO grant is applied through UiAutomation for the run and
+ * restored by the harness afterwards; nothing else on the device is touched.
  */
 class NativeAudioCaptureInstrumentedTest : TestCase() {
 
@@ -26,42 +26,23 @@ class NativeAudioCaptureInstrumentedTest : TestCase() {
     private val context get() = instrumentation.targetContext
     private val cacheDir get() = java.io.File(context.cacheDir, AudioLimits.DIRECTORY)
 
-    /** Envelopes the shell would have posted to the page, in order. */
+    /** Envelopes the shell posted to the page, in order. */
     private val posted: MutableList<AudioMessages.Out> =
         Collections.synchronizedList(mutableListOf())
 
-    private fun capture(): NativeAudioCapture = NativeAudioCapture(
+    private val sink = AudioBridge.Sink { posted.add(it) }
+
+    private fun capture(
+        permissionGranted: () -> Boolean = { true },
+        requestPermission: (String) -> Unit = { fail("unexpected permission request") },
+        eligible: () -> Boolean = { true },
+    ): NativeAudioCapture = NativeAudioCapture(
         context,
-        post = { posted.add(it) },
-        permissionGranted = { true },
-        requestPermission = { fail("native capture must not request permission in this test") },
-        log = { },
+        permissionGranted = permissionGranted,
+        requestPermission = requestPermission,
+        eligible = eligible,
+        log = { android.util.Log.i("LemmaAudioTest", it) },
     )
-
-    /** First terminal envelope among the messages posted after [from]. */
-    private fun awaitTerminal(timeoutMs: Long, from: Int = 0): AudioMessages.Out? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            synchronized(posted) {
-                posted.drop(from).firstOrNull {
-                    it is AudioMessages.Out.Ended || it is AudioMessages.Out.Failed
-                }?.let { return it }
-            }
-            Thread.sleep(20)
-        }
-        return null
-    }
-
-    private fun awaitStarted(timeoutMs: Long): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            synchronized(posted) {
-                if (posted.any { it is AudioMessages.Out.Started }) return true
-            }
-            Thread.sleep(20)
-        }
-        return false
-    }
 
     /**
      * The permission is granted for the run and restored by the harness
@@ -88,97 +69,121 @@ class NativeAudioCaptureInstrumentedTest : TestCase() {
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun testSilenceCaptureProducesPlayableBytesAndCleansUp() {
-        run {
-            val capture = capture()
-            capture.start("itest-cap1")
-            assertTrue("microphone did not start", awaitStarted(5_000))
+    private fun snapshot() = synchronized(posted) { posted.toList() }
 
-            Thread.sleep(1_500)
-            capture.stop("itest-cap1")
-
-            val terminal = awaitTerminal(10_000)
-            assertTrue("no terminal envelope: $posted", terminal is AudioMessages.Out.Ended)
-            val ended = terminal as AudioMessages.Out.Ended
-
-            assertEquals("audio/mp4", ended.mimeType)
-            assertEquals(AudioMessages.REASON_MANUAL, ended.reason)
-            assertTrue("duration ${ended.durationMs} ms is implausible", ended.durationMs in 1_000..10_000)
-
-            val chunks = synchronized(posted) {
-                posted.filterIsInstance<AudioMessages.Out.Chunk>().sortedBy { it.seq }
-            }
-            assertTrue("no audio chunks were delivered", chunks.isNotEmpty())
-            assertEquals(
-                "chunk sequence must be contiguous",
-                (0 until chunks.size).toList(),
-                chunks.map { it.seq },
-            )
-            val bytes = chunks.flatMap { Base64.getDecoder().decode(it.data).toList() }.toByteArray()
-            assertEquals("declared size must match the delivered bytes", ended.bytes, bytes.size)
-            assertTrue("capture produced no audio bytes", bytes.size > 1_000)
-            // ISO base media container: bytes 4..7 are "ftyp".
-            assertEquals("ftyp", String(bytes, 4, 4, Charsets.US_ASCII))
-            assertEquals(
-                "the temporary recording must be deleted before delivery",
-                0,
-                cacheDir.listFiles()?.size ?: 0,
-            )
-            capture.shutdown()
+    /** First terminal envelope among the messages posted after [from]. */
+    private fun awaitTerminal(timeoutMs: Long, from: Int = 0): AudioMessages.Out? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            snapshot().drop(from).firstOrNull {
+                it is AudioMessages.Out.Ended || it is AudioMessages.Out.Failed
+            }?.let { return it }
+            Thread.sleep(20)
         }
+        return null
+    }
+
+    private fun awaitStarted(timeoutMs: Long, id: String = ""): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (
+                snapshot().any {
+                    it is AudioMessages.Out.Started && (id.isEmpty() || it.requestId == id)
+                }
+            ) {
+                return true
+            }
+            Thread.sleep(20)
+        }
+        return false
+    }
+
+    private fun assertNoRecordingLeft() {
+        assertEquals(
+            "the temporary recording must never outlive the capture",
+            0,
+            cacheDir.listFiles()?.size ?: 0,
+        )
+    }
+
+    fun testSilenceCaptureProducesPlayableBytesAndCleansUp() {
+        val capture = capture()
+        capture.start("itest-cap1", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
+
+        Thread.sleep(1_500)
+        capture.stop("itest-cap1")
+
+        val terminal = awaitTerminal(10_000)
+        assertTrue("no terminal envelope: ${snapshot()}", terminal is AudioMessages.Out.Ended)
+        val ended = terminal as AudioMessages.Out.Ended
+
+        assertEquals("audio/mp4", ended.mimeType)
+        assertEquals(AudioMessages.REASON_MANUAL, ended.reason)
+        assertTrue(
+            "duration ${ended.durationMs} ms is implausible",
+            ended.durationMs in 1_000..10_000,
+        )
+
+        val chunks = snapshot().filterIsInstance<AudioMessages.Out.Chunk>().sortedBy { it.seq }
+        assertTrue("no audio chunks were delivered", chunks.isNotEmpty())
+        assertEquals(
+            "chunk sequence must be contiguous",
+            (0 until chunks.size).toList(),
+            chunks.map { it.seq },
+        )
+        val bytes = chunks.flatMap { Base64.getDecoder().decode(it.data).toList() }.toByteArray()
+        assertEquals("declared size must match the delivered bytes", ended.bytes, bytes.size)
+        assertTrue("capture produced no audio bytes", bytes.size > 1_000)
+        // ISO base media container: bytes 4..7 are "ftyp".
+        assertEquals("ftyp", String(bytes, 4, 4, Charsets.US_ASCII))
+        assertNoRecordingLeft()
+        capture.shutdown()
     }
 
     fun testCancelReleasesMicrophoneAndDeletesTheRecording() {
-        run {
-            val capture = capture()
-            capture.start("itest-cap2")
-            assertTrue("microphone did not start", awaitStarted(5_000))
-            Thread.sleep(400)
-            capture.cancel("itest-cap2")
+        val capture = capture()
+        capture.start("itest-cap2", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
+        Thread.sleep(400)
+        capture.cancel("itest-cap2")
 
-            val terminal = awaitTerminal(5_000)
-            assertEquals(
-                AudioMessages.Out.Failed("itest-cap2", AudioMessages.Code.CANCELLED),
-                terminal,
-            )
-            assertEquals(0, cacheDir.listFiles()?.size ?: 0)
-            capture.shutdown()
-        }
+        assertEquals(
+            AudioMessages.Out.Failed("itest-cap2", AudioMessages.Code.CANCELLED),
+            awaitTerminal(5_000),
+        )
+        assertNoRecordingLeft()
+        capture.shutdown()
     }
 
     fun testSecondCaptureIsRefusedWhileOneIsActive() {
-        run {
-            val capture = capture()
-            capture.start("itest-cap3")
-            assertTrue("microphone did not start", awaitStarted(5_000))
+        val capture = capture()
+        capture.start("itest-cap3", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
 
-            capture.start("itest-cap4")
-            val deadline = SystemClock.elapsedRealtime() + 3_000
-            var busy: AudioMessages.Out? = null
-            while (SystemClock.elapsedRealtime() < deadline && busy == null) {
-                synchronized(posted) {
-                    busy = posted.filterIsInstance<AudioMessages.Out.Failed>()
-                        .firstOrNull { it.requestId == "itest-cap4" }
-                }
-                Thread.sleep(20)
-            }
-            assertEquals(
-                AudioMessages.Out.Failed("itest-cap4", AudioMessages.Code.BUSY),
-                busy,
-            )
-
-            // The refused capture's envelope is already terminal; start over so
-            // the cancel is awaited on its own.
-            val queued = posted.size
-            capture.cancel("itest-cap3")
-            val cancelled = awaitTerminal(5_000, from = queued)
-            assertEquals(
-                AudioMessages.Out.Failed("itest-cap3", AudioMessages.Code.CANCELLED),
-                cancelled,
-            )
-            assertEquals(0, cacheDir.listFiles()?.size ?: 0)
-            capture.shutdown()
+        capture.start("itest-cap4", sink)
+        val deadline = SystemClock.elapsedRealtime() + 3_000
+        var busy: AudioMessages.Out? = null
+        while (SystemClock.elapsedRealtime() < deadline && busy == null) {
+            busy = snapshot().filterIsInstance<AudioMessages.Out.Failed>()
+                .firstOrNull { it.requestId == "itest-cap4" }
+            Thread.sleep(20)
         }
+        assertEquals(
+            AudioMessages.Out.Failed("itest-cap4", AudioMessages.Code.BUSY),
+            busy,
+        )
+
+        // The refused capture's envelope is already terminal; start over so the
+        // cancel is awaited on its own.
+        val queued = posted.size
+        capture.cancel("itest-cap3")
+        assertEquals(
+            AudioMessages.Out.Failed("itest-cap3", AudioMessages.Code.CANCELLED),
+            awaitTerminal(5_000, from = queued),
+        )
+        assertNoRecordingLeft()
+        capture.shutdown()
     }
 
     fun testStaleRecordingFromAPreviousProcessIsDeletedOnStartup() {
@@ -189,6 +194,171 @@ class NativeAudioCaptureInstrumentedTest : TestCase() {
         capture()
 
         assertFalse("stale recording survived startup", stale.exists())
-        assertEquals(0, cacheDir.listFiles()?.size ?: 0)
+        assertNoRecordingLeft()
+    }
+
+    /**
+     * Stop is not the end of the operation: the file is read and encoded
+     * asynchronously. Backgrounding/destroy during that window must invalidate
+     * the delivery instead of letting the audio reach the page.
+     */
+    fun testInvalidationAfterStopDropsThePendingDelivery() {
+        val capture = capture()
+        capture.start("itest-cap5", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
+        Thread.sleep(1_200)
+
+        capture.stop("itest-cap5")
+        capture.cancelAll() // backgrounding / navigation / destroy
+
+        Thread.sleep(2_000) // let the reader thread and the main queue drain
+        val after = snapshot()
+        assertTrue(
+            "no audio may be delivered after invalidation: $after",
+            after.none { it is AudioMessages.Out.Chunk || it is AudioMessages.Out.Ended },
+        )
+        assertNoRecordingLeft()
+        capture.shutdown()
+    }
+
+    /** A late cancel for an older operation must never touch the current one. */
+    fun testStaleCancelDoesNotAffectANewerCapture() {
+        val capture = capture()
+        capture.start("itest-cap6", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
+        Thread.sleep(800)
+        capture.stop("itest-cap6")
+        val first = awaitTerminal(10_000)
+        assertTrue("first capture did not finish: ${snapshot()}", first is AudioMessages.Out.Ended)
+
+        val queued = posted.size
+        capture.start("itest-cap7", sink)
+        assertTrue("second capture did not start", awaitStarted(5_000, "itest-cap7"))
+
+        // A cancel that names the finished capture is ignored...
+        capture.cancel("itest-cap6")
+        Thread.sleep(200)
+        assertTrue(
+            "a stale cancel must not produce an envelope: ${snapshot().drop(queued)}",
+            snapshot().drop(queued).none { it is AudioMessages.Out.Failed },
+        )
+
+        // ...and the newer capture still ends normally.
+        capture.stop("itest-cap7")
+        val second = awaitTerminal(10_000, from = queued)
+        assertTrue("second capture did not finish: ${snapshot()}", second is AudioMessages.Out.Ended)
+        assertEquals("itest-cap7", (second as AudioMessages.Out.Ended).requestId)
+        assertNoRecordingLeft()
+        capture.shutdown()
+    }
+
+    /** Capture is refused while the reader is not the visible foreground surface. */
+    fun testCaptureIsRefusedOutsideTheForegroundReader() {
+        var foreground = false
+        val capture = capture(eligible = { foreground })
+        capture.start("itest-cap8", sink)
+        assertEquals(
+            AudioMessages.Out.Failed("itest-cap8", AudioMessages.Code.INACTIVE),
+            awaitTerminal(3_000),
+        )
+        assertNoRecordingLeft()
+        capture.shutdown()
+    }
+
+    /**
+     * The permission slot is owned by the coordinator, not by the capture
+     * operation: denial followed by a retry must work, including when the first
+     * capture was cancelled by backgrounding while the dialog was up.
+     */
+    fun testPermissionDenialThenRetryAfterCancellation() {
+        val flow = MicPermissionCoordinator()
+        var granted = false
+        val requests = Collections.synchronizedList(mutableListOf<String>())
+        val capture = capture(
+            permissionGranted = { granted },
+            requestPermission = { id ->
+                when (flow.onNativeRequest(id, runtimeGranted = false)) {
+                    MicPermissionCoordinator.NativeDecision.START_RUNTIME -> requests.add(id)
+                    else -> fail("unexpected permission decision for $id")
+                }
+            },
+        )
+
+        // 1. First attempt: the runtime prompt is requested.
+        capture.start("itest-cap9", sink)
+        Thread.sleep(200)
+        assertEquals(listOf("itest-cap9"), requests.toList())
+        assertTrue(flow.runtimeInFlight())
+
+        // 2. Backgrounding while the dialog is up cancels the capture operation.
+        capture.cancelAll()
+        flow.onNativeAbandoned("itest-cap9")
+        awaitCancelled("itest-cap9")
+        assertTrue("the dialog is still up", flow.runtimeInFlight())
+
+        // 3. The user denies: the slot is retired, nothing starts.
+        assertEquals(null, flow.onCallback(null, runtimeGrantedNow = granted))
+        assertFalse(flow.runtimeInFlight())
+
+        // 4. Retry: a fresh prompt is allowed and a grant starts the capture.
+        capture.start("itest-cap10", sink)
+        Thread.sleep(200)
+        assertEquals(listOf("itest-cap9", "itest-cap10"), requests.toList())
+        granted = true
+        val outcome = flow.onCallback(null, runtimeGrantedNow = granted)
+        assertEquals(MicPermissionCoordinator.Outcome.NativeGranted("itest-cap10"), outcome)
+        capture.onPermissionResult("itest-cap10", granted = true)
+        assertTrue("retry did not start the microphone", awaitStarted(5_000, "itest-cap10"))
+
+        Thread.sleep(1_000) // MediaRecorder needs a moment to emit a frame
+        val queued = posted.size
+        capture.stop("itest-cap10")
+        val terminal = awaitTerminal(10_000, from = queued)
+        assertTrue("retry did not finish: ${snapshot().drop(queued)}", terminal is AudioMessages.Out.Ended)
+        assertNoRecordingLeft()
+        capture.shutdown()
+    }
+
+    private fun awaitCancelled(id: String, timeoutMs: Long = 5_000) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val cancelled = snapshot().filterIsInstance<AudioMessages.Out.Failed>()
+                .firstOrNull { it.requestId == id }
+            if (cancelled != null) {
+                assertEquals(AudioMessages.Code.CANCELLED, cancelled.code)
+                return
+            }
+            Thread.sleep(20)
+        }
+        fail("no cancel envelope for $id: ${snapshot()}")
+    }
+
+    /**
+     * The 120 s cap is enforced by the shell itself and ends the capture through
+     * the normal delivery path. This is the only device check that needs the
+     * full duration; it records silence.
+     */
+    fun testAutomaticDurationCapEndsTheCapture() {
+        val capture = capture()
+        val startedAt = SystemClock.elapsedRealtime()
+        capture.start("itest-cap11", sink)
+        assertTrue("microphone did not start", awaitStarted(5_000))
+
+        val terminal = awaitTerminal(AudioLimits.MAX_DURATION_MS + 30_000)
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        assertTrue("capture was not capped: ${snapshot()}", terminal is AudioMessages.Out.Ended)
+        val ended = terminal as AudioMessages.Out.Ended
+        assertEquals(AudioMessages.REASON_AUTO, ended.reason)
+        assertTrue(
+            "capped at ${ended.durationMs} ms (wall $elapsed ms)",
+            ended.durationMs in (AudioLimits.MAX_DURATION_MS - 2_000)..(AudioLimits.MAX_DURATION_MS + 5_000),
+        )
+        assertEquals(
+            "a 120 s capture must produce audio",
+            true,
+            ended.bytes > 10_000,
+        )
+        assertNoRecordingLeft()
+        capture.shutdown()
     }
 }

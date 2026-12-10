@@ -41,6 +41,9 @@ internal object AudioMessages {
         FAILED("failed"),
         CANCELLED("cancelled"),
         TOO_LARGE("too_large"),
+
+        /** The reader was not in the foreground when the capture was asked for. */
+        INACTIVE("inactive"),
     }
 
     sealed interface In {

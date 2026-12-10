@@ -1,5 +1,6 @@
 package org.lemma.app
 
+import java.io.InputStream
 import java.util.Base64
 
 /**
@@ -51,4 +52,23 @@ internal object AudioLimits {
     }
 
     fun base64(slice: ByteArray): String = Base64.getEncoder().encodeToString(slice)
+
+    /**
+     * Reads at most [max] bytes, so a recording that grew past the cap is
+     * rejected before anything is allocated for it. Returns null when the
+     * payload exceeds [max]; read errors propagate to the caller.
+     */
+    fun readBounded(stream: InputStream, max: Int): ByteArray? {
+        val buffer = ByteArray(8 * 1024)
+        val out = java.io.ByteArrayOutputStream(minOf(max, 64 * 1024))
+        var total = 0
+        while (true) {
+            val read = stream.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > max) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
 }
