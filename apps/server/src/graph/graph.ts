@@ -6,6 +6,7 @@ import {
   graphRelationInputSchema,
   graphSearchKindSchema,
   graphSkillCreateInputSchema,
+  MAX_GRAPH_PAGE_SIZE,
 } from "@lemma/contracts";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
@@ -66,13 +67,13 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
     if (
       (parentId !== undefined && !UUID_RE.test(parentId)) ||
       (limit !== undefined &&
-        (!Number.isInteger(limit) || limit < 1 || limit > 100))
+        (!Number.isInteger(limit) || limit < 1 || limit > MAX_GRAPH_PAGE_SIZE))
     ) {
       return httpError(
         c,
         400,
         "INVALID_REQUEST",
-        "parentId must be a uuid and limit an integer of 1..100.",
+        `parentId must be a uuid and limit an integer of 1..${MAX_GRAPH_PAGE_SIZE}.`,
       );
     }
     const page = await listDomains(repo, principalOf(c.get("user")), {
@@ -168,13 +169,13 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
     }
     if (
       limit !== undefined &&
-      (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      (!Number.isInteger(limit) || limit < 1 || limit > MAX_GRAPH_PAGE_SIZE)
     ) {
       return httpError(
         c,
         400,
         "INVALID_REQUEST",
-        "Limit must be an integer of 1..100.",
+        `Limit must be an integer of 1..${MAX_GRAPH_PAGE_SIZE}.`,
       );
     }
     const page = await searchGraph(repo, principalOf(c.get("user")), {

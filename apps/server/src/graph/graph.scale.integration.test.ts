@@ -226,7 +226,7 @@ describe.skipIf(!superUrl)(
       await superDb.query(
         `
         INSERT INTO app.graph_concept_associations (owner_id, concept_a_id, concept_b_id)
-        SELECT $1, a.id, b.id
+        SELECT $1, LEAST(a.id, b.id), GREATEST(a.id, b.id)
         FROM app.graph_concepts a
         JOIN app.graph_concepts b
           ON b.owner_id = a.owner_id

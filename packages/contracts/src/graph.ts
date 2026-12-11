@@ -101,13 +101,18 @@ export function normalizeGraphName(value: string): string {
  * Canonical order of one symmetric concept association: the pair is stored
  * once, with the lexicographically smaller concept id first, so A→B and B→A
  * are the same relation and duplicates are detectable by one unique key.
- * The caller must reject equal ids before canonicalizing.
+ * Ids are compared in the database's canonical lowercase form, which orders
+ * exactly like PostgreSQL's native uuid comparison, so the application rule
+ * and the storage constraint agree for any input casing. The caller must
+ * reject equal ids before canonicalizing.
  */
 export function canonicalConceptPair(
   conceptAId: string,
   conceptBId: string,
 ): { conceptAId: string; conceptBId: string } {
-  return conceptAId < conceptBId
+  const a = conceptAId.toLowerCase();
+  const b = conceptBId.toLowerCase();
+  return a < b
     ? { conceptAId, conceptBId }
     : { conceptAId: conceptBId, conceptBId: conceptAId };
 }

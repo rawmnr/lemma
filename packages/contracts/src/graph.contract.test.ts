@@ -49,6 +49,17 @@ describe("canonicalConceptPair", () => {
     const pair = canonicalConceptPair(uuid("b"), uuid("a"));
     expect(pair.conceptAId < pair.conceptBId).toBe(true);
   });
+
+  it("orders mixed-case ids by the database's canonical lowercase form", () => {
+    // Case-sensitive comparison would put "AB..." before "aA...", but the
+    // database's uuid order (and its canonical text form) puts "aa..." first.
+    const pair = canonicalConceptPair(
+      "AB111111-1111-4111-8111-111111111111",
+      "aA222222-2222-4222-8222-222222222222",
+    );
+    expect(pair.conceptAId).toBe("aA222222-2222-4222-8222-222222222222");
+    expect(pair.conceptBId).toBe("AB111111-1111-4111-8111-111111111111");
+  });
 });
 
 describe("input contracts", () => {

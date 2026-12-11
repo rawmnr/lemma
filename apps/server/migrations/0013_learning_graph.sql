@@ -176,6 +176,10 @@ CREATE TABLE IF NOT EXISTS app.graph_concept_associations (
   created_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (owner_id, concept_a_id, concept_b_id),
   CONSTRAINT graph_concept_associations_self_check CHECK (concept_a_id <> concept_b_id),
+  -- The canonical-order rule itself: every writer must store the pair once,
+  -- smaller uuid first, so a non-canonical mirror row is a constraint
+  -- violation no matter which path produced it.
+  CONSTRAINT graph_concept_associations_canonical_check CHECK (concept_a_id < concept_b_id),
   CONSTRAINT graph_concept_associations_a_owner_fk
     FOREIGN KEY (concept_a_id, owner_id) REFERENCES app.graph_concepts(id, owner_id) ON DELETE RESTRICT,
   CONSTRAINT graph_concept_associations_b_owner_fk

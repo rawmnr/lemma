@@ -734,6 +734,62 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     expect(orphans.rows[0]!["n"]).toBe(0);
   }, 30_000);
 
+  it("replays single mutations by idempotency key and rejects stale batch parents as 404", async () => {
+    const opKey = randomUUID();
+    const created = await post("/domains", {
+      name: "Idempotent Domain",
+      idempotencyKey: opKey,
+    });
+    expect(created.status).toBe(200);
+    expect(created.body["replayed"]).toBe(false);
+
+    // Same key, same content: the recorded result replays, nothing duplicates.
+    const replay = await post("/domains", {
+      name: "Idempotent Domain",
+      idempotencyKey: opKey,
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.body["replayed"]).toBe(true);
+    expect(replay.body["domain"]).toEqual(created.body["domain"]);
+    const count = await asOwner(
+      ownerId,
+      `SELECT count(*)::int AS n FROM app.graph_domains
+       WHERE owner_id = $1 AND name = 'Idempotent Domain'`,
+      [ownerId],
+    );
+    expect(count.rows[0]!["n"]).toBe(1);
+
+    // Same key, different content: a conflict, nothing applied.
+    const conflict = await post("/domains", {
+      name: "Idempotent Domain v2",
+      idempotencyKey: opKey,
+    });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body["error"]).toBe("OPERATION_CONFLICT");
+
+    // A batch naming a stale parent id by id fails with 404 and nothing
+    // persists (the parent is validated before any node is inserted).
+    const before = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+      [ownerId],
+    );
+    const staleParent = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [
+        { ref: "orphan-child", name: "Orphan Child", parentId: randomUUID() },
+      ],
+    });
+    expect(staleParent.status).toBe(404);
+    expect(staleParent.body["error"]).toBe("NOT_FOUND");
+    const after = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+      [ownerId],
+    );
+    expect(after.rows[0]!["n"]).toBe(before.rows[0]!["n"]);
+  });
+
   it("requires an active foundational skill before a concept can be mapped", async () => {
     const concept = await createConcept(
       "Nuclear binding energy",

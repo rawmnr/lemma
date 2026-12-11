@@ -543,6 +543,16 @@ async function applyAddition(
   const skills: GraphSkill[] = [];
   const relations: GraphRelation[] = [];
 
+  // Every existing-id parent is validated before any node is inserted: a
+  // stale or cross-owner parent fails the whole batch with nothing applied.
+  const parentIds = input.domains
+    .filter((domain) => domain.parentId !== undefined)
+    .map((domain) => domain.parentId!);
+  const missingParent = await firstMissingDomain(tx, ownerId, parentIds);
+  if (missingParent !== null) {
+    throw new ApiError(404, "NOT_FOUND", "Parent domain not found.");
+  }
+
   for (const domain of input.domains) {
     if (domain.parentRef !== undefined && domain.parentId !== undefined) {
       throw new ApiError(
@@ -609,7 +619,7 @@ async function applyAddition(
   const existingSkills: string[] = [];
   const mappedConceptIds: string[] = [];
   for (const relation of input.relations) {
-    collectExistingIds(relation, domainByRef, conceptByRef, skillByRef, {
+    collectExistingIds(relation, {
       onDomain: (id) => existingDomains.push(id),
       onConcept: (id) => existingConcepts.push(id),
       onSkill: (id) => existingSkills.push(id),
@@ -838,13 +848,12 @@ function resolveEndpoint(
 
 /**
  * Collects the existing-id endpoints (endpoints given by id, not by batch
- * ref) of one relation, for the one-pass existence validation.
+ * ref) of one relation, for the one-pass existence validation. Batch-created
+ * nodes have server-generated ids no client can know, so every id endpoint
+ * is checked.
  */
 function collectExistingIds(
   relation: AdditionInput["relations"][number],
-  domainByRef: Map<string, string>,
-  conceptByRef: Map<string, string>,
-  skillByRef: Map<string, string>,
   sinks: {
     onDomain: (id: string) => void;
     onConcept: (id: string) => void;
@@ -854,58 +863,37 @@ function collectExistingIds(
   const idOf = (
     ref: string | undefined,
     id: string | undefined,
-    refMap: Map<string, string>,
     sink: (id: string) => void,
   ) => {
-    if (id === undefined || ref !== undefined || refMap.has(id)) return;
+    // Endpoints named by a batch ref resolve to nodes this batch creates;
+    // endpoints named by id must already exist and are validated in bulk.
+    if (id === undefined || ref !== undefined) return;
     sink(id);
   };
   switch (relation.kind) {
     case "domain_concept":
-      idOf(relation.domainRef, relation.domainId, domainByRef, sinks.onDomain);
-      idOf(
-        relation.conceptRef,
-        relation.conceptId,
-        conceptByRef,
-        sinks.onConcept,
-      );
+      idOf(relation.domainRef, relation.domainId, sinks.onDomain);
+      idOf(relation.conceptRef, relation.conceptId, sinks.onConcept);
       break;
     case "concept_skill":
-      idOf(
-        relation.conceptRef,
-        relation.conceptId,
-        conceptByRef,
-        sinks.onConcept,
-      );
-      idOf(relation.skillRef, relation.skillId, skillByRef, sinks.onSkill);
+      idOf(relation.conceptRef, relation.conceptId, sinks.onConcept);
+      idOf(relation.skillRef, relation.skillId, sinks.onSkill);
       break;
     case "prerequisite":
       idOf(
         relation.prerequisiteSkillRef,
         relation.prerequisiteSkillId,
-        skillByRef,
         sinks.onSkill,
       );
       idOf(
         relation.dependentSkillRef,
         relation.dependentSkillId,
-        skillByRef,
         sinks.onSkill,
       );
       break;
     case "association":
-      idOf(
-        relation.conceptARef,
-        relation.conceptAId,
-        conceptByRef,
-        sinks.onConcept,
-      );
-      idOf(
-        relation.conceptBRef,
-        relation.conceptBId,
-        conceptByRef,
-        sinks.onConcept,
-      );
+      idOf(relation.conceptARef, relation.conceptAId, sinks.onConcept);
+      idOf(relation.conceptBRef, relation.conceptBId, sinks.onConcept);
       break;
   }
 }
