@@ -16,27 +16,29 @@ const revisionId = scientificLesson.revisionId;
 const blockA = "10000000-0000-4000-8000-000000000002"; // paragraph with $E = mc^2$
 const runId = "40000000-0000-4000-8000-000000000009";
 
-const snapshot = {
-  pageKey: {
-    documentId,
-    revisionId,
-    layoutId: "scientific-v1-boox-go103-v1",
-    pageId: "page-1",
-  },
-  blocks: [blockA],
-  strokes: [
-    {
-      id: "stroke-1",
-      tool: "pen",
-      order: 0,
-      samples: [
-        [0.2, 0.3, 0, 0.5],
-        [0.25, 0.35, 8, 0.6],
-        [0.3, 0.4, 16, null],
-      ],
+function makeSnapshot(pageKey: { layoutId: string; pageId: string }) {
+  return {
+    pageKey: {
+      documentId,
+      revisionId,
+      layoutId: pageKey.layoutId,
+      pageId: pageKey.pageId,
     },
-  ],
-};
+    blocks: [blockA],
+    strokes: [
+      {
+        id: "stroke-1",
+        tool: "pen",
+        order: 0,
+        samples: [
+          [0.2, 0.3, 0, 0.5],
+          [0.25, 0.35, 8, 0.6],
+          [0.3, 0.4, 16, null],
+        ],
+      },
+    ],
+  };
+}
 
 function meRoute(context: import("@playwright/test").BrowserContext) {
   return context.route("**/api/me", (route) =>
@@ -126,8 +128,11 @@ function runDetailRoute(context: import("@playwright/test").BrowserContext) {
 async function installFakeInkPort(page: import("@playwright/test").Page) {
   await page.addInitScript(() => {
     const listeners: ((event: { data: unknown }) => void)[] = [];
+    const sent: unknown[] = [];
     (window as unknown as Record<string, unknown>)["lemmaInk"] = {
-      postMessage: () => undefined,
+      postMessage: (raw: unknown) => {
+        sent.push(typeof raw === "string" ? JSON.parse(raw) : raw);
+      },
       addEventListener: (
         _type: string,
         listener: (event: { data: unknown }) => void,
@@ -149,7 +154,37 @@ async function installFakeInkPort(page: import("@playwright/test").Page) {
         listener({ data: JSON.stringify(message) });
       }
     };
+    (window as unknown as Record<string, unknown>)["__inkSent"] = sent;
   });
+}
+
+/**
+ * The PageKey the production code currently reports to the shell (last `page`
+ * message), so test snapshots are fenced to the exact live layout/page.
+ */
+async function currentPageKey(page: import("@playwright/test").Page) {
+  const pages = await page.evaluate(() => {
+    const sent = (window as unknown as Record<string, unknown>)[
+      "__inkSent"
+    ] as {
+      type?: string;
+      layoutId?: string;
+      pageId?: string;
+    }[];
+    return sent.filter((m) => m.type === "page");
+  });
+  const last = pages.at(-1);
+  if (!last?.layoutId || !last.pageId)
+    throw new Error("no page message sent yet");
+  // Mirror the native sanitizer (InkGeometry.pageKeyComponent): the snapshot
+  // pageKey carries the dash-sanitized form of the web layout/page ids.
+  const sanitize = (raw: string) =>
+    raw
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 128);
+  return { layoutId: sanitize(last.layoutId), pageId: sanitize(last.pageId) };
 }
 
 async function emitSelection(
@@ -181,6 +216,7 @@ test("native ink selection attaches snapshot + crop and submits them explicitly"
   const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
   await expect(block).toBeVisible();
   const geometryBefore = await block.getAttribute("data-geometry");
+  const snapshot = makeSnapshot(await currentPageKey(page));
 
   // The native shell reports the committed stroke with its immutable snapshot.
   await emitSelection(page, {
@@ -251,6 +287,7 @@ test("handwritten-only submission works; removing the attachment disables it", a
   await expect(
     reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
   ).toBeVisible();
+  const snapshot = makeSnapshot(await currentPageKey(page));
   await emitSelection(page, {
     v: 1,
     type: "selection",
@@ -284,7 +321,7 @@ test("handwritten-only submission works; removing the attachment disables it", a
     type: "selection",
     blocks: [blockA],
     strokes: 1,
-    snapshot,
+    snapshot: makeSnapshot(await currentPageKey(page)),
   });
   await expect(panel.getByTestId("ask-ink-attachment")).toBeVisible();
   await panel.getByTestId("ask-remove-ink").click();
@@ -300,6 +337,12 @@ test("a selection snapshot fenced to another revision is ignored", async ({
   page,
   context,
 }) => {
+  page.on("console", (m) =>
+    console.log("CONSOLE:", m.type(), m.text().slice(0, 200)),
+  );
+  page.on("pageerror", (e) =>
+    console.log("PAGEERROR:", String(e).slice(0, 400)),
+  );
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context);
@@ -314,19 +357,28 @@ test("a selection snapshot fenced to another revision is ignored", async ({
   ).toBeVisible();
 
   // Stale snapshot: different revision than the open anchor.
+  const liveKey = await currentPageKey(page);
   await emitSelection(page, {
     v: 1,
     type: "selection",
     blocks: [blockA],
     strokes: 1,
     snapshot: {
-      ...snapshot,
+      ...makeSnapshot(liveKey),
       pageKey: {
-        ...snapshot.pageKey,
+        documentId,
         revisionId: "99999999-9999-4999-8999-999999999999",
+        layoutId: liveKey.layoutId,
+        pageId: liveKey.pageId,
       },
     },
   });
+  await page.evaluate(() =>
+    (window as unknown as Record<string, unknown>)["__emitInk"]({
+      v: 1,
+      type: "ping",
+    }),
+  );
   const panel = page.getByTestId("ask-panel");
   await expect(panel).toBeVisible();
   await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
@@ -339,4 +391,55 @@ test("a selection snapshot fenced to another revision is ignored", async ({
   });
   await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
   await expect(panel.getByTestId("ask-submit")).toBeDisabled(); // empty question, no attachments
+});
+
+test("a late selection from another page/layout of the same revision is ignored", async ({
+  page,
+  context,
+}) => {
+  // Full PageKey fencing: document and revision match, but the layout or page
+  // does not — the snapshot must not be attached (and never rasterized over
+  // the page the learner is looking at).
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  askSubmitRoute(context, []);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(
+    reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
+  ).toBeVisible();
+  const liveKey = await currentPageKey(page);
+
+  for (const wrongKey of [
+    { ...liveKey, pageId: `${liveKey.pageId}-x` }, // another page, same layout
+    { ...liveKey, layoutId: `${liveKey.layoutId}-x` }, // another layout, same page
+  ]) {
+    await emitSelection(page, {
+      v: 1,
+      type: "selection",
+      blocks: [blockA],
+      strokes: 1,
+      snapshot: makeSnapshot(wrongKey),
+    });
+    const panel = page.getByTestId("ask-panel");
+    await expect(panel).toBeVisible();
+    await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
+    await expect(panel.getByTestId("ask-crop-preview")).toHaveCount(0);
+  }
+
+  // The correctly fenced snapshot still attaches.
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot: makeSnapshot(liveKey),
+  });
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel.getByTestId("ask-ink-attachment")).toBeVisible();
+  await expect(panel.getByTestId("ask-crop-preview")).toBeVisible();
 });

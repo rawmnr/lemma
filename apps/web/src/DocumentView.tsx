@@ -33,6 +33,7 @@ import {
 } from "./inkBridge";
 import { startInkSyncTransport } from "./inkSyncTransport";
 import { renderSelectionCrop, type CropResult } from "./selectionCrop";
+import { fencePageKey, sanitizePageKeyComponent } from "./attachmentPrep";
 
 /** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
 const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
@@ -191,6 +192,10 @@ function Reader({
   const [inkSnapshot, setInkSnapshot] = useState<SelectionSnapshotMsg | null>(
     null,
   );
+  // P1.2-D2 review fix: an ambiguous (multi-block) selection keeps its snapshot
+  // pending until the learner explicitly confirms the primary anchor block.
+  const [pendingInkSnapshot, setPendingInkSnapshot] =
+    useState<SelectionSnapshotMsg | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [syncStatus, setSyncStatus] = useState<{
     state: string;
@@ -397,8 +402,17 @@ function Reader({
 
   // Native selection results: exactly one block opens the existing Ask panel;
   // several are an explicit ambiguity the learner resolves; zero is a note.
-  // P1.2-D2: a selection event may carry the immutable stroke snapshot; it is
-  // accepted only when it is fenced to this exact document/revision anchor.
+  // P1.2-D2 review fix: a selection event may carry the immutable stroke
+  // snapshot; it is accepted only when its FULL PageKey (document, revision,
+  // layout, page) matches the currently displayed page — a late event from
+  // another page/layout of the same revision is rejected. An ambiguous
+  // primary anchor keeps the snapshot pending until the learner explicitly
+  // confirms a block; only then is the attachment attached.
+  // Compare PageKey components in the same sanitized form the native shell
+  // reports back in selection snapshots (slashes in the web layout id become
+  // dashes natively).
+  const layoutId = layout ? sanitizePageKeyComponent(layout.id) : undefined;
+  const pageId = current ? sanitizePageKeyComponent(current.id) : undefined;
   useEffect(() => {
     if (!shellInk) return;
     return onInkOut((message) => {
@@ -407,13 +421,18 @@ function Reader({
         const resolution = resolveSelection(message.blocks, valid);
         const snapshot =
           message.snapshot &&
-          message.snapshot.pageKey.documentId === documentId &&
-          message.snapshot.pageKey.revisionId === revisionId
+          fencePageKey(message.snapshot.pageKey, {
+            documentId,
+            revisionId,
+            layoutId,
+            pageId,
+          })
             ? message.snapshot
             : null;
         if (resolution.kind === "single") {
           setInkCandidates(null);
           setInkNote(null);
+          setPendingInkSnapshot(null);
           setInkSnapshot(
             snapshot && snapshot.blocks.includes(resolution.blockId)
               ? snapshot
@@ -423,10 +442,12 @@ function Reader({
         } else if (resolution.kind === "ambiguous") {
           setInkCandidates(resolution.blockIds);
           setInkNote(null);
-          setInkSnapshot(snapshot);
+          setInkSnapshot(null);
+          setPendingInkSnapshot(snapshot);
         } else {
           setInkCandidates(null);
           setInkSnapshot(null);
+          setPendingInkSnapshot(null);
           setInkNote("No text block matched that ink selection.");
         }
       } else if (message.type === "inkState") {
@@ -448,16 +469,18 @@ function Reader({
         }
       }
     });
-  }, [shellInk, ast]);
+  }, [shellInk, ast, documentId, revisionId, layoutId, pageId]);
 
-  // Stale ink results, snapshots and pending Clear confirmation must never
-  // survive a page or anchor switch.
+  // Stale ink results, snapshots (attached or pending confirmation) and
+  // pending Clear confirmation must never survive a page, layout or anchor
+  // switch — this also invalidates any in-flight crop preparation upstream.
   useEffect(() => {
     setInkCandidates(null);
     setInkNote(null);
     setInkSnapshot(null);
+    setPendingInkSnapshot(null);
     setConfirmClear(false);
-  }, [documentId, revisionId, page]);
+  }, [documentId, revisionId, layoutId, page]);
 
   // Auto-reset the Clear ink confirmation after 4 seconds so an accidental first tap fades away.
   useEffect(() => {
@@ -519,13 +542,20 @@ function Reader({
 
   // P1.2-D2: renders the deterministic crop for a selection snapshot from the
   // frozen page element (the visible article), never a live screenshot.
+  // Review fix: the crop is fenced to the FULL current PageKey — a snapshot
+  // from another page or layout of the same revision is never rasterized
+  // over the page the learner is looking at.
   const renderSelectionCropCallback = useCallback(
     async (snapshot: SelectionSnapshotMsg): Promise<CropResult | null> => {
       const el = articleRef.current;
       if (!el || !documentId || !revisionId) return null;
       if (
-        snapshot.pageKey.documentId !== documentId ||
-        snapshot.pageKey.revisionId !== revisionId
+        !fencePageKey(snapshot.pageKey, {
+          documentId,
+          revisionId,
+          layoutId,
+          pageId,
+        })
       )
         return null;
       const rect = el.getBoundingClientRect();
@@ -547,7 +577,7 @@ function Reader({
         return null;
       }
     },
-    [blocksById, documentId, revisionId],
+    [blocksById, documentId, revisionId, layoutId, pageId],
   );
 
   const hasScrollableXAncestor = (target: EventTarget | null): boolean => {
@@ -718,17 +748,28 @@ function Reader({
                 onClick={() => {
                   setSelectedBlockId(id);
                   setInkCandidates(null);
-                  // Keep the stroke snapshot only if it covers the chosen anchor.
-                  setInkSnapshot((prev) =>
-                    prev && prev.blocks.includes(id) ? prev : null,
+                  // Explicit confirmation of the ambiguous primary anchor:
+                  // only now is the pending snapshot attached, and only if it
+                  // covers the chosen block.
+                  setInkSnapshot(
+                    pendingInkSnapshot && pendingInkSnapshot.blocks.includes(id)
+                      ? pendingInkSnapshot
+                      : null,
                   );
+                  setPendingInkSnapshot(null);
                 }}
               >
                 {block ? blockExcerpt(block) : id}
               </button>
             );
           })}
-          <button className="secondary" onClick={() => setInkCandidates(null)}>
+          <button
+            className="secondary"
+            onClick={() => {
+              setInkCandidates(null);
+              setPendingInkSnapshot(null);
+            }}
+          >
             Dismiss
           </button>
         </div>
@@ -787,8 +828,12 @@ function Reader({
           {...(offline === undefined ? {} : { offline })}
           inkSnapshot={
             inkSnapshot &&
-            inkSnapshot.pageKey.documentId === documentId &&
-            inkSnapshot.pageKey.revisionId === revisionId &&
+            fencePageKey(inkSnapshot.pageKey, {
+              documentId,
+              revisionId,
+              layoutId,
+              pageId,
+            }) &&
             inkSnapshot.blocks.includes(selectedBlock.id)
               ? inkSnapshot
               : null
