@@ -264,6 +264,16 @@ interface UpdateInput {
 }
 
 /**
+ * An optional rationale's contract-valid empty string becomes no rationale:
+ * the migration accepts a NULL rationale but not a zero-length one, so the
+ * empty string is normalized here, exactly like a declaration note in
+ * P2.0-B — never rewritten beyond that.
+ */
+function optionalRationale(rationale: string | undefined): string | null {
+  return rationale !== undefined && rationale.length > 0 ? rationale : null;
+}
+
+/**
  * Applies one full-document replacement inside the caller's transaction
  * (the shared runMutation lock order: account row FOR SHARE, owner-wide
  * advisory lock, claim-or-replay, then this apply, then settle — the
@@ -333,7 +343,7 @@ async function applyMemoryUpdate(
     revision: currentRevision + 1,
     content: input.content,
     origin,
-    rationale: input.rationale ?? null,
+    rationale: optionalRationale(input.rationale),
     sourceRunId,
   });
   return {

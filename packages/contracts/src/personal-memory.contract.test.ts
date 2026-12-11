@@ -87,6 +87,14 @@ describe("personal-memory kind and origin contracts", () => {
         idempotencyKey: key(),
       }).success,
     ).toBe(false);
+    // The revision is an int4 column: values past 2^31-1 are rejected.
+    expect(
+      memoryLearnerUpdateInputSchema("user").safeParse({
+        content: "x",
+        expectedRevision: 2_147_483_648,
+        idempotencyKey: key(),
+      }).success,
+    ).toBe(false);
     expect(
       memoryLearnerUpdateInputSchema("user").safeParse({
         content: "x",

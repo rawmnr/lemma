@@ -158,7 +158,7 @@ export function memoryLearnerUpdateInputSchema(kind: MemoryDocumentKind) {
   return z
     .object({
       content: memoryDocumentContentSchema(kind),
-      expectedRevision: z.number().int().nonnegative(),
+      expectedRevision: z.number().int().nonnegative().max(2_147_483_647), // int4, the storage column type
       idempotencyKey,
       rationale: memoryTextField(
         MAX_MEMORY_RATIONALE_LENGTH,
@@ -181,7 +181,7 @@ export const memoryAgentUpdateInputSchema = z
   .object({
     kind: z.literal("user"),
     content: memoryDocumentContentSchema("user"),
-    expectedRevision: z.number().int().nonnegative(),
+    expectedRevision: z.number().int().nonnegative().max(2_147_483_647), // int4, the storage column type
     idempotencyKey,
     rationale: memoryTextField(MAX_MEMORY_RATIONALE_LENGTH, "Rationale", true),
     runId: uuid,

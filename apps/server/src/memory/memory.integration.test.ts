@@ -671,6 +671,22 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     }
   });
 
+  it("normalizes a contract-valid empty learner rationale to no rationale", async () => {
+    const current = Number((await get("/user")).body["revision"]);
+    const res = await put("/user", {
+      ...learnerUpdate("Empty rationale.", current),
+      rationale: "",
+    });
+    expect(res.status).toBe(200);
+    expect(res.body["rationale"]).toBeNull();
+    const full = await get(`/user/revisions/${res.body["revision"]}`);
+    expect(full.body["rationale"]).toBeNull();
+    // An out-of-int4 expected revision is a controlled 400, never a database error.
+    const overflow = await put("/user", learnerUpdate("x", 2_147_483_648));
+    expect(overflow.status).toBe(400);
+    expect(overflow.body["error"]).toBe("VALIDATION_ERROR");
+  });
+
   it("enforces content bounds and text well-formedness over HTTP, preserving valid Unicode", async () => {
     const current = Number((await get("/user")).body["revision"]);
     const tooLong = await put(

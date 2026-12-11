@@ -130,6 +130,7 @@ Grounded in §9: a resumed conversation CAN observe a newer USER.md/SOUL.md revi
 8. **HTTP kind params are the storage kinds** (`user`/`soul`); the presentation names (`USER.md`/`SOUL.md`) ride in the document contract via `MEMORY_DOCUMENT_NAMES`.
 9. **The agent input fixes `kind` to the literal `"user"`** at the contract, so "agent cannot target SOUL.md" is provable at every layer (contract, service, migration CHECK), and the rationale is mandatory non-blank there but optional for learner edits.
 10. **Source-run validation reuses `findRunStatus` from the mastery store** (same authoritative check: owned + `succeeded`), with owner scoping by the principal and the composite FK as the storage backstop.
+11. **A contract-valid empty learner rationale is normalized to no rationale at the service boundary** (the migration accepts NULL but not zero-length, exactly like P2.0-B's declaration notes); `expectedRevision` is bounded to int4, the storage column type (independent review finding, fixed with a regression test).
 
 ## 14. Known limitations and deferred integrations
 
