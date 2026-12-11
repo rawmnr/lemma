@@ -130,9 +130,9 @@ export const graphConceptSchema = z
     id: uuid,
     name: z.string().min(1).max(MAX_GRAPH_NAME_LENGTH),
     definition: z.string().min(1).max(MAX_GRAPH_DEFINITION_LENGTH),
-    aliases: z.array(z.string().min(1).max(MAX_GRAPH_NAME_LENGTH)).max(
-      MAX_GRAPH_ALIASES,
-    ),
+    aliases: z
+      .array(z.string().min(1).max(MAX_GRAPH_NAME_LENGTH))
+      .max(MAX_GRAPH_ALIASES),
     lifecycle: graphLifecycleSchema,
     createdAt: z.iso.datetime(),
     updatedAt: z.iso.datetime(),
@@ -143,10 +143,7 @@ export type GraphConcept = z.infer<typeof graphConceptSchema>;
 export const graphSkillSchema = z
   .object({
     id: uuid,
-    capability: z
-      .string()
-      .min(1)
-      .max(MAX_GRAPH_CAPABILITY_LENGTH),
+    capability: z.string().min(1).max(MAX_GRAPH_CAPABILITY_LENGTH),
     criterion: z.string().min(1).max(MAX_GRAPH_CRITERION_LENGTH),
     depth: graphDepthSchema,
     lifecycle: graphLifecycleSchema,
@@ -164,7 +161,9 @@ export const graphDomainCreateInputSchema = z
     idempotencyKey: idempotencyKey.optional(),
   })
   .strict();
-export type GraphDomainCreateInput = z.input<typeof graphDomainCreateInputSchema>;
+export type GraphDomainCreateInput = z.input<
+  typeof graphDomainCreateInputSchema
+>;
 
 export const graphConceptCreateInputSchema = z
   .object({
@@ -305,7 +304,8 @@ const graphRef = z
   .min(1)
   .max(64)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, {
-    message: "A batch ref is 1..64 characters of letters, digits, '.', '_' or '-'.",
+    message:
+      "A batch ref is 1..64 characters of letters, digits, '.', '_' or '-'.",
   });
 
 /**
@@ -396,9 +396,7 @@ export const graphAdditionRelationSchema = z.discriminatedUnion("kind", [
     })
     .strict(),
 ]);
-export type GraphAdditionRelation = z.input<
-  typeof graphAdditionRelationSchema
->;
+export type GraphAdditionRelation = z.input<typeof graphAdditionRelationSchema>;
 
 const additionArrays = {
   domains: z
@@ -477,13 +475,25 @@ export type GraphDomainPage = z.infer<typeof graphDomainPageSchema>;
 
 export const graphSearchCandidateSchema = z.discriminatedUnion("kind", [
   z
-    .object({ kind: z.literal("domain"), domain: graphDomainSchema, match: graphMatchSchema })
+    .object({
+      kind: z.literal("domain"),
+      domain: graphDomainSchema,
+      match: graphMatchSchema,
+    })
     .strict(),
   z
-    .object({ kind: z.literal("concept"), concept: graphConceptSchema, match: graphMatchSchema })
+    .object({
+      kind: z.literal("concept"),
+      concept: graphConceptSchema,
+      match: graphMatchSchema,
+    })
     .strict(),
   z
-    .object({ kind: z.literal("skill"), skill: graphSkillSchema, match: graphMatchSchema })
+    .object({
+      kind: z.literal("skill"),
+      skill: graphSkillSchema,
+      match: graphMatchSchema,
+    })
     .strict(),
 ]);
 export type GraphSearchCandidate = z.infer<typeof graphSearchCandidateSchema>;
@@ -515,11 +525,7 @@ export const graphConceptDetailSchema = z
     skills: z.array(graphSkillSchema).max(MAX_GRAPH_NEIGHBORHOOD_SIZE),
     skillsTruncated: z.boolean(),
     associations: z
-      .array(
-        z
-          .object({ conceptId: uuid, name: z.string() })
-          .strict(),
-      )
+      .array(z.object({ conceptId: uuid, name: z.string() }).strict())
       .max(MAX_GRAPH_NEIGHBORHOOD_SIZE),
     associationsTruncated: z.boolean(),
   })
@@ -544,7 +550,9 @@ export const graphSkillDetailSchema = z
       .array(graphSkillNeighborSchema)
       .max(MAX_GRAPH_NEIGHBORHOOD_SIZE),
     prerequisitesTruncated: z.boolean(),
-    dependents: z.array(graphSkillNeighborSchema).max(MAX_GRAPH_NEIGHBORHOOD_SIZE),
+    dependents: z
+      .array(graphSkillNeighborSchema)
+      .max(MAX_GRAPH_NEIGHBORHOOD_SIZE),
     dependentsTruncated: z.boolean(),
   })
   .strict();

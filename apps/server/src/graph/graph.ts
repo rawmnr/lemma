@@ -50,7 +50,11 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
   app.post("/domains", async (c) => {
     const parsed = await parseBody(c, graphDomainCreateInputSchema);
     if (!parsed.ok) return parsed.response;
-    const result = await createDomain(repo, principalOf(c.get("user")), parsed.value);
+    const result = await createDomain(
+      repo,
+      principalOf(c.get("user")),
+      parsed.value,
+    );
     return c.json(result);
   });
 
@@ -90,7 +94,11 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
   app.post("/concepts", async (c) => {
     const parsed = await parseBody(c, graphConceptCreateInputSchema);
     if (!parsed.ok) return parsed.response;
-    const result = await addConcept(repo, principalOf(c.get("user")), parsed.value);
+    const result = await addConcept(
+      repo,
+      principalOf(c.get("user")),
+      parsed.value,
+    );
     return c.json(result);
   });
 
@@ -105,7 +113,11 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
   app.post("/skills", async (c) => {
     const parsed = await parseBody(c, graphSkillCreateInputSchema);
     if (!parsed.ok) return parsed.response;
-    const result = await addSkill(repo, principalOf(c.get("user")), parsed.value);
+    const result = await addSkill(
+      repo,
+      principalOf(c.get("user")),
+      parsed.value,
+    );
     return c.json(result);
   });
 
@@ -120,7 +132,11 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
   app.post("/relations", async (c) => {
     const parsed = await parseBody(c, graphRelationInputSchema);
     if (!parsed.ok) return parsed.response;
-    const result = await addRelation(repo, principalOf(c.get("user")), parsed.value);
+    const result = await addRelation(
+      repo,
+      principalOf(c.get("user")),
+      parsed.value,
+    );
     return c.json(result);
   });
 

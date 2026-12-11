@@ -155,8 +155,9 @@ describe("atomic addition bounds and refs", () => {
     expect(
       graphAdditionInputSchema.safeParse({
         ...base,
-        domains: Array.from({ length: MAX_GRAPH_ADDITION_DOMAINS + 1 }, (_, i) =>
-          domain(`d${i}`),
+        domains: Array.from(
+          { length: MAX_GRAPH_ADDITION_DOMAINS + 1 },
+          (_, i) => domain(`d${i}`),
         ),
       }).success,
     ).toBe(false);

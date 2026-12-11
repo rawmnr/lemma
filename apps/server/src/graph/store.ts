@@ -39,7 +39,8 @@ export function mapDomain(row: DomainRow): GraphDomain {
   return graphDomainSchema.parse({
     id: String(row["id"]),
     name: String(row["name"]),
-    description: row["description"] === null ? null : String(row["description"]),
+    description:
+      row["description"] === null ? null : String(row["description"]),
     parentId: row["parent_id"] === null ? null : String(row["parent_id"]),
     lifecycle: String(row["lifecycle"]),
     createdAt: toIso(row["created_at"]),
@@ -502,7 +503,10 @@ export async function listDomainPage(
   const page = rows.slice(0, query.limit);
   const nextAfter =
     rows.length > query.limit && page.length > 0
-      ? encodeCursor({ norm: String(page[page.length - 1]!["name_norm"]), id: String(page[page.length - 1]!["id"]) })
+      ? encodeCursor({
+          norm: String(page[page.length - 1]!["name_norm"]),
+          id: String(page[page.length - 1]!["id"]),
+        })
       : null;
   return { domains: page.map(mapDomain), nextAfter };
 }

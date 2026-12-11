@@ -635,7 +635,11 @@ async function applyAddition(
     existingConcepts,
   );
   if (missingConcept !== null) {
-    throw new ApiError(404, "NOT_FOUND", `Concept ${missingConcept} not found.`);
+    throw new ApiError(
+      404,
+      "NOT_FOUND",
+      `Concept ${missingConcept} not found.`,
+    );
   }
   const missingSkill = await firstMissingSkill(tx, ownerId, existingSkills);
   if (missingSkill !== null) {
@@ -704,7 +708,12 @@ async function applyAddition(
             "A concept_skill relation in this batch is duplicated.",
           );
         }
-        relations.push({ kind: "concept_skill", conceptId, skillId, createdAt });
+        relations.push({
+          kind: "concept_skill",
+          conceptId,
+          skillId,
+          createdAt,
+        });
         break;
       }
       case "prerequisite": {
