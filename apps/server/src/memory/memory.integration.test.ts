@@ -1094,29 +1094,98 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     }
   });
 
-  it("stores no raw Markdown in the idempotency operation result", async () => {
-    const marker = `UNIQUE-MARKER-${randomUUID()}`;
+  it("stores neither the Markdown body nor the rationale in the idempotency operation result", async () => {
+    const contentMarker = `CONTENT-MARKER-${randomUUID()}`;
+    const rationaleMarker = `RATIONALE-MARKER-${randomUUID()}`;
     const current = Number((await get("/user")).body["revision"]);
-    const res = await put("/user", learnerUpdate(`# ${marker}`, current));
+    const body = {
+      ...learnerUpdate(`# ${contentMarker}`, current),
+      rationale: `Because ${rationaleMarker}.`,
+    };
+    const res = await put("/user", body);
     expect(res.status).toBe(200);
-    const key =
-      (res.body as JsonBody) &&
-      (await asOwner(
-        ownerId,
-        `SELECT result::text AS t FROM app.graph_operations
-       WHERE owner_id = $1 AND kind = 'memory.update'
-       ORDER BY created_at DESC LIMIT 1`,
-        [ownerId],
-      ));
-    expect(key.rows[0]).toBeDefined();
-    expect(String(key.rows[0]!["t"])).not.toContain(marker);
-    // The content lives only in the versioned table.
-    const row = await asOwner(
+    // The mutation response still carries the rationale, resolved from the
+    // immutable revision — on a fresh apply and on replay alike.
+    expect(res.body["rationale"]).toBe(`Because ${rationaleMarker}.`);
+    const replay = await put("/user", body);
+    expect(replay.status).toBe(200);
+    expect(replay.body["replayed"]).toBe(true);
+    expect(replay.body["rationale"]).toBe(`Because ${rationaleMarker}.`);
+    const opRows = await asOwner(
       ownerId,
-      "SELECT content FROM app.personal_memory_revisions WHERE owner_id = $1 AND kind = 'user' ORDER BY revision DESC LIMIT 1",
+      `SELECT result::text AS t FROM app.graph_operations
+       WHERE owner_id = $1 AND kind = 'memory.update'`,
       [ownerId],
     );
-    expect(String(row.rows[0]!["content"])).toContain(marker);
+    expect(opRows.rows.length).toBeGreaterThan(0);
+    for (const row of opRows.rows) {
+      const text = String(row["t"]);
+      expect(text).not.toContain(contentMarker);
+      expect(text).not.toContain(rationaleMarker);
+    }
+    // Both personal texts live only in the versioned table.
+    const row = await asOwner(
+      ownerId,
+      `SELECT content, rationale FROM app.personal_memory_revisions
+       WHERE owner_id = $1 AND kind = 'user' ORDER BY revision DESC LIMIT 1`,
+      [ownerId],
+    );
+    expect(String(row.rows[0]!["content"])).toContain(contentMarker);
+    expect(String(row.rows[0]!["rationale"])).toContain(rationaleMarker);
+    // The agent-originated result is equally free of personal text.
+    const runId = await createRun();
+    const agentContentMarker = `AGENT-CONTENT-${randomUUID()}`;
+    const agentRationaleMarker = `AGENT-RATIONALE-${randomUUID()}`;
+    const agentResult = await updateLearnerProfileFromAgent(
+      memoryRepo,
+      principalOf(ownerId),
+      agentUpdate(
+        runId,
+        agentContentMarker,
+        Number((await get("/user")).body["revision"]),
+        {
+          rationale: `Observed ${agentRationaleMarker}.`,
+        },
+      ),
+    );
+    expect(agentResult.rationale).toBe(`Observed ${agentRationaleMarker}.`);
+    const agentOps = await asOwner(
+      ownerId,
+      `SELECT result::text AS t FROM app.graph_operations
+       WHERE owner_id = $1 AND kind = 'memory.agent-update'`,
+      [ownerId],
+    );
+    for (const row of agentOps.rows) {
+      expect(String(row["t"])).not.toContain(agentContentMarker);
+      expect(String(row["t"])).not.toContain(agentRationaleMarker);
+    }
+  });
+
+  it("marks every personal-memory response Cache-Control: no-store", async () => {
+    const paths = [
+      "",
+      "/user",
+      "/soul",
+      "/user/revisions",
+      "/user/revisions/1",
+    ];
+    for (const path of paths) {
+      const response = await memoryApp.request(`/api/memory${path}`, {
+        headers: { origin: "http://localhost:3000" },
+      });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    const current = Number((await get("/user")).body["revision"]);
+    const putResponse = await memoryApp.request("/api/memory/user", {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+      },
+      body: JSON.stringify(learnerUpdate("cache header check", current)),
+    });
+    expect(putResponse.status).toBe(200);
+    expect(putResponse.headers.get("cache-control")).toBe("no-store");
   });
 
   it("resolves a coherent bounded snapshot of both documents", async () => {

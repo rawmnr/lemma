@@ -62,9 +62,11 @@ import {
  *  - an update whose content is byte-identical to the current committed
  *    document is a no-op returning the existing revision (`unchanged`),
  *    so a retried agent proposal never creates a duplicate revision;
- *  - the stored mutation result carries the revision identity and metadata
- *    only — never the Markdown body, which lives only in the versioned
- *    table.
+ *  - the stored mutation result carries the revision identity and strictly
+ *    necessary replay metadata only — never the Markdown body and never
+ *    the rationale text (both are arbitrary personal content that lives
+ *    only in the versioned table); the mutation response resolves the
+ *    rationale from the immutable revision, on replay included.
  *
  * `updateLearnerProfileFromAgent` is the trusted internal boundary for
  * future agent-originated USER.md updates: USER.md only (never SOUL.md),
@@ -326,11 +328,13 @@ async function applyMemoryUpdate(
   // content, so a missing document stays distinguishable from a saved empty
   // one.
   if (current !== null && current.content === input.content) {
+    // Settled result: revision identity + replay metadata only. The
+    // rationale is resolved from the immutable revision by the caller,
+    // never persisted into the idempotency log.
     return {
       kind,
       revision: current.revision,
       origin: current.origin,
-      rationale: current.rationale,
       sourceRunId: current.sourceRunId,
       createdAt: current.createdAt,
       unchanged: true,
@@ -350,11 +354,28 @@ async function applyMemoryUpdate(
     kind,
     revision: committed.revision,
     origin: committed.origin,
-    rationale: committed.rationale,
     sourceRunId: committed.sourceRunId,
     createdAt: committed.createdAt,
     unchanged: false,
   };
+}
+
+/**
+ * Resolves the rationale of one committed revision from the versioned
+ * table itself — the only place personal text is stored. Used to build the
+ * mutation response (fresh apply and replay alike) without persisting
+ * rationale text into the idempotency operation result.
+ */
+async function rationaleOfRevision(
+  repo: MemoryRepo,
+  principal: Principal,
+  kind: MemoryDocumentKind,
+  revision: number,
+): Promise<string | null> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const row = await findRevision(tx, principal.id, kind, revision);
+    return row?.rationale ?? null;
+  });
 }
 
 /**
@@ -378,8 +399,10 @@ export async function updatePersonalMemoryDocument(
     input.idempotencyKey,
     (tx) => applyMemoryUpdate(tx, principal.id, kind, input, "learner", null),
   );
+  const revision = Number(result["revision"]);
   return memoryMutationResultSchema.parse({
     ...result,
+    rationale: await rationaleOfRevision(repo, principal, kind, revision),
     replayed: result["replayed"] === true,
   });
 }
@@ -408,8 +431,10 @@ export async function updateLearnerProfileFromAgent(
     (tx) =>
       applyMemoryUpdate(tx, principal.id, "user", input, "agent", input.runId),
   );
+  const revision = Number(result["revision"]);
   return memoryMutationResultSchema.parse({
     ...result,
+    rationale: await rationaleOfRevision(repo, principal, "user", revision),
     replayed: result["replayed"] === true,
   });
 }

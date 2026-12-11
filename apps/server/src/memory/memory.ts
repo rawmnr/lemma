@@ -47,6 +47,13 @@ export function memoryApi(ctx: AppContext): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const requireUser = makeRequireUser(ctx.auth, ctx.config);
   app.use("*", requireUser);
+  // Personal memory is sensitive learner content: no response of this API
+  // is ever cacheable, by any intermediary. (No global cache policy exists
+  // elsewhere in the server, so this stays local to the memory surface.)
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+  });
   const repo: MemoryRepo = { db: ctx.db };
 
   // The bounded personal-context snapshot (both documents, one snapshot).

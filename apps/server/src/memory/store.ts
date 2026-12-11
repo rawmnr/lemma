@@ -41,6 +41,14 @@ const REVISION_COLUMNS = sql`
   owner_id, kind, revision, content, origin, rationale, source_run_id, created_at
 `;
 
+/**
+ * Metadata columns only — the history listing never selects the Markdown
+ * body, so its page query stays metadata-only at the database.
+ */
+const REVISION_META_COLUMNS = sql`
+  owner_id, kind, revision, origin, rationale, source_run_id, created_at
+`;
+
 export function mapRevision(row: RevisionRow): MemoryRevision {
   return memoryRevisionSchema.parse({
     kind: String(row["kind"]),
@@ -198,7 +206,7 @@ export async function listRevisionPage(
 ): Promise<{ revisions: MemoryRevisionMeta[]; nextAfter: string | null }> {
   const beforeRevision = query.before === null ? null : query.before.revision;
   const result = await tx.execute(sql`
-    SELECT ${REVISION_COLUMNS} FROM app.personal_memory_revisions
+    SELECT ${REVISION_META_COLUMNS} FROM app.personal_memory_revisions
     WHERE owner_id = ${ownerId} AND kind = ${kind}
       AND (${beforeRevision}::int IS NULL OR revision < ${beforeRevision}::int)
     ORDER BY revision DESC
