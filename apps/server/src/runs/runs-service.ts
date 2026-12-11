@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type {
   AskAttachmentSummary,
+  PersonalContextBinding,
   RunDetail,
   RunStatus,
   RunSummary,
   RunType,
 } from "@lemma/contracts";
+import { bindPersonalContextTx } from "../memory/personal-context.js";
 import { canonicalJson } from "../ink/fingerprint.js";
+import { readTaskSkill } from "../llm/instructions.js";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
@@ -26,7 +29,11 @@ export interface RunRepo {
 }
 
 export type RunRequestPayload =
-  | { idempotencyKey: string; prompt?: string }
+  | {
+      idempotencyKey: string;
+      prompt?: string;
+      personalContext?: PersonalContextBinding;
+    }
   | {
       idempotencyKey: string;
       documentId: string;
@@ -35,6 +42,13 @@ export type RunRequestPayload =
       question: string;
       conversationId?: string;
       attachments?: AskAttachmentSummary[];
+      /**
+       * P2.0-D1: server-generated immutable binding of the accepted USER.md /
+       * SOUL.md revisions, written inside the admission transaction. Never
+       * client-supplied and never part of the learner-input idempotency
+       * fingerprint; absent on legacy pre-D1 runs and on diagnostics.
+       */
+      personalContext?: PersonalContextBinding;
     };
 
 export interface RunRow {
@@ -310,6 +324,23 @@ export async function createRun(
     await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
 
     const id = randomUUID();
+    // P2.0-D1: every newly admitted PERSONALIZED run (contextual ask —
+    // standalone or conversation turn — and document generation) binds the
+    // coherent USER.md/SOUL.md snapshot of this admission transaction, inside
+    // the same transaction as the run row and the pg-boss publish, so the
+    // binding, the run and the job commit atomically and a failure rolls all
+    // three back. The binding is derived from the trusted run type, not from
+    // caller discipline: diagnostic runs never carry one and stay
+    // non-personalized. Only the insert path binds — an idempotent replay
+    // returns the original run with its original binding.
+    const personalContext =
+      normalizedRequest.runType === "diagnostic"
+        ? undefined
+        : await bindPersonalContextTx(
+            tx,
+            principal.id,
+            await readTaskSkill(normalizedRequest.runType),
+          );
     const inserted = await tx
       .insert(agentRuns)
       .values({
@@ -323,6 +354,7 @@ export async function createRun(
             ? {
                 idempotencyKey,
                 prompt: normalizedRequest.prompt,
+                ...(personalContext === undefined ? {} : { personalContext }),
               }
             : normalizedRequest.runType === "contextual_ask"
               ? {
@@ -337,6 +369,7 @@ export async function createRun(
                   ...(normalizedRequest.attachments === undefined
                     ? {}
                     : { attachments: normalizedRequest.attachments }),
+                  ...(personalContext === undefined ? {} : { personalContext }),
                 }
               : { idempotencyKey },
       })
@@ -412,6 +445,8 @@ export async function createDocumentGenerationRun(
   maxGlobalQueuedRuns = 100,
   maxSubmissionsPerMinute = 10,
 ): Promise<{ run: RunRow; created: boolean }> {
+  // P2.0-D1: document generation is a personalized path — createRun
+  // derives the mandatory binding from the run type inside the admission tx.
   return createRun(
     repo,
     principal,
