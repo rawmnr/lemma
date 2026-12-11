@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
+  AskAttachment,
   AskInteraction,
   DocumentAst,
   RunDetail,
@@ -24,6 +25,17 @@ import { formatDate, shortId } from "./format";
 
 import { VoiceRecorderError, type Recording, type VoiceRecorder } from "./stt";
 import { createVoiceRecorder } from "./voice";
+
+import type { SelectionSnapshotMsg } from "./inkBridge";
+import type { CropResult } from "./selectionCrop";
+import { signSnapshot } from "./snapshotSign";
+import {
+  canSubmit,
+  prepReducer,
+  readyAttachment,
+  selectionScope,
+  type PrepState,
+} from "./attachmentPrep";
 
 import { TextWithMath } from "./DocumentView";
 
@@ -86,12 +98,18 @@ export function AskPanel({
   revisionId,
   block,
   offline,
+  inkSnapshot,
+  renderCrop,
   onClose,
 }: {
   documentId: string;
   revisionId: string;
   block: Block;
   offline?: boolean;
+  /** P1.2-D2: immutable snapshot of the natively selected strokes (shell only). */
+  inkSnapshot?: SelectionSnapshotMsg | null;
+  /** P1.2-D2: renders the deterministic visual crop for a snapshot. */
+  renderCrop?: (snapshot: SelectionSnapshotMsg) => Promise<CropResult | null>;
   onClose: () => void;
 }) {
   // The panel is keyed by the full anchor (document/revision/block) in the
@@ -100,15 +118,29 @@ export function AskPanel({
   const previousTurnCountRef = useRef(0);
   const anchorKey = `${documentId}/${revisionId}/${block.id}`;
   const [question, setQuestion] = useState("");
+  // P1.2-D2 review fix — atomic attachment preparation: the handwriting
+  // attachment is a lifecycle (none → preparing → ready | failed) bound to the
+  // exact selection scope (full PageKey + stroke ids). Vectors, signature and
+  // visual crop must ALL be ready before anything is submitted; a failure is
+  // shown with explicit retry/removal and never silently degrades into a
+  // text-only request while handwriting is displayed as attached. Removal is
+  // sticky per selection — switching conversations never silently reattaches
+  // removed handwriting.
+  const [prep, setPrep] = useState<PrepState>({ status: "none" });
+  const [inkRemoved, setInkRemoved] = useState(false);
+  const [prepRetry, setPrepRetry] = useState(0);
+  const inkScope = inkSnapshot ? selectionScope(inkSnapshot) : null;
   // Stable idempotency key for the current logical submission, scoped to the
   // full conversation identity (anchor + conversation, standalone otherwise):
-  // reused across retries of the same question so a lost response can never
-  // duplicate a committed Ask. Cleared after successful admission, so a
-  // deliberately repeated identical question starts a new turn.
+  // reused across retries of the same question AND same attachments so a lost
+  // response can never duplicate a committed Ask. Cleared after successful
+  // admission, so a deliberately repeated identical submission starts a new
+  // turn.
   const [draft, setDraft] = useState<{
     scope: string;
     key: string;
     question: string;
+    attachments: string;
   } | null>(null);
   const [history, setHistory] = useState<AskInteraction[]>([]);
   const [conversations, setConversations] = useState<TutorConversation[]>([]);
@@ -362,6 +394,69 @@ export function AskPanel({
     };
   }, [anchorKey, activeConversationId]);
 
+  // Removal belongs to the selection, not to the conversation: reset it only
+  // when the selection itself changes.
+  useEffect(() => {
+    setInkRemoved(false);
+  }, [inkScope]);
+
+  // Atomic preparation of the handwriting attachment for the exact current
+  // selection scope. Any anchor/selection/scope change (or a page/layout
+  // switch, which nulls the snapshot upstream) restarts the lifecycle; a
+  // cancelled run can never complete into a newer scope (prepReducer drops
+  // stale events).
+  useEffect(() => {
+    if (!inkSnapshot || inkRemoved || !inkScope) {
+      setPrep((prev) => prepReducer(prev, { type: "reset" }));
+      return;
+    }
+    const scope = inkScope;
+    let cancelled = false;
+    setPrep((prev) => prepReducer(prev, { type: "begin", scope }));
+    Promise.all([
+      renderCrop ? renderCrop(inkSnapshot) : Promise.resolve(null),
+      signSnapshot(inkSnapshot),
+    ])
+      .then(([cropResult, signed]) => {
+        if (cancelled) return;
+        if (!cropResult) {
+          setPrep((prev) =>
+            prepReducer(prev, {
+              type: "failed",
+              scope,
+              error:
+                "The visual preview could not be rendered for this selection.",
+            }),
+          );
+          return;
+        }
+        setPrep((prev) =>
+          prepReducer(prev, {
+            type: "succeeded",
+            scope,
+            snapshot: signed,
+            crop: cropResult,
+          }),
+        );
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setPrep((prev) =>
+          prepReducer(prev, {
+            type: "failed",
+            scope,
+            error:
+              error instanceof Error
+                ? `Attachment preparation failed: ${error.message}`
+                : "Attachment preparation failed.",
+          }),
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [anchorKey, inkSnapshot, inkScope, inkRemoved, renderCrop, prepRetry]);
+
   function voiceErrorMessage(err: unknown): string {
     if (err instanceof VoiceRecorderError) return err.message;
     if (err instanceof ApiError) {
@@ -492,6 +587,49 @@ export function AskPanel({
     setVoiceError("");
   }
 
+  // The attachments of the current submission: original ink snapshot + derived
+  // crop (only when preparation reached ready for the exact current
+  // selection) and the raw STT transcription. Nothing is ever submitted
+  // hidden — the chips below show exactly what will be sent.
+  const inkDisplayed = !!inkSnapshot && !inkRemoved;
+  // Single effective attachment-ready state, derived SYNCHRONOUSLY in this
+  // render (never via passive effects): handwriting currently displayed and
+  // not removed + prep ready + prep scope equal to the current selection
+  // scope. Preview, submit gating and payload assembly all use this one
+  // value, so a removed, replaced or page-invalidated selection can never
+  // submit the stale ready payload — even in the render before the prep
+  // effect resets state.
+  const readyPrep = readyAttachment(prep, inkDisplayed, inkScope);
+  const attachments: AskAttachment[] = [];
+  if (readyPrep) {
+    attachments.push({ kind: "ink", snapshot: readyPrep.snapshot });
+    attachments.push({
+      kind: "image",
+      mime: "image/png",
+      dataBase64: readyPrep.crop.dataBase64,
+      width: readyPrep.crop.width,
+      height: readyPrep.crop.height,
+      sha256: readyPrep.crop.sha256,
+    });
+  }
+  if (rawTranscription !== null) {
+    attachments.push({ kind: "transcription", text: rawTranscription });
+  }
+  const attachmentKey = attachments
+    .map((attachment) =>
+      attachment.kind === "ink"
+        ? `ink:${attachment.snapshot.signature}`
+        : attachment.kind === "image"
+          ? `image:${attachment.sha256}`
+          : `transcription:${attachment.text.length}:${attachment.text.slice(0, 64)}`,
+    )
+    .join("|");
+  // Handwritten-only submission is an explicit action, and while handwriting
+  // is displayed as attached the turn is submittable ONLY once its vectors,
+  // signature and crop are all ready for the exact current selection scope
+  // (atomic preparation, synchronous effective state).
+  const canSubmitNow = canSubmit(prep, inkDisplayed, inkScope, question);
+
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
     detail?.conversation.state === "inconsistent";
@@ -526,7 +664,7 @@ export function AskPanel({
   async function submit() {
     const trimmed = question.trim();
     if (
-      !trimmed ||
+      !canSubmitNow ||
       submitting ||
       pendingActive ||
       conversationBusy ||
@@ -535,13 +673,18 @@ export function AskPanel({
     )
       return;
     // The idempotency key is scoped to the full conversation identity, so the
-    // same question text in another conversation never replays this turn.
+    // same question text in another conversation never replays this turn; the
+    // attachment fingerprint is part of the logical payload, so changed
+    // attachment content never replays under the same key either.
     const scope = `${anchorKey}#${activeConversationId ?? "standalone"}`;
     const key =
-      draft && draft.scope === scope && draft.question === trimmed
+      draft &&
+      draft.scope === scope &&
+      draft.question === trimmed &&
+      draft.attachments === attachmentKey
         ? draft.key
         : crypto.randomUUID();
-    setDraft({ scope, key, question: trimmed });
+    setDraft({ scope, key, question: trimmed, attachments: attachmentKey });
     setSubmitting(true);
     setError("");
     try {
@@ -554,6 +697,7 @@ export function AskPanel({
         ...(activeConversationId === null
           ? {}
           : { conversationId: activeConversationId }),
+        ...(attachments.length === 0 ? {} : { attachments }),
       });
       // The admission response is authoritative: the turn is committed (or
       // the same logical submission was replayed). Clear the draft key so a
@@ -713,10 +857,76 @@ export function AskPanel({
               )}
           </div>
         )}
+        {inkSnapshot && (
+          <div className="ask-attachments" data-testid="ask-attachments">
+            <div className="ask-attachment" data-testid="ask-ink-attachment">
+              <span className="muted small">
+                Handwriting attached: {inkSnapshot.strokes.length}{" "}
+                {inkSnapshot.strokes.length === 1 ? "stroke" : "strokes"} on{" "}
+                {inkSnapshot.blocks.length}{" "}
+                {inkSnapshot.blocks.length === 1 ? "block" : "blocks"}
+                {inkRemoved ? " — removed from this question" : ""}
+              </span>
+              {!inkRemoved &&
+                prep.status === "preparing" &&
+                prep.scope === inkScope && (
+                  <span className="muted small" data-testid="ask-ink-preparing">
+                    Preparing attachment…
+                  </span>
+                )}
+              {readyPrep !== null && (
+                <img
+                  className="ask-crop-preview"
+                  src={`data:image/png;base64,${readyPrep.crop.dataBase64}`}
+                  alt="Crop of the selected passage with your handwriting"
+                  data-testid="ask-crop-preview"
+                />
+              )}
+              {!inkRemoved &&
+                prep.status === "failed" &&
+                prep.scope === inkScope && (
+                  <span
+                    className="muted small"
+                    role="alert"
+                    data-testid="ask-ink-failed"
+                  >
+                    {prep.error}{" "}
+                    <button
+                      className="secondary small"
+                      data-testid="ask-retry-prep"
+                      onClick={() => setPrepRetry((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </span>
+                )}
+              {inkRemoved ? (
+                <button
+                  className="secondary small"
+                  data-testid="ask-reattach-ink"
+                  onClick={() => setInkRemoved(false)}
+                >
+                  Reattach handwriting
+                </button>
+              ) : (
+                <button
+                  className="secondary small"
+                  data-testid="ask-remove-ink"
+                  onClick={() => setInkRemoved(true)}
+                >
+                  Remove attachment
+                </button>
+              )}
+            </div>
+            <p className="muted small">
+              Removing the attachment never erases your ink on the page.
+            </p>
+          </div>
+        )}
         <button
           onClick={() => void submit()}
           disabled={
-            !question.trim() ||
+            !canSubmitNow ||
             submitting ||
             pendingActive ||
             conversationBusy ||
@@ -823,6 +1033,14 @@ export function AskPanel({
                 >
                   {index + 1}. {turn.question}
                 </p>
+                {(turn.attachments ?? []).length > 0 && (
+                  <p className="muted small" data-testid="ask-turn-attachments">
+                    Attached:{" "}
+                    {(turn.attachments ?? [])
+                      .map((attachment) => attachment.kind)
+                      .join(", ")}
+                  </p>
+                )}
                 {turn.answer ? (
                   <div
                     className="ask-answer-body"
@@ -870,6 +1088,17 @@ export function AskPanel({
                         : ""}
                     </p>
                     <p className="ask-question-full">{item.question}</p>
+                    {(item.attachments ?? []).length > 0 && (
+                      <p
+                        className="muted small"
+                        data-testid="ask-history-attachments"
+                      >
+                        Attached:{" "}
+                        {(item.attachments ?? [])
+                          .map((attachment) => attachment.kind)
+                          .join(", ")}
+                      </p>
+                    )}
                     {item.answer ? (
                       <div
                         className="ask-answer-body"

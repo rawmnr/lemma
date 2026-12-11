@@ -17,6 +17,13 @@ internal class InkView(context: Context, private val log: LabLog, private val co
     var geometry: PageGeometry? = null
         set(value) { cancelStroke(); field = value; rebuild() }
     var eraseMode = false
+    /**
+     * P1.2-D2 explicit multi-stroke selection mode: while active, a committed
+     * pen stroke is a selection marquee — it is NOT appended to the sheet (and
+     * never persisted); the host turns it into an accumulated stroke selection.
+     */
+    var selectionMode = false
+        set(value) { cancelStroke(); field = value }
     var inputEligible = true
         set(value) {
             if (field == value) return
@@ -193,9 +200,13 @@ internal class InkView(context: Context, private val log: LabLog, private val co
         capture = null
         pointer = -1
         val stroke = Stroke(UUID.randomUUID().toString(), current.tool, current.samples)
-        sheet.append(stroke)
-        if (stroke.tool == Tool.PEN) traces[stroke.id] = current.trace
-        else traces.keys.retainAll(sheet.visible.mapTo(hashSetOf(), Stroke::id))
+        // In selection mode a pen stroke is a marquee, not ink: never append or persist it.
+        val marquee = selectionMode && stroke.tool == Tool.PEN
+        if (!marquee) {
+            sheet.append(stroke)
+            if (stroke.tool == Tool.PEN) traces[stroke.id] = current.trace
+            else traces.keys.retainAll(sheet.visible.mapTo(hashSetOf(), Stroke::id))
+        }
         if (current.raw && stroke.tool == Tool.PEN) drawTiming = current
         postInvalidateOnAnimation()
         val clipped = if (current.rejectedSamples == 0) "" else

@@ -14,6 +14,8 @@ import {
 } from "drizzle-orm/pg-core";
 import { user } from "./auth-schema.js";
 
+import type { AskAttachmentSummary } from "@lemma/contracts";
+
 /** drizzle 0.45 has no `bytea` builder in pg-core; declare the column type. */
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType() {
@@ -139,6 +141,8 @@ export const agentRuns = app.table(
             blockId: string;
             question: string;
             conversationId?: string;
+            /** P1.2-D2: content fingerprints of the accepted attachments. */
+            attachments?: AskAttachmentSummary[];
           }
       >()
       .notNull(),
