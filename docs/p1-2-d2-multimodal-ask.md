@@ -164,34 +164,33 @@ the ink channel (bridge absent → no attachments).
 - `packages/contracts`: `src/ask.test.ts` — 9 tests (text-only compat,
   ink-only, combined, duplicate kinds, stroke/sample/signature bounds, image
   bounds, DTO summaries). All pass.
-- Server, real PostgreSQL 18.6 (`TEST_DATABASE_URL`): **246 tests, 17 files**;
-  the ask suites (`ask.integration.test.ts` + `tutor.integration.test.ts`, 19
-  tests incl. 6 new P1.2-D2 ones: multimodal admission + provider delivery +
+- Server, real PostgreSQL 18.6 (`TEST_DATABASE_URL`): **249 tests, 17 files,
+  248 pass**; the ask suites (`ask.integration.test.ts` + `tutor.integration.test.ts`,
+  22 tests incl. the P1.2-D2 set: multimodal admission + provider delivery +
   persistence + cross-account `getRunAttachment`; ink-only; idempotency
-  converge/reject; malformed/mismatched matrix; multimodal conversation turn +
-  text follow-up; re-attach identical bytes after 0012) and the 5-test Pi
-  probe `pi-multimodal.test.ts` all pass. The only 2 failures in the full run
-  are `runs/lifecycle.integration.test.ts` reconciliation tests that time out
-  identically on the base commit in this local environment (pre-existing,
-  unrelated).
-- Web: 95 vitest pass (incl. new `inkBridge` snapshot decode cases and
+  converge/reject; malformed/mismatched matrix; forged/truncated/corrupt PNG
+  matrix; manifest verifier; multimodal conversation turn + text follow-up;
+  3-turn provider-wire follow-up test; re-attach identical bytes after 0012)
+  and the 5-test Pi probe `pi-multimodal.test.ts` all pass. The only 2 failures
+  in the full run are `runs/lifecycle.integration.test.ts` reconciliation tests
+  that time out identically on the base commit in this local environment
+  (pre-existing, unrelated).
+- Web: 107 vitest pass (incl. 12 new attachmentPrep lifecycle/fencing tests and the selectionMode envelope test) (incl. new `inkBridge` snapshot decode cases and
   `selectionCrop` geometry). Playwright (Chromium, vite preview): 29/31 pass;
   the 2 failures are `platform.spec.ts` tests that require the full Compose
   stack with real admin sign-in (CI-only), unrelated to this change. New
   `e2e/multimodal.spec.ts`: 3/3 pass (attach+submit payload, ink-only + remove,
   stale-revision fencing).
-- Android: `:reader:testDebugUnitTest` + `testReleaseUnitTest` — **115 tests
-  pass** (incl. new `SelectionSnapshotTest`: codec build/refusals, snapshot
-  encoding, oversized fallback). Both variants build:
-  `:reader:assembleDebug{,AndroidTest}` baseline and `-PonyxSdk=true` ONYX
-  (APK + instrumentation APK). On-device instrumented test
-  `SelectionSnapshotIntegrationTest` passes on the physical BOOX
-  (`adb shell am instrument -w -e class org.lemma.app.SelectionSnapshotIntegrationTest …` → OK):
-  pen stroke → selection event with bounded snapshot (pageKey + page-normalized
-  strokes) through the real WebView `lemmaInk` channel. The test injects the
-  stroke synthetically (`commitRaw` when the ONYX surface is active) — that
-  path is labeled synthetic, not real-pen validation; the real-pen evidence
-  is below.
+- Android: `:reader:testDebugUnitTest` + `testReleaseUnitTest` — **121 tests
+  pass** (incl. `SelectionSnapshotTest` codec build/refusals/encoding and the
+  new `InkSelectionModeTest`: marquee hits, accumulation order, two-block
+  ambiguity, atomic 64-stroke cap, multi-stroke snapshot, selectionMode
+  parsing). Both variants build: `:reader:assembleDebug` baseline and
+  `-PonyxSdk=true` ONYX. On-device instrumented `SelectionSnapshotIntegrationTest`
+  → **OK (2 tests)** on the physical BOOX: single-stroke snapshot and the
+  multi-stroke marquee case through the real WebView `lemmaInk` channel. Both
+  inject strokes synthetically (`commitRaw` / synthetic stylus events) —
+  labeled synthetic, not real-pen validation; the real-pen evidence is below.
 
 ## Physical BOOX Go 10.3 qualification (2026-12-10, device `C1084226`, firmware `2026-05-19_22-31_4.2-rel_0519_c76f35ce8`)
 
@@ -219,21 +218,66 @@ else driven through the debug WebView CDP):
 | 5 | Original ink after submit/reopen | Unchanged: 1 stroke still persisted and rendered (PageStore), attachment removal not used | logcat persistence line; `shots/d2-ink-on-page.png` |
 | 6 | Ink-only submission (no typed question) with attachments | Admitted and answered (run `ababcbab-…`, `Attached: image, ink`) | `app.agent_runs` / `app.ask_attachments` |
 | 7 | Follow-up turn re-attaching the SAME unchanged selection | Initially HTTP 500 (unique `(owner_id, sha256)` violation) → fixed by migration 0012 → 201 and succeeded on-device | curl replay of the captured panel payload before/after 0012; run `ea881d6d-…` |
+| 8 | Review-follow-up re-check on the corrective build (2026-12-11): "Select ink" toggle → native `Selection mode ON` in logcat; text-only Ask still succeeds on the new build; multi-stroke marquee proven by the on-device instrumented test (synthetic input) | PASS_DEVICE (toggle + text-only live; marquee via instrumented test) | logcat `Selection mode ON`; run `Explique cette intégrale étape par étape. — Succeeded`; `am instrument … SelectionSnapshotIntegrationTest` → OK (2 tests) |
 
 All of the above ran with remote annotation synchronization disabled; the
 experimental SQLite sync store was never opened.
+
+## Review #18 corrective follow-ups (commits `6cbaf6b`, `029ab84`, `c4e9adc`, `3e9b05b`)
+
+1. **Native multi-stroke selection** — new typed `selectionMode{active}` bridge
+   message; while active a pen stroke is a marquee over previously written
+   visible ink and is never persisted. `ReaderInk.onMarquee` accumulates all
+   touched visible pen strokes into a native-authoritative set and posts one
+   Selection event with the bounded snapshot of the whole set (identities,
+   order, page-normalized coordinates). Atomic cap: a marquee exceeding 64
+   strokes is refused whole with an explicit error — no silent truncation.
+   Web: "Select ink" toggle in the reader toolbar. On-device:
+   `SelectionSnapshotIntegrationTest` OK (2 tests) on the physical BOOX —
+   a 3-stroke expression selected by one marquee as a single 3-stroke snapshot
+   (synthetic input, labeled; real-pen marquee `MANUAL_REQUIRED`); the toggle
+   was also exercised live on-device (`Selection mode ON` in logcat).
+2. **Atomic attachment preparation** — `attachmentPrep.ts` state machine
+   (none → preparing → ready | failed) bound to the exact selection scope;
+   crop rendering and signing run as one `Promise.all`; submit is blocked while
+   handwriting is displayed unless ready; failures show Retry/Remove; removal
+   is sticky per selection (no silent reattach after conversation switches).
+   12 unit tests: delayed crop, failed render/sign, selection replacement,
+   early-submission gating.
+3. **Full PageKey fencing** — selection events, the crop callback and the
+   AskPanel prop now validate documentId+revisionId+layoutId+pageId (in the
+   native-sanitized form); late same-revision events from another page/layout
+   are rejected and never rasterized over the visible page; pending preparation
+   is invalidated on any anchor/layout/page change; ambiguous multi-block
+   selections keep the snapshot pending until the learner explicitly confirms
+   the primary anchor. e2e: wrong page/layout snapshots ignored, live-keyed
+   snapshot attaches.
+4. **Multimodal conversation continuity** — `runDurableConversationTurn` now
+   sends a follow-up's own question + new ink vectors (+ server-resolved
+   excerpts of additional selected blocks) in the NEW user message, with the
+   native image block; plain text follow-ups keep the exact legacy bare-question
+   shape. Provider-wire test: text turn → multimodal turn with distinct stroke
+   IDs → resume after session reopen, asserting each new user message carries
+   its own vectors and image.
+5. **PNG validation + manifest integrity** — `decodePngCrop` now walks the PNG
+   chunk list with per-chunk CRC checks, chunk/pixel ceilings, mandatory
+   IHDR-first/IDAT/IEND and no trailing bytes: forged 24-byte prefixes,
+   truncated and corrupt files all rejected (400). The worker verifies the
+   loaded attachment rows against the accepted run-request manifest and fails
+   closed (`ATTACHMENT_MISSING` / `ATTACHMENT_MANIFEST_MISMATCH`) when an
+   accepted image is missing or drifted.
 
 ## Not qualified here (explicit gates)
 
 - **Real vision provider**: the configured route on device and in CI is the
   deterministic fake provider; no real multimodal inference was run →
-  `PROVIDER_PENDING`. Real speech recognition remains `BLOCKED` as in P1.3-B
-  (the configured STT route is the deterministic fake; no spoken input was
-  used). Dictation on-device was therefore not exercised end-to-end — the
-  editable-transcription composer path is covered by web e2e/unit tests only.
-- **Offline queued multimodal submission** remains an MVP-017 gap by design:
-  local ink is preserved offline, but Ask needs connectivity and never claims
-  server acknowledgement before durable admission (existing behavior, kept).
+  `PROVIDER_PENDING`. Transport qualification (image_url parts with the exact
+  submitted bytes reaching the provider) is proven on-device and in tests; real
+  multimodal inference is not claimed.
+- **Real speech / real-pen marquee**: STT route is the deterministic fake (no
+  spoken input used) → `BLOCKED` as in P1.3-B. The real-pen multi-stroke
+  marquee on the live UI is `MANUAL_REQUIRED` (the on-device marquee test uses
+  synthetic input, labeled as such).
 - **Offline queued multimodal submission** remains an MVP-017 gap by design:
   local ink is preserved offline, but Ask needs connectivity and never claims
   server acknowledgement before durable admission (existing behavior, kept).
