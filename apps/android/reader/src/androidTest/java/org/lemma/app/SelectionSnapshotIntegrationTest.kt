@@ -242,5 +242,141 @@ class SelectionSnapshotIntegrationTest : TestCase() {
         assertNotNull(stroke.getString("id"))
     }
 
+    /**
+     * P1.2-D2 review item 1, on-device: selection mode turns a pen stroke into a
+     * marquee over previously written ink. A 3-stroke "expression" is selected
+     * as ONE set (snapshot carries all 3 stroke ids in order), the marquee is
+     * never persisted as ink, a second marquee accumulates, and leaving the mode
+     * restores single-stroke auto-selection. Synthetic input (commitRaw /
+     * synthetic stylus events) — labeled synthetic, not real-pen validation.
+     */
+    fun testMarqueeSelectsMultiStrokeExpressionAsOneSet() {
+        val origin = "https://snap.example"
+        val log = LabLog()
+        val (stage, rInk, inkView, wv) = onMain {
+            val stage = InkStage(context)
+            val content = View(context)
+            val wv = WebView(context).apply { settings.javaScriptEnabled = true }
+            val bridge = InkBridge(wv, origin, {}, { log.event(it) })
+            lateinit var controller: ReaderInk
+            val ink = InkView(context, log) { stroke -> controller.onStroke(stroke) }
+            ink.inputEligible = false
+            stage.attach(content, ink)
+            bridge.attach()
+            stage.measure(
+                View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.EXACTLY),
+            )
+            stage.layout(0, 0, 1000, 2000)
+            controller = ReaderInk(testRoot, stage, bridge, log, origin)
+            controller.start()
+            controller.onResume()
+            controller.onWindowFocus(true)
+            Quadruple(stage, controller, ink, wv)
+        }
+        val pageReady = CountDownLatch(1)
+        onMain {
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) { pageReady.countDown() }
+            }
+            wv.loadDataWithBaseURL(
+                "$origin/",
+                """
+                <html><body><script>
+                window.__selections = [];
+                window.lemmaInk.addEventListener('message', (e) => {
+                  const msg = JSON.parse(e.data);
+                  if (msg.type === 'selection') window.__selections.push(msg);
+                });
+                window.lemmaInk.postMessage(JSON.stringify({v:1,type:'panel',open:false}));
+                </script></body></html>
+                """.trimIndent(),
+                "text/html",
+                "utf-8",
+                null,
+            )
+        }
+        assertTrue(pageReady.await(10, TimeUnit.SECONDS))
+        onMain {
+            rInk.onMessage(InkMessages.In.Hello("user-snap", "doc-1", "rev-1"))
+            rInk.onMessage(
+                InkMessages.In.Page(
+                    layoutId = "rev1-layout",
+                    pageId = "page-1",
+                    viewportW = 500.0,
+                    viewportH = 1000.0,
+                    page = listOf(0.0, 0.0, 500.0, 1000.0),
+                    scrollX = 0.0,
+                    scrollY = 0.0,
+                    blocks = listOf(InkMessages.BlockMsg("b1", "first", listOf(0.1, 0.1, 0.9, 0.3))),
+                ),
+            )
+        }
+        waitUntil("page-1 ready") { inkView.inputEligible && inkView.geometry != null }
+
+        fun commitPen(points: List<Pair<Float, Float>>) = onMain {
+            if (inkView.nativeCandidate) {
+                val g = checkNotNull(inkView.geometry)
+                inkView.commitRaw(
+                    Tool.PEN,
+                    points.mapIndexed { index, (x, y) ->
+                        Sample(g.normalize(Point(x, y)), index * 8L, 0.5f, Point(x, y))
+                    }.toMutableList(),
+                )
+            } else {
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_DOWN, points.first().first, points.first().second))
+                for ((x, y) in points.drop(1).dropLast(1)) {
+                    stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_MOVE, x, y))
+                }
+                val last = points.last()
+                stage.dispatchTouchEvent(penEvent(MotionEvent.ACTION_UP, last.first, last.second))
+            }
+        }
+
+        // Three pen strokes forming a little "expression" inside b1 (view 1000x2000, page 500x1000).
+        commitPen(listOf(100f to 200f, 200f to 210f))
+        commitPen(listOf(300f to 220f, 400f to 230f))
+        commitPen(listOf(500f to 240f, 600f to 250f))
+        assertEquals(3, onMain { inkView.sheet.strokes.size })
+
+        // Enter selection mode: the next pen stroke is a marquee, not ink.
+        onMain { rInk.onMessage(InkMessages.In.SelectionMode(true)) }
+        assertTrue(onMain { inkView.selectionMode })
+        // Marquee loop around all three strokes.
+        commitPen(listOf(80f to 180f, 650f to 180f, 650f to 280f, 80f to 280f, 80f to 180f))
+        assertEquals("marquee must not be persisted as ink", 3, onMain { inkView.sheet.strokes.size })
+
+        waitUntilPlain("marquee selection with 3-stroke snapshot reached the page") {
+            readSelections(wv).any { it.has("snapshot") && it.getInt("strokes") == 3 }
+        }
+        val marqueeSelection = readSelections(wv).last { it.has("snapshot") && it.getInt("strokes") == 3 }
+        assertEquals(3, marqueeSelection.getInt("strokes"))
+        assertEquals("b1", marqueeSelection.getJSONArray("blocks").getString(0))
+        val snapshot = marqueeSelection.getJSONObject("snapshot")
+        val strokeIds = List(snapshot.getJSONArray("strokes").length()) {
+            snapshot.getJSONArray("strokes").getJSONObject(it).getString("id")
+        }
+        assertEquals(3, strokeIds.toSet().size)
+        assertEquals(0, snapshot.getJSONArray("strokes").getJSONObject(0).getInt("order"))
+        assertEquals(2, snapshot.getJSONArray("strokes").getJSONObject(2).getInt("order"))
+
+        // A second, tighter marquee accumulates (still the same 3 strokes).
+        commitPen(listOf(90f to 190f, 250f to 190f, 250f to 240f, 90f to 240f, 90f to 190f))
+        assertEquals(3, onMain { inkView.sheet.strokes.size })
+        waitUntilPlain("accumulated selection still reports 3 strokes") {
+            readSelections(wv).last { it.has("snapshot") }.getInt("strokes") == 3
+        }
+
+        // Leaving selection mode restores single-stroke auto-selection.
+        onMain { rInk.onMessage(InkMessages.In.SelectionMode(false)) }
+        commitPen(listOf(700f to 300f, 800f to 310f))
+        assertEquals(4, onMain { inkView.sheet.strokes.size })
+        waitUntilPlain("auto-selection after mode off reports the single new stroke") {
+            val last = readSelections(wv).last { it.has("snapshot") }
+            last.getInt("strokes") == 1 && last.getJSONObject("snapshot")
+                .getJSONArray("strokes").length() == 1
+        }
+    }
+
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

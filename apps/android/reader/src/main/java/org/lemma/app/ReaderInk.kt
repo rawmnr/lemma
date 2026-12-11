@@ -517,6 +517,7 @@ internal class ReaderInk(
         selectionMode = active
         ink.selectionMode = active
         selectedStrokeIds.clear()
+        log.event("Selection mode ${if (active) "ON (marquee accumulates visible ink)" else "OFF"}")
     }
 
     fun onOriginChanged(newOrigin: String) {
