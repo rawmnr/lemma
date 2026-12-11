@@ -21,9 +21,36 @@ internal object InkMessages {
     const val MAX_BLOCKS = 512
     const val MAX_ID_CHARS = 128
     const val MAX_TEXT_CHARS = 200
+    // P1.2-D2: caps for the selection snapshot, mirrored by the web decoder
+    // (apps/web/src/inkBridge.ts) and the contract (packages/contracts/src/ask.ts).
+    const val MAX_SNAPSHOT_STROKES = 64
+    const val MAX_SNAPSHOT_BLOCKS = 8
+    const val MAX_SNAPSHOT_BYTES = 128 * 1024
 
     /** Block box is page-normalized [left, top, right, bottom] in 0..1. */
     data class BlockMsg(val id: String, val text: String, val box: List<Double>)
+
+    /** P1.2-D2: sanitized immutable page identity of the selected ink. */
+    data class SnapshotPageKey(val document: String, val revision: String, val layout: String, val page: String)
+
+    /**
+     * P1.2-D2: one selected original stroke, page-normalized samples as
+     * [x, y, timeMs|null, pressure|null] rows (same shape as the P1.2-D1
+     * annotation codec; view-pixel source points are never included).
+     */
+    data class SnapshotStroke(val id: String, val tool: String, val order: Int, val samples: JSONArray)
+
+    /**
+     * P1.2-D2: bounded immutable snapshot of the selected strokes, carried by
+     * the selection event so the web app can attach it to one contextual Ask.
+     * The content signature is computed by the web app over the canonical JSON
+     * (identical on web and server), not natively.
+     */
+    data class SelectionSnapshot(
+        val pageKey: SnapshotPageKey,
+        val blocks: List<String>,
+        val strokes: List<SnapshotStroke>,
+    )
 
     sealed interface In {
 
@@ -63,6 +90,15 @@ internal object InkMessages {
         data class Panel(val open: Boolean) : In
 
         /**
+         * P1.2-D2 explicit multi-stroke selection mode. While active, a committed
+         * pen stroke is a marquee over previously written ink (never persisted);
+         * each marquee accumulates the visible pen strokes it touches into the
+         * authoritative native selection, which is posted as a Selection event
+         * with the bounded immutable snapshot.
+         */
+        data class SelectionMode(val active: Boolean) : In
+
+        /**
          * Explicit sign-out: synchronization stops and the scoped ink leaves the
          * visible reader. The durable native data is RETAINED in its origin/account
          * scope (P1.2-D1 v2 disables automatic destructive cleanup).
@@ -86,7 +122,11 @@ internal object InkMessages {
 
         data class Ready(val onyxAvailable: Boolean) : Out
         data class PageAccepted(val page: String) : Out
-        data class Selection(val blocks: List<String>, val strokes: Int) : Out
+        data class Selection(
+            val blocks: List<String>,
+            val strokes: Int,
+            val snapshot: SelectionSnapshot? = null,
+        ) : Out
         data class InkState(val enabled: Boolean, val reason: String?) : Out
         data class Error(val message: String) : Out
 
@@ -127,6 +167,7 @@ internal object InkMessages {
             "leave" -> In.Leave
             "clear" -> In.Clear
             "panel" -> In.Panel(root.optBoolean("open", false))
+            "selectionMode" -> In.SelectionMode(root.optBoolean("active", false))
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
             "syncResponse" -> {
                 val body = if (root.isNull("body")) null else root.optString("body")
@@ -196,9 +237,26 @@ internal object InkMessages {
             .put("v", VERSION).put("type", "ready").put("onyxAvailable", out.onyxAvailable)
         is Out.PageAccepted -> JSONObject()
             .put("v", VERSION).put("type", "pageAccepted").put("page", out.page)
-        is Out.Selection -> JSONObject()
-            .put("v", VERSION).put("type", "selection")
-            .put("blocks", JSONArray(out.blocks)).put("strokes", out.strokes)
+        is Out.Selection -> {
+            val base = JSONObject()
+                .put("v", VERSION).put("type", "selection")
+                .put("blocks", JSONArray(out.blocks)).put("strokes", out.strokes)
+            val snapshot = out.snapshot
+            if (snapshot == null) {
+                base
+            } else {
+                // Self-cap: a snapshot that would exceed the budget is dropped
+                // whole (never truncated) and the legacy bare form is sent.
+                // (put() mutates, so remove the key again on the fallback path.)
+                base.put("snapshot", encodeSnapshot(snapshot))
+                if (base.toString().length <= MAX_SNAPSHOT_BYTES) {
+                    base
+                } else {
+                    base.remove("snapshot")
+                    base
+                }
+            }
+        }
         is Out.InkState -> JSONObject()
             .put("v", VERSION).put("type", "inkState")
             .put("enabled", out.enabled)
@@ -214,4 +272,29 @@ internal object InkMessages {
             .put("state", out.state)
             .put("message", out.message ?: JSONObject.NULL)
     }.toString()
+
+    private fun encodeSnapshot(snapshot: SelectionSnapshot): JSONObject = JSONObject()
+        .put(
+            "pageKey",
+            JSONObject()
+                .put("documentId", snapshot.pageKey.document)
+                .put("revisionId", snapshot.pageKey.revision)
+                .put("layoutId", snapshot.pageKey.layout)
+                .put("pageId", snapshot.pageKey.page),
+        )
+        .put("blocks", JSONArray(snapshot.blocks))
+        .put(
+            "strokes",
+            JSONArray().also { array ->
+                for (stroke in snapshot.strokes) {
+                    array.put(
+                        JSONObject()
+                            .put("id", stroke.id)
+                            .put("tool", stroke.tool)
+                            .put("order", stroke.order)
+                            .put("samples", stroke.samples),
+                    )
+                }
+            },
+        )
 }
