@@ -834,3 +834,174 @@ export async function associationsOfConcept(
     MAX_GRAPH_NEIGHBORHOOD_SIZE,
   );
 }
+
+export type GraphNeighborRelation =
+  | "domain_children"
+  | "domain_concepts"
+  | "concept_domains"
+  | "concept_skills"
+  | "concept_associations"
+  | "skill_concepts"
+  | "skill_prerequisites"
+  | "skill_dependents";
+
+/**
+ * One deterministic page of one-hop neighbors of one owned node, ordered by
+ * the canonical (name_norm | capability_norm, id) key with a keyset cursor.
+ * The page is scoped by the source node (`sourceId`): every statement
+ * filters on it, so no page ever scans another node's adjacency, and it
+ * reads at most limit + 1 rows. `sourceId` must be one of this owner's
+ * existing nodes (validated by the caller, so a stale or foreign source is
+ * rejected before any page SQL runs). Rows carry a `norm_key` alias that
+ * encodes the next cursor.
+ */
+export async function listNeighborPage(
+  tx: DbExecutor,
+  ownerId: string,
+  query: {
+    kind: GraphNeighborRelation;
+    sourceId: string;
+    after: GraphCursor | null;
+    limit: number;
+  },
+): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
+  const afterNorm = query.after?.norm ?? null;
+  const afterId = query.after?.id ?? null;
+  switch (query.kind) {
+    case "domain_children": {
+      const result = await tx.execute(sql`
+        SELECT id, name, description, parent_id, lifecycle, created_at, updated_at,
+               name_norm AS norm_key
+        FROM app.graph_domains
+        WHERE owner_id = ${ownerId} AND parent_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (name_norm, id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY name_norm, id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "domain_concepts": {
+      const result = await tx.execute(sql`
+        SELECT c.id, c.name, c.definition, c.aliases, c.lifecycle,
+               c.created_at, c.updated_at, c.name_norm AS norm_key
+        FROM app.graph_domain_concepts m
+        JOIN app.graph_concepts c ON (c.id, c.owner_id) = (m.concept_id, m.owner_id)
+        WHERE m.owner_id = ${ownerId} AND m.domain_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (c.name_norm, c.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY c.name_norm, c.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "concept_domains": {
+      const result = await tx.execute(sql`
+        SELECT d.id, d.name, d.description, d.parent_id, d.lifecycle,
+               d.created_at, d.updated_at, d.name_norm AS norm_key
+        FROM app.graph_domain_concepts m
+        JOIN app.graph_domains d ON (d.id, d.owner_id) = (m.domain_id, m.owner_id)
+        WHERE m.owner_id = ${ownerId} AND m.concept_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (d.name_norm, d.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY d.name_norm, d.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "concept_skills": {
+      const result = await tx.execute(sql`
+        SELECT s.id, s.capability, s.criterion, s.depth, s.lifecycle,
+               s.created_at, s.updated_at, s.capability_norm AS norm_key
+        FROM app.graph_concept_skills m
+        JOIN app.graph_skills s ON (s.id, s.owner_id) = (m.skill_id, m.owner_id)
+        WHERE m.owner_id = ${ownerId} AND m.concept_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (s.capability_norm, s.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY s.capability_norm, s.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "skill_concepts": {
+      const result = await tx.execute(sql`
+        SELECT c.id, c.name, c.definition, c.aliases, c.lifecycle,
+               c.created_at, c.updated_at, c.name_norm AS norm_key
+        FROM app.graph_concept_skills m
+        JOIN app.graph_concepts c ON (c.id, c.owner_id) = (m.concept_id, m.owner_id)
+        WHERE m.owner_id = ${ownerId} AND m.skill_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (c.name_norm, c.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY c.name_norm, c.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "concept_associations": {
+      const result = await tx.execute(sql`
+        SELECT other.id, other.name, other.name_norm AS norm_key
+        FROM app.graph_concept_associations assoc
+        JOIN app.graph_concepts other
+          ON other.owner_id = assoc.owner_id
+         AND other.id = CASE WHEN assoc.concept_a_id = ${query.sourceId}
+                             THEN assoc.concept_b_id ELSE assoc.concept_a_id END
+        WHERE assoc.owner_id = ${ownerId}
+          AND (assoc.concept_a_id = ${query.sourceId}
+               OR assoc.concept_b_id = ${query.sourceId})
+          AND (${afterNorm}::text IS NULL
+               OR (other.name_norm, other.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY other.name_norm, other.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "skill_prerequisites": {
+      const result = await tx.execute(sql`
+        SELECT s.id, s.capability, s.depth, s.capability_norm AS norm_key
+        FROM app.graph_skill_prerequisites e
+        JOIN app.graph_skills s
+          ON (s.id, s.owner_id) = (e.prerequisite_skill_id, e.owner_id)
+        WHERE e.owner_id = ${ownerId} AND e.dependent_skill_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (s.capability_norm, s.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY s.capability_norm, s.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+    case "skill_dependents": {
+      const result = await tx.execute(sql`
+        SELECT s.id, s.capability, s.depth, s.capability_norm AS norm_key
+        FROM app.graph_skill_prerequisites e
+        JOIN app.graph_skills s
+          ON (s.id, s.owner_id) = (e.dependent_skill_id, e.owner_id)
+        WHERE e.owner_id = ${ownerId} AND e.prerequisite_skill_id = ${query.sourceId}
+          AND (${afterNorm}::text IS NULL
+               OR (s.capability_norm, s.id) > (${afterNorm}::text, ${afterId}::uuid))
+        ORDER BY s.capability_norm, s.id
+        LIMIT ${query.limit + 1}
+      `);
+      return keysetPage(result, query.limit);
+    }
+  }
+}
+
+/**
+ * Slices a limit + 1 row result into a page and encodes the next keyset
+ * cursor from the last row's normalized key and id, or null when the page
+ * is short. Rows must carry the sort columns as (norm_key, id).
+ */
+async function keysetPage(
+  result: { rows: DomainRow[] },
+  limit: number,
+): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
+  const page = result.rows.slice(0, limit);
+  const nextAfter =
+    result.rows.length > limit && page.length > 0
+      ? encodeCursor({
+          norm: String(page[page.length - 1]!["norm_key"]),
+          id: String(page[page.length - 1]!["id"]),
+        })
+      : null;
+  return { rows: page, nextAfter };
+}

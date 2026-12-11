@@ -576,14 +576,19 @@ export async function getSkillMastery(
   skillId: string,
 ): Promise<MasteryProjection> {
   const id = requireUuid(skillId, "Skill id");
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const skill = await findSkill(tx, principal.id, id);
-    if (!skill) {
-      throw new ApiError(404, "NOT_FOUND", "Skill not found.");
-    }
-    const row = await findMastery(tx, principal.id, id);
-    return projectionOf(row ?? synthesizedRow(id));
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const skill = await findSkill(tx, principal.id, id);
+      if (!skill) {
+        throw new ApiError(404, "NOT_FOUND", "Skill not found.");
+      }
+      const row = await findMastery(tx, principal.id, id);
+      return projectionOf(row ?? synthesizedRow(id));
+    },
+    { accessMode: "read only" },
+  );
 }
 
 /**
@@ -603,12 +608,17 @@ export async function getSkillMasteryBatch(
       `A batch mastery lookup names at most ${MAX_MASTERY_BATCH_SIZE} skills.`,
     );
   }
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const rows = await findMasteryBatch(tx, principal.id, ids);
-    return masteryBatchResultSchema.parse({
-      entries: rows.map((row) => ({ mastery: projectionOf(row) })),
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const rows = await findMasteryBatch(tx, principal.id, ids);
+      return masteryBatchResultSchema.parse({
+        entries: rows.map((row) => ({ mastery: projectionOf(row) })),
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 /**
@@ -643,20 +653,25 @@ export async function listSkillObservations(
       );
     }
   }
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const skill = await findSkill(tx, principal.id, id);
-    if (!skill) {
-      throw new ApiError(404, "NOT_FOUND", "Skill not found.");
-    }
-    const page = await listObservationPage(tx, principal.id, id, {
-      before: cursor,
-      limit,
-    });
-    return masteryObservationPageSchema.parse({
-      observations: page.observations,
-      nextAfter: page.nextAfter,
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const skill = await findSkill(tx, principal.id, id);
+      if (!skill) {
+        throw new ApiError(404, "NOT_FOUND", "Skill not found.");
+      }
+      const page = await listObservationPage(tx, principal.id, id, {
+        before: cursor,
+        limit,
+      });
+      return masteryObservationPageSchema.parse({
+        observations: page.observations,
+        nextAfter: page.nextAfter,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +821,6 @@ export async function verifySkillMasteryProjection(
         },
       });
     },
-    { isolationLevel: "repeatable read" },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
   );
 }
