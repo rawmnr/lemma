@@ -67,6 +67,12 @@ export type InkInMessage =
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
   | { v: 1; type: "panel"; open: boolean }
+  /**
+   * P1.2-D2 explicit multi-stroke selection mode: while active, a pen stroke is
+   * a marquee over previously written ink and accumulates into the native
+   * authoritative selection (never persisted as ink).
+   */
+  | { v: 1; type: "selectionMode"; active: boolean }
   | { v: 1; type: "logout"; accountId?: string | null }
   | {
       v: 1;
@@ -78,10 +84,39 @@ export type InkInMessage =
     }
   | { v: 1; type: "syncRetry" };
 
+/**
+ * P1.2-D2: bounded immutable snapshot of the selected original strokes,
+ * carried by the native `selection` event (optional — older shells send the
+ * bare block/stroke-count form). Mirrors the `InkSelectionSnapshot` content
+ * from @lemma/contracts minus the signature, which the web app computes over
+ * the canonical JSON at submit time (page-normalized coordinates only).
+ */
+export interface SelectionSnapshotMsg {
+  pageKey: {
+    documentId: string;
+    revisionId: string;
+    layoutId: string;
+    pageId: string;
+  };
+  blocks: string[];
+  strokes: {
+    id: string;
+    tool: "pen" | "eraser";
+    order: number;
+    samples: [number, number, number | null, number | null][];
+  }[];
+}
+
 export type InkOutMessage =
   | { v: 1; type: "ready"; onyxAvailable: boolean }
   | { v: 1; type: "pageAccepted"; page: string }
-  | { v: 1; type: "selection"; blocks: string[]; strokes: number }
+  | {
+      v: 1;
+      type: "selection";
+      blocks: string[];
+      strokes: number;
+      snapshot?: SelectionSnapshotMsg;
+    }
   | { v: 1; type: "inkState"; enabled: boolean; reason: string | null }
   | { v: 1; type: "error"; message: string }
   | {
@@ -234,6 +269,15 @@ export function sendPanel(open: boolean): void {
 }
 
 /**
+ * P1.2-D2: toggles the native explicit multi-stroke selection mode. While
+ * active, drawing a loop around existing ink selects all strokes it touches;
+ * the marquee itself is never stored as ink.
+ */
+export function sendSelectionMode(active: boolean): void {
+  post({ v: VERSION, type: "selectionMode", active });
+}
+
+/**
  * Explicit sign-out: stops native synchronization and hides the scoped ink.
  * P1.2-D1 v2: the shell RETAINS the durable native annotation data in its
  * origin/account scope; nothing is wiped.
@@ -264,6 +308,120 @@ export function sendSyncRetry(): void {
   post({ v: VERSION, type: "syncRetry" });
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PAGE_SCOPE_RE = /^[a-z0-9-]{1,128}$/;
+const IDENT_RE = /^[A-Za-z0-9_-]{1,128}$/;
+// Mirrors the P1.2-D2 contract bounds (packages/contracts/src/ask.ts).
+const MAX_SNAPSHOT_BLOCKS = 8;
+const MAX_SNAPSHOT_STROKES = 64;
+const MAX_SNAPSHOT_STROKE_SAMPLES = 4096;
+const MAX_SNAPSHOT_BYTES = 128 * 1024;
+
+function unit01(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 1
+  );
+}
+
+/**
+ * Validates the optional selection snapshot strictly (bounded typed
+ * transport, never an open bridge): identity fields, block ids, stroke shape
+ * with page-normalized samples and the content signature. Returns null for
+ * anything malformed; the caller drops the whole envelope then.
+ */
+function decodeSelectionSnapshot(raw: unknown): SelectionSnapshotMsg | null {
+  if (raw === undefined) return null;
+  if (typeof raw !== "object" || raw === null) return null;
+  if (JSON.stringify(raw).length > MAX_SNAPSHOT_BYTES) return null;
+  const snap = raw as Record<string, unknown>;
+  const pageKey = snap["pageKey"];
+  if (typeof pageKey !== "object" || pageKey === null) return null;
+  const key = pageKey as Record<string, unknown>;
+  if (
+    typeof key["documentId"] !== "string" ||
+    !UUID_RE.test(key["documentId"]) ||
+    typeof key["revisionId"] !== "string" ||
+    !UUID_RE.test(key["revisionId"]) ||
+    typeof key["layoutId"] !== "string" ||
+    !PAGE_SCOPE_RE.test(key["layoutId"]) ||
+    typeof key["pageId"] !== "string" ||
+    !PAGE_SCOPE_RE.test(key["pageId"])
+  )
+    return null;
+  if (
+    !Array.isArray(snap["blocks"]) ||
+    snap["blocks"].length < 1 ||
+    snap["blocks"].length > MAX_SNAPSHOT_BLOCKS ||
+    !snap["blocks"].every((b) => typeof b === "string" && IDENT_RE.test(b))
+  )
+    return null;
+  if (
+    !Array.isArray(snap["strokes"]) ||
+    snap["strokes"].length < 1 ||
+    snap["strokes"].length > MAX_SNAPSHOT_STROKES
+  )
+    return null;
+  const strokes: SelectionSnapshotMsg["strokes"] = [];
+  const seen = new Set<string>();
+  for (const rawStroke of snap["strokes"]) {
+    if (typeof rawStroke !== "object" || rawStroke === null) return null;
+    const stroke = rawStroke as Record<string, unknown>;
+    if (
+      typeof stroke["id"] !== "string" ||
+      !IDENT_RE.test(stroke["id"]) ||
+      seen.has(stroke["id"])
+    )
+      return null;
+    seen.add(stroke["id"]);
+    if (stroke["tool"] !== "pen" && stroke["tool"] !== "eraser") return null;
+    if (
+      typeof stroke["order"] !== "number" ||
+      !Number.isInteger(stroke["order"]) ||
+      stroke["order"] < 0
+    )
+      return null;
+    if (
+      !Array.isArray(stroke["samples"]) ||
+      stroke["samples"].length < 1 ||
+      stroke["samples"].length > MAX_SNAPSHOT_STROKE_SAMPLES
+    )
+      return null;
+    const samples: SelectionSnapshotMsg["strokes"][number]["samples"] = [];
+    for (const rawSample of stroke["samples"]) {
+      if (!Array.isArray(rawSample) || rawSample.length !== 4) return null;
+      const [x, y, t, p] = rawSample;
+      if (!unit01(x) || !unit01(y)) return null;
+      if (
+        t !== null &&
+        (typeof t !== "number" || !Number.isInteger(t) || t < 0)
+      )
+        return null;
+      if (p !== null && !unit01(p)) return null;
+      samples.push([x, y, t, p]);
+    }
+    strokes.push({
+      id: stroke["id"],
+      tool: stroke["tool"],
+      order: stroke["order"],
+      samples,
+    });
+  }
+  return {
+    pageKey: {
+      documentId: key["documentId"],
+      revisionId: key["revisionId"],
+      layoutId: key["layoutId"],
+      pageId: key["pageId"],
+    },
+    blocks: snap["blocks"] as string[],
+    strokes,
+  };
+}
+
 /** Validates a native→web envelope; returns null for anything unexpected. */
 export function decodeOut(raw: unknown): InkOutMessage | null {
   if (typeof raw !== "string" || raw.length > MAX_MESSAGE_CHARS) return null;
@@ -285,17 +443,23 @@ export function decodeOut(raw: unknown): InkOutMessage | null {
       return typeof msg["page"] === "string"
         ? { v: 1, type: "pageAccepted", page: msg["page"] }
         : null;
-    case "selection":
-      return Array.isArray(msg["blocks"]) &&
-        msg["blocks"].every((b) => typeof b === "string") &&
-        typeof msg["strokes"] === "number"
-        ? {
-            v: 1,
-            type: "selection",
-            blocks: msg["blocks"] as string[],
-            strokes: msg["strokes"],
-          }
-        : null;
+    case "selection": {
+      if (
+        !Array.isArray(msg["blocks"]) ||
+        !msg["blocks"].every((b) => typeof b === "string") ||
+        typeof msg["strokes"] !== "number"
+      )
+        return null;
+      const snapshot = decodeSelectionSnapshot(msg["snapshot"]);
+      if (msg["snapshot"] !== undefined && snapshot === null) return null;
+      return {
+        v: 1,
+        type: "selection",
+        blocks: msg["blocks"] as string[],
+        strokes: msg["strokes"],
+        ...(snapshot === null ? {} : { snapshot }),
+      };
+    }
     case "inkState":
       return typeof msg["enabled"] === "boolean" &&
         (msg["reason"] === null || typeof msg["reason"] === "string")

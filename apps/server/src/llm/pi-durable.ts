@@ -5,7 +5,11 @@ import {
 import { mkdir } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  ImageContent,
+  TextContent,
+} from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   Harness,
@@ -62,6 +66,77 @@ export interface AskRunInput {
   question: string;
   documentTitle: string;
   block: DocumentAst["blocks"][number];
+  /**
+   * P1.2-D2: accepted attachments of this turn. `ink` is the immutable vector
+   * snapshot (delivered inside the text payload — bounded JSON), `image` is
+   * the derived crop delivered as a native Pi image content block.
+   */
+  ink?: unknown;
+  image?: { dataBase64: string; mimeType: string } | null;
+  /**
+   * P1.2-D2 follow-up turns: validated excerpts of additional selected blocks
+   * (resolved server-side from the same immutable revision), so a multimodal
+   * follow-up carries meaningful semantic context beyond the primary anchor.
+   */
+  contextBlocks?: { id: string; excerpt: string }[];
+}
+
+/**
+ * Builds the durable submission content for one ask turn. With an image
+ * attachment the content is the native Pi multimodal shape
+ * `[{type:"text",…},{type:"image",…}]` (never serialized into the text);
+ * without one it stays the plain JSON string used since P1.2-A.
+ */
+function askContent(
+  input: AskRunInput,
+  textPart: string,
+  model: { input: readonly string[] },
+): string | (TextContent | ImageContent)[] {
+  if (!input.image) return textPart;
+  if (!model.input.includes("image")) {
+    // Fail closed: never let an image silently reach a text-only model.
+    throw new ProviderCallError(
+      "VISION_NOT_SUPPORTED",
+      "The routed model does not support image input.",
+    );
+  }
+  return [
+    { type: "text", text: textPart },
+    {
+      type: "image",
+      data: input.image.dataBase64,
+      mimeType: input.image.mimeType,
+    },
+  ];
+}
+
+/** The text part of an ask turn: question + resolved block (+ ink snapshot). */
+function askTextPart(input: AskRunInput): string {
+  return JSON.stringify({
+    question: input.question,
+    documentTitle: input.documentTitle,
+    block: input.block,
+    ...(input.ink === undefined ? {} : { ink: input.ink }),
+  });
+}
+
+/**
+ * The text part of a follow-up conversation turn. Plain legacy follow-ups
+ * (no attachments) keep the exact historical shape — the bare question string;
+ * the transcript already carries the anchor. A turn with attachments must not
+ * silently drop them: it carries the new immutable vector snapshot (and the
+ * validated excerpts of any additional selected blocks) in ITS OWN new user
+ * message, alongside the image content block added by askContent.
+ */
+function followUpTextPart(input: AskRunInput): string {
+  if (input.ink == null && !input.image) return input.question;
+  return JSON.stringify({
+    question: input.question,
+    ...(input.ink == null ? {} : { ink: input.ink }),
+    ...(input.contextBlocks && input.contextBlocks.length > 0
+      ? { contextBlocks: input.contextBlocks }
+      : {}),
+  });
 }
 
 /**
@@ -170,7 +245,10 @@ export async function runDurableConversationTurn(
     // The first turn (no committed answers yet) always carries the authorized
     // anchor as its opening message: an empty session is (re)initialized from
     // it, and a session whose first turn was cancelled before execution is too.
-    // Later turns send the plain question; the transcript carries the anchor.
+    // Later turns send the plain question when they carry no attachments (the
+    // transcript already carries the anchor); a multimodal follow-up instead
+    // sends its own question + newly attached vector context in the new user
+    // message — never relying on the previous turn's image being replayed.
     const firstTurn = committed === 0;
     if (!firstTurn) {
       // Route/model compatibility: the persisted agent model must match the
@@ -227,13 +305,11 @@ export async function runDurableConversationTurn(
       .submit(
         {
           type: "input",
-          content: firstTurn
-            ? JSON.stringify({
-                question: input.question,
-                documentTitle: input.documentTitle,
-                block: input.block,
-              })
-            : input.question,
+          content: askContent(
+            input,
+            firstTurn ? askTextPart(input) : followUpTextPart(input),
+            model,
+          ),
           requestId: runId,
           // Turns are serialized at admission; a busy conversation here means
           // a stale/duplicate dispatch, which must fail rather than queue.
@@ -475,11 +551,7 @@ export async function runDurableAsk(
       .submit(
         {
           type: "input",
-          content: JSON.stringify({
-            question: input.question,
-            documentTitle: input.documentTitle,
-            block: input.block,
-          }),
+          content: askContent(input, askTextPart(input), model),
           requestId: runId,
         },
         context,

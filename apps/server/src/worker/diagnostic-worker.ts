@@ -5,6 +5,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   diagnosticResultSchema,
   documentAstSchema,
+  providerCapabilitiesSchema,
   type DocumentAst,
 } from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
@@ -36,9 +37,17 @@ import {
   runDurableDocument,
 } from "../llm/pi-durable.js";
 import {
+  blockExcerptText,
   resolveAuthorizedBlockTx,
   storeAnswerMessage,
 } from "../ask/ask-service.js";
+import {
+  loadAskAttachment,
+  requestAttachmentSummaries,
+  verifyLoadedAttachments,
+  type StoredAttachment,
+} from "../ask/attachments.js";
+import { ApiError } from "../http/errors.js";
 import {
   claimRun,
   finalizeRun,
@@ -159,8 +168,13 @@ export async function handleDiagnosticJob(
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
     committedAnswers: number;
+    ink: unknown;
+    image: { dataBase64: string; mimeType: string } | null;
+    contextBlocks: { id: string; excerpt: string }[];
   } | null = null;
   if (askRun && askRequest) {
+    const manifest = requestAttachmentSummaries(askRequest);
+    const loaded = new Map<string, StoredAttachment | null>();
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
       const block = await resolveAuthorizedBlockTx(
         tx,
@@ -185,8 +199,71 @@ export async function handleDiagnosticJob(
         `);
         committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
       }
-      return { ...block, conversationId, committedAnswers };
+      // P1.2-D2: load only the attachments belonging to this accepted turn
+      // (revalidated here: the run must still be owner-authorized). The loaded
+      // rows are verified against the accepted manifest stored in the run
+      // request AFTER the transaction (see below) — an accepted image that
+      // cannot be loaded fails closed instead of silently becoming a
+      // text-only turn.
+      for (const summary of manifest) {
+        loaded.set(
+          summary.kind,
+          await loadAskAttachment(tx, runId, ownerId, summary.kind),
+        );
+      }
+      const ink = loaded.get("ink");
+      const image = loaded.get("image");
+      // Validated semantic context for additional selected blocks: resolved
+      // server-side from the same immutable revision the ink snapshot is
+      // anchored to (the primary anchor block is already carried in full).
+      const inkSnapshot = ink?.payload as
+        { blocks?: unknown } | null | undefined;
+      const astBlocks = block.kind === "ok" ? block.ast.blocks : [];
+      const byId = new Map(astBlocks.map((b) => [b.id, b]));
+      const contextBlocks = Array.isArray(inkSnapshot?.blocks)
+        ? (inkSnapshot.blocks as unknown[])
+            .filter(
+              (id): id is string =>
+                typeof id === "string" && id !== askRequest.blockId,
+            )
+            .slice(0, 8)
+            .map((id) => byId.get(id))
+            .filter((b) => b !== undefined)
+            .map((b) => ({ id: b.id, excerpt: blockExcerptText(b) }))
+        : [];
+      return {
+        ...block,
+        conversationId,
+        committedAnswers,
+        ink: ink?.payload ?? null,
+        contextBlocks,
+        image:
+          image?.data != null
+            ? {
+                dataBase64: image.data.toString("base64"),
+                mimeType: image.mime,
+              }
+            : null,
+      };
     });
+    // Known attachment integrity failures after the run claim are terminal:
+    // finalize through the fenced post-claim path with the EXACT error code.
+    // Letting the ApiError escape here would make the queue retry the job and
+    // the reconciler downgrade it to a generic RUN_UNSETTLED instead of
+    // persisting ATTACHMENT_MISSING / ATTACHMENT_MANIFEST_MISMATCH.
+    try {
+      verifyLoadedAttachments(manifest, loaded);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === "ATTACHMENT_MISSING" ||
+          err.code === "ATTACHMENT_MANIFEST_MISMATCH")
+      ) {
+        await finalizePostClaim(ctx, job, owner, runId, err.code);
+        return;
+      }
+      throw err;
+    }
     if (resolved.kind !== "ok") {
       await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
       return;
@@ -197,6 +274,9 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
+      ink: resolved.ink,
+      image: resolved.image,
+      contextBlocks: resolved.contextBlocks,
     };
   }
 
@@ -258,6 +338,16 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "PROVIDER_DISABLED");
     return;
   }
+  // P1.2-D2: a multimodal turn needs a routed model whose probed capabilities
+  // actually include image input. Missing vision capability is an explicit
+  // failure — never a silent fallback to a cloud model and never a silent
+  // omission of the attached crop.
+  const capabilities = providerCapabilitiesSchema.parse(model.capabilities);
+  const visionCapable = capabilities.image === true;
+  if (askContext?.image && !visionCapable) {
+    await finalizePostClaim(ctx, job, owner, runId, "VISION_NOT_SUPPORTED");
+    return;
+  }
   let apiKey: string | null = null;
   if (provider.keyless !== true) {
     if (!secret) {
@@ -287,6 +377,7 @@ export async function handleDiagnosticJob(
       model.outputLimit && model.outputLimit > 0
         ? model.outputLimit
         : ctx.diagnosticMaxOutputTokens,
+    vision: visionCapable,
   };
 
   const controller = new AbortController();
