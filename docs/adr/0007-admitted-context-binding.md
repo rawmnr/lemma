@@ -35,6 +35,16 @@ Rolling back to a **pre-D1** server version while D1-admitted runs are in flight
 
 Notes: a rollback to a **post-review D1** build (binding version 2 aware) fails closed on unknown binding versions rather than reinterpreting them as legacy. Older server versions that do not understand D1 metadata at all must never be rolled back to while D1 runs are in flight. No custom downgrade framework is required or built.
 
+### Persistent-conversation rollback caveat (final acceptance clarification)
+
+Draining runs does **not** remove personalized instructions already persisted in native Pi conversations: probe A established that `Harness.root()` does not replace existing root instructions on reopen, and D1 reconciles them via `Conversation.configure()` into the durable `pi.system` entries. A pre-D1 runtime reopening a previously personalized conversation therefore keeps executing with its stale personalized instructions, without understanding the D1 binding or freshness contract. **A rollback to pre-D1 is not transparent and not fully supported for continued execution of previously personalized conversations.** Safe operational policy:
+
+- Prefer forward fixes over downgrades.
+- Do not resume previously personalized conversations under an incompatible pre-D1 runtime (disable their continuation, e.g. by the drain/cancel procedure above applied to conversations, or route learners to new conversations).
+- If a full historical rollback is truly necessary, restore a **matched pre-D1 PostgreSQL and Pi Durable backup** (same backup unit as ADR 0006), with explicit acknowledgement of the resulting data-loss implications: everything persisted after that backup — including personalized turns and their native transcripts — is gone.
+
+No downgrade framework, transcript rewrite or new migration is introduced for this; the caveat is documented, not engineered around.
+
 ## Verification
 
 WP1 probes (`apps/server/src/llm/pi-context-probe.test.ts`, 6 tests) qualify the native semantics against real SQLite and a fake provider; `apps/server/src/memory/personal-context.integration.test.ts` (31 tests) qualifies admission binding, presence semantics, idempotency, the nonterminal recovery matrix (R1–R6 incl. real child-process termination mid-submission), isolation, adversarial memory, privacy, legacy compatibility and measured performance on real PostgreSQL; contract tests in `packages/contracts/src/agent-context.contract.test.ts`. See [P2.0-D1 report](../p2-0-d1-native-pi-context.md).
