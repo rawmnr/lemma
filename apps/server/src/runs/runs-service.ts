@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type {
   AskAttachmentSummary,
+  PersonalContextBinding,
   RunDetail,
   RunStatus,
   RunSummary,
   RunType,
 } from "@lemma/contracts";
+import { bindPersonalContextTx } from "../memory/personal-context.js";
 import { canonicalJson } from "../ink/fingerprint.js";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
@@ -26,7 +28,11 @@ export interface RunRepo {
 }
 
 export type RunRequestPayload =
-  | { idempotencyKey: string; prompt?: string }
+  | {
+      idempotencyKey: string;
+      prompt?: string;
+      personalContext?: PersonalContextBinding;
+    }
   | {
       idempotencyKey: string;
       documentId: string;
@@ -35,6 +41,13 @@ export type RunRequestPayload =
       question: string;
       conversationId?: string;
       attachments?: AskAttachmentSummary[];
+      /**
+       * P2.0-D1: server-generated immutable binding of the accepted USER.md /
+       * SOUL.md revisions, written inside the admission transaction. Never
+       * client-supplied and never part of the learner-input idempotency
+       * fingerprint; absent on legacy pre-D1 runs and on diagnostics.
+       */
+      personalContext?: PersonalContextBinding;
     };
 
 export interface RunRow {
@@ -249,6 +262,17 @@ async function assertGlobalQueueBudget(
  */
 export type AdmitHook = (tx: DbExecutor, runId: string) => Promise<void>;
 
+/**
+ * P2.0-D1: builds the immutable personal-context binding inside the
+ * admission transaction, from one coherent memory snapshot. Only invoked
+ * on the insert path (never on an idempotent replay, which returns the
+ * original run with its original binding).
+ */
+export type ContextBinder = (
+  tx: DbExecutor,
+  ownerId: string,
+) => Promise<PersonalContextBinding>;
+
 export async function createRun(
   repo: RunRepo,
   principal: Principal,
@@ -259,6 +283,7 @@ export async function createRun(
   maxSubmissionsPerMinute: number,
   request: RunRequest,
   admit?: AdmitHook,
+  bindContext?: ContextBinder,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
   const normalizedRequest: RunRequest =
@@ -310,6 +335,12 @@ export async function createRun(
     await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
 
     const id = randomUUID();
+    // P2.0-D1: the personal-context binding is resolved inside this same
+    // admission transaction (one coherent memory snapshot), so the run row
+    // and its accepted context commit atomically; a failure rolls both back.
+    const personalContext = bindContext
+      ? await bindContext(tx, principal.id)
+      : undefined;
     const inserted = await tx
       .insert(agentRuns)
       .values({
@@ -323,6 +354,7 @@ export async function createRun(
             ? {
                 idempotencyKey,
                 prompt: normalizedRequest.prompt,
+                ...(personalContext === undefined ? {} : { personalContext }),
               }
             : normalizedRequest.runType === "contextual_ask"
               ? {
@@ -337,6 +369,7 @@ export async function createRun(
                   ...(normalizedRequest.attachments === undefined
                     ? {}
                     : { attachments: normalizedRequest.attachments }),
+                  ...(personalContext === undefined ? {} : { personalContext }),
                 }
               : { idempotencyKey },
       })
@@ -412,6 +445,8 @@ export async function createDocumentGenerationRun(
   maxGlobalQueuedRuns = 100,
   maxSubmissionsPerMinute = 10,
 ): Promise<{ run: RunRow; created: boolean }> {
+  // P2.0-D1: document generation is a personalized path — every newly
+  // admitted run binds the coherent USER.md/SOUL.md snapshot of admission.
   return createRun(
     repo,
     principal,
@@ -421,6 +456,8 @@ export async function createDocumentGenerationRun(
     maxGlobalQueuedRuns,
     maxSubmissionsPerMinute,
     { runType: "document_generation", prompt },
+    undefined,
+    bindPersonalContextTx,
   );
 }
 

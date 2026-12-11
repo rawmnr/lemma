@@ -1,6 +1,7 @@
 import {
   BACKGROUND_CONTEXT,
   withAbortSignal,
+  type Context,
 } from "@earendil-works/chord/context";
 import { mkdir } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
@@ -16,6 +17,7 @@ import {
   createRegistry,
   defineExtension,
   defineTool,
+  type Conversation,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
@@ -31,6 +33,52 @@ import {
   type DiagnosticModelRef,
   type DiagnosticOutcome,
 } from "./pi.js";
+import { composePersonalizedInstructions } from "./instructions.js";
+
+/**
+ * P2.0-D1: the exact personal-memory contents an admitted run was bound to
+ * (resolved server-side from the immutable run binding, never from the
+ * latest documents). When present, the effective instructions are the
+ * composed invariant + skill + SOUL.md + USER.md layers; when absent
+ * (legacy pre-D1 runs, diagnostics) the instructions stay exactly as
+ * before.
+ */
+export interface PersonalContextInput {
+  user: string;
+  soul: string;
+}
+
+/**
+ * Reconciles the native conversation configuration with the instructions the
+ * run was admitted with — but only when no native submission exists yet for
+ * this run id. A recorded submission keeps its accepted context: recovery
+ * reacquires it by request id and is never reconfigured. When the stored
+ * agent instructions already equal the desired ones (fresh root created
+ * with them, or an unchanged-memory turn), nothing is committed at all, so
+ * repeated turns with unchanged memory add no configuration entries.
+ * Qualified by the P2.0-D1 WP1 probes (pi-context-probe.test.ts).
+ */
+async function reconcileInstructions(
+  conversation: Conversation,
+  storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+  runId: string,
+  instructions: string,
+  context: Context,
+): Promise<void> {
+  const prior = await storage.submissionByRequest(
+    conversation.id,
+    runId,
+    context,
+  );
+  if (prior !== undefined) return; // in-flight or done: never reconfigure
+  const agent = await conversation.agent(context);
+  if (agent.instructions !== instructions) {
+    // configure() is its own durable commit; the next submission's
+    // generation writes the minimal pi.system patch, so the request sees
+    // exactly these instructions.
+    await conversation.configure({ instructions }, context);
+  }
+}
 
 const output = defineTool({
   name: "diagnostic_acknowledgement",
@@ -165,12 +213,23 @@ export async function runDurableConversationTurn(
   databasePath: string,
   input: AskRunInput & { committedAnswers: number },
   signal: AbortSignal,
+  personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const instructions = await readFile(
+  const skill = await readFile(
     new URL("../../../../skills/margin-tutor/SKILL.md", import.meta.url),
     "utf8",
   );
+  // P2.0-D1: with an admitted personal-context binding, the effective
+  // instructions are the composed invariant + skill + SOUL.md + USER.md
+  // layers; without one (legacy run), exactly the skill as before.
+  const instructions = personal
+    ? composePersonalizedInstructions({
+        skill,
+        user: personal.user,
+        soul: personal.soul,
+      })
+    : skill;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
@@ -301,6 +360,17 @@ export async function runDurableConversationTurn(
     // divergent session (e.g. another turn completed durably but was
     // cancelled in PG) — fail closed, never submit on it.
     if (!fresh) throw inconsistent();
+    // P2.0-D1: reconcile the native configuration with the admitted context
+    // (no-op when a submission already exists, when the root was just created
+    // with these instructions, or when memory is unchanged since the last
+    // turn) before placing the submission.
+    await reconcileInstructions(
+      conversation,
+      storage,
+      runId,
+      instructions,
+      context,
+    );
     const settled = await conversation
       .submit(
         {
@@ -422,18 +492,27 @@ export async function runDurableDocument(
   databasePath: string,
   prompt: string,
   signal: AbortSignal,
+  personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome & { document: GeneratedDocument }> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const instructions = await readFile(
+  const skill = await readFile(
     new URL("../../../../skills/document-author/SKILL.md", import.meta.url),
     "utf8",
   );
+  const instructions = personal
+    ? composePersonalizedInstructions({
+        skill,
+        user: personal.user,
+        soul: personal.soul,
+      })
+    : skill;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(documentAuthor);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
-    await openNodeSqliteStorage(databasePath),
+    storage,
     {
       models,
       registry,
@@ -454,6 +533,10 @@ export async function runDurableDocument(
         instructions,
       },
     });
+    // P2.0-D1: reconcile configuration with the admitted context only when no
+    // submission exists for this run id yet; a redelivered request reattaches
+    // to its recorded submission and is never reconfigured.
+    await reconcileInstructions(root, storage, runId, instructions, context);
     const settled = await root
       .submit(
         {
@@ -515,18 +598,27 @@ export async function runDurableAsk(
   databasePath: string,
   input: AskRunInput,
   signal: AbortSignal,
+  personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const instructions = await readFile(
+  const skill = await readFile(
     new URL("../../../../skills/margin-tutor/SKILL.md", import.meta.url),
     "utf8",
   );
+  const instructions = personal
+    ? composePersonalizedInstructions({
+        skill,
+        user: personal.user,
+        soul: personal.soul,
+      })
+    : skill;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
-    await openNodeSqliteStorage(databasePath),
+    storage,
     {
       models,
       registry,
@@ -547,6 +639,10 @@ export async function runDurableAsk(
         instructions,
       },
     });
+    // P2.0-D1: reconcile configuration with the admitted context only when no
+    // submission exists for this run id yet; a redelivered request reattaches
+    // to its recorded submission and is never reconfigured.
+    await reconcileInstructions(root, storage, runId, instructions, context);
     const settled = await root
       .submit(
         {

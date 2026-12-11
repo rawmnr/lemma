@@ -57,3 +57,6 @@ The living qualitative learner profile (background, interests, preferences, habi
 
 **SOUL.md**:
 The personal pedagogical persona (tone, depth, feedback style) as free-form Markdown, learner-controlled. Never a second system prompt: it cannot alter authentication, tool permissions, evidence admission, mastery rules, ownership or budgets. _Avoid_: persona system prompt, agent character.
+
+**Context binding (admitted context)**:
+The immutable, content-free record — stored as `personalContext` in an admitted run's `request` — of the exact USER.md/SOUL.md revisions the run was admitted with: revision identities, SHA-256 hashes for revision-0 defaults, and the binding/composition contract version. Server-generated inside the admission transaction, never client-supplied, replay-stable, and resolved to exact contents at execution and recovery. _Avoid_: prompt snapshot, context cache.

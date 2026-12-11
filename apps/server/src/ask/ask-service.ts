@@ -32,6 +32,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { bindPersonalContextTx } from "../memory/personal-context.js";
 import { createRun, type RunRepo, type RunRow } from "../runs/runs-service.js";
 
 export interface AskRepo {
@@ -520,6 +521,10 @@ export async function createContextualAsk(
         ON CONFLICT (run_id) DO NOTHING
       `);
     },
+    // P2.0-D1: contextual ask (standalone and conversation turns) is a
+    // personalized path — the run binds the coherent memory snapshot of its
+    // admission transaction.
+    bindPersonalContextTx,
   );
 }
 

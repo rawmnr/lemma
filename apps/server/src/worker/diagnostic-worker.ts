@@ -5,6 +5,8 @@ import { eq, sql } from "drizzle-orm";
 import {
   diagnosticResultSchema,
   documentAstSchema,
+  hasPersonalContextField,
+  personalContextOfRequest,
   providerCapabilitiesSchema,
   type DocumentAst,
 } from "@lemma/contracts";
@@ -35,7 +37,9 @@ import {
   runDurableConversationTurn,
   runDurableDiagnostic,
   runDurableDocument,
+  type PersonalContextInput,
 } from "../llm/pi-durable.js";
+import { resolvePersonalContext } from "../memory/personal-context.js";
 import {
   blockExcerptText,
   resolveAuthorizedBlockTx,
@@ -157,6 +161,39 @@ export async function handleDiagnosticJob(
   if (askRun && !askRequest) {
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
+  }
+
+  // P2.0-D1: resolve the immutable admitted-context binding to the exact
+  // accepted USER.md/SOUL.md contents under the trusted run owner. The
+  // binding is server-generated at admission; it is never taken from client
+  // or model input. Legacy pre-D1 runs carry no binding field and keep their
+  // non-personalized execution contract; a present-but-invalid binding is NOT
+  // legacy — it fails closed. Diagnostic runs never carry one. Resolution
+  // failures fail closed — no provider call is made.
+  let personal: PersonalContextInput | null = null;
+  if (hasPersonalContextField(execution.request)) {
+    const binding = personalContextOfRequest(execution.request);
+    try {
+      if (binding === null) {
+        throw new ApiError(
+          500,
+          "CONTEXT_UNRESOLVABLE",
+          "The admitted personal-context binding is invalid or unsupported.",
+        );
+      }
+      const resolved = await resolvePersonalContext(
+        { db: ctx.db },
+        owner,
+        binding,
+      );
+      personal = { user: resolved.user, soul: resolved.soul };
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "CONTEXT_UNRESOLVABLE") {
+        await finalizePostClaim(ctx, job, owner, runId, err.code);
+        return;
+      }
+      throw err;
+    }
   }
 
   // Defense in depth: re-resolve and authorize the selected block server-side
@@ -409,6 +446,7 @@ export async function handleDiagnosticJob(
               controller.signal,
               AbortSignal.timeout(ref.timeoutMs + 10_000),
             ]),
+            personal ?? undefined,
           )
         : await runDurableAsk(
             ref,
@@ -419,6 +457,7 @@ export async function handleDiagnosticJob(
               controller.signal,
               AbortSignal.timeout(ref.timeoutMs + 10_000),
             ]),
+            personal ?? undefined,
           );
     } else if (documentRun) {
       const result = await runDurableDocument(
@@ -430,6 +469,7 @@ export async function handleDiagnosticJob(
           controller.signal,
           AbortSignal.timeout(ref.timeoutMs + 10_000),
         ]),
+        personal ?? undefined,
       );
       outcome = result;
       documentAst = documentAstSchema.parse({
