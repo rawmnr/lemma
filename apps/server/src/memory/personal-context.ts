@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   DEFAULT_SOUL_CONTENT,
   MAX_SOUL_DOCUMENT_LENGTH,
@@ -13,6 +12,7 @@ import {
 import type { DbExecutor, Principal } from "../db/principal.js";
 import { withPrincipal } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { instructionContractSha256, sha256Hex } from "../llm/instructions.js";
 import { findLatestRevisions, findRevision, type MemoryRepo } from "./store.js";
 
 /**
@@ -40,11 +40,6 @@ import { findLatestRevisions, findRevision, type MemoryRepo } from "./store.js";
  * — never Markdown — so run metadata, logs and error payloads stay free of
  * personal content.
  */
-
-/** SHA-256 (hex, UTF-8 bytes) of a default document's exact content. */
-export function sha256Hex(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
-}
 
 /** USER.md revision-0 default content: the logically empty document. */
 export const USER_DEFAULT_CONTENT = "";
@@ -99,11 +94,16 @@ function contentMax(kind: MemoryDocumentKind): number {
  * Builds the binding for one admission inside the caller's transaction:
  * one `findLatestRevisions` statement gives both documents from one
  * consistent snapshot. Persisted revisions bind by revision identity;
- * revision 0 binds the current bundled default by content hash.
+ * revision 0 binds the current bundled default by content hash. The
+ * binding also pins the application-instruction contract fingerprint
+ * computed from the same task skill content the executor will use, so a
+ * code or skill change between admission and first execution is detected
+ * (and fails closed) instead of silently changing the run's instructions.
  */
 export async function bindPersonalContextTx(
   tx: DbExecutor,
   ownerId: string,
+  skill: string,
 ): Promise<PersonalContextBinding> {
   const latest = await findLatestRevisions(tx, ownerId);
   const refOf = (
@@ -115,6 +115,7 @@ export async function bindPersonalContextTx(
       : { revision };
   return personalContextBindingSchema.parse({
     version: PERSONAL_CONTEXT_BINDING_VERSION,
+    instructionsSha256: instructionContractSha256(skill),
     user: refOf("user", latest.user?.revision ?? null),
     soul: refOf("soul", latest.soul?.revision ?? null),
   });

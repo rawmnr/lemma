@@ -10,6 +10,7 @@ import type {
 } from "@lemma/contracts";
 import { bindPersonalContextTx } from "../memory/personal-context.js";
 import { canonicalJson } from "../ink/fingerprint.js";
+import { readTaskSkill } from "../llm/instructions.js";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
@@ -262,17 +263,6 @@ async function assertGlobalQueueBudget(
  */
 export type AdmitHook = (tx: DbExecutor, runId: string) => Promise<void>;
 
-/**
- * P2.0-D1: builds the immutable personal-context binding inside the
- * admission transaction, from one coherent memory snapshot. Only invoked
- * on the insert path (never on an idempotent replay, which returns the
- * original run with its original binding).
- */
-export type ContextBinder = (
-  tx: DbExecutor,
-  ownerId: string,
-) => Promise<PersonalContextBinding>;
-
 export async function createRun(
   repo: RunRepo,
   principal: Principal,
@@ -283,7 +273,6 @@ export async function createRun(
   maxSubmissionsPerMinute: number,
   request: RunRequest,
   admit?: AdmitHook,
-  bindContext?: ContextBinder,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
   const normalizedRequest: RunRequest =
@@ -335,12 +324,23 @@ export async function createRun(
     await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
 
     const id = randomUUID();
-    // P2.0-D1: the personal-context binding is resolved inside this same
-    // admission transaction (one coherent memory snapshot), so the run row
-    // and its accepted context commit atomically; a failure rolls both back.
-    const personalContext = bindContext
-      ? await bindContext(tx, principal.id)
-      : undefined;
+    // P2.0-D1: every newly admitted PERSONALIZED run (contextual ask —
+    // standalone or conversation turn — and document generation) binds the
+    // coherent USER.md/SOUL.md snapshot of this admission transaction, inside
+    // the same transaction as the run row and the pg-boss publish, so the
+    // binding, the run and the job commit atomically and a failure rolls all
+    // three back. The binding is derived from the trusted run type, not from
+    // caller discipline: diagnostic runs never carry one and stay
+    // non-personalized. Only the insert path binds — an idempotent replay
+    // returns the original run with its original binding.
+    const personalContext =
+      normalizedRequest.runType === "diagnostic"
+        ? undefined
+        : await bindPersonalContextTx(
+            tx,
+            principal.id,
+            await readTaskSkill(normalizedRequest.runType),
+          );
     const inserted = await tx
       .insert(agentRuns)
       .values({
@@ -445,8 +445,8 @@ export async function createDocumentGenerationRun(
   maxGlobalQueuedRuns = 100,
   maxSubmissionsPerMinute = 10,
 ): Promise<{ run: RunRow; created: boolean }> {
-  // P2.0-D1: document generation is a personalized path — every newly
-  // admitted run binds the coherent USER.md/SOUL.md snapshot of admission.
+  // P2.0-D1: document generation is a personalized path — createRun
+  // derives the mandatory binding from the run type inside the admission tx.
   return createRun(
     repo,
     principal,
@@ -456,8 +456,6 @@ export async function createDocumentGenerationRun(
     maxGlobalQueuedRuns,
     maxSubmissionsPerMinute,
     { runType: "document_generation", prompt },
-    undefined,
-    bindPersonalContextTx,
   );
 }
 

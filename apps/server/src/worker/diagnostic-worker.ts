@@ -186,7 +186,11 @@ export async function handleDiagnosticJob(
         owner,
         binding,
       );
-      personal = { user: resolved.user, soul: resolved.soul };
+      personal = {
+        user: resolved.user,
+        soul: resolved.soul,
+        instructionsSha256: resolved.binding.instructionsSha256,
+      };
     } catch (err) {
       if (err instanceof ApiError && err.code === "CONTEXT_UNRESOLVABLE") {
         await finalizePostClaim(ctx, job, owner, runId, err.code);

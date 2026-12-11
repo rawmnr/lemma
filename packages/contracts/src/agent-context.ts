@@ -29,8 +29,14 @@ import { z } from "zod";
  * longer be reconstructed from the bundled registry.
  */
 
-/** Version of the binding schema and of the instruction-composition contract. */
-export const PERSONAL_CONTEXT_BINDING_VERSION = 1;
+/**
+ * Version of the binding schema. Version 2 adds `instructionsSha256`: the
+ * deterministic fingerprint of the exact application-instruction contract
+ * (invariant instruction text + task skill content + composition algorithm
+ * version) the run was admitted with. A binding of an unknown version is
+ * present-but-invalid: it fails closed, never treated as legacy.
+ */
+export const PERSONAL_CONTEXT_BINDING_VERSION = 2;
 
 /** SHA-256 hex digest format used for revision-0 default identities. */
 export const contextContentSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -56,12 +62,17 @@ export type PersonalContextDocumentRef = z.infer<
 
 /**
  * The immutable admitted context binding of one personalized run: the
- * accepted USER.md and SOUL.md revision identities plus the binding
- * contract version. Content-free by construction.
+ * accepted USER.md and SOUL.md revision identities, the binding contract
+ * version, and the SHA-256 fingerprint of the application-instruction
+ * contract accepted at admission (invariant instructions + task skill
+ * content + composition version — computed server-side from the same
+ * authoritative sources used at execution). Content-free by construction:
+ * no Markdown, no assembled prompt, no credentials.
  */
 export const personalContextBindingSchema = z
   .object({
     version: z.literal(PERSONAL_CONTEXT_BINDING_VERSION),
+    instructionsSha256: contextContentSha256Schema,
     user: personalContextDocumentRefSchema,
     soul: personalContextDocumentRefSchema,
   })
@@ -71,16 +82,17 @@ export type PersonalContextBinding = z.infer<
 >;
 
 /**
- * Whether a persisted run request carries a `personalContext` field at all.
- * Legacy pre-D1 run requests have none and keep their non-personalized
- * execution contract; diagnostic runs never have one. A field that is present
- * but invalid is NOT legacy: callers must fail closed on it, never treat it
- * as absent.
+ * Whether a persisted run request carries a `personalContext` own property
+ * at all, independently of the property's value (own-property presence, not a
+ * value check: an explicit `null` is present). Legacy pre-D1 run requests
+ * have no such property and keep their non-personalized execution contract;
+ * diagnostic runs never have one. A property that is present but invalid —
+ * null, an empty object, a primitive, an unknown version — is NOT legacy:
+ * callers must fail closed on it, never treat it as absent.
  */
 export function hasPersonalContextField(raw: unknown): boolean {
   if (typeof raw !== "object" || raw === null) return false;
-  const value = (raw as Record<string, unknown>)["personalContext"];
-  return value !== undefined && value !== null;
+  return Object.prototype.hasOwnProperty.call(raw, "personalContext");
 }
 
 /**

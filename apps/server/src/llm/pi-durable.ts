@@ -4,7 +4,6 @@ import {
   type Context,
 } from "@earendil-works/chord/context";
 import { mkdir } from "node:fs/promises";
-import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
   AssistantMessage,
@@ -33,28 +32,50 @@ import {
   type DiagnosticModelRef,
   type DiagnosticOutcome,
 } from "./pi.js";
-import { composePersonalizedInstructions } from "./instructions.js";
+import {
+  composePersonalizedInstructions,
+  instructionContractSha256,
+  readTaskSkill,
+} from "./instructions.js";
 
 /**
  * P2.0-D1: the exact personal-memory contents an admitted run was bound to
  * (resolved server-side from the immutable run binding, never from the
- * latest documents). When present, the effective instructions are the
- * composed invariant + skill + SOUL.md + USER.md layers; when absent
- * (legacy pre-D1 runs, diagnostics) the instructions stay exactly as
- * before.
+ * latest documents), plus the instruction-contract fingerprint accepted at
+ * admission. When present, the effective instructions are the composed
+ * invariant + skill + SOUL.md + USER.md layers; when absent (legacy pre-D1
+ * runs, diagnostics) the instructions stay exactly as before.
  */
 export interface PersonalContextInput {
   user: string;
   soul: string;
+  /** The binding's accepted instruction-contract fingerprint. */
+  instructionsSha256: string;
+}
+
+/**
+ * The instruction-contract pair checked before a NEW native submission is
+ * issued: the fingerprint accepted at admission vs. the fingerprint of the
+ * current authoritative sources (invariant text + task skill + composition
+ * version). A mismatch fails the run closed instead of silently executing
+ * with different application-managed instructions.
+ */
+interface InstructionContractCheck {
+  accepted: string;
+  current: string;
 }
 
 /**
  * Reconciles the native conversation configuration with the instructions the
  * run was admitted with — but only when no native submission exists yet for
  * this run id. A recorded submission keeps its accepted context: recovery
- * reacquires it by request id and is never reconfigured. When the stored
- * agent instructions already equal the desired ones (fresh root created
- * with them, or an unchanged-memory turn), nothing is committed at all, so
+ * reacquires it by request id and is never reconfigured, and its accepted
+ * instruction contract is not re-validated either (a durably recorded answer
+ * stays recoverable across an application-instruction upgrade). Before the
+ * first submission of a personalized run, the accepted contract fingerprint
+ * is validated against the current sources. When the stored agent
+ * instructions already equal the desired ones (fresh root created with
+ * them, or an unchanged-memory turn), nothing is committed at all, so
  * repeated turns with unchanged memory add no configuration entries.
  * Qualified by the P2.0-D1 WP1 probes (pi-context-probe.test.ts).
  */
@@ -63,6 +84,7 @@ async function reconcileInstructions(
   storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
   runId: string,
   instructions: string,
+  contract: InstructionContractCheck | undefined,
   context: Context,
 ): Promise<void> {
   const prior = await storage.submissionByRequest(
@@ -71,6 +93,15 @@ async function reconcileInstructions(
     context,
   );
   if (prior !== undefined) return; // in-flight or done: never reconfigure
+  if (contract !== undefined && contract.accepted !== contract.current) {
+    // Fail closed BEFORE any submission: the queued run must not execute
+    // with different application-managed instructions than it was admitted
+    // with. No provider call happens.
+    throw new ProviderCallError(
+      "INSTRUCTION_CONTRACT_MISMATCH",
+      "The admitted instruction contract no longer matches the current application instructions.",
+    );
+  }
   const agent = await conversation.agent(context);
   if (agent.instructions !== instructions) {
     // configure() is its own durable commit; the next submission's
@@ -216,10 +247,7 @@ export async function runDurableConversationTurn(
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const skill = await readFile(
-    new URL("../../../../skills/margin-tutor/SKILL.md", import.meta.url),
-    "utf8",
-  );
+  const skill = await readTaskSkill("contextual_ask");
   // P2.0-D1: with an admitted personal-context binding, the effective
   // instructions are the composed invariant + skill + SOUL.md + USER.md
   // layers; without one (legacy run), exactly the skill as before.
@@ -230,6 +258,15 @@ export async function runDurableConversationTurn(
         soul: personal.soul,
       })
     : skill;
+  // The instruction-contract check runs only before a NEW submission (see
+  // reconcileInstructions); it is computed from the same skill source used
+  // for composition.
+  const contract = personal
+    ? {
+        accepted: personal.instructionsSha256,
+        current: instructionContractSha256(skill),
+      }
+    : undefined;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
@@ -331,9 +368,17 @@ export async function runDurableConversationTurn(
     // one worker executes this conversation at a time.
     if (prior?.type === "input" && prior.status === "done") {
       // Native recovery: this exact runId already completed in the durable
-      // session (worker crash between Pi commit and the SQL fence). Replay
-      // its committed answer — no new provider call, no new submission.
-      if (!recoveredShape) throw inconsistent();
+      // session. Replay its recorded answer — no new provider call, no new
+      // submission. Two durable sub-boundaries are distinguished: the answer
+      // entry already committed (recoveredShape) vs. a crash between
+      // submission settlement and the entry commit (placedShape) — there
+      // the recorded answer entry is committed now (re-committing an already
+      // committed entry is a safe no-op).
+      if (!recoveredShape && !placedShape) throw inconsistent();
+      await conversation.commit(
+        (tx) => tx.entry(AssistantEntry, prior.answer),
+        context,
+      );
       return extractFromEntry(prior.answer);
     }
     if (prior) {
@@ -363,12 +408,15 @@ export async function runDurableConversationTurn(
     // P2.0-D1: reconcile the native configuration with the admitted context
     // (no-op when a submission already exists, when the root was just created
     // with these instructions, or when memory is unchanged since the last
-    // turn) before placing the submission.
+    // turn) before placing the submission. For personalized runs the
+    // accepted instruction-contract fingerprint is validated first — but only
+    // when no submission exists yet.
     await reconcileInstructions(
       conversation,
       storage,
       runId,
       instructions,
+      contract,
       context,
     );
     const settled = await conversation
@@ -495,10 +543,7 @@ export async function runDurableDocument(
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome & { document: GeneratedDocument }> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const skill = await readFile(
-    new URL("../../../../skills/document-author/SKILL.md", import.meta.url),
-    "utf8",
-  );
+  const skill = await readTaskSkill("document_generation");
   const instructions = personal
     ? composePersonalizedInstructions({
         skill,
@@ -506,6 +551,12 @@ export async function runDurableDocument(
         soul: personal.soul,
       })
     : skill;
+  const contract = personal
+    ? {
+        accepted: personal.instructionsSha256,
+        current: instructionContractSha256(skill),
+      }
+    : undefined;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(documentAuthor);
@@ -535,8 +586,16 @@ export async function runDurableDocument(
     });
     // P2.0-D1: reconcile configuration with the admitted context only when no
     // submission exists for this run id yet; a redelivered request reattaches
-    // to its recorded submission and is never reconfigured.
-    await reconcileInstructions(root, storage, runId, instructions, context);
+    // to its recorded submission and is never reconfigured. The accepted
+    // instruction-contract fingerprint is validated before a new submission.
+    await reconcileInstructions(
+      root,
+      storage,
+      runId,
+      instructions,
+      contract,
+      context,
+    );
     const settled = await root
       .submit(
         {
@@ -601,10 +660,7 @@ export async function runDurableAsk(
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const skill = await readFile(
-    new URL("../../../../skills/margin-tutor/SKILL.md", import.meta.url),
-    "utf8",
-  );
+  const skill = await readTaskSkill("contextual_ask");
   const instructions = personal
     ? composePersonalizedInstructions({
         skill,
@@ -612,6 +668,12 @@ export async function runDurableAsk(
         soul: personal.soul,
       })
     : skill;
+  const contract = personal
+    ? {
+        accepted: personal.instructionsSha256,
+        current: instructionContractSha256(skill),
+      }
+    : undefined;
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
@@ -641,8 +703,16 @@ export async function runDurableAsk(
     });
     // P2.0-D1: reconcile configuration with the admitted context only when no
     // submission exists for this run id yet; a redelivered request reattaches
-    // to its recorded submission and is never reconfigured.
-    await reconcileInstructions(root, storage, runId, instructions, context);
+    // to its recorded submission and is never reconfigured. The accepted
+    // instruction-contract fingerprint is validated before a new submission.
+    await reconcileInstructions(
+      root,
+      storage,
+      runId,
+      instructions,
+      contract,
+      context,
+    );
     const settled = await root
       .submit(
         {

@@ -1,10 +1,12 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -12,8 +14,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
+  AssistantEntry,
+  Harness,
+  createRegistry,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { diagnosticModel } from "../llm/pi.js";
+import {
+  hasPersonalContextField,
   personalContextOfRequest,
+  PERSONAL_CONTEXT_BINDING_VERSION,
   type PersonalContextBinding,
 } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
@@ -34,10 +46,13 @@ import {
   createDiagnosticRun,
   createRun,
   getRun,
+  requestCancelRun,
   toRunDetail,
   toRunSummary,
   type RunRepo,
 } from "../runs/runs-service.js";
+import { finalizeRun } from "../worker/lifecycle.js";
+import { withPrincipal } from "../db/principal.js";
 import {
   createContextualAsk,
   getConversationDetail,
@@ -47,10 +62,14 @@ import { createDomain } from "../graph/graph-service.js";
 import { updatePersonalMemoryDocument } from "./memory-service.js";
 import {
   resolvePersonalContext,
-  sha256Hex,
   SOUL_DEFAULT_REGISTRY,
 } from "./personal-context.js";
-import { composePersonalizedInstructions } from "../llm/instructions.js";
+import {
+  composePersonalizedInstructions,
+  instructionContractSha256,
+  readTaskSkill,
+  sha256Hex,
+} from "../llm/instructions.js";
 import { SYSTEM_ADMIN } from "../db/principal.js";
 
 const MIGRATIONS_DIR = join(
@@ -84,8 +103,13 @@ function startFakeProvider(): Promise<{
   url: string;
   bodies: () => Record<string, unknown>[];
   close: () => Promise<void>;
+  /** When true, new requests hang (never answered) until released — fault injection. */
+  setHang: (v: boolean) => void;
+  releaseHung: () => void;
 }> {
   const bodies: Record<string, unknown>[] = [];
+  let hang = false;
+  const hungReleases: (() => void)[] = [];
   let resolveClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
@@ -96,6 +120,11 @@ function startFakeProvider(): Promise<{
       for await (const chunk of req) body += chunk;
       const payload = JSON.parse(body) as Record<string, unknown>;
       bodies.push(payload);
+      if (hang) {
+        // Fault injection: hold the response until the test releases it (or
+        // the client goes away — then writes below fail and are ignored).
+        await new Promise<void>((resolve) => hungReleases.push(resolve));
+      }
       const messages = payload["messages"] as
         { role: string; content?: unknown }[] | undefined;
       const system = messages?.find((m) => m.role === "system");
@@ -151,16 +180,24 @@ function startFakeProvider(): Promise<{
         ],
         usage: null,
       });
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify(chunk("", null))}\n\n`);
-      res.write(`data: ${JSON.stringify(chunk(text, null))}\n\n`);
-      res.write(
-        `data: ${JSON.stringify({
-          ...chunk(undefined, "stop"),
-          usage: { prompt_tokens: 12, completion_tokens: 9, total_tokens: 21 },
-        })}\n\n`,
-      );
-      res.end("data: [DONE]\n\n");
+      try {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify(chunk("", null))}\n\n`);
+        res.write(`data: ${JSON.stringify(chunk(text, null))}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            ...chunk(undefined, "stop"),
+            usage: {
+              prompt_tokens: 12,
+              completion_tokens: 9,
+              total_tokens: 21,
+            },
+          })}\n\n`,
+        );
+        res.end("data: [DONE]\n\n");
+      } catch {
+        /* client went away mid-hang */
+      }
     },
   );
   server.on("close", resolveClosed);
@@ -170,6 +207,13 @@ function startFakeProvider(): Promise<{
       resolve({
         url: `http://127.0.0.1:${address.port}`,
         bodies: () => bodies,
+        setHang: (v: boolean) => {
+          hang = v;
+        },
+        releaseHung: () => {
+          const releases = hungReleases.splice(0);
+          for (const release of releases) release();
+        },
         close: () => {
           server.close();
           return closed;
@@ -255,6 +299,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     url: string;
     bodies: () => Record<string, unknown>[];
     close: () => Promise<void>;
+    setHang: (v: boolean) => void;
+    releaseHung: () => void;
   };
 
   const asApp = async (
@@ -327,9 +373,35 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       new AbortController().signal,
     );
   };
+  /**
+   * Handles a test-crafted run via its ACTIVATED pg-boss job (the settle fence
+   * requires state='active'). Unlike fetchOwnJob this never cancels sibling
+   * jobs: pending jobs are fetched once into a map and reused from there.
+   */
+  const fetchedJobs = new Map<string, FetchedJob>();
+  const handleCrafted = async (
+    runId: string,
+    retryCount?: number,
+  ): Promise<void> => {
+    let job = fetchedJobs.get(runId);
+    if (!job) {
+      const jobs = (await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        batchSize: 50,
+        includeMetadata: true,
+      })) as FetchedJob[];
+      for (const j of jobs) fetchedJobs.set(String(j.data?.runId), j);
+      job = fetchedJobs.get(runId);
+    }
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(retryCount === undefined ? job! : { ...job!, retryCount }),
+      new AbortController().signal,
+    );
+  };
   const readRun = async (id: string, owner: string) => {
     const rows = await asApp(
-      `SELECT id, status, error_code, output, request FROM app.agent_runs WHERE id = '${id}'`,
+      `SELECT id, status, error_code, output, request, job_id, attempt FROM app.agent_runs WHERE id = '${id}'`,
       { "app.principal_id": owner },
     );
     return rows[0] as {
@@ -338,8 +410,19 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       error_code: string | null;
       output: { text: string } | null;
       request: Record<string, unknown>;
+      job_id: string | null;
+      attempt: number;
     };
   };
+  const answerCount = async (runId: string, owner: string) =>
+    Number(
+      (
+        await asApp(
+          `SELECT count(*)::int AS n FROM app.tutor_messages WHERE run_id = '${runId}' AND role = 'answer'`,
+          { "app.principal_id": owner },
+        )
+      )[0]!["n"],
+    );
 
   const generateAndPublish = async (owner: string) => {
     const { run } = await createRun(
@@ -351,8 +434,6 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       100,
       10,
       { runType: "document_generation", prompt: "Explain energy conservation" },
-      undefined,
-      undefined,
     );
     await handleOwn(run.id);
     const published = await publishDocument(repo, principalOf(owner), run.id);
@@ -402,6 +483,186 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
   ): Promise<PersonalContextBinding | null> => {
     const run = await readRun(runId, owner);
     return personalContextOfRequest(run.request);
+  };
+
+  // Instruction-contract fingerprints of the two personalized run types,
+  // computed from the same authoritative skill sources used at execution.
+  let askContractSha: string;
+  let docContractSha: string;
+
+  /** A valid v2 binding naming the revision-0 defaults. */
+  const defaultBinding = (
+    instructionsSha256: string,
+  ): PersonalContextBinding => ({
+    version: PERSONAL_CONTEXT_BINDING_VERSION,
+    instructionsSha256,
+    user: { revision: 0, defaultSha256: sha256Hex("") },
+    soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
+  });
+
+  const waitFor = async (
+    cond: () => Promise<boolean> | boolean,
+    timeoutMs = 15_000,
+  ): Promise<void> => {
+    const t0 = Date.now();
+    while (!(await cond())) {
+      if (Date.now() - t0 > timeoutMs) throw new Error("waitFor timeout");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+
+  // ---- read-only native SQLite inspection (real durable state) ----
+  const sqliteQuery = <T>(dbPath: string, sqlText: string): T[] => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return db.prepare(sqlText).all() as T[];
+    } finally {
+      db.close();
+    }
+  };
+  const submissionsOfRun = (dbPath: string, runId: string) =>
+    sqliteQuery<{ id: number; status: string; request_id: string | null }>(
+      dbPath,
+      `SELECT id, status, request_id FROM submissions WHERE request_id = '${runId}'`,
+    );
+  const piSystemCount = (dbPath: string) =>
+    Number(
+      sqliteQuery<{ n: number }>(
+        dbPath,
+        `SELECT count(*) AS n FROM entries WHERE json_extract(record, '$.kind') = 'pi.system'`,
+      )[0]?.n ?? 0,
+    );
+  const entryCountOfKind = (dbPath: string, kind: string) =>
+    Number(
+      sqliteQuery<{ n: number }>(
+        dbPath,
+        `SELECT count(*) AS n FROM entries WHERE json_extract(record, '$.kind') = '${kind}'`,
+      )[0]?.n ?? 0,
+    );
+
+  // ---- direct native Pi Durable driving (real harness on real SQLite) ----
+  const childRef = () => ({
+    protocol: "openai_compatible" as const,
+    providerName: "p2d1-fake",
+    modelId: "probe-model",
+    baseUrl: `${fake.url}/v1`,
+    allowPrivateNetwork: true,
+    apiKey: "test-api-key",
+    timeoutMs: 30_000,
+    maxOutputTokens: 128,
+    vision: false,
+  });
+
+  const openNative = async (dbPath: string, instructions: string) => {
+    const ref = childRef();
+    const { models, model } = diagnosticModel(ref);
+    const registry = createRegistry();
+    const storage = await openNodeSqliteStorage(dbPath);
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        settings: {
+          afterFailedRun: "withdraw",
+          retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 },
+          restartLimit: 2,
+          stream: { maxRetries: 0, timeoutMs: ref.timeoutMs, transport: "sse" },
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    const conversation = await harness.root(BACKGROUND_CONTEXT, {
+      agent: {
+        model: { provider: model.provider, modelId: model.id },
+        instructions,
+      },
+    });
+    return { harness, storage, conversation, model };
+  };
+
+  /** Runs one Pi Durable run function in a REAL child process (kill = process termination). */
+  const spawnPiChild = (
+    fn: "runDurableConversationTurn" | "runDurableAsk" | "runDurableDocument",
+    args: {
+      runId: string;
+      dbPath: string;
+      input?: unknown;
+      prompt?: string;
+      personal: unknown;
+    },
+  ) => {
+    const call =
+      fn === "runDurableDocument"
+        ? `await ${fn}(ref, process.env.LEMMA_RUN_ID, process.env.LEMMA_DURABLE_DB, process.env.LEMMA_PROMPT, new AbortController().signal, personal);`
+        : `await ${fn}(ref, process.env.LEMMA_RUN_ID, process.env.LEMMA_DURABLE_DB, JSON.parse(process.env.LEMMA_INPUT), new AbortController().signal, personal);`;
+    const script = `
+      import { ${fn} } from "./src/llm/pi-durable.ts";
+      const ref = JSON.parse(process.env.LEMMA_DURABLE_REF);
+      const personal = JSON.parse(process.env.LEMMA_PERSONAL);
+      ${call}
+    `;
+    return spawn(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          LEMMA_DURABLE_REF: JSON.stringify(childRef()),
+          LEMMA_RUN_ID: args.runId,
+          LEMMA_DURABLE_DB: args.dbPath,
+          LEMMA_PERSONAL: JSON.stringify(args.personal),
+          ...(args.input === undefined
+            ? {}
+            : { LEMMA_INPUT: JSON.stringify(args.input) }),
+          ...(args.prompt === undefined ? {} : { LEMMA_PROMPT: args.prompt }),
+        },
+        stdio: ["ignore", "ignore", "pipe"],
+      },
+    );
+  };
+
+  const childExit = (
+    child: ReturnType<typeof spawn>,
+  ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> =>
+    new Promise((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+
+  /** The composed instructions of one resolved binding (same sources as the worker). */
+  const composedFor = async (
+    owner: string,
+    binding: PersonalContextBinding,
+    runType: "contextual_ask" | "document_generation",
+  ): Promise<string> => {
+    const resolved = await resolvePersonalContext(
+      { db: repo.db },
+      principalOf(owner),
+      binding,
+    );
+    return composePersonalizedInstructions({
+      skill: await readTaskSkill(runType),
+      user: resolved.user,
+      soul: resolved.soul,
+    });
+  };
+
+  /** The PersonalContextInput the worker would pass for one binding. */
+  const personalInputOf = async (
+    owner: string,
+    binding: PersonalContextBinding,
+  ) => {
+    const resolved = await resolvePersonalContext(
+      { db: repo.db },
+      principalOf(owner),
+      binding,
+    );
+    return {
+      user: resolved.user,
+      soul: resolved.soul,
+      instructionsSha256: resolved.binding.instructionsSha256,
+    };
   };
 
   beforeAll(async () => {
@@ -501,6 +762,12 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
 
     envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
     fake = await startFakeProvider();
+    askContractSha = instructionContractSha256(
+      await readTaskSkill("contextual_ask"),
+    );
+    docContractSha = instructionContractSha256(
+      await readTaskSkill("document_generation"),
+    );
 
     const providerId = randomUUID();
     await asAdmin(
@@ -538,7 +805,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       boss: bossRuntime.boss,
       envelope,
       maxRunSeconds: MAX_RUN_SECONDS,
-      maxActiveRunsPerOwner: 5,
+      maxActiveRunsPerOwner: 20, // C6 crafts several queued runs at once
       diagnosticMaxOutputTokens: 128,
       log: () => undefined,
       piDurableDir: join(tmpdir(), `lemma-pi-p2d1-${suffix}`),
@@ -599,15 +866,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       "What is conserved?",
     );
     const binding = await bindingOf(run.id, owner);
-    // Sparse defaults bound at admission: revision 0 + content hash.
-    expect(binding).toEqual({
-      version: 1,
-      user: { revision: 0, defaultSha256: sha256Hex("") },
-      soul: {
-        revision: 0,
-        defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256,
-      },
-    });
+    // Sparse defaults bound at admission: revision 0 + content hash + the
+    // instruction-contract fingerprint of the ask skill.
+    expect(binding).toEqual(defaultBinding(askContractSha));
     await handleOwn(run.id);
     const stored = await readRun(run.id, owner);
     expect(stored.status).toBe("succeeded");
@@ -637,7 +898,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const { run } = await askTurn(owner, document, block.id, "Question one");
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: 1,
+      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      instructionsSha256: askContractSha,
       user: { revision: 1 },
       soul: { revision: 1 },
     });
@@ -849,7 +1111,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
           blockId: block.id,
           question: "forged",
           personalContext: {
-            version: 1,
+            version: PERSONAL_CONTEXT_BINDING_VERSION,
+            instructionsSha256: "a".repeat(64),
             user: { revision: 99 },
             soul: { revision: 1 },
           },
@@ -882,7 +1145,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       bindingOf(b.run.id, owner),
     ]);
     expect(ba).toEqual({
-      version: 1,
+      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      instructionsSha256: askContractSha,
       user: { revision: 1 },
       soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
@@ -973,30 +1237,43 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(detail?.turns[0]?.answer?.text).toBe(answer);
   });
 
-  /** Hand-crafts a queued contextual_ask run row with an arbitrary binding. */
-  const craftRunWithBinding = async (
+  /**
+   * Test-only fixture: hand-crafts a queued contextual_ask run row directly in
+   * SQL (bypassing admission), with an arbitrary `personalContext` value or
+   * none at all (`omitPersonalContext`) for authentic legacy pre-D1 fixtures.
+   * Production admission always derives the binding from the run type; this
+   * bypass exists only so tests can construct historical/malformed states.
+   */
+  const craftAskRun = async (
     owner: string,
     document: { id: string; revisionId: string },
     blockId: string,
-    personalContext: unknown,
+    opts: {
+      personalContext?: unknown;
+      omitPersonalContext?: boolean;
+      conversationId?: string;
+      question?: string;
+    },
   ): Promise<string> => {
     const runId = randomUUID();
     const key = randomUUID();
+    const request: Record<string, unknown> = {
+      idempotencyKey: key,
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId,
+      question: opts.question ?? "crafted",
+      ...(opts.conversationId === undefined
+        ? {}
+        : { conversationId: opts.conversationId }),
+    };
+    if (!opts.omitPersonalContext)
+      request["personalContext"] = opts.personalContext;
     await asApp(
       `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request)
        VALUES ('${runId}', $1, 'contextual_ask', 'queued', '${key}', $2)`,
       { "app.principal_id": owner },
-      [
-        owner,
-        JSON.stringify({
-          idempotencyKey: key,
-          documentId: document.id,
-          revisionId: document.revisionId,
-          blockId,
-          question: "crafted",
-          personalContext,
-        }),
-      ],
+      [owner, JSON.stringify(request)],
     );
     await asApp(
       `INSERT INTO app.run_ownership (run_id, owner_id) VALUES ('${runId}', $1)`,
@@ -1015,6 +1292,15 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     return runId;
   };
 
+  /** Hand-crafts a queued contextual_ask run row with an arbitrary binding. */
+  const craftRunWithBinding = (
+    owner: string,
+    document: { id: string; revisionId: string },
+    blockId: string,
+    personalContext: unknown,
+  ): Promise<string> =>
+    craftAskRun(owner, document, blockId, { personalContext });
+
   it("C4: an unresolvable or malformed binding fails closed with CONTEXT_UNRESOLVABLE and no provider call", async () => {
     const owner = ownerId();
     await createUser(owner);
@@ -1022,14 +1308,15 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
     // Binding names a revision that was never committed.
     const runForeign = await craftRunWithBinding(owner, document, block.id, {
-      version: 1,
+      ...defaultBinding(askContractSha),
       user: { revision: 999 },
-      soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
     // Binding present but malformed (not a legacy run — must fail closed).
     const runMalformed = await craftRunWithBinding(owner, document, block.id, {
-      version: 1,
+      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      instructionsSha256: askContractSha,
       user: { revision: "one" },
+      soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
     const bodiesBefore = fake.bodies().length;
     await handleOwn(runForeign);
@@ -1047,12 +1334,701 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     await createUser(owner);
     await expect(
       resolvePersonalContext({ db: repo.db }, principalOf(owner), {
-        version: 1,
-        user: { revision: 0, defaultSha256: sha256Hex("") },
+        ...defaultBinding(askContractSha),
         soul: { revision: 0, defaultSha256: "f".repeat(64) },
       }),
     ).rejects.toMatchObject({ code: "CONTEXT_UNRESOLVABLE" });
   });
+
+  it("C6: binding presence is own-property based — absent is legacy, every present-but-invalid value fails closed with no provider call, valid executes", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+
+    const legacyRun = await craftAskRun(owner, document, block.id, {
+      omitPersonalContext: true,
+    });
+    const nullRun = await craftAskRun(owner, document, block.id, {
+      personalContext: null,
+    });
+    const emptyRun = await craftAskRun(owner, document, block.id, {
+      personalContext: {},
+    });
+    const primRun = await craftAskRun(owner, document, block.id, {
+      personalContext: "binding",
+    });
+    const unknownVersion = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        version: 99,
+        instructionsSha256: "a".repeat(64),
+        user: { revision: 0, defaultSha256: sha256Hex("") },
+        soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
+      },
+    });
+    const validRun = await craftAskRun(owner, document, block.id, {
+      personalContext: defaultBinding(askContractSha),
+    });
+    // Presence detection itself.
+    for (const id of [nullRun, emptyRun, primRun, unknownVersion, validRun]) {
+      expect(hasPersonalContextField((await readRun(id, owner)).request)).toBe(
+        true,
+      );
+    }
+    expect(
+      hasPersonalContextField((await readRun(legacyRun, owner)).request),
+    ).toBe(false);
+
+    const bodiesBefore = fake.bodies().length;
+    for (const id of [nullRun, emptyRun, primRun, unknownVersion]) {
+      await handleCrafted(id);
+      const stored = await readRun(id, owner);
+      expect(stored.status).toBe("failed");
+      expect(stored.error_code).toBe("CONTEXT_UNRESOLVABLE");
+    }
+    // No provider call for any present-but-invalid binding.
+    expect(fake.bodies().length).toBe(bodiesBefore);
+
+    // Absent field: legitimate legacy behavior — unpersonalized execution.
+    await handleCrafted(legacyRun);
+    expect((await readRun(legacyRun, owner)).status).toBe("succeeded");
+    const legacySystem = systemOf(fake.bodies()[bodiesBefore]!);
+    expect(legacySystem).toContain("margin tutor");
+    expect(legacySystem).not.toContain("Invariant rules");
+    expect(legacySystem).not.toContain('source="SOUL.md"');
+
+    // Valid binding: normal personalized execution.
+    await handleCrafted(validRun);
+    expect((await readRun(validRun, owner)).status).toBe("succeeded");
+    const system = systemOf(fake.bodies()[bodiesBefore + 1]!);
+    expect(system).toContain("Invariant rules");
+    expect(system).toContain('source="SOUL.md"');
+    expect(system).toContain('source="USER.md"');
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+  });
+
+  it("C7: an admitted instruction-contract fingerprint that no longer matches the current sources fails closed BEFORE any native submission", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    // Valid shape and resolvable revisions, but a stale contract fingerprint
+    // (simulates an invariant-instruction or SKILL.md change after admission).
+    const stale = await craftAskRun(owner, document, block.id, {
+      personalContext: defaultBinding("b".repeat(64)),
+    });
+    const bodiesBefore = fake.bodies().length;
+    await handleCrafted(stale);
+    const stored = await readRun(stale, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("INSTRUCTION_CONTRACT_MISMATCH");
+    expect(fake.bodies().length).toBe(bodiesBefore); // no provider call
+    // No native submission was placed for the run id.
+    const dbPath = join(workerCtx.piDurableDir, `${stale}.sqlite`);
+    expect(submissionsOfRun(dbPath, stale)).toHaveLength(0);
+  });
+
+  it("C8: a durably recorded native submission is recovered unreconfigured even when the instruction contract has since changed", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `C8A-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    // Shape-valid binding with a fingerprint that no longer matches the
+    // current sources (upgrade happened after the submission was recorded).
+    const runId = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        ...defaultBinding("c".repeat(64)),
+        user: { revision: 1 },
+      },
+    });
+    const binding = (await bindingOf(runId, owner))!;
+    const dbPath = join(workerCtx.piDurableDir, `${runId}.sqlite`);
+    // Record the submission natively with the admitted context: submit, wait,
+    // commit the answer entry, close — a durably completed native answer.
+    const native = await openNative(
+      dbPath,
+      await composedFor(owner, binding, "contextual_ask"),
+    );
+    const settled = await native.conversation
+      .submit(
+        {
+          type: "input",
+          content: JSON.stringify({
+            question: "crafted",
+            documentTitle: "t",
+            block,
+          }),
+          requestId: runId,
+        },
+        BACKGROUND_CONTEXT,
+      )
+      .then((s) => s.wait(BACKGROUND_CONTEXT));
+    expect(settled.status).toBe("done");
+    await native.conversation.commit(
+      (tx) => tx.entry(AssistantEntry, (settled as { answer: never }).answer),
+      BACKGROUND_CONTEXT,
+    );
+    await native.harness.close(BACKGROUND_CONTEXT);
+    const bodiesAfterNative = fake.bodies().length;
+
+    await handleCrafted(runId);
+    const stored = await readRun(runId, owner);
+    // Recovery reacquires the recorded submission: NOT failed on the stale
+    // fingerprint, no new provider call, no reconfiguration.
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("crafted");
+    expect(fake.bodies().length).toBe(bodiesAfterNative);
+    expect(systemOf(fake.bodies()[bodiesAfterNative - 1]!)).toContain(vA);
+  });
+
+  // ------------------------------------------------------------------
+  // C-R. Nonterminal recovery boundaries (real SQLite + real PG, fault
+  // injection at the native configuration/submission/settlement edges)
+  // ------------------------------------------------------------------
+
+  it("R1: native configuration committed but submission absent; memory edited before recovery — provider sees the admitted context, stable request identity, no config growth", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R1A-${randomUUID().slice(0, 8)}`;
+    const vB = `R1B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R1 question",
+      conversation.id,
+    );
+    const binding = (await bindingOf(turn.run.id, owner))!;
+    const dbPath = join(workerCtx.piDurableDir, `${conversation.id}.sqlite`);
+    // Crash boundary: durable configuration commit (root created with the
+    // composed admitted instructions), then close WITHOUT any submission.
+    {
+      const native = await openNative(
+        dbPath,
+        await composedFor(owner, binding, "contextual_ask"),
+      );
+      await native.harness.close(BACKGROUND_CONTEXT);
+    }
+    expect(submissionsOfRun(dbPath, turn.run.id)).toHaveLength(0);
+    // Memory changes after the configuration commit, before recovery.
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    const bodiesBefore = fake.bodies().length;
+    await handleOwn(turn.run.id);
+    const stored = await readRun(turn.run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(fake.bodies().length).toBe(bodiesBefore + 1);
+    const system = systemOf(fake.bodies()[bodiesBefore]!);
+    expect(system).toContain(vA);
+    expect(system).not.toContain(vB);
+    expect(occurrences(system, "<instructions>")).toBe(1);
+    // Stable request identity and no duplicate configuration growth.
+    const subs = submissionsOfRun(dbPath, turn.run.id);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.request_id).toBe(turn.run.id);
+    expect(subs[0]!.status).toBe("done");
+    expect(piSystemCount(dbPath)).toBe(1);
+  });
+
+  it("R2: real process termination with a pending native submission; recovery reacquires the exact submission with the admitted context", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R2A-${randomUUID().slice(0, 8)}`;
+    const vB = `R2B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R2 question",
+      conversation.id,
+    );
+    const binding = (await bindingOf(turn.run.id, owner))!;
+    const personal = await personalInputOf(owner, binding);
+    const dbPath = join(workerCtx.piDurableDir, `${conversation.id}.sqlite`);
+    const input = {
+      question: "R2 question",
+      documentTitle: "R2 lesson",
+      block,
+      conversationId: conversation.id,
+      committedAnswers: 0,
+      ink: null,
+      image: null,
+      contextBlocks: [],
+    };
+    // Child process places the submission and is killed mid-flight (SIGTERM
+    // = process termination while the provider request is in flight).
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnPiChild("runDurableConversationTurn", {
+      runId: turn.run.id,
+      dbPath,
+      input,
+      personal,
+    });
+    const exit = childExit(child);
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    expect(child.kill()).toBe(true);
+    const killed = await exit;
+    expect(killed.signal).toBe("SIGTERM");
+    fake.setHang(false);
+    fake.releaseHung();
+    // The actual interrupted state: one recorded, unsettled submission.
+    const subsBefore = submissionsOfRun(dbPath, turn.run.id);
+    expect(subsBefore).toHaveLength(1);
+    expect(subsBefore[0]!.status).toBe("placed");
+    expect(subsBefore[0]!.request_id).toBe(turn.run.id);
+    // Memory changes while the run is nonterminal.
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    const job = await fetchOwnJob(turn.run.id);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(turn.run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    // External inference is NOT exactly once: the killed request plus the
+    // resumed one — but both carry the admitted context A, never B.
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    const sysKilled = systemOf(fake.bodies()[bodiesBefore]!);
+    const sysRecovery = systemOf(fake.bodies()[bodiesBefore + 1]!);
+    expect(sysKilled).toContain(vA);
+    expect(sysKilled).not.toContain(vB);
+    expect(sysRecovery).toContain(vA);
+    expect(sysRecovery).not.toContain(vB);
+    // Exact submission identity preserved across the kill.
+    const subsAfter = submissionsOfRun(dbPath, turn.run.id);
+    expect(subsAfter).toHaveLength(1);
+    expect(subsAfter[0]!.id).toBe(subsBefore[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+    // Exactly one committed answer; duplicate delivery of the same job adds nothing.
+    expect(await answerCount(turn.run.id, owner)).toBe(1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    expect(await answerCount(turn.run.id, owner)).toBe(1);
+  }, 60_000);
+
+  it("R3a: native answer durably completed but PG finalization missing; memory edited; redelivery reuses the recorded answer with zero new provider calls", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R3A-${randomUUID().slice(0, 8)}`;
+    const vB = `R3B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R3 question",
+      conversation.id,
+    );
+    const binding = (await bindingOf(turn.run.id, owner))!;
+    const dbPath = join(workerCtx.piDurableDir, `${conversation.id}.sqlite`);
+    // Drive the native layer to full durable completion WITHOUT any PG write.
+    const native = await openNative(
+      dbPath,
+      await composedFor(owner, binding, "contextual_ask"),
+    );
+    const settled = await native.conversation
+      .submit(
+        {
+          type: "input",
+          content: JSON.stringify({
+            question: "R3 question",
+            documentTitle: "R3 lesson",
+            block,
+          }),
+          requestId: turn.run.id,
+        },
+        BACKGROUND_CONTEXT,
+      )
+      .then((s) => s.wait(BACKGROUND_CONTEXT));
+    expect(settled.status).toBe("done");
+    await native.conversation.commit(
+      (tx) => tx.entry(AssistantEntry, (settled as { answer: never }).answer),
+      BACKGROUND_CONTEXT,
+    );
+    await native.harness.close(BACKGROUND_CONTEXT);
+    const bodiesAfterNative = fake.bodies().length;
+    // PG is NOT terminal at the interruption boundary.
+    expect((await readRun(turn.run.id, owner)).status).toBe("queued");
+    // Memory changes before recovery.
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    const job = await fetchOwnJob(turn.run.id);
+    expect(job).not.toBeNull();
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(turn.run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("R3 question");
+    // The durably recorded answer is reused: no new provider call.
+    expect(fake.bodies().length).toBe(bodiesAfterNative);
+    expect(await answerCount(turn.run.id, owner)).toBe(1);
+    // Redelivery after success (same job object): still nothing new.
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect(fake.bodies().length).toBe(bodiesAfterNative);
+    expect((await readRun(turn.run.id, owner)).output?.text).toBe(
+      stored.output?.text,
+    );
+    expect(await answerCount(turn.run.id, owner)).toBe(1);
+  });
+
+  it("R3b: native settlement commits the answer entry with the run — recovery reuses it with no new provider call and no duplicate entry", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R3BA-${randomUUID().slice(0, 8)}`;
+    const vB = `R3BB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R3b question",
+      conversation.id,
+    );
+    const binding = (await bindingOf(turn.run.id, owner))!;
+    const dbPath = join(workerCtx.piDurableDir, `${conversation.id}.sqlite`);
+    // Settle the submission natively WITHOUT the worker's explicit entry
+    // re-commit: the run itself commits the answer entry durably.
+    const native = await openNative(
+      dbPath,
+      await composedFor(owner, binding, "contextual_ask"),
+    );
+    const settled = await native.conversation
+      .submit(
+        {
+          type: "input",
+          content: JSON.stringify({
+            question: "R3b question",
+            documentTitle: "R3b lesson",
+            block,
+          }),
+          requestId: turn.run.id,
+        },
+        BACKGROUND_CONTEXT,
+      )
+      .then((s) => s.wait(BACKGROUND_CONTEXT));
+    expect(settled.status).toBe("done");
+    await native.harness.close(BACKGROUND_CONTEXT); // no explicit entry commit
+    // Qualified native behavior: settlement and the assistant-entry commit are
+    // ONE durable boundary in pi-durable 1.8.0 — the entry is already there.
+    expect(entryCountOfKind(dbPath, "pi.assistant")).toBe(1);
+    const bodiesAfterNative = fake.bodies().length;
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleOwn(turn.run.id);
+    const stored = await readRun(turn.run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(fake.bodies().length).toBe(bodiesAfterNative); // recorded answer reused
+    // re-commit is a no-op: no duplicate entry
+    expect(entryCountOfKind(dbPath, "pi.assistant")).toBe(1);
+    expect(await answerCount(turn.run.id, owner)).toBe(1);
+  });
+
+  it("R4: a stale attempt cannot settle or publish on a nonterminal run owned by a newer attempt", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R4 question",
+      conversation.id,
+    );
+    // Attempt 1 claims the run and is interrupted mid-flight: the run stays
+    // NONTERMINAL with attempt = 1.
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const job = await fetchOwnJob(turn.run.id);
+    expect(job).not.toBeNull();
+    const controller = new AbortController();
+    const handling = handleDiagnosticJob(
+      workerCtx,
+      pseudoJob({ ...job!, retryCount: 1 }),
+      controller.signal,
+    ).catch((err: unknown) => err);
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    controller.abort();
+    await handling;
+    fake.setHang(false);
+    fake.releaseHung();
+    const mid = await readRun(turn.run.id, owner);
+    expect(mid.status).toBe("running");
+    expect(mid.attempt).toBe(1);
+    // The actual attempt fence, exercised while the run is nonterminal: a stale
+    // attempt (retryCount 0) cannot finalize it.
+    const staleWon = await withPrincipal(repo.db, principalOf(owner), (tx) =>
+      finalizeRun(workerCtx, tx, turn.run.id, "succeeded", null, {
+        jobId: mid.job_id,
+        jobRetryCount: 0,
+        requireClaim: true,
+      }),
+    );
+    expect(staleWon).toBe(false);
+    const after = await readRun(turn.run.id, owner);
+    expect(after.status).toBe("running");
+    expect(after.output).toBeNull();
+    expect(await answerCount(turn.run.id, owner)).toBe(0);
+  }, 60_000);
+
+  it("R5: cancellation of an executing personalized run — no terminal success or duplicate answer from a late attempt", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R5A-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      "R5 question",
+      conversation.id,
+    );
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const job = await fetchOwnJob(turn.run.id);
+    expect(job).not.toBeNull();
+    const controller = new AbortController();
+    const handling = handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      controller.signal,
+    ).catch((err: unknown) => err);
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    // Cancel while executing: the active job cannot be cancelled in pg-boss,
+    // so the run is flagged and the worker's poll aborts the provider request.
+    await requestCancelRun(repo, principalOf(owner), turn.run.id);
+    await waitFor(
+      async () => (await readRun(turn.run.id, owner)).status === "cancelled",
+      20_000,
+    );
+    fake.setHang(false);
+    fake.releaseHung();
+    await handling;
+    const stored = await readRun(turn.run.id, owner);
+    expect(stored.status).toBe("cancelled");
+    expect(stored.output).toBeNull();
+    expect(stored.error_code).toBeNull();
+    // Exactly one (aborted) provider call; the admitted context went to the
+    // in-flight request only; no answer was committed.
+    expect(fake.bodies().length).toBe(bodiesBefore + 1);
+    expect(systemOf(fake.bodies()[bodiesBefore]!)).toContain(vA);
+    expect(await answerCount(turn.run.id, owner)).toBe(0);
+    // A late duplicate delivery of the same job cannot publish a success.
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect(fake.bodies().length).toBe(bodiesBefore + 1);
+    expect((await readRun(turn.run.id, owner)).status).toBe("cancelled");
+    expect(await answerCount(turn.run.id, owner)).toBe(0);
+  }, 60_000);
+
+  it("R6a: standalone Ask recovery after process termination mid-submission keeps the admitted context and submission identity", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R6AA-${randomUUID().slice(0, 8)}`;
+    const vB = `R6AB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const { run } = await askTurn(owner, document, block.id, "R6a question");
+    const binding = (await bindingOf(run.id, owner))!;
+    const personal = await personalInputOf(owner, binding);
+    const dbPath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    const input = {
+      question: "R6a question",
+      documentTitle: "R6a lesson",
+      block,
+      ink: null,
+      image: null,
+      contextBlocks: [],
+    };
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnPiChild("runDurableAsk", {
+      runId: run.id,
+      dbPath,
+      input,
+      personal,
+    });
+    const exit = childExit(child);
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    expect(child.kill()).toBe(true);
+    await exit;
+    fake.setHang(false);
+    fake.releaseHung();
+    const subsBefore = submissionsOfRun(dbPath, run.id);
+    expect(subsBefore).toHaveLength(1);
+    expect(subsBefore[0]!.status).toBe("placed");
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleOwn(run.id);
+    const stored = await readRun(run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("R6a question");
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    const sysRecovery = systemOf(fake.bodies()[bodiesBefore + 1]!);
+    expect(sysRecovery).toContain(vA);
+    expect(sysRecovery).not.toContain(vB);
+    const subsAfter = submissionsOfRun(dbPath, run.id);
+    expect(subsAfter).toHaveLength(1);
+    expect(subsAfter[0]!.id).toBe(subsBefore[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+  }, 60_000);
+
+  it("R6b-i: document generation receives BOTH admitted documents in the actual provider-facing system context", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const userMarker = `DOCUSER-${randomUUID().slice(0, 8)}`;
+    const soulMarker = `DOCSOUL-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Profile ${userMarker}`, 0);
+    await setMemory(owner, "soul", `Persona ${soulMarker}`, 0);
+    const bodiesBefore = fake.bodies().length;
+    const { run } = await createRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+      100,
+      10,
+      { runType: "document_generation", prompt: "Explain energy conservation" },
+    );
+    const binding = await bindingOf(run.id, owner);
+    expect(binding).toEqual({
+      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      instructionsSha256: docContractSha,
+      user: { revision: 1 },
+      soul: { revision: 1 },
+    });
+    await handleOwn(run.id);
+    expect((await readRun(run.id, owner)).status).toBe("succeeded");
+    expect(fake.bodies().length).toBe(bodiesBefore + 1);
+    const system = systemOf(fake.bodies()[bodiesBefore]!);
+    expect(occurrences(system, userMarker)).toBe(1);
+    expect(occurrences(system, soulMarker)).toBe(1);
+    expect(system).toContain("Invariant rules");
+    expect(system).toContain("Write a focused scientific lesson"); // document-author skill
+    expect(occurrences(system, "<instructions>")).toBe(1);
+    const iSoul = system.indexOf('source="SOUL.md"');
+    const iUser = system.indexOf('source="USER.md"');
+    expect(iSoul).toBeGreaterThan(system.indexOf("<task-skill>"));
+    expect(iUser).toBeGreaterThan(iSoul);
+  });
+
+  it("R6b-ii: document generation recovers a pending native submission after process termination with the admitted context", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `R6DA-${randomUUID().slice(0, 8)}`;
+    const vB = `R6DB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { run } = await createRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+      100,
+      10,
+      { runType: "document_generation", prompt: "Explain energy conservation" },
+    );
+    const binding = (await bindingOf(run.id, owner))!;
+    const personal = await personalInputOf(owner, binding);
+    const dbPath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnPiChild("runDurableDocument", {
+      runId: run.id,
+      dbPath,
+      prompt: "Explain energy conservation",
+      personal,
+    });
+    const exit = childExit(child);
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    expect(child.kill()).toBe(true);
+    await exit;
+    fake.setHang(false);
+    fake.releaseHung();
+    const subsBefore = submissionsOfRun(dbPath, run.id);
+    expect(subsBefore).toHaveLength(1);
+    expect(subsBefore[0]!.status).toBe("placed");
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleOwn(run.id);
+    const stored = await readRun(run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    const sysRecovery = systemOf(fake.bodies()[bodiesBefore + 1]!);
+    expect(sysRecovery).toContain(vA);
+    expect(sysRecovery).not.toContain(vB);
+    expect(sysRecovery).toContain('source="SOUL.md"');
+    const subsAfter = submissionsOfRun(dbPath, run.id);
+    expect(subsAfter[0]!.id).toBe(subsBefore[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+    // Exactly one draft was stored for the run.
+    const draftRows = await asApp(
+      `SELECT count(*)::int AS n FROM app.documents WHERE owner_id = '${owner}' AND draft_ast IS NOT NULL`,
+      { "app.principal_id": owner },
+    );
+    expect(Number(draftRows[0]!["n"])).toBe(1);
+  }, 60_000);
 
   // ------------------------------------------------------------------
   // D. Cross-account isolation
@@ -1096,17 +2072,15 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     // Owner B has no revision 1 of its own: the same identity is foreign to B.
     await expect(
       resolvePersonalContext({ db: repo.db }, principalOf(ownerB), {
-        version: 1,
+        ...defaultBinding(askContractSha),
         user: { revision: 1 },
-        soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
       }),
     ).rejects.toMatchObject({ code: "CONTEXT_UNRESOLVABLE" });
     // Administrator principals read zero learner rows (FORCE RLS).
     await expect(
       resolvePersonalContext({ db: repo.db }, SYSTEM_ADMIN, {
-        version: 1,
+        ...defaultBinding(askContractSha),
         user: { revision: 1 },
-        soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
       }),
     ).rejects.toMatchObject({ code: "CONTEXT_UNRESOLVABLE" });
     // The owner resolves the same binding fine.
@@ -1114,9 +2088,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       { db: repo.db },
       principalOf(ownerA),
       {
-        version: 1,
+        ...defaultBinding(askContractSha),
         user: { revision: 1 },
-        soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
       },
     );
     expect(resolved.user).toBe("A secret profile");
@@ -1311,36 +2284,27 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       blockId: block.id,
     });
 
-    // Legacy run: admitted through the internal creator WITHOUT a binder, as
-    // pre-D1 code did — no personalContext in the request.
-    const legacyKey = randomUUID();
-    const legacy = await createRun(
-      repo,
-      principalOf(owner),
-      legacyKey,
-      MAX_RUN_SECONDS,
-      5,
-      100,
-      10,
-      {
-        runType: "contextual_ask",
-        documentId: document.id,
-        revisionId: document.revisionId,
-        blockId: block.id,
-        question: "Legacy turn",
-        conversationId: conversation.id,
-      },
-    );
-    expect(personalContextOfRequest(legacy.run.request)).toBeNull();
+    // Authentic legacy fixture via test-only SQL setup: a pre-D1 run request
+    // has NO personalContext own property (production admission now always
+    // derives one for personalized run types — this fixture simulates a row
+    // written by pre-D1 code).
+    const legacyRunId = await craftAskRun(owner, document, block.id, {
+      omitPersonalContext: true,
+      conversationId: conversation.id,
+      question: "Legacy turn",
+    });
+    const legacyStored = await readRun(legacyRunId, owner);
+    expect(hasPersonalContextField(legacyStored.request)).toBe(false);
+    expect(personalContextOfRequest(legacyStored.request)).toBeNull();
     // Pre-D1 admission also committed the question message in the same tx.
     await asApp(
       `INSERT INTO app.tutor_messages (conversation_id, owner_id, run_id, role, text)
-       VALUES ('${conversation.id}', '${owner}', '${legacy.run.id}', 'question', 'Legacy turn')`,
+       VALUES ('${conversation.id}', '${owner}', '${legacyRunId}', 'question', 'Legacy turn')`,
       { "app.principal_id": owner },
     );
     const bodiesBefore = fake.bodies().length;
-    await handleOwn(legacy.run.id);
-    expect((await readRun(legacy.run.id, owner)).status).toBe("succeeded");
+    await handleCrafted(legacyRunId);
+    expect((await readRun(legacyRunId, owner)).status).toBe("succeeded");
     const legacySystem = systemOf(fake.bodies()[bodiesBefore]!);
     expect(legacySystem).toContain("margin tutor"); // skill only
     expect(legacySystem).not.toContain("Invariant rules");
