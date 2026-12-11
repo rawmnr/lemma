@@ -773,7 +773,7 @@ export async function listOwnedTutorConversations(
           Buffer.byteLength(JSON.stringify(descriptor), "utf8") +
           (conversations.length > 0 ? 1 : 0);
         if (bytes + withComma > itemBudget) {
-          if (i + 1 < rows.length) hasMore = true;
+          hasMore = true;
           break;
         }
         bytes += withComma;

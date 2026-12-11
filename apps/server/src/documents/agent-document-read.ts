@@ -347,7 +347,10 @@ export async function readPublishedRevision(
       const budget =
         MAX_AGENT_READ_RESULT_BYTES -
         Buffer.byteLength(
-          JSON.stringify({ kind: "blocks", ...meta, blocks: [], next: null }),
+          JSON.stringify({
+            ok: true,
+            data: { kind: "blocks", ...meta, blocks: [], next: null },
+          }),
           "utf8",
         );
       const blocks = [];

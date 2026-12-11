@@ -339,6 +339,46 @@ describe.skipIf(!superUrl)(
         );
       });
 
+      it("continues after a byte-budget cut on the last fetched conversation", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const document = await seedDocument(owner, "漢".repeat(200));
+        const ids: string[] = [];
+        for (let index = 0; index < 36; index += 1) {
+          const second = String(index + 1).padStart(2, "0");
+          ids.push(
+            await seedConversation(
+              owner,
+              document,
+              `2026-01-01 00:00:${second}.000000+00`,
+            ),
+          );
+        }
+
+        const firstPage = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 36 },
+        );
+        expect(firstPage.conversations).toHaveLength(35);
+        expect(firstPage.next).not.toBeNull();
+
+        const secondPage = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 36, after: firstPage.next! },
+        );
+        expect(
+          secondPage.conversations.map((conversation) => conversation.id),
+        ).toEqual([ids[0]]);
+        expect(secondPage.next).toBeNull();
+        expect(
+          [...firstPage.conversations, ...secondPage.conversations]
+            .map((conversation) => conversation.id)
+            .sort(),
+        ).toEqual(ids.sort());
+      });
+
       it("narrows discovery to one document and keeps a null title for an absent revision", async () => {
         const owner = ownerId();
         await seedUser(owner);
@@ -373,8 +413,6 @@ describe.skipIf(!superUrl)(
         const owner = ownerId();
         await seedUser(owner);
         const doc = await seedDocument(owner, "Keyset");
-        // Same millisecond, different microseconds: a millisecond-truncated
-        // cursor would skip or duplicate one of them.
         const c1 = await seedConversation(
           owner,
           doc,

@@ -72,6 +72,7 @@ import {
   type AgentReadConversationInput,
 } from "@lemma/contracts";
 
+/** Trusted application context; each operation rechecks the account's current PostgreSQL role and disabled state. */
 export interface AgentReadContext {
   principal: Principal;
   db: AppDb;
@@ -164,7 +165,6 @@ async function authorize(context: AgentReadContext): Promise<void> {
     context.principal,
     async (tx) => {
       const result = await tx.execute(
-        // Account role and disabled state are rechecked from PostgreSQL, not session claims.
         sql`
           SELECT role, banned
           FROM public."user"

@@ -751,7 +751,9 @@ describe.skipIf(!superUrl)("agent document reads (real PostgreSQL)", () => {
         });
         if (page === null || page.kind !== "blocks")
           throw new Error("document disappeared");
-        expect(serializedBytes(page)).toBeLessThanOrEqual(32768);
+        expect(serializedBytes({ ok: true, data: page })).toBeLessThanOrEqual(
+          32768,
+        );
         pages.push(page);
         if (page.next === null) break;
         after = page.next;
