@@ -60,11 +60,15 @@ import {
  *
  * Trust boundary: `recordInferredEstimate` and
  * `recordDemonstratedObservation` are internal trusted operations — no
- * public HTTP route calls them. Demonstrated provenance additionally
+ * public HTTP route calls them, and both require a stable idempotency key
+ * (P2.0-A §11.8) so an agent-originated mutation never depends on the
+ * caller remembering to mint one. Demonstrated provenance additionally
  * requires a committed, learner-authored source resolved from
- * authoritative storage (a tutor question inside a succeeded turn); the
- * client labels nothing. Over HTTP a learner may only declare or correct
- * their own mastery, and the server assigns declared provenance.
+ * authoritative storage (a tutor question inside a succeeded turn) whose
+ * question text is non-empty — a handwritten-only turn is not qualified
+ * demonstrated evidence in this increment; the client labels nothing.
+ * Over HTTP a learner may only declare or correct their own mastery, and
+ * the server assigns declared provenance.
  *
  * Mutation protocol (identical to every graph mutation, via the shared
  * runMutation): account row FOR SHARE (disabled owners refused) → the
@@ -170,8 +174,13 @@ interface AdmissionContext {
  * inside the caller's transaction. Every cited run must belong to the owner
  * and have reached its successful terminal state; a demonstrated
  * observation additionally requires the committed learner-authored question
- * of the cited tutor turn. Nothing here trusts client labels, excerpts or
- * fabricated metadata.
+ * of the cited tutor turn — and that question must carry non-empty learner
+ * text: P1.2-D2 legitimately persists handwritten-only turns (empty text
+ * with ink/image/transcription attachments), and attachments are never
+ * independently demonstrated performance in this increment, so the question
+ * row's existence alone proves nothing. A turn with both text and
+ * attachments is admitted on its text. Nothing here trusts client labels,
+ * excerpts or fabricated metadata.
  */
 async function resolveAdmission(
   tx: DbExecutor,
@@ -216,6 +225,18 @@ async function resolveAdmission(
           422,
           "SOURCE_NOT_COMMITTED",
           "The cited tutor turn has no committed learner-authored question.",
+        );
+      }
+      // The admissible demonstrated evidence is the learner's submitted
+      // text, resolved from the authoritative row — never the existence of
+      // the row, and never the turn's attachments. A handwritten-only turn
+      // (empty question text, attachments only) cannot demonstrate mastery
+      // in this increment.
+      if (question.text.trim().length === 0) {
+        throw new ApiError(
+          422,
+          "SOURCE_NOT_TEXTUAL",
+          "The cited tutor turn carries no learner-authored question text; ink, image and transcription attachments are not qualified demonstrated evidence in this increment.",
         );
       }
     }
@@ -270,7 +291,11 @@ async function applyObservation(
   // proposal written against an outdated snapshot is revalidated against
   // the current authoritative state here (the policy sees what is true
   // now, not what the caller assumed), and a stale expected revision is a
-  // controlled conflict.
+  // controlled conflict. A materially contrary proposal always carries an
+  // expectedRevision (the demonstrated input contract requires it), so this
+  // check is the fence that keeps a delayed assessment from overwriting a
+  // newer explicit learner correction — even when the current state would
+  // still semantically permit the downgrade.
   const currentRow = await findMastery(tx, ownerId, admission.skillId);
   if (currentRow === null) {
     // resolveAdmission proved the skill exists one statement earlier.
@@ -360,7 +385,10 @@ async function applyObservation(
  * Records an agent inference about a skill (trusted internal operation).
  * An inference may establish an estimate for an unknown skill or revise an
  * existing inferred estimate; it is admitted as history against declared
- * or demonstrated estimates but never overwrites them.
+ * or demonstrated estimates but never overwrites them. The stable
+ * idempotency key is mandatory: an agent-originated mutation must not
+ * depend on the caller remembering to mint one (P2.0-A §11.8), and a
+ * run-less inference has no committed source to deduplicate on.
  */
 export async function recordInferredEstimate(
   repo: MasteryRepo,
@@ -388,7 +416,7 @@ export async function recordInferredEstimate(
         rationale: input.rationale,
         observation: { kind: "inference", estimate: input.estimate },
         expectedRevision: input.expectedRevision,
-        opKey: input.idempotencyKey ?? null,
+        opKey: input.idempotencyKey,
       }),
   );
   return finalizeMutation(result);
@@ -437,7 +465,13 @@ export async function recordLearnerDeclaration(
  * Records a demonstrated observation: an assessed learner performance
  * against a committed, learner-authored tutor question (trusted internal
  * operation, never exposed over public HTTP). Source ownership, run state
- * and learner authorship are resolved from authoritative storage.
+ * and learner authorship are resolved from authoritative storage, and the
+ * admitted textual evidence is the question's non-empty learner text — a
+ * handwritten-only turn is not qualified demonstrated evidence in this
+ * increment. A materially contrary claim must carry the expectedRevision
+ * it was computed against, so a stale assessment cannot overwrite a newer
+ * learner correction. The stable idempotency key is mandatory
+ * (P2.0-A §11.8).
  */
 export async function recordDemonstratedObservation(
   repo: MasteryRepo,
@@ -470,7 +504,7 @@ export async function recordDemonstratedObservation(
           contraryTarget: input.contrary?.targetState ?? null,
         },
         expectedRevision: input.expectedRevision,
-        opKey: input.idempotencyKey ?? null,
+        opKey: input.idempotencyKey,
       }),
   );
   return finalizeMutation(result);
@@ -715,10 +749,15 @@ function policyObservationOf(stored: MasteryObservation): PolicyObservation {
 
 /**
  * Verifies that the persisted projection equals the deterministic replay of
- * the observation ledger — the audit invariant of P2.0-B. Exposed as a
- * transport-free service operation only; there is no public rebuild
- * endpoint, and the projection is updated synchronously in every admission
- * transaction.
+ * the observation ledger — the audit invariant of P2.0-B. The ledger and the
+ * projection are read inside one REPEATABLE READ transaction, so both come
+ * from a single consistent snapshot: a mastery mutation that commits
+ * between the two reads can never be misreported as projection drift. The
+ * isolation is scoped to this audit transaction only — the database
+ * default stays READ COMMITTED, no lock is taken beyond the reads, and RLS
+ * still sees the transaction-local principal. Exposed as a transport-free
+ * service operation only; there is no public rebuild endpoint, and the
+ * projection is updated synchronously in every admission transaction.
  */
 export async function verifySkillMasteryProjection(
   repo: MasteryRepo,
@@ -726,42 +765,47 @@ export async function verifySkillMasteryProjection(
   skillId: string,
 ): Promise<MasteryProjectionMatch> {
   const id = requireUuid(skillId, "Skill id");
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const skill = await findSkill(tx, principal.id, id);
-    if (!skill) {
-      throw new ApiError(404, "NOT_FOUND", "Skill not found.");
-    }
-    const observations = await loadObservations(tx, principal.id, id);
-    const replayed = reconstructMastery(observations);
-    const persisted = projectionOf(
-      (await findMastery(tx, principal.id, id)) ?? synthesizedRow(id),
-    );
-    const reconstructed = {
-      state: replayed.estimate.state,
-      provenance: replayed.estimate.provenance,
-      supportingObservationId: replayed.supportingObservationId,
-      revision: replayed.revision,
-      lastDemonstratedAt: replayed.lastDemonstratedAt,
-    };
-    const matches =
-      persisted.state === reconstructed.state &&
-      persisted.provenance === reconstructed.provenance &&
-      persisted.supportingObservationId ===
-        reconstructed.supportingObservationId &&
-      persisted.revision === reconstructed.revision &&
-      (persisted.lastDemonstratedAt ?? null) ===
-        (reconstructed.lastDemonstratedAt ?? null);
-    return masteryProjectionMatchSchema.parse({
-      skillId: id,
-      matches,
-      reconstructed,
-      persisted: {
-        state: persisted.state,
-        provenance: persisted.provenance,
-        supportingObservationId: persisted.supportingObservationId,
-        revision: persisted.revision,
-        lastDemonstratedAt: persisted.lastDemonstratedAt,
-      },
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const skill = await findSkill(tx, principal.id, id);
+      if (!skill) {
+        throw new ApiError(404, "NOT_FOUND", "Skill not found.");
+      }
+      const observations = await loadObservations(tx, principal.id, id);
+      const replayed = reconstructMastery(observations);
+      const persisted = projectionOf(
+        (await findMastery(tx, principal.id, id)) ?? synthesizedRow(id),
+      );
+      const reconstructed = {
+        state: replayed.estimate.state,
+        provenance: replayed.estimate.provenance,
+        supportingObservationId: replayed.supportingObservationId,
+        revision: replayed.revision,
+        lastDemonstratedAt: replayed.lastDemonstratedAt,
+      };
+      const matches =
+        persisted.state === reconstructed.state &&
+        persisted.provenance === reconstructed.provenance &&
+        persisted.supportingObservationId ===
+          reconstructed.supportingObservationId &&
+        persisted.revision === reconstructed.revision &&
+        (persisted.lastDemonstratedAt ?? null) ===
+          (reconstructed.lastDemonstratedAt ?? null);
+      return masteryProjectionMatchSchema.parse({
+        skillId: id,
+        matches,
+        reconstructed,
+        persisted: {
+          state: persisted.state,
+          provenance: persisted.provenance,
+          supportingObservationId: persisted.supportingObservationId,
+          revision: persisted.revision,
+          lastDemonstratedAt: persisted.lastDemonstratedAt,
+        },
+      });
+    },
+    { isolationLevel: "repeatable read" },
+  );
 }

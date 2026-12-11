@@ -1,16 +1,17 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
+import { canonicalJson } from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
-import { createDb, createPool } from "../db/pool.js";
+import { createDb, createPool, type AppDb } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
-import type { Principal } from "../db/principal.js";
+import type { DbExecutor, Principal } from "../db/principal.js";
 import {
   getSkillMastery,
   recordDemonstratedObservation,
@@ -261,22 +262,95 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     return Number(result.rows[0]!["n"]);
   }
 
+  async function graphOperationCount(): Promise<number> {
+    const result = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.graph_operations WHERE owner_id = $1",
+      [ownerId],
+    );
+    return Number(result.rows[0]!["n"]);
+  }
+
+  async function masteryRowCountFor(skillId: string): Promise<number> {
+    const result = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.skill_mastery WHERE owner_id = $1 AND skill_id = $2",
+      [ownerId, skillId],
+    );
+    return Number(result.rows[0]!["n"]);
+  }
+
+  /**
+   * One legitimate ink attachment, exactly as `prepareAskAttachments`
+   * fingerprints and persists it: the snapshot content signature is the
+   * canonical JSON sha256, the summary carries the canonical bytes' digest
+   * and size, and the payload is the full signed snapshot.
+   */
+  function inkAttachment(
+    documentId: string,
+    revisionId: string,
+    blockId: string,
+  ): { summary: Record<string, unknown>; payload: Record<string, unknown> } {
+    const content = {
+      pageKey: {
+        documentId,
+        revisionId,
+        layoutId: "layout-1",
+        pageId: "page-1",
+      },
+      blocks: [blockId],
+      strokes: [
+        {
+          id: "stroke-1",
+          tool: "pen",
+          order: 0,
+          samples: [
+            [0.2, 0.3, 0, 0.5],
+            [0.4, 0.31, 16, 0.5],
+          ],
+        },
+      ],
+    };
+    const signature = createHash("sha256")
+      .update(canonicalJson(content), "utf8")
+      .digest("hex");
+    const payload = { ...content, signature };
+    const canonical = canonicalJson(payload);
+    return {
+      summary: {
+        kind: "ink",
+        mime: "application/json",
+        sha256: createHash("sha256").update(canonical, "utf8").digest("hex"),
+        sizeBytes: Buffer.byteLength(canonical, "utf8"),
+      },
+      payload,
+    };
+  }
+
   /**
    * Structural fixture: one committed tutor turn — the real persisted chain
    * (document generation run → document → revision → conversation →
    * contextual ask run → learner-authored question message), inserted as
    * the runtime role under the owner's principal. `status` controls the
-   * turn's terminal state.
+   * turn's terminal state. With `withInkAttachment` the fixture also
+   * persists the real multimodal shape of a P1.2-D2 turn: the run request
+   * carries the accepted ink attachment summary and `app.ask_attachments`
+   * holds the payload row, exactly as `createContextualAsk` commits them.
    */
   async function createTutorSource(
     owner = ownerId,
     status = "succeeded",
     question = "Why does a wing generate lift at a small angle of attack?",
+    withInkAttachment = false,
   ): Promise<{ runId: string; questionMessageId: string }> {
     const docRun = randomUUID();
     const turnRun = randomUUID();
     const revisionId = randomUUID();
     const conversationId = randomUUID();
+    const blockId = randomUUID();
+    const attachments = withInkAttachment
+      ? [inkAttachment(docRun, revisionId, blockId)]
+      : [];
     await asOwner(
       owner,
       `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request)
@@ -297,13 +371,24 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       owner,
       `INSERT INTO app.tutor_conversations (id, owner_id, document_id, revision_id, block_id)
        VALUES ($1, $2, $3, $4, $5)`,
-      [conversationId, owner, docRun, revisionId, randomUUID()],
+      [conversationId, owner, docRun, revisionId, blockId],
     );
+    const request =
+      attachments.length === 0
+        ? "{}"
+        : JSON.stringify({
+            documentId: docRun,
+            revisionId,
+            blockId,
+            question,
+            conversationId,
+            attachments: attachments.map((attachment) => attachment.summary),
+          });
     await asOwner(
       owner,
       `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request)
-       VALUES ($1, $2, 'contextual_ask', $3, $4, '{}'::jsonb)`,
-      [turnRun, owner, status, randomUUID()],
+       VALUES ($1, $2, 'contextual_ask', $3, $4, $5::jsonb)`,
+      [turnRun, owner, status, randomUUID(), request],
     );
     const message = await asOwner(
       owner,
@@ -311,6 +396,23 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
        VALUES ($1, $2, $3, 'question', $4) RETURNING id`,
       [conversationId, owner, turnRun, question],
     );
+    for (const attachment of attachments) {
+      await asOwner(
+        owner,
+        `INSERT INTO app.ask_attachments
+           (run_id, owner_id, kind, mime, sha256, size_bytes, payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [
+          turnRun,
+          owner,
+          String(attachment.summary["kind"]),
+          String(attachment.summary["mime"]),
+          String(attachment.summary["sha256"]),
+          Number(attachment.summary["sizeBytes"]),
+          JSON.stringify(attachment.payload),
+        ],
+      );
+    }
     return {
       runId: turnRun,
       questionMessageId: String(message.rows[0]!["id"]),
@@ -327,8 +429,74 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     outcome: "correct",
     autonomy: "independent",
     rationale: "The learner derived the criterion unprompted.",
+    idempotencyKey: randomUUID(),
     ...extra,
   });
+
+  /**
+   * A test-only AppDb wrapper for one deterministic interleaving: it parks
+   * the wrapped transaction right after the audit's ledger read (the one
+   * statement whose rows carry the observation columns), so a real mastery
+   * mutation can commit exactly between the audit's ledger read and its
+   * projection read. The database is the real production pool; only
+   * statement scheduling is controlled from the test. The gate detects the
+   * ledger read by its returned rows, so it silently never parks an audit
+   * of a skill with zero observations — every caller must seed at least
+   * one observation first, or the interleaving cannot happen.
+   */
+  function dbParkedAfterLedgerRead(
+    db: AppDb,
+    park: () => Promise<void>,
+  ): AppDb {
+    const isLedgerRead = (rows: unknown): boolean =>
+      Array.isArray(rows) &&
+      rows.length > 0 &&
+      typeof rows[0] === "object" &&
+      rows[0] !== null &&
+      "policy_version" in rows[0] &&
+      "seq" in rows[0];
+    const parkedTx = (tx: DbExecutor): DbExecutor =>
+      new Proxy(tx, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (prop !== "execute" || typeof value !== "function") {
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          }
+          const execute = (
+            value as (...args: unknown[]) => Promise<{
+              rows: unknown[];
+            }>
+          ).bind(target);
+          return async (...args: unknown[]) => {
+            const result = await execute(...args);
+            if (isLedgerRead(result.rows)) await park();
+            return result;
+          };
+        },
+      }) as DbExecutor;
+    return new Proxy(db, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (prop !== "transaction" || typeof value !== "function") {
+          return typeof value === "function"
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        }
+        const transaction = (
+          value as (
+            callback: (tx: DbExecutor) => Promise<unknown>,
+            ...config: unknown[]
+          ) => Promise<unknown>
+        ).bind(target);
+        return (
+          callback: (tx: DbExecutor) => Promise<unknown>,
+          ...config: unknown[]
+        ) => transaction(async (tx) => callback(parkedTx(tx)), ...config);
+      },
+    }) as AppDb;
+  }
 
   beforeAll(async () => {
     superClient = new Client({ connectionString: superUrl });
@@ -947,7 +1115,8 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       "SELECT count(*)::int AS n FROM app.graph_operations WHERE owner_id = $1",
       [ownerId],
     );
-    // A contrary claim against an unknown skill is rejected by the policy.
+    // A contrary claim against an unknown skill is rejected by the policy
+    // (the revision fence is satisfied, so the policy is what refuses).
     await expect(
       recordDemonstratedObservation(
         masteryRepo,
@@ -955,6 +1124,7 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
         demonstratedInput(skill["id"], source.runId, {
           outcome: "incorrect",
           contrary: { targetState: "partial" },
+          expectedRevision: 0,
           idempotencyKey: randomUUID(),
         }),
       ),
@@ -1378,7 +1548,8 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     expect(assisted.observation?.reason).toBe("assisted_no_downgrade");
     // A materially justified contradiction revises the estimate with its
     // justification recorded, and the prior demonstration stays in the
-    // ledger with its date.
+    // ledger with its date. The fence is satisfied: the assessment names
+    // the revision it was computed against (3, the current one).
     const contrarySource = await createTutorSource();
     const contrary = await recordDemonstratedObservation(
       masteryRepo,
@@ -1389,6 +1560,7 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
         rationale:
           "Material contrary evidence: the learner could not apply the effect to a levitating magnet scenario.",
         contrary: { targetState: "partial" },
+        expectedRevision: 3,
         idempotencyKey: randomUUID(),
       }),
     );
@@ -1403,6 +1575,334 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       String(skill["id"]),
     );
     expect(verification.matches).toBe(true);
+  });
+
+  it("rejects a delayed contrary assessment after a newer learner correction", async () => {
+    const skill = await createSkill("Explain the Ising transition");
+    await post(`/skills/${skill["id"]}/corrections`, {
+      estimate: "acquired",
+      expectedRevision: 0,
+      idempotencyKey: randomUUID(),
+    });
+    // A trusted assessment classifies material contrary evidence against
+    // revision 1 — but it is delayed, and the learner corrects again first.
+    const newer = await post(`/skills/${skill["id"]}/corrections`, {
+      estimate: "partial",
+      note: "On reflection I only partly follow the derivation.",
+      expectedRevision: 1,
+      idempotencyKey: randomUUID(),
+    });
+    expect(newer.status).toBe(200);
+    const source = await createTutorSource();
+    const ledgerBefore = await observationCountFor(String(skill["id"]));
+    // The stale proposal still names the revision it was computed against.
+    // The current state (partial/declared, revision 2) would semantically
+    // still permit the downgrade — the revision fence must refuse it
+    // anyway, or a stale assessment overwrites a newer learner correction.
+    await expect(
+      recordDemonstratedObservation(
+        masteryRepo,
+        principalOf(ownerId),
+        demonstratedInput(skill["id"], source.runId, {
+          outcome: "incorrect",
+          autonomy: "independent",
+          rationale:
+            "Assessment computed before the learner's newer correction.",
+          contrary: { targetState: "partial" },
+          expectedRevision: 1,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: "STALE_REVISION" });
+    // Nothing was recorded and the newer correction stands untouched.
+    expect(await observationCountFor(String(skill["id"]))).toBe(ledgerBefore);
+    const after = await get(`/skills/${skill["id"]}`);
+    expect(after.body["state"]).toBe("partial");
+    expect(after.body["provenance"]).toBe("declared");
+    expect(after.body["revision"]).toBe(2);
+    // A contrary claim that does not carry its expected revision at all is
+    // invalid input and never reaches the ledger.
+    await expect(
+      recordDemonstratedObservation(
+        masteryRepo,
+        principalOf(ownerId),
+        demonstratedInput(skill["id"], source.runId, {
+          outcome: "incorrect",
+          autonomy: "independent",
+          rationale: "Assessment with no revision fence at all.",
+          contrary: { targetState: "partial" },
+          expectedRevision: undefined,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    expect(await observationCountFor(String(skill["id"]))).toBe(ledgerBefore);
+    // A fresh contrary assessment carrying the current revision is admitted
+    // through the fence, and its retry replays without duplicating.
+    const key = randomUUID();
+    const fresh = await recordDemonstratedObservation(
+      masteryRepo,
+      principalOf(ownerId),
+      demonstratedInput(skill["id"], source.runId, {
+        outcome: "incorrect",
+        autonomy: "independent",
+        rationale:
+          "Fresh assessment against the current revision: the derivation stalled at the transfer-matrix step.",
+        contrary: { targetState: "partial" },
+        expectedRevision: 2,
+        idempotencyKey: key,
+      }),
+    );
+    expect(fresh.observation?.reason).toBe("contrary_revision");
+    expect(fresh.mastery.state).toBe("partial");
+    expect(fresh.mastery.provenance).toBe("demonstrated");
+    const replayedContrary = await recordDemonstratedObservation(
+      masteryRepo,
+      principalOf(ownerId),
+      demonstratedInput(skill["id"], source.runId, {
+        outcome: "incorrect",
+        autonomy: "independent",
+        rationale:
+          "Fresh assessment against the current revision: the derivation stalled at the transfer-matrix step.",
+        contrary: { targetState: "partial" },
+        expectedRevision: 2,
+        idempotencyKey: key,
+      }),
+    );
+    expect(replayedContrary.replayed).toBe(true);
+    expect(replayedContrary.observation?.id).toBe(fresh.observation?.id);
+    expect(await observationCountFor(String(skill["id"]))).toBe(3);
+  });
+
+  it("rejects a handwritten-only tutor turn as a demonstrated source", async () => {
+    const skill = await createSkill("Explain the Seebeck coefficient sign");
+    // The legitimate P1.2-D2 shape of a handwritten-only turn: a succeeded
+    // contextual ask whose committed learner question is empty because the
+    // submission was ink-only — the run request carries the accepted ink
+    // attachment summary and the payload row is persisted.
+    const source = await createTutorSource(ownerId, "succeeded", "", true);
+    const attachmentRows = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.ask_attachments WHERE run_id = $1",
+      [source.runId],
+    );
+    expect(Number(attachmentRows.rows[0]!["n"])).toBe(1);
+    const claimsBefore = await graphOperationCount();
+    // Attachments are never independently demonstrated performance in this
+    // increment: the empty learner text cannot produce demonstrated mastery.
+    await expect(
+      recordDemonstratedObservation(
+        masteryRepo,
+        principalOf(ownerId),
+        demonstratedInput(skill["id"], source.runId),
+      ),
+    ).rejects.toMatchObject({ status: 422, code: "SOURCE_NOT_TEXTUAL" });
+    // The rejection leaves the ledger, the projection and the operation
+    // log completely unchanged.
+    expect(await observationCountFor(String(skill["id"]))).toBe(0);
+    expect(await masteryRowCountFor(String(skill["id"]))).toBe(0);
+    expect(await graphOperationCount()).toBe(claimsBefore);
+    const projection = await get(`/skills/${skill["id"]}`);
+    expect(projection.body["state"]).toBe("unknown");
+    expect(projection.body["revision"]).toBe(0);
+
+    // A legitimate textual response is not excluded merely because the
+    // same turn also carried attachments: the learner's authored text is
+    // the admissible demonstrated source.
+    const textual = await createTutorSource(
+      ownerId,
+      "succeeded",
+      "Derive the sign of the Seebeck coefficient for an n-type conductor.",
+      true,
+    );
+    const admitted = await recordDemonstratedObservation(
+      masteryRepo,
+      principalOf(ownerId),
+      demonstratedInput(skill["id"], textual.runId),
+    );
+    expect(admitted.mastery.state).toBe("acquired");
+    expect(admitted.mastery.provenance).toBe("demonstrated");
+  });
+
+  it("audits the ledger and the projection from one consistent snapshot", async () => {
+    const skill = await createSkill(
+      "Explain the fractional quantum Hall effect",
+    );
+    await recordLearnerDeclaration(masteryRepo, principalOf(ownerId), {
+      skillId: skill["id"],
+      estimate: "partial",
+      idempotencyKey: randomUUID(),
+    });
+    // Park the audit right after its ledger read; while it is parked, a
+    // real mastery mutation commits; then the audit's projection read
+    // proceeds. The audit must report the consistent pre-mutation state —
+    // a concurrent committed mutation is never false projection drift.
+    let parked!: () => void;
+    let resume!: () => void;
+    const auditParked = new Promise<void>((resolve) => {
+      parked = resolve;
+    });
+    const resumeAudit = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const auditRepo: MasteryRepo = {
+      db: dbParkedAfterLedgerRead(masteryRepo.db, async () => {
+        parked();
+        await resumeAudit;
+      }),
+    };
+    const audit = verifySkillMasteryProjection(
+      auditRepo,
+      principalOf(ownerId),
+      String(skill["id"]),
+    );
+    await auditParked;
+    const mutation = await recordLearnerDeclaration(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "acquired",
+        idempotencyKey: randomUUID(),
+      },
+    );
+    expect(mutation.mastery.revision).toBe(2);
+    resume();
+    const during = await audit;
+    expect(during.matches).toBe(true);
+    expect(during.persisted.state).toBe("partial");
+    expect(during.persisted.revision).toBe(1);
+    // The committed post-mutation state is consistent as well.
+    const after = await verifySkillMasteryProjection(
+      masteryRepo,
+      principalOf(ownerId),
+      String(skill["id"]),
+    );
+    expect(after.matches).toBe(true);
+    expect(after.persisted.state).toBe("acquired");
+    expect(after.persisted.revision).toBe(2);
+  });
+
+  it("rejects blank rationales before persistence and preserves meaningful text", async () => {
+    const skill = await createSkill("Explain neutron moderation");
+    const claimsBefore = await graphOperationCount();
+    await expect(
+      recordInferredEstimate(masteryRepo, principalOf(ownerId), {
+        skillId: skill["id"],
+        estimate: "partial",
+        rationale: " \t ",
+        idempotencyKey: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    const source = await createTutorSource();
+    await expect(
+      recordDemonstratedObservation(
+        masteryRepo,
+        principalOf(ownerId),
+        demonstratedInput(skill["id"], source.runId, {
+          rationale: "  \u00a0 ",
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    // Controlled validation failures: nothing reached the ledger, the
+    // projection or the operation log.
+    expect(await observationCountFor(String(skill["id"]))).toBe(0);
+    expect(await masteryRowCountFor(String(skill["id"]))).toBe(0);
+    expect(await graphOperationCount()).toBe(claimsBefore);
+    // Meaningful space-padded text is preserved verbatim, never trimmed.
+    const result = await recordInferredEstimate(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "partial",
+        rationale: "  Reactor physics coursework.  ",
+        idempotencyKey: randomUUID(),
+      },
+    );
+    expect(result.observation?.rationale).toBe(
+      "  Reactor physics coursework.  ",
+    );
+  });
+
+  it("requires idempotency keys for agent-originated mutations and replays retries", async () => {
+    const skill = await createSkill("Explain beta decay spectra");
+    const claimsBefore = await graphOperationCount();
+    // Trusted agent-originated operations cannot depend on the caller
+    // remembering an idempotency identity: a missing key is invalid input
+    // before any transaction opens.
+    await expect(
+      recordInferredEstimate(masteryRepo, principalOf(ownerId), {
+        skillId: skill["id"],
+        estimate: "partial",
+        rationale: "Nuclear physics module.",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    const source = await createTutorSource();
+    await expect(
+      recordDemonstratedObservation(
+        masteryRepo,
+        principalOf(ownerId),
+        demonstratedInput(skill["id"], source.runId, {
+          idempotencyKey: undefined,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "VALIDATION_ERROR" });
+    expect(await observationCountFor(String(skill["id"]))).toBe(0);
+    expect(await graphOperationCount()).toBe(claimsBefore);
+    // A run-less inference has no source-level deduplication to fall back
+    // on: its retry safety is exactly the operation key, and a repeated
+    // valid operation replays without duplicating the observation.
+    const key = randomUUID();
+    const first = await recordInferredEstimate(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "partial",
+        rationale: "Nuclear physics module.",
+        idempotencyKey: key,
+      },
+    );
+    const retry = await recordInferredEstimate(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "partial",
+        rationale: "Nuclear physics module.",
+        idempotencyKey: key,
+      },
+    );
+    expect(retry.replayed).toBe(true);
+    expect(retry.observation?.id).toBe(first.observation?.id);
+    expect(await observationCountFor(String(skill["id"]))).toBe(1);
+    // The same replay guarantee holds for demonstrated observations, which
+    // remain independently protected by source-level deduplication.
+    const demonstratedKey = randomUUID();
+    const demonstrated = await recordDemonstratedObservation(
+      masteryRepo,
+      principalOf(ownerId),
+      demonstratedInput(skill["id"], source.runId, {
+        idempotencyKey: demonstratedKey,
+      }),
+    );
+    const demonstratedRetry = await recordDemonstratedObservation(
+      masteryRepo,
+      principalOf(ownerId),
+      demonstratedInput(skill["id"], source.runId, {
+        idempotencyKey: demonstratedKey,
+      }),
+    );
+    expect(demonstratedRetry.replayed).toBe(true);
+    expect(demonstratedRetry.observation?.id).toBe(
+      demonstrated.observation?.id,
+    );
+    expect(await observationCountFor(String(skill["id"]))).toBe(2);
+    // The explicit HTTP correction keeps its semantics: no key required.
+    const correction = await post(`/skills/${skill["id"]}/corrections`, {
+      estimate: "acquired",
+      expectedRevision: 2,
+    });
+    expect(correction.status).toBe(200);
   });
 
   it("normalizes a contract-valid empty note to no note", async () => {

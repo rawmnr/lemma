@@ -49,7 +49,11 @@ describe("mastery contracts: enums", () => {
   });
 
   it("an inference never targets unknown", () => {
-    const base = { skillId: SKILL_ID, rationale: "Engineering background." };
+    const base = {
+      skillId: SKILL_ID,
+      rationale: "Engineering background.",
+      idempotencyKey: RUN_ID,
+    };
     expect(
       masteryInferredInputSchema.safeParse({ ...base, estimate: "unknown" })
         .success,
@@ -67,12 +71,14 @@ describe("mastery contracts: enums", () => {
       outcome: "incorrect",
       autonomy: "independent",
       rationale: "The response contradicts the capability directly.",
+      idempotencyKey: RUN_ID,
     };
     expect(masteryDemonstratedInputSchema.safeParse(base).success).toBe(true);
     expect(
       masteryDemonstratedInputSchema.safeParse({
         ...base,
         contrary: { targetState: "not_acquired" },
+        expectedRevision: 1,
       }).success,
     ).toBe(true);
     for (const bad of ["acquired", "unknown", "partial ", ""]) {
@@ -90,6 +96,7 @@ describe("mastery contracts: enums", () => {
       skillId: SKILL_ID,
       source: { kind: "tutor_question", runId: RUN_ID },
       rationale: "Criterion met.",
+      idempotencyKey: RUN_ID,
     };
     expect(
       masteryDemonstratedInputSchema.safeParse({
@@ -124,6 +131,7 @@ describe("mastery contracts: source trust boundary", () => {
       outcome: "correct",
       autonomy: "independent",
       rationale: "Criterion met.",
+      idempotencyKey: RUN_ID,
     };
     expect(
       masteryDemonstratedInputSchema.safeParse({
@@ -164,6 +172,7 @@ describe("mastery contracts: source trust boundary", () => {
           skillId: SKILL_ID,
           estimate: "partial",
           rationale: "Background.",
+          idempotencyKey: RUN_ID,
           ...extra,
         }).success,
       ).toBe(false);
@@ -175,6 +184,7 @@ describe("mastery contracts: source trust boundary", () => {
         outcome: "correct",
         autonomy: "independent",
         rationale: "Criterion met.",
+        idempotencyKey: RUN_ID,
         provenance: "demonstrated",
       }).success,
     ).toBe(false);
@@ -222,7 +232,11 @@ describe("mastery contracts: storage-aligned text bounds", () => {
   const astral = "🜛"; // one astral code point: two UTF-16 units, one char_length
 
   it("bounds rationales by code points exactly as char_length does", () => {
-    const base = { skillId: SKILL_ID, estimate: "partial" as const };
+    const base = {
+      skillId: SKILL_ID,
+      estimate: "partial" as const,
+      idempotencyKey: RUN_ID,
+    };
     const ok = masteryInferredInputSchema.safeParse({
       ...base,
       rationale: "x".repeat(MAX_MASTERY_RATIONALE_LENGTH),
@@ -265,6 +279,7 @@ describe("mastery contracts: storage-aligned text bounds", () => {
           outcome: "correct",
           autonomy: "independent",
           rationale: bad,
+          idempotencyKey: RUN_ID,
         }).success,
       ).toBe(false);
       expect(
@@ -299,6 +314,7 @@ describe("mastery contracts: storage-aligned text bounds", () => {
         skillId: SKILL_ID,
         estimate: "partial",
         rationale: "",
+        idempotencyKey: RUN_ID,
       }).success,
     ).toBe(false);
     expect(
@@ -308,6 +324,7 @@ describe("mastery contracts: storage-aligned text bounds", () => {
         outcome: "correct",
         autonomy: "independent",
         rationale: "",
+        idempotencyKey: RUN_ID,
       }).success,
     ).toBe(false);
   });
@@ -421,5 +438,147 @@ describe("mastery contracts: shapes and cursor bounds", () => {
     expect(MAX_MASTERY_RATIONALE_LENGTH).toBe(2000);
     expect(MAX_MASTERY_CURSOR_LENGTH).toBe(64);
     expect(MASTERY_POLICY_VERSION).toBe("1");
+  });
+});
+
+describe("mastery contracts: maintainer-review remediation (PR #27)", () => {
+  const DEMONSTRATED_BASE = {
+    skillId: SKILL_ID,
+    source: { kind: "tutor_question", runId: RUN_ID },
+    outcome: "incorrect",
+    autonomy: "independent",
+    rationale: "The response materially contradicts the capability.",
+    idempotencyKey: RUN_ID,
+  };
+
+  it("a materially contrary observation requires its expected revision", () => {
+    // Without the fence, a stale assessment computed against an older
+    // projection could overwrite a newer explicit learner correction.
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        ...DEMONSTRATED_BASE,
+        contrary: { targetState: "partial" },
+      }).success,
+    ).toBe(false);
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        ...DEMONSTRATED_BASE,
+        contrary: { targetState: "partial" },
+        expectedRevision: 3,
+      }).success,
+    ).toBe(true);
+    // Ordinary demonstrations, inferences and corrections keep their
+    // existing revision behavior (optional except the HTTP correction).
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        ...DEMONSTRATED_BASE,
+        outcome: "correct",
+      }).success,
+    ).toBe(true);
+    expect(
+      masteryInferredInputSchema.safeParse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+        rationale: "Background.",
+        idempotencyKey: RUN_ID,
+      }).success,
+    ).toBe(true);
+    expect(
+      masteryCorrectionInputSchema.safeParse({ estimate: "partial" }).success,
+    ).toBe(false);
+  });
+
+  it("mandatory rationales must be non-blank and stay verbatim", () => {
+    for (const blank of [" ", "\t\n ", "\u00a0"]) {
+      expect(
+        masteryInferredInputSchema.safeParse({
+          skillId: SKILL_ID,
+          estimate: "partial",
+          rationale: blank,
+          idempotencyKey: RUN_ID,
+        }).success,
+      ).toBe(false);
+      expect(
+        masteryDemonstratedInputSchema.safeParse({
+          ...DEMONSTRATED_BASE,
+          outcome: "correct",
+          rationale: blank,
+        }).success,
+      ).toBe(false);
+    }
+    // The same mandatory field covers materially contradictory observations.
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        ...DEMONSTRATED_BASE,
+        contrary: { targetState: "partial" },
+        expectedRevision: 3,
+        rationale: "   ",
+      }).success,
+    ).toBe(false);
+    // Meaningful text is preserved verbatim, never trimmed or rewritten.
+    const padded = "  Justified by the committed tutor exchange.  ";
+    expect(
+      masteryInferredInputSchema.parse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+        rationale: padded,
+        idempotencyKey: RUN_ID,
+      }).rationale,
+    ).toBe(padded);
+    // Optional declaration notes stay optional, blank ones included.
+    expect(
+      masteryDeclarationInputSchema.safeParse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+        note: " ",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("agent-originated mutations require a stable idempotency key", () => {
+    expect(
+      masteryInferredInputSchema.safeParse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+        rationale: "Background.",
+      }).success,
+    ).toBe(false);
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        skillId: SKILL_ID,
+        source: { kind: "tutor_question", runId: RUN_ID },
+        outcome: "correct",
+        autonomy: "independent",
+        rationale: "Criterion met.",
+      }).success,
+    ).toBe(false);
+    expect(
+      masteryInferredInputSchema.safeParse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+        rationale: "Background.",
+        idempotencyKey: RUN_ID,
+      }).success,
+    ).toBe(true);
+    expect(
+      masteryDemonstratedInputSchema.safeParse({
+        ...DEMONSTRATED_BASE,
+        outcome: "correct",
+      }).success,
+    ).toBe(true);
+    // The explicit learner paths keep their existing semantics: the key
+    // stays optional for declarations and HTTP corrections.
+    expect(
+      masteryDeclarationInputSchema.safeParse({
+        skillId: SKILL_ID,
+        estimate: "partial",
+      }).success,
+    ).toBe(true);
+    expect(
+      masteryCorrectionInputSchema.safeParse({
+        estimate: "partial",
+        expectedRevision: 0,
+      }).success,
+    ).toBe(true);
   });
 });

@@ -24,9 +24,11 @@ import { graphCharLength, isValidGraphText } from "./graph.js";
  * that records the observation (an inference records `inferred`, a learner
  * correction records `declared`, and only the trusted assessment path can
  * record `demonstrated`, which additionally requires a committed,
- * learner-authored source resolved from authoritative storage). No input
- * contract carries an owner id; the server derives the owner from the
- * authenticated principal.
+ * learner-authored question with non-empty text resolved from authoritative
+ * storage). No input contract carries an owner id; the server derives the
+ * owner from the authenticated principal. The agent-originated inputs
+ * (inference, demonstration) require a stable idempotency key; the explicit
+ * learner inputs (declaration, HTTP correction) keep it optional.
  *
  * Text uses the same PostgreSQL-compatible well-formedness rule as the graph
  * (no NUL, no unpaired surrogates, never rewritten) and UUIDs are lowercased
@@ -92,12 +94,21 @@ const idempotencyKey = uuid;
  * count Unicode code points exactly as `char_length` does, and the
  * well-formedness rule rejects NUL and unpaired surrogates verbatim — so
  * every accepted value satisfies the migration's CHECK, and nothing is
- * truncated or rewritten.
+ * truncated or rewritten. A mandatory field (a rationale) must also be
+ * non-blank: whitespace-only justification is not a justification. The
+ * text itself is never trimmed or normalized — only measured.
  */
 function masteryTextField(max: number, label: string, required: boolean) {
   const base = required ? z.string().min(1).max(max) : z.string().max(max);
   return base.superRefine((value, ctx) => {
     if (value.length === 0) return;
+    if (required && value.trim().length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: `${label} must not be blank.`,
+      });
+      return;
+    }
     if (!isWellFormedText(value)) {
       ctx.addIssue({
         code: "custom",
@@ -158,7 +169,11 @@ export type MasteryRejectReason = z.infer<typeof masteryRejectReasonSchema>;
  * about a skill. The estimate is never `unknown` (an inference that reaches
  * no conclusion is not recorded), and `runId` optionally names the committed
  * run whose content produced the hypothesis for auditability and
- * source-level deduplication. Internal trusted operation only.
+ * source-level deduplication. Internal trusted operation only, and as an
+ * agent-originated mutation it requires a stable `idempotencyKey` minted
+ * once per logical operation (P2.0-A §11.8): a run-less inference has no
+ * committed source to deduplicate on, so the operation key is its only
+ * retry protection.
  */
 export const masteryInferredInputSchema = z
   .object({
@@ -170,7 +185,7 @@ export const masteryInferredInputSchema = z
       true,
     ),
     runId: uuid.optional(),
-    idempotencyKey: idempotencyKey.optional(),
+    idempotencyKey: idempotencyKey,
     expectedRevision: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -229,12 +244,19 @@ export type MasteryCorrectionInput = z.input<
  * P2.0-B is a committed tutor question (`role = 'question'`) inside a
  * tutor turn whose agent run reached its successful terminal state; the
  * server resolves the run, its ownership and the question message itself
- * from authoritative storage — the client labels nothing. An agent answer
- * is structurally not a citable source kind. `contrary` marks a materially
- * justified contradiction of the current capability (the trusted assessment
+ * from authoritative storage — the client labels nothing, and the admitted
+ * evidence is the learner's authored question *text*: a handwritten-only
+ * turn (empty text, ink/image/transcription attachments) is not qualified
+ * demonstrated evidence in this increment. An agent answer is structurally
+ * not a citable source kind. `contrary` marks a materially justified
+ * contradiction of the current capability (the trusted assessment
  * mechanism's classification; the policy validates it supports the
- * requested revision). Internal trusted operation only — never exposed over
- * public HTTP.
+ * requested revision) and — because it may revise the learner's estimate
+ * downward — it must carry the `expectedRevision` it was computed against,
+ * so a stale assessment can never overwrite a newer explicit learner
+ * correction. Internal trusted operation only — never exposed over public
+ * HTTP — and as an agent-originated mutation it requires a stable
+ * `idempotencyKey` minted once per logical operation (P2.0-A §11.8).
  */
 export const masteryDemonstratedInputSchema = z
   .object({
@@ -256,10 +278,20 @@ export const masteryDemonstratedInputSchema = z
       .strict()
       .optional(),
     assessmentRunId: uuid.optional(),
-    idempotencyKey: idempotencyKey.optional(),
+    idempotencyKey: idempotencyKey,
     expectedRevision: z.number().int().nonnegative().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((input, ctx) => {
+    if (input.contrary !== undefined && input.expectedRevision === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["expectedRevision"],
+        message:
+          "A materially contradictory observation requires the mastery revision it was computed against.",
+      });
+    }
+  });
 export type MasteryDemonstratedInput = z.input<
   typeof masteryDemonstratedInputSchema
 >;
