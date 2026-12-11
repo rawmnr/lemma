@@ -1186,6 +1186,22 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     });
     expect(putResponse.status).toBe(200);
     expect(putResponse.headers.get("cache-control")).toBe("no-store");
+    // Error responses carry it too — including auth rejections, which
+    // short-circuit in requireUser, and controlled 400/404s.
+    const badKind = await memoryApp.request("/api/memory/profile");
+    expect(badKind.status).toBe(400);
+    expect(badKind.headers.get("cache-control")).toBe("no-store");
+    const missing = await memoryApp.request("/api/memory/user/revisions/99999");
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("cache-control")).toBe("no-store");
+    currentSession = null;
+    try {
+      const unauthenticated = await memoryApp.request("/api/memory/user");
+      expect(unauthenticated.status).toBe(401);
+      expect(unauthenticated.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      currentSession = { id: ownerId, role: "learner" };
+    }
   });
 
   it("resolves a coherent bounded snapshot of both documents", async () => {
