@@ -4,6 +4,7 @@ import {
   graphConceptSchema,
   graphDomainSchema,
   graphSkillSchema,
+  isValidGraphText,
   MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NEIGHBORHOOD_SIZE,
   type GraphConcept,
@@ -499,6 +500,7 @@ export function decodeCursor(
     }
   }
   if (graphCharLength(value["norm"]) > expectation.maxNorm) return null;
+  if (!isValidGraphText(value["norm"])) return null;
   if (!CANONICAL_UUID_RE.test(value["id"].toLowerCase())) return null;
   return {
     ...(value["rank"] === undefined ? {} : { rank: value["rank"] as number }),

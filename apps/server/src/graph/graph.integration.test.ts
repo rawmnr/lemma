@@ -15,6 +15,8 @@ import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
 import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
+import { searchGraph } from "./graph-service.js";
+import type { GraphRepo } from "./store.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -1618,5 +1620,120 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
       ],
     });
     expect(cross.status).toBe(404);
+  });
+  it("rejects NUL and unpaired surrogates before any SQL runs", async () => {
+    const NUL = String.fromCharCode(0);
+    const loneHigh = String.fromCharCode(0xd800);
+    const loneLow = String.fromCharCode(0xdc00);
+
+    // Persisted fields: name, description, definition, aliases, capability,
+    // criterion. NUL would reach PostgreSQL as byte 0x00 (invalid byte
+    // sequence -> 500); unpaired surrogates would be silently stored as
+    // U+FFFD. Both must be controlled 400s instead.
+    const badName = await post("/domains", { name: `a${NUL}b` });
+    expect(badName.status).toBe(400);
+    const badDescription = await post("/domains", {
+      name: "Nul Probe Domain",
+      description: `a${NUL}b`,
+    });
+    expect(badDescription.status).toBe(400);
+    const badDefinition = await post("/concepts", {
+      name: "Nul Probe Concept",
+      definition: `a${NUL}b`,
+    });
+    expect(badDefinition.status).toBe(400);
+    const badAlias = await post("/concepts", {
+      name: "Nul Probe Alias",
+      definition: "Definition.",
+      aliases: [`a${NUL}b`],
+    });
+    expect(badAlias.status).toBe(400);
+    const badCapability = await post("/skills", {
+      capability: `a${NUL}b`,
+      criterion: "Criterion.",
+      depth: "foundational",
+    });
+    expect(badCapability.status).toBe(400);
+    const badCriterion = await post("/skills", {
+      capability: "Explain nul probes",
+      criterion: `a${NUL}b`,
+      depth: "foundational",
+    });
+    expect(badCriterion.status).toBe(400);
+    for (const bad of [loneHigh, loneLow]) {
+      const surrogateName = await post("/domains", { name: `a${bad}b` });
+      expect(surrogateName.status).toBe(400);
+      const surrogateDescription = await post("/domains", {
+        name: "Surrogate Probe Domain",
+        description: `a${bad}b`,
+      });
+      expect(surrogateDescription.status).toBe(400);
+    }
+
+    // Search text never reaches SQL (LIKE parameters would carry the NUL).
+    const nulSearch = await get(
+      `/search?kind=domain&q=${encodeURIComponent(`a${NUL}b`)}`,
+    );
+    expect(nulSearch.status).toBe(400);
+    expect(nulSearch.body["error"]).toBe("INVALID_REQUEST");
+    // A lone surrogate cannot be expressed in a URI query string (it has no
+    // UTF-8 encoding), so the service-level rule is exercised directly: the
+    // transport-free boundary refuses it the same way.
+    const repo: GraphRepo = { db: createDb(appPool) };
+    await expect(
+      searchGraph(
+        repo,
+        { id: ownerId, role: "learner" },
+        {
+          kind: "domain",
+          q: `a${loneHigh}b`,
+        },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+    // Cursor sort keys never reach SQL either.
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+    const id = randomUUID();
+    const nulCursor = await get(
+      `/search?kind=domain&q=probe&after=${encodeURIComponent(encode({ rank: 0, norm: `a${NUL}b`, id }))}`,
+    );
+    expect(nulCursor.status).toBe(400);
+    const surrogateCursor = await get(
+      `/search?kind=domain&q=probe&after=${encodeURIComponent(encode({ rank: 0, norm: `a${loneLow}b`, id }))}`,
+    );
+    expect(surrogateCursor.status).toBe(400);
+
+    // An invalid batch member fails the whole addition with nothing applied.
+    const counts = async () =>
+      asOwner(
+        ownerId,
+        "SELECT (SELECT count(*) FROM app.graph_domains WHERE owner_id = $1) AS domains, (SELECT count(*) FROM app.graph_concepts WHERE owner_id = $1) AS concepts",
+        [ownerId],
+      );
+    const before = await counts();
+    const batch = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [{ ref: "d", name: "Nul Batch Domain" }],
+      concepts: [
+        { ref: "c", name: "Nul Batch Concept", definition: `a${NUL}b` },
+      ],
+    });
+    expect(batch.status).toBe(400);
+    const after = await counts();
+    expect(after.rows).toEqual(before.rows);
+
+    // Valid international Unicode and scientific notation is preserved.
+    const valid = await post("/domains", {
+      name: "Café " + String.fromCodePoint(0x1f600) + " Ⅷ",
+    });
+    expect(valid.status).toBe(200);
+    const detail = await get(
+      `/domains/${(valid.body["domain"] as JsonBody)["id"]}`,
+    );
+    expect(detail.status).toBe(200);
+    expect((detail.body["domain"] as JsonBody)["name"]).toBe(
+      "Café " + String.fromCodePoint(0x1f600) + " Ⅷ",
+    );
   });
 });

@@ -444,3 +444,145 @@ describe("pgTextArrayBytes", () => {
     expect(pgTextArrayBytes(["x" + String.fromCharCode(9) + "y"])).toBe(7); // a real tab is quoted, not escaped
   });
 });
+
+// ---------------------------------------------------------------------------
+// Maintainer review remediation, second round (PR #26): PostgreSQL-compatible
+// text well-formedness. PostgreSQL text cannot store U+0000 and UTF-8 cannot
+// encode unpaired surrogates (the driver would silently replace them with
+// U+FFFD), so both are rejected verbatim at the contract boundary.
+// ---------------------------------------------------------------------------
+
+describe("PostgreSQL-compatible text well-formedness", () => {
+  const NUL = String.fromCharCode(0);
+  const loneHigh = String.fromCharCode(0xd800);
+  const loneLow = String.fromCharCode(0xdc00);
+
+  it("rejects NUL characters in every persisted text field", () => {
+    expect(
+      graphDomainCreateInputSchema.safeParse({ name: `a${NUL}b` }).success,
+    ).toBe(false);
+    expect(
+      graphDomainCreateInputSchema.safeParse({
+        name: "Domain",
+        description: `a${NUL}b`,
+      }).success,
+    ).toBe(false);
+    expect(
+      graphConceptCreateInputSchema.safeParse({
+        name: "Concept",
+        definition: `a${NUL}b`,
+      }).success,
+    ).toBe(false);
+    expect(
+      graphConceptCreateInputSchema.safeParse({
+        name: "Concept",
+        definition: "Definition.",
+        aliases: [`a${NUL}b`],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphSkillCreateInputSchema.safeParse({
+        capability: `a${NUL}b`,
+        criterion: "Criterion.",
+        depth: "foundational",
+      }).success,
+    ).toBe(false);
+    expect(
+      graphSkillCreateInputSchema.safeParse({
+        capability: "Capability.",
+        criterion: `a${NUL}b`,
+        depth: "foundational",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects unpaired surrogates (ill-formed UTF-16)", () => {
+    for (const bad of [loneHigh, loneLow, `a${loneHigh}b`, `a${loneLow}b`]) {
+      expect(
+        graphDomainCreateInputSchema.safeParse({ name: bad }).success,
+      ).toBe(false);
+      expect(
+        graphSkillCreateInputSchema.safeParse({
+          capability: bad,
+          criterion: "Criterion.",
+          depth: "foundational",
+        }).success,
+      ).toBe(false);
+      expect(
+        graphConceptCreateInputSchema.safeParse({
+          name: "Concept",
+          definition: bad,
+        }).success,
+      ).toBe(false);
+      expect(
+        graphDomainCreateInputSchema.safeParse({
+          name: "Domain",
+          description: bad,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it("rejects the same text inside atomic additions", () => {
+    const base = { idempotencyKey: uuid("c") };
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        domains: [{ ref: "d", name: `a${NUL}b` }],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        domains: [{ ref: "d", name: "Domain", description: `a${NUL}b` }],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        concepts: [{ ref: "c", name: "Concept", definition: `a${loneHigh}b` }],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        concepts: [
+          {
+            ref: "c",
+            name: "Concept",
+            definition: "Definition.",
+            aliases: [`a${loneLow}b`],
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        skills: [
+          {
+            ref: "s",
+            capability: `a${NUL}b`,
+            criterion: "Criterion.",
+            depth: "foundational",
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("preserves valid international Unicode and scientific notation", () => {
+    expect(
+      graphDomainCreateInputSchema.safeParse({
+        name: "Café " + String.fromCodePoint(0x1f600) + " Ⅷ",
+      }).success,
+    ).toBe(true);
+    expect(
+      graphSkillCreateInputSchema.safeParse({
+        capability: "Explain h-bar and x² in dW/dt notation",
+        criterion: "Writes énergie balance in own words",
+        depth: "advanced",
+      }).success,
+    ).toBe(true);
+  });
+});

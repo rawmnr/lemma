@@ -116,6 +116,29 @@ const uuid = z
   .uuid()
   .transform((value) => value.toLowerCase());
 /**
+ * PostgreSQL-compatible text well-formedness, the minimal rule every string
+ * the graph persists, searches or paginates on must satisfy: PostgreSQL
+ * `text` cannot store U+0000, and an unpaired UTF-16 surrogate cannot be
+ * encoded to UTF-8 (the driver would silently replace it with U+FFFD,
+ * mutating learner text). Failing values are rejected verbatim at the
+ * shared boundary — never replaced, stripped or truncated — so they can
+ * never reach SQL as an internal error or a silent mutation.
+ */
+export function isValidGraphText(value: string): boolean {
+  if (value.includes(String.fromCharCode(0))) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xdc00 && code <= 0xdfff) return false; // lone low surrogate
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false; // lone high
+      index += 1; // a well-formed pair advances as one code point
+    }
+  }
+  return true;
+}
+
+/**
  * One learner-facing text field whose value is also a search key, validated
  * against the storage contract end to end before any SQL runs:
  *  - the raw input bound is the published limit (UTF-16 code units);
@@ -132,6 +155,13 @@ function graphTextField(inputMax: number, normMax: number, label: string) {
     .min(1)
     .max(inputMax)
     .superRefine((value, ctx) => {
+      if (!isValidGraphText(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${label} must not contain NUL or unpaired surrogates.`,
+        });
+        return;
+      }
       const norm = normalizeGraphName(value);
       if (norm.length === 0) {
         ctx.addIssue({
@@ -167,8 +197,18 @@ const definition = z
   .string()
   .min(1)
   .max(MAX_GRAPH_DEFINITION_LENGTH)
+  .refine(isValidGraphText, {
+    message: "Definition must not contain NUL or unpaired surrogates.",
+  })
   .refine((value) => normalizeGraphName(value).length >= 1, {
     message: "Definition must contain a normalizable character.",
+  });
+/** A domain description: optional learner text with no normalized column. */
+const description = z
+  .string()
+  .max(MAX_GRAPH_DESCRIPTION_LENGTH)
+  .refine(isValidGraphText, {
+    message: "Description must not contain NUL or unpaired surrogates.",
   });
 const aliases = z
   .array(name)
@@ -243,9 +283,8 @@ export function pgTextArrayBytes(elements: readonly string[]): number {
 
 /**
  * Deterministic name normalization shared by the server and every client:
- * Unicode NFKC, JS toLowerCase (a simple case mapping — not full Unicode
- * case folding: "ß" does not become "ss" and the Greek final-sigma context
- * forms are not applied), whitespace collapsed to single spaces, trimmed.
+ * Unicode NFKC, JavaScript toLowerCase (a simple case mapping, not full
+ * Unicode case folding), whitespace collapsed to single spaces, trimmed.
  * The server stores this form in `*_norm` columns; it is a lookup key, not a
  * display string, and it never proves two nodes are the same.
  */
@@ -317,7 +356,7 @@ export type GraphSkill = z.infer<typeof graphSkillSchema>;
 export const graphDomainCreateInputSchema = z
   .object({
     name,
-    description: z.string().max(MAX_GRAPH_DESCRIPTION_LENGTH).optional(),
+    description: description.optional(),
     parentId: uuid.optional(),
     idempotencyKey: idempotencyKey.optional(),
   })
@@ -467,7 +506,7 @@ export const graphAdditionDomainSchema = z
   .object({
     ref: graphRef,
     name,
-    description: z.string().max(MAX_GRAPH_DESCRIPTION_LENGTH).optional(),
+    description: description.optional(),
     parentRef: graphRef.optional(),
     parentId: uuid.optional(),
   })

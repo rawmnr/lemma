@@ -19,6 +19,7 @@ import {
   graphSkillCreatedSchema,
   graphSkillCreateInputSchema,
   graphSkillDetailSchema,
+  isValidGraphText,
   MAX_GRAPH_CAPABILITY_LENGTH,
   MAX_GRAPH_NAME_LENGTH,
   MAX_GRAPH_PAGE_SIZE,
@@ -130,9 +131,12 @@ function graphFingerprint(kind: string, input: unknown): string {
 type MutationOutcome = Record<string, unknown> & { replayed?: boolean };
 
 /**
- * One owner-serialized graph mutation. The advisory lock is taken before any
- * row is touched, and every writer takes it first, so lock order is uniform
- * and no graph mutation can deadlock with another.
+ * One owner-serialized graph mutation. Lock acquisition order is uniform
+ * across every writer: the account row is taken with SELECT ... FOR SHARE
+ * (lockUserBanned, the disabled-owner refusal), then the owner-wide
+ * transaction-local advisory lock, then the idempotency claim and the graph
+ * rows, then the settle and commit — so no graph mutation can deadlock with
+ * another.
  */
 async function runMutation(
   repo: GraphRepo,
@@ -1004,6 +1008,13 @@ export async function searchGraph(
       400,
       "INVALID_REQUEST",
       `Search text must be at most ${MAX_GRAPH_QUERY_LENGTH} characters.`,
+    );
+  }
+  if (!isValidGraphText(query.q)) {
+    throw new ApiError(
+      400,
+      "INVALID_REQUEST",
+      "Search text must not contain NUL or unpaired surrogates.",
     );
   }
   const q = normalizeGraphName(query.q);
