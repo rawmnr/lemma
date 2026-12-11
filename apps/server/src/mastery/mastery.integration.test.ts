@@ -1405,6 +1405,20 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     expect(verification.matches).toBe(true);
   });
 
+  it("normalizes a contract-valid empty note to no note", async () => {
+    const skill = await createSkill("Explain the Seebeck effect");
+    const empty = await post(`/skills/${skill["id"]}/corrections`, {
+      estimate: "partial",
+      note: "",
+      expectedRevision: 0,
+      idempotencyKey: randomUUID(),
+    });
+    expect(empty.status).toBe(200);
+    const history = await get(`/skills/${skill["id"]}/observations`);
+    const observations = history.body["observations"] as JsonBody[];
+    expect(observations[0]!["rationale"]).toBeNull();
+  });
+
   it("lets a learner withdraw their estimate to unknown", async () => {
     const skill = await createSkill("Explain chiral anomalies");
     await post(`/skills/${skill["id"]}/corrections`, {

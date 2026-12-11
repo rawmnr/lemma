@@ -131,6 +131,15 @@ function projectionOf(row: MasteryRow): MasteryProjection {
   };
 }
 
+/**
+ * A declaration's optional note becomes the observation's rationale, with
+ * the contract-valid empty string normalized to no note: the migration
+ * accepts a NULL rationale for declarations but not a zero-length one.
+ */
+function noteRationale(note: string | undefined): string | null {
+  return note !== undefined && note.length > 0 ? note : null;
+}
+
 function estimateOf(row: MasteryRow): MasteryEstimate {
   if (row.revision === 0) return defaultEstimate();
   return { state: row.state, provenance: row.provenance };
@@ -415,7 +424,7 @@ export async function recordLearnerDeclaration(
         autonomy: null,
         proposedEstimate: input.estimate,
         contraryTarget: null,
-        rationale: input.note ?? null,
+        rationale: noteRationale(input.note),
         observation: { kind: "declaration", estimate: input.estimate },
         expectedRevision: input.expectedRevision,
         opKey: input.idempotencyKey ?? null,
@@ -497,7 +506,7 @@ export async function correctSkillMastery(
         autonomy: null,
         proposedEstimate: input.estimate,
         contraryTarget: null,
-        rationale: input.note ?? null,
+        rationale: noteRationale(input.note),
         observation: { kind: "declaration", estimate: input.estimate },
         expectedRevision: input.expectedRevision,
         opKey: input.idempotencyKey ?? null,
