@@ -4,12 +4,16 @@ import {
   graphAdditionInputSchema,
   graphConceptCreateInputSchema,
   graphDomainCreateInputSchema,
+  graphDomainPageSchema,
   graphRelationInputSchema,
+  graphSearchPageSchema,
   graphSkillCreateInputSchema,
   MAX_GRAPH_ADDITION_DOMAINS,
   MAX_GRAPH_ADDITION_RELATIONS,
+  MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NAME_LENGTH,
   normalizeGraphName,
+  pgTextArrayBytes,
 } from "./graph.js";
 
 const uuid = (n: string) =>
@@ -224,5 +228,219 @@ describe("atomic addition bounds and refs", () => {
       ],
     });
     expect(result.success).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Maintainer review remediation (PR #26): storage-aligned validation,
+// canonical uuid identities, cursor bound. Written against the reported
+// defects; each "rejects" assertion reproduced an acceptance on the
+// pre-remediation HEAD.
+// ---------------------------------------------------------------------------
+
+describe("storage-aligned text validation", () => {
+  it("rejects a name whose NFKC form exceeds the 200-character storage limit", () => {
+    // 67 U+FB03 ligatures normalize to 201 characters; 66 normalize to 198.
+    expect(
+      graphDomainCreateInputSchema.safeParse({ name: "ﬃ".repeat(67) }).success,
+    ).toBe(false);
+    expect(
+      graphDomainCreateInputSchema.safeParse({ name: "ﬃ".repeat(66) }).success,
+    ).toBe(true);
+  });
+
+  it("rejects capabilities and criteria whose NFKC form exceeds the storage limit", () => {
+    const over = {
+      capability: "ﬃ".repeat(167), // -> 501 normalized characters (limit 500)
+      criterion: "Names a thing.",
+      depth: "foundational" as const,
+    };
+    expect(graphSkillCreateInputSchema.safeParse(over).success).toBe(false);
+    const edge = {
+      capability: "ﬃ".repeat(166), // -> 498 normalized characters
+      criterion: "Names a thing.",
+      depth: "foundational" as const,
+    };
+    expect(graphSkillCreateInputSchema.safeParse(edge).success).toBe(true);
+  });
+
+  it("rejects a whitespace-only success criterion", () => {
+    expect(
+      graphSkillCreateInputSchema.safeParse({
+        capability: "Explain whitespace criteria",
+        criterion: "   ",
+        depth: "foundational",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("rejects aliases beyond the SQL byte ceiling and accepts the exact boundary", () => {
+    const over = {
+      name: "PSF",
+      definition: "Point spread function",
+      aliases: Array.from({ length: 8 }, () => "物".repeat(200)),
+    };
+    expect(graphConceptCreateInputSchema.safeParse(over).success).toBe(false);
+    // 8 x 166 CJK characters = 3993 stored bytes, under the 4000 ceiling.
+    const edge = {
+      name: "PSF",
+      definition: "Point spread function",
+      aliases: Array.from({ length: 8 }, () => "物".repeat(166)),
+    };
+    expect(graphConceptCreateInputSchema.safeParse(edge).success).toBe(true);
+  });
+
+  it("rejects the same invalid values inside atomic additions", () => {
+    const base = { idempotencyKey: uuid("c") };
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        domains: [{ ref: "d", name: "ﬃ".repeat(67) }],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        skills: [
+          {
+            ref: "s",
+            capability: "Explain additions",
+            criterion: "   ",
+            depth: "foundational",
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      graphAdditionInputSchema.safeParse({
+        ...base,
+        concepts: [
+          {
+            ref: "c",
+            name: "Concept",
+            definition: "Definition.",
+            aliases: Array.from({ length: 8 }, () => "物".repeat(200)),
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps accepting maximum-length legitimate international text", () => {
+    expect(
+      graphDomainCreateInputSchema.safeParse({ name: "物".repeat(200) })
+        .success,
+    ).toBe(true);
+    expect(
+      graphConceptCreateInputSchema.safeParse({
+        name: "概念",
+        definition: "定".repeat(2000),
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("canonical uuid identities", () => {
+  it("lowercases uuid inputs at the shared boundary", () => {
+    const parsed = graphRelationInputSchema.parse({
+      kind: "association",
+      conceptAId: "AB111111-1111-4111-8111-111111111111",
+      conceptBId: "aA222222-2222-4222-8222-222222222222",
+    });
+    expect(parsed).toEqual({
+      kind: "association",
+      conceptAId: "ab111111-1111-4111-8111-111111111111",
+      conceptBId: "aa222222-2222-4222-8222-222222222222",
+    });
+  });
+
+  it("canonicalizes node parents, batch parents and endpoints alike", () => {
+    const upper = "AB111111-1111-4111-8111-111111111111";
+    const domain = graphDomainCreateInputSchema.parse({
+      name: "Domain",
+      parentId: upper,
+      idempotencyKey: "CD333333-3333-4333-8333-333333333333",
+    });
+    expect(domain.parentId).toBe("ab111111-1111-4111-8111-111111111111");
+    expect(domain.idempotencyKey).toBe("cd333333-3333-4333-8333-333333333333");
+    const addition = graphAdditionInputSchema.parse({
+      idempotencyKey: "CD333333-3333-4333-8333-333333333333",
+      domains: [{ ref: "d", name: "Child", parentId: upper }],
+      relations: [
+        { kind: "domain_concept", domainId: upper, conceptId: upper },
+      ],
+    });
+    expect(addition.domains[0]!.parentId).toBe(
+      "ab111111-1111-4111-8111-111111111111",
+    );
+    expect(addition.relations[0]).toEqual({
+      kind: "domain_concept",
+      domainId: "ab111111-1111-4111-8111-111111111111",
+      conceptId: "ab111111-1111-4111-8111-111111111111",
+    });
+  });
+});
+
+describe("pagination cursor bound", () => {
+  it("accepts a server-sized cursor for a maximum-length skill capability", () => {
+    // A 500-character ASCII capability_norm encodes to a 752-character
+    // base64url cursor; the response contract must accept it.
+    expect(
+      graphSearchPageSchema.safeParse({
+        candidates: [],
+        nextAfter: "A".repeat(752),
+      }).success,
+    ).toBe(true);
+  });
+
+  it("accepts cursors up to the derived maximum and rejects longer ones", () => {
+    const max = "A".repeat(MAX_GRAPH_CURSOR_LENGTH);
+    expect(
+      graphSearchPageSchema.safeParse({ candidates: [], nextAfter: max })
+        .success,
+    ).toBe(true);
+    expect(
+      graphDomainPageSchema.safeParse({ domains: [], nextAfter: max }).success,
+    ).toBe(true);
+    expect(
+      graphSearchPageSchema.safeParse({ candidates: [], nextAfter: `${max}A` })
+        .success,
+    ).toBe(false);
+    expect(
+      graphDomainPageSchema.safeParse({ domains: [], nextAfter: `${max}A` })
+        .success,
+    ).toBe(false);
+  });
+});
+
+describe("pgTextArrayBytes", () => {
+  // Expected byte counts verified against a real PostgreSQL 18 array output:
+  // SELECT octet_length(ARRAY[...]::text) — see the graph integration suite
+  // for the end-to-end differential assertion.
+  it("counts empty and bare elements", () => {
+    expect(pgTextArrayBytes([])).toBe(2); // {}
+    expect(pgTextArrayBytes(["ab"])).toBe(4); // {ab}
+    expect(pgTextArrayBytes(["café", "😀", "x\\ty"])).toBe(20);
+  });
+
+  it("counts quoting and escaping exactly as array_out does", () => {
+    expect(pgTextArrayBytes(["null", "Null", "nUlL", "ab"])).toBe(25);
+    expect(
+      pgTextArrayBytes([
+        "NULL",
+        "a b",
+        'x"y',
+        "p\\q",
+        "",
+        " pad ",
+        "a,b",
+        "{",
+        "}",
+        "ab",
+        " ",
+        "\n",
+      ]),
+    ).toBe(63);
+    expect(pgTextArrayBytes(["x" + String.fromCharCode(9) + "y"])).toBe(7); // a real tab is quoted, not escaped
   });
 });

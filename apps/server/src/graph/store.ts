@@ -1,8 +1,10 @@
 import { sql } from "drizzle-orm";
 import {
+  graphCharLength,
   graphConceptSchema,
   graphDomainSchema,
   graphSkillSchema,
+  MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NEIGHBORHOOD_SIZE,
   type GraphConcept,
   type GraphDomain,
@@ -308,7 +310,12 @@ export async function conceptHasFoundationalSkill(
   return result.rows[0]?.["ok"] === true;
 }
 
-/** Owner-scoped existence check for a set of node ids, used by the addition. */
+/**
+ * Owner-scoped existence check for a set of node ids, used by the addition.
+ * Ids are compared case-insensitively (PostgreSQL uuid semantics): the
+ * database returns canonical lowercase strings, and an id that reached this
+ * layer in any other casing still names the same node.
+ */
 async function firstMissingId(
   tx: DbExecutor,
   table: "graph_domains" | "graph_concepts" | "graph_skills",
@@ -320,9 +327,11 @@ async function firstMissingId(
     SELECT id FROM app.${sql.raw(table)}
     WHERE owner_id = ${ownerId} AND id = ANY(${sql.param([...ids])}::uuid[])
   `);
-  const found = new Set(result.rows.map((row) => String(row["id"])));
+  const found = new Set(
+    result.rows.map((row) => String(row["id"]).toLowerCase()),
+  );
   for (const id of ids) {
-    if (!found.has(id)) return id;
+    if (!found.has(id.toLowerCase())) return id;
   }
   return null;
 }
@@ -418,11 +427,46 @@ export interface GraphCursor {
   id: string;
 }
 
+/** What the calling operation expects a cursor to look like. */
+export type CursorExpectation =
+  | {
+      /** Listing cursors carry no rank. */
+      mode: "listing";
+      /** The largest normalized sort key the kind can store, in code points. */
+      maxNorm: number;
+    }
+  | {
+      /** Search cursors must carry a rank within the kind's range. */
+      mode: "search";
+      maxRank: number;
+      /** The largest normalized sort key the kind can store, in code points. */
+      maxNorm: number;
+    };
+
+/** Matches the canonical (lowercase) uuid text form; inputs are lowercased first. */
+const CANONICAL_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 export function encodeCursor(cursor: GraphCursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
-export function decodeCursor(after: string): GraphCursor | null {
+/**
+ * Decodes and validates one incoming cursor against the calling operation's
+ * expectation, before any SQL runs: encoded size within the published
+ * contract bound, decodable structure, canonical-able uuid id, norm within
+ * the kind's storage bound, and the expected pagination mode (rank present
+ * for search and within the kind's rank range, absent for listing). Any
+ * deviation returns null so the caller rejects with a controlled 400 — a
+ * malformed cursor must never reach the database.
+ */
+export function decodeCursor(
+  after: string,
+  expectation: CursorExpectation,
+): GraphCursor | null {
+  if (after.length === 0 || after.length > MAX_GRAPH_CURSOR_LENGTH) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(after, "base64url").toString("utf8"));
@@ -445,10 +489,21 @@ export function decodeCursor(after: string): GraphCursor | null {
   ) {
     return null;
   }
+  if (expectation.mode === "listing" && value["rank"] !== undefined) {
+    return null;
+  }
+  if (expectation.mode === "search") {
+    if (value["rank"] === undefined) return null;
+    if (value["rank"] < 0 || value["rank"] > expectation.maxRank) {
+      return null;
+    }
+  }
+  if (graphCharLength(value["norm"]) > expectation.maxNorm) return null;
+  if (!CANONICAL_UUID_RE.test(value["id"].toLowerCase())) return null;
   return {
-    ...(value["rank"] === undefined ? {} : { rank: value["rank"] }),
+    ...(value["rank"] === undefined ? {} : { rank: value["rank"] as number }),
     norm: value["norm"],
-    id: value["id"],
+    id: value["id"].toLowerCase(),
   };
 }
 

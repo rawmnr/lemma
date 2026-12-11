@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import type { z } from "zod";
 import {
   canonicalConceptPair,
   canonicalJson,
@@ -18,6 +19,8 @@ import {
   graphSkillCreatedSchema,
   graphSkillCreateInputSchema,
   graphSkillDetailSchema,
+  MAX_GRAPH_CAPABILITY_LENGTH,
+  MAX_GRAPH_NAME_LENGTH,
   MAX_GRAPH_PAGE_SIZE,
   MAX_GRAPH_QUERY_LENGTH,
   normalizeGraphName,
@@ -43,6 +46,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { firstZodIssueMessage } from "../http/errors.js";
 import { lockUserBanned } from "../worker/lifecycle.js";
 import {
   associationsOfConcept,
@@ -78,6 +82,7 @@ import {
   searchSkills,
   settleGraphOperation,
   skillsOfConcept,
+  type CursorExpectation,
   type GraphCursor,
   type GraphRepo,
 } from "./store.js";
@@ -187,7 +192,28 @@ function requireUuid(id: string, what: string): string {
   if (!UUID_RE.test(id)) {
     throw new ApiError(400, "INVALID_REQUEST", `${what} must be a uuid.`);
   }
-  return id;
+  // PostgreSQL compares uuids case-insensitively and stores the canonical
+  // lowercase text form; the service speaks that same canonical identity.
+  return id.toLowerCase();
+}
+
+/**
+ * Parses raw input against a shared contract schema at the transport-free
+ * boundary and converts a schema failure into a controlled 400 validation
+ * error (the HTTP layer's parseBody reports the same shape), so a caller
+ * that bypasses the routes — a future owner-scoped agent tool — can never
+ * turn invalid text into an internal error.
+ */
+function parseInput<S extends z.ZodType>(schema: S, raw: unknown): z.output<S> {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ApiError(
+      400,
+      "VALIDATION_ERROR",
+      firstZodIssueMessage(parsed.error.issues, "input"),
+    );
+  }
+  return parsed.data;
 }
 
 function normalizedAliases(aliases: readonly string[] | undefined): {
@@ -210,7 +236,7 @@ export async function createDomain(
   principal: Principal,
   raw: unknown,
 ): Promise<GraphDomainCreated> {
-  const input = graphDomainCreateInputSchema.parse(raw);
+  const input = parseInput(graphDomainCreateInputSchema, raw);
   const result = await runMutation(
     repo,
     principal,
@@ -242,7 +268,7 @@ export async function addConcept(
   principal: Principal,
   raw: unknown,
 ): Promise<GraphConceptCreated> {
-  const input = graphConceptCreateInputSchema.parse(raw);
+  const input = parseInput(graphConceptCreateInputSchema, raw);
   const result = await runMutation(
     repo,
     principal,
@@ -268,7 +294,7 @@ export async function addSkill(
   principal: Principal,
   raw: unknown,
 ): Promise<GraphSkillCreated> {
-  const input = graphSkillCreateInputSchema.parse(raw);
+  const input = parseInput(graphSkillCreateInputSchema, raw);
   const result = await runMutation(
     repo,
     principal,
@@ -299,7 +325,7 @@ export async function addRelation(
   principal: Principal,
   raw: unknown,
 ): Promise<GraphRelationCreated> {
-  const input = graphRelationInputSchema.parse(raw);
+  const input = parseInput(graphRelationInputSchema, raw);
   const result = await runMutation(
     repo,
     principal,
@@ -509,7 +535,7 @@ export async function applyGraphAddition(
   principal: Principal,
   raw: unknown,
 ): Promise<GraphAdditionResult> {
-  const input = graphAdditionInputSchema.parse(raw);
+  const input = parseInput(graphAdditionInputSchema, raw);
   const result = await runMutation(
     repo,
     principal,
@@ -902,9 +928,12 @@ function collectExistingIds(
 // Retrieval
 // ---------------------------------------------------------------------------
 
-function parseCursor(after: string | null | undefined): GraphCursor | null {
+function parseCursor(
+  after: string | null | undefined,
+  expectation: CursorExpectation,
+): GraphCursor | null {
   if (after === undefined || after === null || after === "") return null;
-  const cursor = decodeCursor(after);
+  const cursor = decodeCursor(after, expectation);
   if (cursor === null) {
     throw new ApiError(400, "INVALID_REQUEST", "Pagination cursor is invalid.");
   }
@@ -936,7 +965,10 @@ export async function listDomains(
     query.parentId === undefined || query.parentId === null
       ? null
       : requireUuid(query.parentId, "Parent domain id");
-  const after = parseCursor(query.after);
+  const after = parseCursor(query.after, {
+    mode: "listing",
+    maxNorm: MAX_GRAPH_NAME_LENGTH,
+  });
   const limit = parseLimit(query.limit, MAX_GRAPH_PAGE_SIZE);
   return withPrincipal(repo.db, principal, async (tx) => {
     const page = await listDomainPage(tx, principal.id, {
@@ -982,7 +1014,15 @@ export async function searchGraph(
       "Search text must contain a normalizable character.",
     );
   }
-  const after = parseCursor(query.after);
+  const labels = MATCH_LABELS[query.kind];
+  const after = parseCursor(query.after, {
+    mode: "search",
+    maxRank: labels.length - 1,
+    maxNorm:
+      query.kind === "skill"
+        ? MAX_GRAPH_CAPABILITY_LENGTH
+        : MAX_GRAPH_NAME_LENGTH,
+  });
   const limit = parseLimit(query.limit, DEFAULT_SEARCH_LIMIT);
   return withPrincipal(repo.db, principal, async (tx) => {
     const page =
@@ -991,7 +1031,6 @@ export async function searchGraph(
         : query.kind === "concept"
           ? await searchConcepts(tx, principal.id, { q, after, limit })
           : await searchSkills(tx, principal.id, { q, after, limit });
-    const labels = MATCH_LABELS[query.kind];
     const candidates = page.rows.map((row) => {
       const match = labels[Number(row["rank"])]!;
       if (query.kind === "domain") {

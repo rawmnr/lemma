@@ -14,11 +14,19 @@ import { z } from "zod";
  * prerequisite, symmetric concept association); there is no generic edge type.
  *
  * Search-before-create is a client workflow over these contracts: names and
- * aliases are normalized deterministically (NFKC, case-folded, whitespace
+ * aliases are normalized deterministically (NFKC, lowercased, whitespace
  * collapsed) so the server can offer bounded, stably ordered candidates, and
  * the caller decides to reuse an existing id or deliberately propose a
  * distinct node. Similar text is a candidate signal, never proof of
  * equivalence, so nothing here merges or deduplicates automatically.
+ *
+ * Node ids are UUIDs with one canonical identity: every id in a request is
+ * lowercased at this shared boundary, so ownership checks, batch references,
+ * self-edge detection, association ordering and idempotency fingerprints all
+ * see the same identity whatever casing the client sent, matching
+ * PostgreSQL's canonical uuid text form. Pagination cursors are opaque
+ * server artifacts bounded by MAX_GRAPH_CURSOR_LENGTH; a request carrying a
+ * cursor that is not exactly a server-shaped cursor is rejected.
  *
  * Depth classifies what a skill's capability asks of the learner
  * (foundational/intermediate/advanced); it is not mastery and nothing in this
@@ -53,6 +61,32 @@ export const MAX_GRAPH_PAGE_SIZE = 100;
 export const MAX_GRAPH_NEIGHBORHOOD_SIZE = 200;
 /** Longest accepted search text. */
 export const MAX_GRAPH_QUERY_LENGTH = 200;
+/**
+ * Storage ceiling the migration places on the concept alias arrays:
+ * CHECK (octet_length(aliases::text) <= 4000 AND octet_length(aliases_norm::text) <= 4000).
+ */
+export const MAX_GRAPH_ALIASES_BYTES = 4_000;
+/**
+ * Bound on one encoded pagination cursor, derived worst-case end to end so
+ * that every server-generated cursor is accepted by both the response and
+ * the request contracts:
+ *  - the cursor's normalized sort key is at most MAX_GRAPH_CAPABILITY_LENGTH
+ *    code points (the largest *_norm column a cursor sorts over, enforced by
+ *    the migration's char_length CHECK and re-validated by the input
+ *    contracts' normalized-length rule);
+ *  - one code point costs at most six JSON bytes: a BMP control character
+ *    escapes to \u00XX (six ASCII bytes), while a raw astral code point costs
+ *    four bytes and a quote or backslash two;
+ *  - the fixed envelope {"rank":3,"norm":"","id":""} (36-character uuid) is
+ *    64 ASCII bytes, the larger of the listing and search forms;
+ *  - base64url emits four characters per three bytes.
+ * A 500-character ASCII capability_norm encodes to a 752-character cursor;
+ * the reachable worst case (a 500-code-point norm of control characters) is
+ * 4088, exactly the bound.
+ */
+const CURSOR_ENVELOPE_BYTES = 64;
+export const MAX_GRAPH_CURSOR_LENGTH =
+  4 * Math.ceil((CURSOR_ENVELOPE_BYTES + 6 * MAX_GRAPH_CAPABILITY_LENGTH) / 3);
 
 export const graphDepthSchema = z.enum([
   "foundational",
@@ -77,19 +111,141 @@ export const graphMatchSchema = z.enum([
 ]);
 export type GraphMatch = z.infer<typeof graphMatchSchema>;
 
-const uuid = z.string().uuid();
-const name = z
+const uuid = z
+  .string()
+  .uuid()
+  .transform((value) => value.toLowerCase());
+/**
+ * One learner-facing text field whose value is also a search key, validated
+ * against the storage contract end to end before any SQL runs:
+ *  - the raw input bound is the published limit (UTF-16 code units);
+ *  - the normalized form must be non-empty and at most `normMax` code
+ *    points, mirroring the migration's char_length CHECK on the *_norm
+ *    column, because NFKC compatibility decomposition can expand text
+ *    (U+FB03 "ﬃ" -> "ffi", U+2167 "Ⅷ" -> "viii") well beyond the raw bound;
+ *  - nothing is truncated or rewritten: values that do not fit are rejected
+ *    as controlled validation errors, never handed to the database.
+ */
+function graphTextField(inputMax: number, normMax: number, label: string) {
+  return z
+    .string()
+    .min(1)
+    .max(inputMax)
+    .superRefine((value, ctx) => {
+      const norm = normalizeGraphName(value);
+      if (norm.length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${label} must contain a normalizable character.`,
+        });
+      } else if (graphCharLength(norm) > normMax) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${label} normalizes to ${graphCharLength(norm)} characters, over the ${normMax}-character storage limit.`,
+        });
+      }
+    });
+}
+const name = graphTextField(
+  MAX_GRAPH_NAME_LENGTH,
+  MAX_GRAPH_NAME_LENGTH,
+  "Name",
+);
+const capability = graphTextField(
+  MAX_GRAPH_CAPABILITY_LENGTH,
+  MAX_GRAPH_CAPABILITY_LENGTH,
+  "Capability",
+);
+const criterion = graphTextField(
+  MAX_GRAPH_CRITERION_LENGTH,
+  MAX_GRAPH_CRITERION_LENGTH,
+  "Criterion",
+);
+const idempotencyKey = uuid;
+/** A concept definition: raw-bound learner text with no normalized column. */
+const definition = z
   .string()
   .min(1)
-  .max(MAX_GRAPH_NAME_LENGTH)
+  .max(MAX_GRAPH_DEFINITION_LENGTH)
   .refine((value) => normalizeGraphName(value).length >= 1, {
-    message: "Name must contain a normalizable character.",
+    message: "Definition must contain a normalizable character.",
   });
-const idempotencyKey = uuid;
+const aliases = z
+  .array(name)
+  .max(MAX_GRAPH_ALIASES)
+  .superRefine((list, ctx) => {
+    // The migration ceilings the stored array literals in bytes, not per
+    // element, so the whole array (raw and normalized) is measured with the
+    // exact PostgreSQL array-output size before any SQL runs. Every alias
+    // already carries a non-empty normalized form (the `name` field rule),
+    // so the normalized array has the same length as the raw one.
+    const norm = list.map((alias) => normalizeGraphName(alias));
+    if (pgTextArrayBytes(list) > MAX_GRAPH_ALIASES_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Aliases exceed the ${MAX_GRAPH_ALIASES_BYTES}-byte storage ceiling.`,
+      });
+    }
+    if (pgTextArrayBytes(norm) > MAX_GRAPH_ALIASES_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Aliases normalize to more than the ${MAX_GRAPH_ALIASES_BYTES}-byte storage ceiling.`,
+      });
+    }
+  });
+
+/**
+ * Counts Unicode code points the way PostgreSQL's char_length does. A JS
+ * string's .length counts UTF-16 code units, which diverges for astral text
+ * (two units per code point); storage CHECKs count code points.
+ */
+export function graphCharLength(value: string): number {
+  let count = 0;
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  for (const _ of value) count += 1;
+  return count;
+}
+
+/**
+ * Exact byte size of the PostgreSQL array literal that array_out produces
+ * for one text[] value — the representation the migration's
+ * octet_length(aliases::text) CHECK measures. Mirrors PostgreSQL's
+ * array-output rule: an element is double-quoted iff it is empty, equals the
+ * word NULL in any case, or contains an array delimiter or quote-worthy
+ * character ({, }, ", comma, backslash or ASCII whitespace); inside quotes
+ * a double quote or backslash is escaped by a preceding backslash. Non-ASCII
+ * characters never trigger quoting and count in their UTF-8 width. A
+ * differential test asserts byte equality against a real PostgreSQL.
+ */
+export function pgTextArrayBytes(elements: readonly string[]): number {
+  let bytes = 2; // the surrounding braces
+  for (let index = 0; index < elements.length; index += 1) {
+    if (index > 0) bytes += 1; // the element separator
+    const element = elements[index]!;
+    const quoted =
+      element.length === 0 ||
+      element.toLowerCase() === "null" ||
+      /[\t\n\v\f\r {}",\\]/.test(element);
+    let elementBytes = 0;
+    for (const char of element) {
+      if (quoted && (char === '"' || char === "\\")) {
+        elementBytes += 2; // escaped by a preceding backslash
+      } else {
+        const code = char.codePointAt(0)!;
+        elementBytes +=
+          code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+      }
+    }
+    bytes += elementBytes + (quoted ? 2 : 0);
+  }
+  return bytes;
+}
 
 /**
  * Deterministic name normalization shared by the server and every client:
- * Unicode NFKC, case-folding, whitespace collapsed to single spaces, trimmed.
+ * Unicode NFKC, JS toLowerCase (a simple case mapping — not full Unicode
+ * case folding: "ß" does not become "ss" and the Greek final-sigma context
+ * forms are not applied), whitespace collapsed to single spaces, trimmed.
  * The server stores this form in `*_norm` columns; it is a lookup key, not a
  * display string, and it never proves two nodes are the same.
  */
@@ -173,14 +329,8 @@ export type GraphDomainCreateInput = z.input<
 export const graphConceptCreateInputSchema = z
   .object({
     name,
-    definition: z
-      .string()
-      .min(1)
-      .max(MAX_GRAPH_DEFINITION_LENGTH)
-      .refine((value) => normalizeGraphName(value).length >= 1, {
-        message: "Definition must contain a normalizable character.",
-      }),
-    aliases: z.array(name).max(MAX_GRAPH_ALIASES).optional(),
+    definition,
+    aliases: aliases.optional(),
     idempotencyKey: idempotencyKey.optional(),
   })
   .strict();
@@ -190,14 +340,8 @@ export type GraphConceptCreateInput = z.input<
 
 export const graphSkillCreateInputSchema = z
   .object({
-    capability: z
-      .string()
-      .min(1)
-      .max(MAX_GRAPH_CAPABILITY_LENGTH)
-      .refine((value) => normalizeGraphName(value).length >= 1, {
-        message: "Capability must contain a normalizable character.",
-      }),
-    criterion: z.string().min(1).max(MAX_GRAPH_CRITERION_LENGTH),
+    capability,
+    criterion,
     depth: graphDepthSchema,
     idempotencyKey: idempotencyKey.optional(),
   })
@@ -334,14 +478,8 @@ export const graphAdditionConceptSchema = z
   .object({
     ref: graphRef,
     name,
-    definition: z
-      .string()
-      .min(1)
-      .max(MAX_GRAPH_DEFINITION_LENGTH)
-      .refine((value) => normalizeGraphName(value).length >= 1, {
-        message: "Definition must contain a normalizable character.",
-      }),
-    aliases: z.array(name).max(MAX_GRAPH_ALIASES).optional(),
+    definition,
+    aliases: aliases.optional(),
   })
   .strict();
 export type GraphAdditionConcept = z.input<typeof graphAdditionConceptSchema>;
@@ -349,14 +487,8 @@ export type GraphAdditionConcept = z.input<typeof graphAdditionConceptSchema>;
 export const graphAdditionSkillSchema = z
   .object({
     ref: graphRef,
-    capability: z
-      .string()
-      .min(1)
-      .max(MAX_GRAPH_CAPABILITY_LENGTH)
-      .refine((value) => normalizeGraphName(value).length >= 1, {
-        message: "Capability must contain a normalizable character.",
-      }),
-    criterion: z.string().min(1).max(MAX_GRAPH_CRITERION_LENGTH),
+    capability,
+    criterion,
     depth: graphDepthSchema,
   })
   .strict();
@@ -473,7 +605,7 @@ export type GraphAdditionResult = z.infer<typeof graphAdditionResultSchema>;
 export const graphDomainPageSchema = z
   .object({
     domains: z.array(graphDomainSchema).max(MAX_GRAPH_PAGE_SIZE),
-    nextAfter: z.string().max(512).nullable(),
+    nextAfter: z.string().max(MAX_GRAPH_CURSOR_LENGTH).nullable(),
   })
   .strict();
 export type GraphDomainPage = z.infer<typeof graphDomainPageSchema>;
@@ -506,7 +638,7 @@ export type GraphSearchCandidate = z.infer<typeof graphSearchCandidateSchema>;
 export const graphSearchPageSchema = z
   .object({
     candidates: z.array(graphSearchCandidateSchema).max(MAX_GRAPH_PAGE_SIZE),
-    nextAfter: z.string().max(512).nullable(),
+    nextAfter: z.string().max(MAX_GRAPH_CURSOR_LENGTH).nullable(),
   })
   .strict();
 export type GraphSearchPage = z.infer<typeof graphSearchPageSchema>;

@@ -5,7 +5,11 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
-import { canonicalConceptPair } from "@lemma/contracts";
+import {
+  canonicalConceptPair,
+  normalizeGraphName,
+  pgTextArrayBytes,
+} from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
@@ -1234,5 +1238,385 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     expect(unknownRelation.status).toBe(400);
     const missingKey = await post("/additions", { domains: [] });
     expect(missingKey.status).toBe(400);
+  });
+
+  // -------------------------------------------------------------------------
+  // Maintainer review remediation (PR #26): pagination cursor contract,
+  // storage-aligned input validation, canonical UUID identities. Each test
+  // below was written against a reported defect and reproduced it (HTTP 500
+  // or a wrong status) on the pre-remediation HEAD before its fix.
+  // -------------------------------------------------------------------------
+
+  it("bounds pagination cursors for maximum-length values and traverses every page", async () => {
+    // Maximum-length ASCII capabilities: the keyset cursor over a 500-character
+    // capability_norm must be accepted by the response contract (it encodes to
+    // ~752 base64url characters) and keep working as the next request's cursor.
+    for (let i = 0; i < 3; i += 1) {
+      await createSkill(
+        `needle ${String(i).padStart(3, "0")}${"x".repeat(490)}`,
+        "foundational",
+      );
+    }
+    const seenSkillIds: string[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 3; page += 1) {
+      const search = await get(
+        `/search?kind=skill&q=needle&limit=2${
+          after === null ? "" : `&after=${encodeURIComponent(after)}`
+        }`,
+      );
+      expect(search.status).toBe(200);
+      const candidates = search.body["candidates"] as JsonBody[];
+      for (const candidate of candidates) {
+        seenSkillIds.push(String((candidate["skill"] as JsonBody)["id"]));
+      }
+      after =
+        search.body["nextAfter"] === null
+          ? null
+          : String(search.body["nextAfter"]);
+      if (after === null) break;
+    }
+    expect(seenSkillIds.length).toBe(3);
+    expect(new Set(seenSkillIds).size).toBe(3);
+    expect(after).toBeNull();
+
+    // Maximum-length CJK domain names under one parent: the listing cursor
+    // over a 200-character (600 UTF-8 byte) name_norm must survive the same
+    // round trip.
+    const cjkParent = await createDomain("Cursor CJK Parent");
+    const cjkNames = Array.from(
+      { length: 3 },
+      (_, i) => `領域${"学".repeat(196)}${String(i).padStart(2, "0")}`,
+    );
+    for (const name of cjkNames) {
+      await createDomain(name, String(cjkParent["id"]));
+    }
+    const seenCjkNames: string[] = [];
+    let cjkAfter: string | null = null;
+    for (let page = 0; page < 3; page += 1) {
+      const listing = await get(
+        `/domains?parentId=${cjkParent["id"]}&limit=2${
+          cjkAfter === null ? "" : `&after=${encodeURIComponent(cjkAfter)}`
+        }`,
+      );
+      expect(listing.status).toBe(200);
+      for (const domain of listing.body["domains"] as JsonBody[]) {
+        seenCjkNames.push(String(domain["name"]));
+      }
+      cjkAfter =
+        listing.body["nextAfter"] === null
+          ? null
+          : String(listing.body["nextAfter"]);
+      if (cjkAfter === null) break;
+    }
+    expect(new Set(seenCjkNames).size).toBe(3);
+    expect([...seenCjkNames].sort()).toEqual([...cjkNames].sort());
+    expect(cjkAfter).toBeNull();
+  });
+
+  it("rejects invalid pagination cursors with 400 before any SQL", async () => {
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+    const id = randomUUID();
+    const cases: [string, string][] = [
+      ["oversized encoded cursor", "A".repeat(65_536)],
+      [
+        "valid cursor with an oversized norm",
+        encode({ norm: "x".repeat(4_096), id }),
+      ],
+      [
+        "valid cursor with a norm beyond the skill bound",
+        encode({ norm: "x".repeat(501), id }),
+      ],
+      ["not base64url", "%%%"],
+      [
+        "valid base64url but not JSON",
+        Buffer.from("not json", "utf8").toString("base64url"),
+      ],
+      ["decoded value is not an object", encode([1, 2, 3])],
+      ["missing norm", encode({ id })],
+      ["empty norm", encode({ norm: "", id })],
+      ["non-string id", encode({ norm: "a", id: 5 })],
+      ["malformed uuid id", encode({ norm: "a", id: "not-a-uuid" })],
+      ["rank beyond the kind's range", encode({ rank: 4, norm: "a", id })],
+      ["non-integer rank", encode({ rank: 2.5, norm: "a", id })],
+      ["missing rank on a search cursor", encode({ norm: "a", id })],
+    ];
+    for (const [label, cursor] of cases) {
+      const search = await get(
+        `/search?kind=skill&q=needle&after=${encodeURIComponent(cursor)}`,
+      );
+      expect(search.status, label).toBe(400);
+      expect(String(search.body["error"])).toBe("INVALID_REQUEST");
+    }
+    // A listing cursor must not carry a search rank.
+    const listing = await get(
+      `/domains?after=${encodeURIComponent(encode({ rank: 0, norm: "a", id }))}`,
+    );
+    expect(listing.status).toBe(400);
+  });
+
+  it("aligns input validation with the PostgreSQL storage limits", async () => {
+    // A 167-character capability of U+FB03 ligatures normalizes (NFKC) to 501
+    // characters, over the capability_norm char_length ceiling of 500.
+    const expanded = await post("/skills", {
+      capability: "ﬃ".repeat(167),
+      criterion: "Names a thing.",
+      depth: "foundational",
+    });
+    expect(expanded.status).toBe(400);
+    // The 166-ligature boundary (498 normalized characters) is accepted.
+    const boundary = await post("/skills", {
+      capability: "ﬃ".repeat(166),
+      criterion: "Names a thing.",
+      depth: "foundational",
+    });
+    expect(boundary.status).toBe(200);
+
+    // A 67-ligature domain name normalizes to 201 characters (limit 200).
+    const expandedName = await post("/domains", { name: "ﬃ".repeat(67) });
+    expect(expandedName.status).toBe(400);
+    const boundaryName = await post("/domains", { name: "ﬃ".repeat(66) });
+    expect(boundaryName.status).toBe(200);
+
+    // A whitespace-only success criterion normalizes to the empty string,
+    // which the criterion_norm CHECK (char_length BETWEEN 1 AND 1000) refuses.
+    const whitespaceCriterion = await post("/skills", {
+      capability: "Explain whitespace criteria",
+      criterion: "   ",
+      depth: "foundational",
+    });
+    expect(whitespaceCriterion.status).toBe(400);
+
+    // Eight aliases of 200 CJK characters exceed the aliases array byte
+    // ceiling (octet_length(aliases::text) <= 4000).
+    const overCeiling = await post("/concepts", {
+      name: "Wide Alias Concept Over",
+      definition: "Boundary probe.",
+      aliases: Array.from({ length: 8 }, () => "物".repeat(200)),
+    });
+    expect(overCeiling.status).toBe(400);
+    // The exact boundary (8 x 166 CJK characters = 3993 stored bytes) is
+    // accepted, and the stored array literal matches the shared validator's
+    // computed size byte for byte.
+    const edgeAliases = Array.from({ length: 8 }, () => "物".repeat(166));
+    const atCeiling = await post("/concepts", {
+      name: "Wide Alias Concept Edge",
+      definition: "Boundary probe.",
+      aliases: edgeAliases,
+    });
+    expect(atCeiling.status).toBe(200);
+    const stored = await asOwner(
+      ownerId,
+      "SELECT octet_length(aliases::text) AS raw_bytes, octet_length(aliases_norm::text) AS norm_bytes FROM app.graph_concepts WHERE id = $1",
+      [String((atCeiling.body["concept"] as JsonBody)["id"])],
+    );
+    // Differential proof: the shared contract validator computes exactly
+    // the bytes PostgreSQL stores, raw and normalized alike.
+    expect(Number(stored.rows[0]!["raw_bytes"])).toBe(
+      pgTextArrayBytes(edgeAliases),
+    );
+    expect(Number(stored.rows[0]!["norm_bytes"])).toBe(
+      pgTextArrayBytes(edgeAliases.map(normalizeGraphName)),
+    );
+
+    // Quoting and escaping paths of the array literal are mirrored exactly:
+    // spaces, quotes, backslashes, commas, braces, tabs and the word NULL all
+    // force quoting in PostgreSQL's array output.
+    const quotingAliases = [
+      'say "hi"',
+      "back\\slash",
+      " pad ",
+      "a,b",
+      "NULL",
+      "tab\there",
+      "brace{",
+      "end}",
+    ];
+    const quoting = await post("/concepts", {
+      name: "Quoted Alias Concept",
+      definition: "Quoting probe.",
+      aliases: quotingAliases,
+    });
+    expect(quoting.status).toBe(200);
+    const quotedStored = await asOwner(
+      ownerId,
+      "SELECT octet_length(aliases::text) AS raw_bytes, octet_length(aliases_norm::text) AS norm_bytes FROM app.graph_concepts WHERE id = $1",
+      [String((quoting.body["concept"] as JsonBody)["id"])],
+    );
+    expect(Number(quotedStored.rows[0]!["raw_bytes"])).toBe(
+      pgTextArrayBytes(quotingAliases),
+    );
+    expect(Number(quotedStored.rows[0]!["norm_bytes"])).toBe(
+      pgTextArrayBytes(quotingAliases.map(normalizeGraphName)),
+    );
+
+    // Legitimate maximum-length international text remains accepted.
+    const cjk = await post("/domains", { name: "物".repeat(200) });
+    expect(cjk.status).toBe(200);
+  });
+
+  it("rejects an invalid addition before anything is applied", async () => {
+    const counts = async () =>
+      asOwner(
+        ownerId,
+        "SELECT (SELECT count(*) FROM app.graph_domains WHERE owner_id = $1) AS domains, (SELECT count(*) FROM app.graph_concepts WHERE owner_id = $1) AS concepts, (SELECT count(*) FROM app.graph_skills WHERE owner_id = $1) AS skills, (SELECT count(*) FROM app.graph_operations WHERE owner_id = $1) AS operations",
+        [ownerId],
+      );
+    const before = await counts();
+    // One invalid member (whitespace-only criterion) fails the whole batch.
+    const invalid = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [{ ref: "d", name: "Atomic Invalid Domain" }],
+      concepts: [
+        {
+          ref: "c",
+          name: "Atomic Invalid Concept",
+          definition: "Atomicity probe.",
+        },
+      ],
+      skills: [
+        {
+          ref: "s",
+          capability: "Explain atomic invalid additions",
+          criterion: "   ",
+          depth: "foundational",
+        },
+      ],
+    });
+    expect(invalid.status).toBe(400);
+    // An NFKC-expanding capability is equally rejected up front.
+    const expanded = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      skills: [
+        {
+          ref: "s",
+          capability: "ﬃ".repeat(167),
+          criterion: "Names a thing.",
+          depth: "foundational",
+        },
+      ],
+    });
+    expect(expanded.status).toBe(400);
+    const after = await counts();
+    expect(after.rows).toEqual(before.rows);
+  });
+
+  it("treats uppercase and lowercase uuids as one canonical identity", async () => {
+    const parent = await createDomain("Canonical Parent Domain");
+    const parentUpper = String(parent["id"]).toUpperCase();
+    const detail = await get(`/domains/${parentUpper}`);
+    expect(detail.status).toBe(200);
+
+    // An addition referencing existing nodes by uppercase ids applies.
+    const addition = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [
+        {
+          ref: "child",
+          name: "Canonical Child Domain",
+          parentId: parentUpper,
+        },
+      ],
+      concepts: [
+        {
+          ref: "c",
+          name: "Canonical Concept",
+          definition: "Canonical identity probe.",
+        },
+      ],
+      skills: [
+        {
+          ref: "s",
+          capability: "Explain canonical identities",
+          criterion: "Names the rule.",
+          depth: "foundational",
+        },
+      ],
+      relations: [
+        { kind: "domain_concept", domainId: parentUpper, conceptRef: "c" },
+        { kind: "concept_skill", conceptRef: "c", skillRef: "s" },
+      ],
+    });
+    expect(addition.status).toBe(200);
+    expect(
+      (addition.body["domains"] as JsonBody[]).map((d) => d["name"]),
+    ).toContain("Canonical Child Domain");
+
+    // Self-edges are detected across case variants of the same id.
+    const concept = await createConcept("Case Self Edge", "Definition.");
+    const selfAssociation = await relate({
+      kind: "association",
+      conceptAId: String(concept["id"]).toUpperCase(),
+      conceptBId: String(concept["id"]),
+    });
+    expect(selfAssociation.status).toBe(400);
+    expect(selfAssociation.body["error"]).toBe("SELF_EDGE");
+    const skill = await createSkill("Explain case self edges", "foundational");
+    const selfPrerequisite = await relate({
+      kind: "prerequisite",
+      prerequisiteSkillId: String(skill["id"]).toUpperCase(),
+      dependentSkillId: String(skill["id"]),
+    });
+    expect(selfPrerequisite.status).toBe(400);
+    expect(selfPrerequisite.body["error"]).toBe("SELF_EDGE");
+
+    // A reversed association is the same relation whatever the casing, and
+    // the response carries the canonical lowercase ids.
+    const pairA = await createConcept("Case Pair A", "Definition.");
+    const pairB = await createConcept("Case Pair B", "Definition.");
+    const forward = await relate({
+      kind: "association",
+      conceptAId: String(pairA["id"]).toUpperCase(),
+      conceptBId: String(pairB["id"]),
+    });
+    expect(forward.status).toBe(200);
+    // The response carries the canonical lowercase pair whatever the casing.
+    const canonical = canonicalConceptPair(
+      String(pairA["id"]),
+      String(pairB["id"]),
+    );
+    expect(forward.body["conceptAId"]).toBe(canonical.conceptAId);
+    expect(forward.body["conceptBId"]).toBe(canonical.conceptBId);
+    const backward = await relate({
+      kind: "association",
+      conceptAId: String(pairB["id"]),
+      conceptBId: String(pairA["id"]).toUpperCase(),
+    });
+    expect(backward.status).toBe(409);
+    expect(backward.body["error"]).toBe("DUPLICATE_RELATION");
+
+    // An idempotent retry with different uuid casing replays the same result.
+    const key = randomUUID();
+    const created = await post("/domains", {
+      name: "Case Retry Domain",
+      parentId: parent["id"],
+      idempotencyKey: key,
+    });
+    expect(created.status).toBe(200);
+    expect(created.body["replayed"]).toBe(false);
+    const replayed = await post("/domains", {
+      name: "Case Retry Domain",
+      parentId: parentUpper,
+      idempotencyKey: key,
+    });
+    expect(replayed.status).toBe(200);
+    expect(replayed.body["replayed"]).toBe(true);
+
+    // Cross-owner protection holds for any casing of the foreign id.
+    currentSession = { id: otherOwnerId, role: "learner" };
+    const otherDomain = await createDomain("Other Owner Canonical Domain");
+    currentSession = { id: ownerId, role: "learner" };
+    const cross = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      relations: [
+        {
+          kind: "domain_concept",
+          domainId: String(otherDomain["id"]).toUpperCase(),
+          conceptId: String(concept["id"]),
+        },
+      ],
+    });
+    expect(cross.status).toBe(404);
   });
 });
