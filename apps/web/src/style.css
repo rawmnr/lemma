@@ -727,6 +727,26 @@ h4 {
   letter-spacing: 0.08em;
   color: var(--muted);
 }
+.ask-attachments {
+  border: 1px solid var(--border);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ask-attachment {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.ask-crop-preview {
+  max-width: 100%;
+  max-height: 220px;
+  border: 1px solid var(--border);
+  image-rendering: auto;
+  background: #fff;
+}
 .ask-answer-body {
   font-size: 14px;
   overflow-wrap: anywhere;

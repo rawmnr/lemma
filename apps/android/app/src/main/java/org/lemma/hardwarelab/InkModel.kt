@@ -180,8 +180,53 @@ internal fun select(
     marginLeft: Float,
     selectedStrokeIds: Set<String> = sheet.questionStrokes.mapTo(hashSetOf(), Stroke::id),
 ): Selection {
-    require(marginLeft.isFinite() && marginLeft in 0f..1f)
     val strokes = sheet.questionStrokes.filter { it.id in selectedStrokeIds }
+    return resolveSelection(strokes, blocks, marginLeft)
+}
+
+/**
+ * Explicit (marquee) selection over ALL currently visible pen strokes —
+ * including previously written, already-answered ink — not just the
+ * unanswered question set. Used by the P1.2-D2 multi-stroke selection mode.
+ */
+internal fun selectVisible(
+    sheet: Sheet,
+    blocks: List<Block>,
+    marginLeft: Float,
+    selectedStrokeIds: Set<String>,
+): Selection {
+    val strokes = sheet.visible.filter { it.tool == Tool.PEN && it.id in selectedStrokeIds }
+    return resolveSelection(strokes, blocks, marginLeft)
+}
+
+/**
+ * P1.2-D2 marquee: the visible pen strokes whose bounds intersect the marquee
+ * area (a pen stroke used as the marquee itself is not in `sheet.visible`
+ * while selection mode is active — it is never appended).
+ */
+internal fun marqueeHits(sheet: Sheet, marquee: Bounds, pad: Float): List<Stroke> =
+    sheet.visible.filter { it.tool == Tool.PEN && it.bounds.intersects(marquee.expand(pad)) }
+
+/**
+ * Accumulates one marquee's hits into the selection. Atomic and bounded:
+ * returns null when the result would exceed [max] (the caller refuses the whole
+ * marquee with an explicit error — no silent truncation), else the new set.
+ */
+internal fun marqueeAccumulate(
+    current: Set<String>,
+    hits: List<String>,
+    max: Int,
+): Set<String>? {
+    val next = current + hits
+    return if (next.size > max) null else next
+}
+
+private fun resolveSelection(
+    strokes: List<Stroke>,
+    blocks: List<Block>,
+    marginLeft: Float,
+): Selection {
+    require(marginLeft.isFinite() && marginLeft in 0f..1f)
     val bounds = strokes.map(Stroke::bounds).reduceOrNull(Bounds::union)
         ?: return Selection(emptyList(), null, emptyList())
     val blocksHit = if (bounds.left >= marginLeft) {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   askInteractionSchema,
+  contextualAskRequestSchema,
   documentAstSchema,
   startConversationRequestSchema,
   tutorConversationDetailSchema,
@@ -14,6 +15,16 @@ import {
   type TutorConversation,
   type TutorConversationDetail,
 } from "@lemma/contracts";
+
+import {
+  loadAskAttachment,
+  prepareAskAttachments,
+  requestAttachmentSummaries,
+  storeAskAttachments,
+  validateInkSnapshot,
+} from "./attachments.js";
+
+import type { AskAttachmentSummary as AskAttachmentSummaryShape } from "@lemma/contracts";
 import type { AppDb } from "../db/pool.js";
 import {
   withPrincipal,
@@ -27,8 +38,39 @@ export interface AskRepo {
   db: AppDb;
 }
 
+const CONTEXT_EXCERPT_MAX = 200;
+
+/**
+ * Short single-line excerpt of a block for multimodal context (additional
+ * selected blocks). Mirrors the web preview: heading/paragraph text, equation
+ * in TeX delimiters, code, example title+text, exercise prompt.
+ */
+export function blockExcerptText(block: DocumentAst["blocks"][number]): string {
+  const raw =
+    block.type === "heading"
+      ? block.text
+      : block.type === "paragraph"
+        ? block.text
+        : block.type === "equation"
+          ? `$${block.latex}$`
+          : block.type === "code"
+            ? block.code
+            : block.type === "example"
+              ? `${block.title} — ${block.text}`
+              : block.prompt;
+  const flat = raw.replace(/\s+/g, " ").trim();
+  return flat.length > CONTEXT_EXCERPT_MAX
+    ? `${flat.slice(0, CONTEXT_EXCERPT_MAX - 1)}…`
+    : flat;
+}
+
 export type ResolvedBlock =
-  | { kind: "ok"; title: string; block: DocumentAst["blocks"][number] }
+  | {
+      kind: "ok";
+      title: string;
+      block: DocumentAst["blocks"][number];
+      ast: DocumentAst;
+    }
   | { kind: "missing" }
   | { kind: "block_missing" };
 
@@ -60,7 +102,7 @@ export async function resolveAuthorizedBlockTx(
   const ast = documentAstSchema.parse(row["ast"]);
   const block = ast.blocks.find((candidate) => candidate.id === blockId);
   if (!block) return { kind: "block_missing" };
-  return { kind: "ok", title: ast.title, block };
+  return { kind: "ok", title: ast.title, block, ast };
 }
 
 export async function resolveAuthorizedBlock(
@@ -98,6 +140,7 @@ export function toAskInteraction(run: RunRow): AskInteraction {
     revisionId: stored.revisionId,
     blockId: stored.blockId,
     question: stored.question,
+    attachments: requestAttachmentSummaries(stored),
     status: run.status,
     answer,
     errorCode: run.errorCode,
@@ -255,7 +298,7 @@ export async function getConversationDetail(
     if (!convRow) return null;
     const messages = await tx.execute(sql`
       SELECT q.run_id, q.text AS question, q.created_at AS question_at,
-             r.status, r.error_code, r.finished_at,
+             r.status, r.error_code, r.finished_at, r.request,
              a.text AS answer_text
       FROM app.tutor_messages q
       JOIN app.agent_runs r
@@ -271,6 +314,7 @@ export async function getConversationDetail(
       turns: messages.rows.map((row) => ({
         runId: String(row["run_id"]),
         question: String(row["question"]),
+        attachments: requestAttachmentSummaries(row["request"]),
         answer:
           row["status"] === "succeeded" && row["answer_text"]
             ? { text: String(row["answer_text"]) }
@@ -302,12 +346,23 @@ export async function getConversationDetail(
 export async function createContextualAsk(
   repo: RunRepo,
   principal: Principal,
-  input: ContextualAskRequest,
+  rawInput: ContextualAskRequest,
   maxRunSeconds: number,
   maxActiveRunsPerOwner: number,
   maxGlobalQueuedRuns = 100,
   maxSubmissionsPerMinute = 10,
 ): Promise<{ run: RunRow; created: boolean }> {
+  // Validate the full contract again at the service boundary (the route has
+  // already parsed it; this keeps direct service callers honest too).
+  const input = contextualAskRequestSchema.parse(rawInput);
+  // P1.2-D2: validate and fingerprint the attachments BEFORE admission so the
+  // run request carries their content fingerprints — a reused idempotency key
+  // with changed attachment bytes is then rejected by the idempotency check.
+  const prepared = prepareAskAttachments(input.attachments);
+  const attachmentSummaries = prepared.map((entry) => entry.summary);
+  const inkAttachment = input.attachments?.find(
+    (attachment) => attachment.kind === "ink",
+  );
   return createRun(
     repo,
     principal,
@@ -325,6 +380,9 @@ export async function createContextualAsk(
       ...(input.conversationId === undefined
         ? {}
         : { conversationId: input.conversationId }),
+      ...(attachmentSummaries.length === 0
+        ? {}
+        : { attachments: attachmentSummaries }),
     },
     async (tx, runId) => {
       const resolved = await resolveAuthorizedBlockTx(
@@ -348,6 +406,20 @@ export async function createContextualAsk(
           "Block not found in this document revision.",
         );
       }
+      // The ink snapshot must anchor to this exact immutable revision and its
+      // primary anchor block; all referenced blocks must exist in the AST.
+      if (inkAttachment?.kind === "ink") {
+        validateInkSnapshot(
+          inkAttachment.snapshot,
+          input.documentId,
+          input.revisionId,
+          input.blockId,
+          resolved.ast,
+        );
+      }
+      // Persist the accepted immutable context durably in the same
+      // transaction, before the run is acknowledged.
+      await storeAskAttachments(tx, runId, principal.id, prepared);
       if (input.conversationId !== undefined) {
         const conv = await tx.execute(sql`
           SELECT id, document_id, revision_id, block_id,
@@ -473,6 +545,40 @@ export async function storeAnswerMessage(
 }
 
 /**
+ * Loads one persisted attachment of a run the principal owns (used to preview
+ * the accepted context after reopening history). Returns null when the run or
+ * the attachment does not exist for this owner.
+ */
+export async function getRunAttachment(
+  repo: AskRepo,
+  principal: Principal,
+  runId: string,
+  kind: string,
+): Promise<{
+  summary: AskAttachmentSummaryShape;
+  data: Buffer | null;
+  payload: unknown;
+} | null> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const owned = await tx.execute(sql`
+      SELECT 1 FROM app.agent_runs
+      WHERE id = ${runId} AND owner_id = ${principal.id}
+      LIMIT 1
+    `);
+    if (owned.rows.length === 0) return null;
+    const stored = await loadAskAttachment(tx, runId, principal.id, kind);
+    if (!stored) return null;
+    const request = await tx.execute(sql`
+      SELECT request FROM app.agent_runs WHERE id = ${runId} LIMIT 1
+    `);
+    const summaries = requestAttachmentSummaries(request.rows[0]?.["request"]);
+    const summary = summaries.find((entry) => entry.kind === stored.kind);
+    if (!summary) return null;
+    return { summary, data: stored.data, payload: stored.payload };
+  });
+}
+
+/**
  * Lists a block's previous interactions for the signed-in owner, newest
  * first. Answers are included only for succeeded runs; failed, cancelled or
  * stale runs expose their status and error code but never an answer.
@@ -489,7 +595,8 @@ export async function listBlockInteractions(
   return withPrincipal(repo.db, principal, async (tx) => {
     const result = await tx.execute(sql`
       SELECT i.run_id, i.document_id, i.revision_id, i.block_id, i.question,
-             i.created_at, r.status, r.error_code, r.output, r.finished_at
+             i.created_at, r.status, r.error_code, r.output, r.finished_at,
+             r.request
       FROM app.ask_interactions i
       JOIN app.agent_runs r
         ON r.id = i.run_id AND r.owner_id = i.owner_id
@@ -506,6 +613,7 @@ export async function listBlockInteractions(
         revisionId: String(row["revision_id"]),
         blockId: String(row["block_id"]),
         question: String(row["question"]),
+        attachments: requestAttachmentSummaries(row["request"]),
         status: String(row["status"]),
         answer:
           row["status"] === "succeeded" && row["output"]

@@ -306,6 +306,7 @@ describe("contextual ask contracts", () => {
       revisionId: valid.revisionId,
       blockId: valid.blockId,
       question: valid.question,
+      attachments: [],
       status: "succeeded",
       answer: { text: "Because $E$ is conserved." },
       errorCode: null,
@@ -383,6 +384,7 @@ describe("tutor conversation contracts", () => {
     const turn = {
       runId: ask.idempotencyKey,
       question: ask.question,
+      attachments: [],
       answer: { text: "Because $E$ is conserved." },
       status: "succeeded",
       errorCode: null,

@@ -278,3 +278,4 @@ export * from "./documents.js";
 export * from "./ask.js";
 export * from "./stt.js";
 export * from "./ink.js";
+export * from "./json.js";

@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type {
+  AskAttachmentSummary,
   RunDetail,
   RunStatus,
   RunSummary,
   RunType,
 } from "@lemma/contracts";
+import { canonicalJson } from "../ink/fingerprint.js";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
@@ -32,6 +34,7 @@ export type RunRequestPayload =
       blockId: string;
       question: string;
       conversationId?: string;
+      attachments?: AskAttachmentSummary[];
     };
 
 export interface RunRow {
@@ -65,7 +68,22 @@ export type RunRequest =
       blockId: string;
       question: string;
       conversationId?: string;
+      attachments?: AskAttachmentSummary[];
     };
+
+/**
+ * Canonical form of the attachment fingerprints stored in the run request, so
+ * idempotency comparison is independent of client key order.
+ */
+function canonicalAttachments(
+  attachments: AskAttachmentSummary[] | undefined,
+): string {
+  return canonicalJson(
+    [...(attachments ?? [])].sort((a, b) =>
+      a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0,
+    ),
+  );
+}
 
 function assertMatchingIdempotencyRequest(
   run: RunRow,
@@ -84,7 +102,11 @@ function assertMatchingIdempotencyRequest(
         askStored.blockId === request.blockId &&
         askStored.question === request.question &&
         (askStored.conversationId ?? null) ===
-          (request.conversationId ?? null)));
+          (request.conversationId ?? null) &&
+        // P1.2-D2: a reused key with changed attachment content (different
+        // sha256/size) is rejected, never silently replayed.
+        canonicalAttachments(askStored.attachments) ===
+          canonicalAttachments(request.attachments)));
   if (!matches) {
     throw new ApiError(
       409,
@@ -243,7 +265,19 @@ export async function createRun(
     request.runType === "document_generation"
       ? { runType: "document_generation", prompt: request.prompt.trim() }
       : request.runType === "contextual_ask"
-        ? { ...request, question: request.question.trim() }
+        ? {
+            ...request,
+            question: request.question.trim(),
+            // Canonical order so the stored request and the idempotency
+            // comparison never depend on client attachment order.
+            ...(request.attachments === undefined
+              ? {}
+              : {
+                  attachments: [...request.attachments].sort((a, b) =>
+                    a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0,
+                  ),
+                }),
+          }
         : request;
 
   if (!boss) {
@@ -300,6 +334,9 @@ export async function createRun(
                   ...(normalizedRequest.conversationId === undefined
                     ? {}
                     : { conversationId: normalizedRequest.conversationId }),
+                  ...(normalizedRequest.attachments === undefined
+                    ? {}
+                    : { attachments: normalizedRequest.attachments }),
                 }
               : { idempotencyKey },
       })
