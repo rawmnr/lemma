@@ -26,7 +26,10 @@ const noUnboundedJsonBody = {
       CallExpression(node) {
         const callee = node.callee;
         if (callee.type !== "MemberExpression" || callee.computed) return;
-        if (callee.property.type !== "Identifier" || callee.property.name !== "json")
+        if (
+          callee.property.type !== "Identifier" ||
+          callee.property.name !== "json"
+        )
           return;
         let obj = callee.object;
         if (

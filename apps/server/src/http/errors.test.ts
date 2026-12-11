@@ -39,7 +39,10 @@ function post(path: string, body: string | ReadableStream<Uint8Array>) {
 describe("parseBody bounds the request body before JSON.parse", () => {
   it("accepts a valid body within the cap", async () => {
     const { app, state } = testApp();
-    const res = await app.request("/bounded", post("/bounded", '{"name":"abc"}'));
+    const res = await app.request(
+      "/bounded",
+      post("/bounded", '{"name":"abc"}'),
+    );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, name: "abc" });
     expect(state.boundedRan).toBe(true);
@@ -56,7 +59,9 @@ describe("parseBody bounds the request body before JSON.parse", () => {
 
   it("rejects an oversized chunked body (no Content-Length) with 413", async () => {
     const { app, state } = testApp();
-    const payload = new TextEncoder().encode(`"${"a".repeat(MAX_JSON_BODY_BYTES)}"`);
+    const payload = new TextEncoder().encode(
+      `"${"a".repeat(MAX_JSON_BODY_BYTES)}"`,
+    );
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(payload);
@@ -78,7 +83,10 @@ describe("parseBody bounds the request body before JSON.parse", () => {
 
   it("rejects a schema violation with 400 VALIDATION_ERROR", async () => {
     const { app } = testApp();
-    const res = await app.request("/bounded", post("/bounded", '{"name":"way-too-long"}'));
+    const res = await app.request(
+      "/bounded",
+      post("/bounded", '{"name":"way-too-long"}'),
+    );
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe("VALIDATION_ERROR");
   });

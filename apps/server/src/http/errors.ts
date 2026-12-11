@@ -2,11 +2,7 @@ import type { Context } from "hono";
 import type { z } from "zod";
 import { apiErrorSchema } from "@lemma/contracts";
 
-import {
-  BodyReadError,
-  MAX_JSON_BODY_BYTES,
-  readBoundedJson,
-} from "./body.js";
+import { BodyReadError, MAX_JSON_BODY_BYTES, readBoundedJson } from "./body.js";
 
 /** Statuses the public API emits (Hono's c.json needs literal status types). */
 export type HttpStatus =
@@ -65,8 +61,20 @@ export async function parseBody<S extends z.ZodTypeAny>(
   maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<ParseResult<z.infer<S>>> {
   let raw: unknown;
+  const stream = c.req.raw.body;
+  if (!stream) {
+    return {
+      ok: false,
+      response: httpError(
+        c,
+        400,
+        "INVALID_JSON",
+        "Request body must be valid JSON.",
+      ),
+    };
+  }
   try {
-    raw = await readBoundedJson(c.req.raw.body, c.req.raw.signal, maxBytes);
+    raw = await readBoundedJson(stream, c.req.raw.signal, maxBytes);
   } catch (err) {
     if (err instanceof BodyReadError) {
       if (err.reason === "too_large") {
@@ -93,7 +101,12 @@ export async function parseBody<S extends z.ZodTypeAny>(
       }
       return {
         ok: false,
-        response: httpError(c, 400, "REQUEST_ABORTED", "The request was aborted."),
+        response: httpError(
+          c,
+          400,
+          "REQUEST_ABORTED",
+          "The request was aborted.",
+        ),
       };
     }
     return {
