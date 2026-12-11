@@ -280,4 +280,5 @@ export * from "./stt.js";
 export * from "./ink.js";
 export * from "./graph.js";
 export * from "./mastery.js";
+export * from "./personal-memory.js";
 export * from "./json.js";

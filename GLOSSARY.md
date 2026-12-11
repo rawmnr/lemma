@@ -48,3 +48,12 @@ The materialized current estimate per skill (`unknown` with no provenance and re
 
 **Provenance**:
 The independent basis of a mastery estimate — inferred (agent hypothesis from background/context), declared (the learner's explicit assertion or correction), demonstrated (an observable learner performance). Provenance is assigned by the operation that records it, never taken from client input, and is not a second mastery scale. _Avoid_: confidence, certainty.
+
+**Personal memory**:
+The learner's two durable, editable Markdown documents — USER.md (the living qualitative learner profile) and SOUL.md (the personal pedagogical persona) — stored as append-only versioned documents per learner in PostgreSQL. Both are untrusted context with respect to policy: invariant system instructions always outrank them, and neither can alter authorization, evidence admission or mastery transitions. _Avoid_: agent memory, profile database.
+
+**USER.md**:
+The living qualitative learner profile (background, interests, preferences, habits) as free-form Markdown, editable by the learner and, in a later increment, enrichable by a trusted agent operation under revision control. Not a structured profile, CV database, conversation archive or skill inventory. _Avoid_: profile schema, onboarding questionnaire.
+
+**SOUL.md**:
+The personal pedagogical persona (tone, depth, feedback style) as free-form Markdown, learner-controlled. Never a second system prompt: it cannot alter authentication, tool permissions, evidence admission, mastery rules, ownership or budgets. _Avoid_: persona system prompt, agent character.
