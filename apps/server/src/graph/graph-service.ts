@@ -128,7 +128,9 @@ function graphFingerprint(kind: string, input: unknown): string {
     .digest("hex");
 }
 
-type MutationOutcome = Record<string, unknown> & { replayed?: boolean };
+export type MutationOutcome = Record<string, unknown> & {
+  replayed?: boolean;
+};
 
 /**
  * One owner-serialized graph mutation. Lock acquisition order is uniform
@@ -137,8 +139,14 @@ type MutationOutcome = Record<string, unknown> & { replayed?: boolean };
  * transaction-local advisory lock, then the idempotency claim and the graph
  * rows, then the settle and commit — so no graph mutation can deadlock with
  * another.
+ *
+ * Exported since P2.0-B: the evidence and mastery engine reuses this exact
+ * protocol for its own mutations (same advisory lock, same idempotency
+ * log), so graph and mastery writes of one owner serialize against each
+ * other and share one claim-or-replay mechanism instead of a second
+ * idempotency subsystem.
  */
-async function runMutation(
+export async function runMutation(
   repo: GraphRepo,
   principal: Principal,
   kind: string,
