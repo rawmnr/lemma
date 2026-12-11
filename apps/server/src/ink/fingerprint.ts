@@ -1,21 +1,14 @@
 import { createHash } from "node:crypto";
 
+import { canonicalJson } from "@lemma/contracts";
+
 /**
- * Deterministic JSON: object keys sorted, so two structurally equal requests
- * always produce the same bytes. Used for the operation fingerprint the server
- * stores and re-checks, never for storage of the payload itself.
+ * Deterministic JSON re-exported from the shared browser-safe contract module,
+ * so the web client and the server compute identical fingerprints. Used for
+ * the operation fingerprint the server stores and re-checks, never for
+ * storage of the payload itself.
  */
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, v]) => v !== undefined)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`);
-    return `{${entries.join(",")}}`;
-  }
-  return JSON.stringify(value ?? null);
-}
+export { canonicalJson };
 
 /**
  * Fingerprint of one immutable operation request. A reused operation id whose
