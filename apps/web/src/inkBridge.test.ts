@@ -10,6 +10,7 @@ import {
   sendLeave,
   sendLogout,
   sendPage,
+  sendSelectionMode,
   sendSyncResponse,
   sendSyncRetry,
   type LemmaInkPort,
@@ -88,6 +89,8 @@ describe("inkBridge availability", () => {
     sendSyncResponse("req-1", true, '{"acks":[]}');
     sendSyncResponse("req-2", false);
     sendSyncRetry();
+    sendSelectionMode(true);
+    sendSelectionMode(false);
     expect(port.posted.map((raw) => JSON.parse(raw))).toEqual([
       {
         v: 1,
@@ -118,6 +121,8 @@ describe("inkBridge availability", () => {
       },
       { v: 1, type: "syncResponse", reqId: "req-2", ok: false, body: null },
       { v: 1, type: "syncRetry" },
+      { v: 1, type: "selectionMode", active: true },
+      { v: 1, type: "selectionMode", active: false },
     ]);
   });
 });

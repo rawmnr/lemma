@@ -67,6 +67,12 @@ export type InkInMessage =
   | { v: 1; type: "leave" }
   | { v: 1; type: "clear" }
   | { v: 1; type: "panel"; open: boolean }
+  /**
+   * P1.2-D2 explicit multi-stroke selection mode: while active, a pen stroke is
+   * a marquee over previously written ink and accumulates into the native
+   * authoritative selection (never persisted as ink).
+   */
+  | { v: 1; type: "selectionMode"; active: boolean }
   | { v: 1; type: "logout"; accountId?: string | null }
   | {
       v: 1;
@@ -260,6 +266,15 @@ export function sendClear(): void {
 /** Ask panel visibility: while open, the native ink overlay hides so it never covers the panel. */
 export function sendPanel(open: boolean): void {
   post({ v: VERSION, type: "panel", open });
+}
+
+/**
+ * P1.2-D2: toggles the native explicit multi-stroke selection mode. While
+ * active, drawing a loop around existing ink selects all strokes it touches;
+ * the marquee itself is never stored as ink.
+ */
+export function sendSelectionMode(active: boolean): void {
+  post({ v: VERSION, type: "selectionMode", active });
 }
 
 /**

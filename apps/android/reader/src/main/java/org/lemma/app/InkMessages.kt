@@ -90,6 +90,15 @@ internal object InkMessages {
         data class Panel(val open: Boolean) : In
 
         /**
+         * P1.2-D2 explicit multi-stroke selection mode. While active, a committed
+         * pen stroke is a marquee over previously written ink (never persisted);
+         * each marquee accumulates the visible pen strokes it touches into the
+         * authoritative native selection, which is posted as a Selection event
+         * with the bounded immutable snapshot.
+         */
+        data class SelectionMode(val active: Boolean) : In
+
+        /**
          * Explicit sign-out: synchronization stops and the scoped ink leaves the
          * visible reader. The durable native data is RETAINED in its origin/account
          * scope (P1.2-D1 v2 disables automatic destructive cleanup).
@@ -158,6 +167,7 @@ internal object InkMessages {
             "leave" -> In.Leave
             "clear" -> In.Clear
             "panel" -> In.Panel(root.optBoolean("open", false))
+            "selectionMode" -> In.SelectionMode(root.optBoolean("active", false))
             "logout" -> In.Logout(if (root.isNull("accountId")) null else id(root, "accountId"))
             "syncResponse" -> {
                 val body = if (root.isNull("body")) null else root.optString("body")

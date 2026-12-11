@@ -28,6 +28,7 @@ import {
   sendPanel,
   sendLeave,
   sendPage,
+  sendSelectionMode,
   sendSyncRetry,
   type SelectionSnapshotMsg,
 } from "./inkBridge";
@@ -197,6 +198,8 @@ function Reader({
   const [pendingInkSnapshot, setPendingInkSnapshot] =
     useState<SelectionSnapshotMsg | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  // P1.2-D2 explicit multi-stroke selection mode (native marquee selection).
+  const [selectMode, setSelectMode] = useState(false);
   const [syncStatus, setSyncStatus] = useState<{
     state: string;
     message: string | null;
@@ -480,6 +483,12 @@ function Reader({
     setInkSnapshot(null);
     setPendingInkSnapshot(null);
     setConfirmClear(false);
+    // Selection mode is page-scoped: leaving the page/anchor turns it off
+    // natively too (the marquee set is cleared on suspend).
+    setSelectMode((prev) => {
+      if (prev) sendSelectionMode(false);
+      return false;
+    });
   }, [documentId, revisionId, layoutId, page]);
 
   // Auto-reset the Clear ink confirmation after 4 seconds so an accidental first tap fades away.
@@ -703,6 +712,30 @@ function Reader({
               Clear ink
             </button>
           ))}
+        {shellInk && (
+          <button
+            className="secondary"
+            data-testid="ink-select-mode"
+            aria-pressed={selectMode}
+            onClick={() => {
+              const next = !selectMode;
+              setSelectMode(next);
+              sendSelectionMode(next);
+              if (!next) {
+                setInkSnapshot(null);
+                setPendingInkSnapshot(null);
+                setInkCandidates(null);
+              }
+            }}
+          >
+            {selectMode ? "Done selecting" : "Select ink"}
+          </button>
+        )}
+        {shellInk && selectMode && (
+          <span className="muted small" role="status">
+            Draw a loop around the ink you want to ask about.
+          </span>
+        )}
         {shellInk && INK_SYNC_ENABLED && syncStatus && (
           <span className="ink-sync-status" aria-live="polite">
             Sync: {syncStatus.state}
