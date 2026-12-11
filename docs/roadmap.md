@@ -93,11 +93,13 @@ Extend the single contextual Ask pipeline with optional typed attachments per tu
 
 Qualify the browser layout and page-local ink geometry on a physical BOOX Go 10.3. Native ink, annotation sync and richer tutoring are authorized only in later increments. P0 hardware limitations remain open.
 
-## P2 — Learning core (design specified; implementation not started)
+## P2 — Learning core (P2.0-A implemented; later increments not started)
 
-The proposed [P2 Learning Core specification](p2-learning-core.md) consolidates the maintainer's design decisions. This is design work only, not phase authorization.
+The [P2 Learning Core specification](p2-learning-core.md) consolidates the maintainer's design decisions as the working P2 design reference. P2.0 is split into sequential, independently reviewable increments; only P2.0-A is authorized and implemented — the rest of the baseline remains under maintainer review and is not authorized.
 
-- P2.0 — Personal learning model and atlas: onboarding, USER.md/SOUL.md, personal progressive graph, four mastery states and provenance, owner-scoped tools.
+- **P2.0-A — Knowledge graph foundation (implemented on `p2/knowledge-graph-foundation`, `P2_0_A_SOFTWARE_READY`, report: [docs/p2-0-a-knowledge-graph.md](p2-0-a-knowledge-graph.md))**: PostgreSQL-authoritative personal graph (migration 0013) — domains, concepts, skills with stable per-learner identities and fixed depth, the five learning-core relations, composite ownership keys + FORCE RLS (administrators included), append-only hierarchy, owner advisory-lock cycle prevention proven under concurrent writes, deterministic normalized search with bounded stable candidates, bounded atomic additions with idempotent replay, and the minimal authenticated `/api/graph` surface over transport-free business operations. 17 contract unit tests, 18 real-PostgreSQL integration tests, 4 measured scale tests at 10k skills; no evidence, mastery, USER.md/SOUL.md, goals, tools or UI yet.
+- P2.0-B — Evidence and mastery engine (next, not started, not authorized): observations, four states, distinct provenance, idempotent projections on the stable skill identity.
+- P2.0-C — Personal memory (USER.md and SOUL.md), P2.0-D — Agentic learning runtime, P2.0-E — Conversational onboarding and progressive mapping, P2.0-F — Atlas UX, P2.0-Q — Integrated qualification: not started, not authorized.
 - P2.1 — Agentic tutoring, practice and reflection: reuse reader and Pi Durable, optional Socratic dialogue, implicit evidence, deterministic mastery gates.
 - P2.2 — Goals, discovery, home and resume: Learn/Explore, bounded deterministic candidates and semantic recommendations, editorial e-ink navigation and continuity.
 

@@ -55,6 +55,21 @@ export type ParseResult<T> =
   { ok: true; value: T } | { ok: false; response: Response };
 
 /**
+ * Names the first issue of a failed Zod parse the same way everywhere: the
+ * HTTP body parsers and the transport-free service boundary both report
+ * "path: message" with the context path as the fallback.
+ */
+export function firstZodIssueMessage(
+  issues: readonly z.ZodIssue[],
+  fallbackPath: string,
+): string {
+  const issue = issues[0];
+  return issue
+    ? `${issue.path.join(".") || fallbackPath}: ${issue.message}`
+    : "invalid request body";
+}
+
+/**
  * Parses a JSON request body against a shared Zod schema (strict by default).
  * The body is streamed under a hard byte cap and deadline and only parsed once
  * fully read, so oversized uploads are rejected with 413 before JSON.parse.
@@ -125,13 +140,14 @@ export async function parseBody<S extends z.ZodTypeAny>(
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const where = issue
-      ? `${issue.path.join(".") || "body"}: ${issue.message}`
-      : "invalid request body";
     return {
       ok: false,
-      response: httpError(c, 400, "VALIDATION_ERROR", where),
+      response: httpError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        firstZodIssueMessage(parsed.error.issues, "body"),
+      ),
     };
   }
   return { ok: true, value: parsed.data };
@@ -198,13 +214,14 @@ export async function parseBoundedBody<S extends z.ZodTypeAny>(
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const where = issue
-      ? `${issue.path.join(".") || "body"}: ${issue.message}`
-      : "invalid request body";
     return {
       ok: false,
-      response: httpError(c, 400, "VALIDATION_ERROR", where),
+      response: httpError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        firstZodIssueMessage(parsed.error.issues, "body"),
+      ),
     };
   }
   return { ok: true, value: parsed.data };
