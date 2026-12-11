@@ -162,7 +162,7 @@ test.describe("platform end-to-end", () => {
     }
   });
 
-  test("a learner runs privately and task results are recoverable", async ({
+  test("a learner runs a private diagnostic and recovers it after a restart", async ({
     page,
   }) => {
     const runText = /A concept is an idea or category/;
@@ -183,7 +183,13 @@ test.describe("platform end-to-end", () => {
       await restartAppAndWorker(page);
       await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
     }
+  });
 
+  test("a learner generates, publishes and asks; the conversation resumes after reload", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await signIn(page, learnerA, learnerPassword);
     await page.getByRole("button", { name: "Library" }).click();
     await page
       .getByLabel("Learning prompt")
@@ -284,11 +290,13 @@ test.describe("platform end-to-end", () => {
     await expect(
       resumedPanel.getByTestId(/ask-conversation-(open|item)/).first(),
     ).toBeVisible();
-    if (
-      (await resumedPanel.getByTestId("ask-conversation-open").count()) === 0
-    ) {
+    // The panel auto-opens the active conversation after reload, but not
+    // always — retry whichever representation is present.
+    await expect(async () => {
+      if ((await resumedPanel.getByTestId("ask-conversation-open").count()) > 0)
+        return;
       await resumedPanel.getByTestId("ask-conversation-item").first().click();
-    }
+    }).toPass();
     await expect(resumedPanel.getByTestId("ask-turn")).toHaveCount(2);
     await expect(
       resumedPanel.getByTestId("ask-turn-question").first(),
