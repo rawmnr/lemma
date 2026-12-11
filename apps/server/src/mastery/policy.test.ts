@@ -74,6 +74,18 @@ const demo = (
 ) =>
   ({ kind: "demonstration", outcome, autonomy, contraryTarget }) as PolicyObservation;
 
+/** The admit-and-change branch, for direct field access in tests. */
+interface ChangedDecision {
+  disposition: "admit";
+  change: true;
+  reason: string;
+  next: MasteryEstimate;
+  supporting: true;
+}
+
+const asChanged = (decision: PolicyDecision): ChangedDecision =>
+  decision as ChangedDecision;
+
 const change = (
   reason: string,
   state: MasteryEstimate["state"],
@@ -228,10 +240,13 @@ describe("mastery policy: assisted and partial performances", () => {
   it("never establishes acquired/demonstrated", () => {
     for (const current of CURRENTS) {
       expect(
-        evaluateObservation(current, demo("correct", "assisted")).next?.state,
+        asChanged(evaluateObservation(current, demo("correct", "assisted"))).next
+          ?.state,
       ).not.toBe("acquired");
       expect(
-        evaluateObservation(current, demo("partial", "independent")).next?.state,
+        asChanged(
+          evaluateObservation(current, demo("partial", "independent")),
+        ).next?.state,
       ).not.toBe("acquired");
     }
   });
@@ -264,13 +279,17 @@ describe("mastery policy: assisted and partial performances", () => {
     for (let index = 0; index < 5; index += 1) {
       const decision = evaluateObservation(estimate, demo("partial", "assisted"));
       expect(decision.disposition).toBe("admit");
-      if (decision.change) estimate = decision.next;
+      if (decision.disposition === "admit" && decision.change) {
+        estimate = decision.next;
+      }
     }
     expect(estimate).toEqual(PARTIAL_DEMONSTRATED);
     for (let index = 0; index < 5; index += 1) {
       const decision = evaluateObservation(estimate, demo("correct", "assisted"));
-      expect(decision.change).toBe(false);
-      expect(decision.reason).toBe("assisted_confirmed");
+      expect(decision.disposition).toBe("admit");
+      if (decision.disposition !== "admit" || !decision.change) {
+        expect(decision).toEqual(noChange("assisted_confirmed"));
+      }
     }
   });
 });
@@ -329,10 +348,16 @@ describe("mastery policy: ordinary failure versus material contrary evidence", (
 describe("mastery policy: structural invariants", () => {
   it("unknown is distinct from not_acquired", () => {
     expect(UNKNOWN.state).not.toBe(NA_INFERRED.state);
-    expect(evaluateObservation(UNKNOWN, infer("not_acquired")).change).toBe(true);
-    expect(evaluateObservation(NA_INFERRED, declare("unknown")).change).toBe(true);
+    expect(
+      asChanged(evaluateObservation(UNKNOWN, infer("not_acquired"))).change,
+    ).toBe(true);
+    expect(
+      asChanged(evaluateObservation(NA_INFERRED, declare("unknown"))).change,
+    ).toBe(true);
     // An inference cannot re-open an established estimate as merely unknown.
-    expect(evaluateObservation(NA_DECLARED, infer("not_acquired")).change).toBe(false);
+    expect(
+      asChanged(evaluateObservation(NA_DECLARED, infer("not_acquired"))).change,
+    ).toBe(false);
   });
 
   it("never yields an estimate whose unknown state carries provenance", () => {
@@ -347,7 +372,9 @@ describe("mastery policy: structural invariants", () => {
         demo("incorrect", "assisted", "partial"),
       ];
       for (const observation of observations) {
-        const decision = evaluateObservation(current, observation);
+        const decision = asChanged(
+          evaluateObservation(current, observation),
+        );
         if (decision.change) {
           if (decision.next.state === "unknown") {
             expect(decision.next.provenance).toBeNull();
@@ -367,10 +394,16 @@ describe("mastery policy: structural invariants", () => {
     expect(a).toEqual(b);
     // An acquired skill stays acquired under any non-contrary observation,
     // whatever happened before or how long ago.
-    expect(evaluateObservation(ACQUIRED_DEMONSTRATED, demo("incorrect", "independent")).change).toBe(
-      false,
-    );
-    expect(evaluateObservation(ACQUIRED_DEMONSTRATED, infer("not_acquired")).change).toBe(false);
+    expect(
+      asChanged(
+        evaluateObservation(ACQUIRED_DEMONSTRATED, demo("incorrect", "independent")),
+      ).change,
+    ).toBe(false);
+    expect(
+      asChanged(
+        evaluateObservation(ACQUIRED_DEMONSTRATED, infer("not_acquired")),
+      ).change,
+    ).toBe(false);
   });
 
   it("exposes one explicit policy version", () => {

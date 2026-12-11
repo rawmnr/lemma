@@ -334,6 +334,25 @@ describe.skipIf(!superUrl)(
         [ownerId],
       );
 
+      // Capture the 10,000 seeded skills by id BEFORE the history skill is
+      // appended, so the fixture slices below are exactly the seeded sets.
+      const ids = await superDb.query(
+        `SELECT id FROM app.graph_skills WHERE owner_id = $1 ORDER BY id`,
+        [ownerId],
+      );
+      const all = ids.rows.map((row) => String(row["id"]));
+      tripleSkillIds = all.slice(0, TRIPLE_COUNT);
+      inferredSkillIds = all.slice(
+        TRIPLE_COUNT,
+        TRIPLE_COUNT + INFERRED_COUNT,
+      );
+      declaredSkillIds = all.slice(
+        TRIPLE_COUNT + INFERRED_COUNT,
+        TRIPLE_COUNT + INFERRED_COUNT + DECLARED_COUNT,
+      );
+      // A skill no fixture touched.
+      untouchedSkillId = all[5_000]!;
+
       // One skill with 50 demonstrated observations (substantial history).
       const historySkill = await superDb.query(
         `INSERT INTO app.graph_skills
@@ -380,24 +399,6 @@ describe.skipIf(!superUrl)(
                  WHERE owner_id = $1 AND skill_id = $2 AND seq = 1), 1`,
         [ownerId, historySkillId],
       );
-
-      const ids = await superDb.query(
-        `SELECT id FROM app.graph_skills WHERE owner_id = $1 ORDER BY id`,
-        [ownerId],
-      );
-      const all = ids.rows.map((row) => String(row["id"]));
-      tripleSkillIds = all.slice(0, TRIPLE_COUNT);
-      inferredSkillIds = all.slice(
-        TRIPLE_COUNT,
-        TRIPLE_COUNT + INFERRED_COUNT,
-      );
-      declaredSkillIds = all.slice(
-        TRIPLE_COUNT + INFERRED_COUNT,
-        TRIPLE_COUNT + INFERRED_COUNT + DECLARED_COUNT,
-      );
-      // A skill no fixture touched (after the declared block, before the
-      // end; the history skill was appended after the initial 10,000).
-      untouchedSkillId = all[5_000]!;
 
       // The history skill's final observation is correct/independent, so
       // re-project it accordingly: the last observation changes the estimate
