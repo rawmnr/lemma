@@ -28,6 +28,7 @@
  * using the browser MediaRecorder.
  */
 
+import { Fence } from "./fence";
 import { VoiceRecorderError, type Recording, type VoiceRecorder } from "./stt";
 
 export interface LemmaAudioPort {
@@ -197,10 +198,10 @@ function base64Bytes(data: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-function operationToken(): string {
-  const random = Math.random().toString(36).slice(2, 10);
-  return `${Date.now().toString(36)}-${random}`;
-}
+// One fence for all capture tokens: constructing a new recorder invalidates
+// every older capture's token, so a stale envelope from a cancelled capture
+// can never settle the current one.
+const tokenFence = new Fence();
 
 type NativeState = "idle" | "starting" | "recording" | "stopping";
 
@@ -218,7 +219,7 @@ type NativeState = "idle" | "starting" | "recording" | "stopping";
  */
 export class NativeAudioRecorder implements VoiceRecorder {
   state: NativeState = "idle";
-  private readonly id = operationToken();
+  private readonly id = tokenFence.begin();
   private chunks: string[] = [];
   private expectedSeq = 0;
   private bytes = 0;
@@ -344,7 +345,7 @@ export class NativeAudioRecorder implements VoiceRecorder {
 
   private onNative(raw: unknown): void {
     const message = decodeNativeOut(raw);
-    if (!message || message.requestId !== this.id) return;
+    if (!message || !tokenFence.isLive(message.requestId)) return;
     switch (message.type) {
       case "started":
         if (this.state !== "starting") return;

@@ -118,6 +118,43 @@ const noUnboundedJsonBody = {
   },
 };
 
+/**
+ * Bans Math.random() in web app source. The historical use was generating
+ * operation tokens for async boundaries, and Math.random tokens can collide
+ * — the stale-callback cross-talk class fixed per PR (#11/#14). Tokens must
+ * come from a Fence (apps/web/src/fence.ts) or crypto.randomUUID().
+ */
+const noMathRandomTokens = {
+  meta: {
+    type: "problem",
+    docs: {
+      description: "Ban Math.random() token generation in web source.",
+    },
+    messages: {
+      noMathRandom:
+        "Math.random() is banned here: operation tokens must come from a Fence (apps/web/src/fence.ts) or crypto.randomUUID(), so stale async completions are dropped by identity instead of by luck.",
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const callee = node.callee;
+        if (
+          callee.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.object.type === "Identifier" &&
+          callee.object.name === "Math" &&
+          callee.property.type === "Identifier" &&
+          callee.property.name === "random"
+        ) {
+          context.report({ node, messageId: "noMathRandom" });
+        }
+      },
+    };
+  },
+};
+
 export default tseslint.config(
   { ignores: ["**/dist/**", "**/node_modules/**", "apps/android/**"] },
   js.configs.recommended,
@@ -125,6 +162,14 @@ export default tseslint.config(
   {
     files: ["scripts/**/*.mjs"],
     rules: { "no-undef": "off" },
+  },
+  {
+    files: ["apps/web/src/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.ts", "**/*.test.tsx"],
+    plugins: {
+      lemma: { rules: { "no-math-random-tokens": noMathRandomTokens } },
+    },
+    rules: { "lemma/no-math-random-tokens": "error" },
   },
   {
     files: ["apps/server/src/**/*.ts"],
