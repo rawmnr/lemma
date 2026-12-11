@@ -16,7 +16,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "vitest run"
+    "test": "tsx scripts/run-tests.mts",
+    "test:unit": "tsx scripts/run-tests.mts --exclude '**/node_modules/**' --exclude '**/*integration.test.ts' --exclude '**/catalog.test.ts'"
   },
   "dependencies": {
     "@better-auth/drizzle-adapter": "1.7.30",
