@@ -42,7 +42,9 @@ export function masteryApi(ctx: AppContext): Hono<AppEnv> {
     if (!UUID_RE.test(skillId)) {
       return httpError(c, 400, "INVALID_REQUEST", "Skill id must be a uuid.");
     }
-    return c.json(await getSkillMastery(repo, principalOf(c.get("user")), skillId));
+    return c.json(
+      await getSkillMastery(repo, principalOf(c.get("user")), skillId),
+    );
   });
 
   app.get("/skills/:skillId/observations", async (c) => {

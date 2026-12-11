@@ -27,7 +27,7 @@ import {
 } from "../db/principal.js";
 import { ApiError, firstZodIssueMessage } from "../http/errors.js";
 import { runMutation } from "../graph/graph-service.js";
-import { findSkill, type GraphRepo } from "../graph/store.js";
+import { findSkill } from "../graph/store.js";
 import {
   decodeHistoryCursor,
   findExistingSourceObservation,
@@ -329,9 +329,7 @@ async function applyObservation(
     skillId: admission.skillId,
     state: toState,
     provenance: toProvenance,
-    supportingObservationId: decision.change
-      ? observation.id
-      : supporting,
+    supportingObservationId: decision.change ? observation.id : supporting,
     revision: seq,
   });
 
@@ -348,13 +346,6 @@ async function applyObservation(
 // ---------------------------------------------------------------------------
 // Mutations
 // ---------------------------------------------------------------------------
-
-type InferredInput = ReturnType<typeof masteryInferredInputSchema.parse>;
-type DeclarationInput = ReturnType<typeof masteryDeclarationInputSchema.parse>;
-type DemonstratedInput = ReturnType<
-  typeof masteryDemonstratedInputSchema.parse
->;
-type CorrectionInput = ReturnType<typeof masteryCorrectionInputSchema.parse>;
 
 /**
  * Records an agent inference about a skill (trusted internal operation).
@@ -561,9 +552,7 @@ export async function getSkillMasteryBatch(
   principal: Principal,
   skillIds: readonly string[],
 ): Promise<MasteryBatchResult> {
-  const ids = [
-    ...new Set(skillIds.map((id) => requireUuid(id, "Skill id"))),
-  ];
+  const ids = [...new Set(skillIds.map((id) => requireUuid(id, "Skill id")))];
   if (ids.length > MAX_MASTERY_BATCH_SIZE) {
     throw new ApiError(
       400,
@@ -592,11 +581,7 @@ export async function listSkillObservations(
 ): Promise<MasteryObservationPage> {
   const id = requireUuid(skillId, "Skill id");
   const limit = query.limit === undefined ? DEFAULT_HISTORY_LIMIT : query.limit;
-  if (
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_MASTERY_PAGE_SIZE
-  ) {
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_MASTERY_PAGE_SIZE) {
     throw new ApiError(
       400,
       "INVALID_REQUEST",

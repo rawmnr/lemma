@@ -92,7 +92,10 @@ export type PolicyDecision =
       supporting: true;
     };
 
-const DEFAULT_ESTIMATE: MasteryEstimate = { state: "unknown", provenance: null };
+const DEFAULT_ESTIMATE: MasteryEstimate = {
+  state: "unknown",
+  provenance: null,
+};
 
 /** The estimate every unobserved skill logically holds. */
 export function defaultEstimate(): MasteryEstimate {
@@ -278,7 +281,9 @@ export function evaluateObservation(
         disposition: "admit",
         change: true,
         reason:
-          current.state === "partial" ? "assisted_rebased" : "assisted_established",
+          current.state === "partial"
+            ? "assisted_rebased"
+            : "assisted_established",
         next: { state: "partial", provenance: "demonstrated" },
         supporting: true,
       };

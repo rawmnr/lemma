@@ -28,12 +28,7 @@ const RUN_ID = "01936a8b-7c1d-4e2f-9a3b-5d6e7f8a9b0d";
 
 describe("mastery contracts: enums", () => {
   it("accepts exactly the four states and three provenance values", () => {
-    for (const state of [
-      "unknown",
-      "not_acquired",
-      "partial",
-      "acquired",
-    ]) {
+    for (const state of ["unknown", "not_acquired", "partial", "acquired"]) {
       expect(
         masteryDeclarationInputSchema.safeParse({
           skillId: SKILL_ID,
@@ -73,9 +68,7 @@ describe("mastery contracts: enums", () => {
       autonomy: "independent",
       rationale: "The response contradicts the capability directly.",
     };
-    expect(
-      masteryDemonstratedInputSchema.safeParse(base).success,
-    ).toBe(true);
+    expect(masteryDemonstratedInputSchema.safeParse(base).success).toBe(true);
     expect(
       masteryDemonstratedInputSchema.safeParse({
         ...base,
@@ -189,9 +182,9 @@ describe("mastery contracts: source trust boundary", () => {
 
   it("a correction requires its expected revision; other revisions optional", () => {
     const base = { estimate: "acquired" as const };
-    expect(
-      masteryCorrectionInputSchema.safeParse({ ...base }).success,
-    ).toBe(false);
+    expect(masteryCorrectionInputSchema.safeParse({ ...base }).success).toBe(
+      false,
+    );
     expect(
       masteryCorrectionInputSchema.safeParse({ ...base, expectedRevision: 0 })
         .success,
@@ -342,9 +335,9 @@ describe("mastery contracts: shapes and cursor bounds", () => {
       createdAt: new Date("2026-12-10T12:00:00Z").toISOString(),
     };
     expect(masteryObservationSchema.parse(observation)).toEqual(observation);
-    expect(masteryObservationSchema.safeParse({ ...observation, seq: 0 }).success).toBe(
-      false,
-    );
+    expect(
+      masteryObservationSchema.safeParse({ ...observation, seq: 0 }).success,
+    ).toBe(false);
     expect(
       masteryObservationSchema.safeParse({ ...observation, extra: 1 }).success,
     ).toBe(false);
@@ -383,7 +376,11 @@ describe("mastery contracts: shapes and cursor bounds", () => {
       skillId: SKILL_ID,
       seq: 1,
       provenance: "declared",
-      source: { kind: "learner_declaration", runId: null, assessmentRunId: null },
+      source: {
+        kind: "learner_declaration",
+        runId: null,
+        assessmentRunId: null,
+      },
       outcome: null,
       autonomy: null,
       proposedEstimate: "partial",
@@ -407,10 +404,7 @@ describe("mastery contracts: shapes and cursor bounds", () => {
     expect(page.observations).toHaveLength(MAX_MASTERY_PAGE_SIZE);
     expect(() =>
       masteryObservationPageSchema.parse({
-        observations: [
-          ...page.observations,
-          { ...observation, seq: 101 },
-        ],
+        observations: [...page.observations, { ...observation, seq: 101 }],
       }),
     ).toThrow();
     expect(() =>

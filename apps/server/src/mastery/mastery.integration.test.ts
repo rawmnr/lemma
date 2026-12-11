@@ -185,12 +185,18 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       },
       body: JSON.stringify(body),
     });
-    return { status: response.status, body: (await response.json()) as JsonBody };
+    return {
+      status: response.status,
+      body: (await response.json()) as JsonBody,
+    };
   }
 
   async function get(path: string) {
     const response = await masteryApp.request(`/api/mastery${path}`);
-    return { status: response.status, body: (await response.json()) as JsonBody };
+    return {
+      status: response.status,
+      body: (await response.json()) as JsonBody,
+    };
   }
 
   async function graphPost(path: string, body: unknown) {
@@ -202,7 +208,10 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       },
       body: JSON.stringify(body),
     });
-    return { status: response.status, body: (await response.json()) as JsonBody };
+    return {
+      status: response.status,
+      body: (await response.json()) as JsonBody,
+    };
   }
 
   async function createSkill(capability: string) {
@@ -232,15 +241,6 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
 
   async function relate(body: unknown) {
     return graphPost("/relations", body);
-  }
-
-  async function observationCount(owner = ownerId): Promise<number> {
-    const result = await asOwner(
-      owner,
-      "SELECT count(*)::int AS n FROM app.skill_observations WHERE owner_id = $1",
-      [owner],
-    );
-    return Number(result.rows[0]!["n"]);
   }
 
   async function observationCountFor(skillId: string): Promise<number> {
@@ -349,7 +349,9 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     await superClient.query(
       `GRANT CONNECT ON DATABASE ${dbName} TO ${roles.migrator}, ${roles.app}, ${roles.pgboss}`,
     );
-    const adminDb = new Client({ connectionString: connString(parsedUrl, dbName) });
+    const adminDb = new Client({
+      connectionString: connString(parsedUrl, dbName),
+    });
     await adminDb.connect();
     await adminDb.query(
       `GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migrator}`,
@@ -423,9 +425,13 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
           `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}'`,
         )
         .catch(() => undefined);
-      await superClient.query(`DROP DATABASE IF EXISTS ${dbName}`).catch(() => undefined);
+      await superClient
+        .query(`DROP DATABASE IF EXISTS ${dbName}`)
+        .catch(() => undefined);
       for (const value of Object.values(roles)) {
-        await superClient.query(`DROP ROLE IF EXISTS ${value}`).catch(() => undefined);
+        await superClient
+          .query(`DROP ROLE IF EXISTS ${value}`)
+          .catch(() => undefined);
       }
       await superClient.end();
     }
@@ -458,12 +464,16 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
 
   it("records an inferred estimate with inferred provenance", async () => {
     const skill = await createSkill("Explain lift in incompressible flow");
-    const result = await recordInferredEstimate(masteryRepo, principalOf(ownerId), {
-      skillId: skill["id"],
-      estimate: "acquired",
-      rationale: "Engineering degree with fluid mechanics courses.",
-      idempotencyKey: randomUUID(),
-    });
+    const result = await recordInferredEstimate(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "acquired",
+        rationale: "Engineering degree with fluid mechanics courses.",
+        idempotencyKey: randomUUID(),
+      },
+    );
     expect(result.replayed).toBe(false);
     expect(result.mastery.state).toBe("acquired");
     expect(result.mastery.provenance).toBe("inferred");
@@ -487,9 +497,15 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       idempotencyKey: randomUUID(),
     });
     expect(correction.status).toBe(200);
-    expect((correction.body["mastery"] as JsonBody)["state"]).toBe("not_acquired");
-    expect((correction.body["mastery"] as JsonBody)["provenance"]).toBe("declared");
-    expect((correction.body["observation"] as JsonBody)["provenance"]).toBe("declared");
+    expect((correction.body["mastery"] as JsonBody)["state"]).toBe(
+      "not_acquired",
+    );
+    expect((correction.body["mastery"] as JsonBody)["provenance"]).toBe(
+      "declared",
+    );
+    expect((correction.body["observation"] as JsonBody)["provenance"]).toBe(
+      "declared",
+    );
     expect(correction.body["replayed"]).toBe(false);
   });
 
@@ -575,8 +591,12 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       idempotencyKey: randomUUID(),
     });
     expect(correction.status).toBe(200);
-    expect((correction.body["mastery"] as JsonBody)["state"]).toBe("not_acquired");
-    expect((correction.body["mastery"] as JsonBody)["provenance"]).toBe("declared");
+    expect((correction.body["mastery"] as JsonBody)["state"]).toBe(
+      "not_acquired",
+    );
+    expect((correction.body["mastery"] as JsonBody)["provenance"]).toBe(
+      "declared",
+    );
     // The demonstration is still in the ledger with its date preserved.
     const after = await get(`/skills/${skill["id"]}`);
     expect(after.body["state"]).toBe("not_acquired");
@@ -857,9 +877,10 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
 
   it("refuses mutations from a disabled owner", async () => {
     const skill = await createSkill("Explain buoyancy");
-    await superDb.query(`UPDATE public."user" SET banned = true WHERE id = $1`, [
-      ownerId,
-    ]);
+    await superDb.query(
+      `UPDATE public."user" SET banned = true WHERE id = $1`,
+      [ownerId],
+    );
     const refused = await post(`/skills/${skill["id"]}/corrections`, {
       estimate: "partial",
       expectedRevision: 0,
@@ -956,17 +977,25 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
   it("replays idempotent mutations and conflicts on changed content", async () => {
     const skill = await createSkill("Explain Pauli exclusion");
     const key = randomUUID();
-    const first = await recordLearnerDeclaration(masteryRepo, principalOf(ownerId), {
-      skillId: skill["id"],
-      estimate: "partial",
-      idempotencyKey: key,
-    });
+    const first = await recordLearnerDeclaration(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "partial",
+        idempotencyKey: key,
+      },
+    );
     expect(first.replayed).toBe(false);
-    const retry = await recordLearnerDeclaration(masteryRepo, principalOf(ownerId), {
-      skillId: skill["id"],
-      estimate: "partial",
-      idempotencyKey: key,
-    });
+    const retry = await recordLearnerDeclaration(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "partial",
+        idempotencyKey: key,
+      },
+    );
     expect(retry.replayed).toBe(true);
     expect(retry.observation?.id).toBe(first.observation?.id);
     expect(retry.mastery.revision).toBe(first.mastery.revision);
@@ -1207,7 +1236,9 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
         { idempotencyKey: randomUUID().toUpperCase() },
       ),
     );
-    const projection = await get(`/skills/${String(skill["id"]).toUpperCase()}`);
+    const projection = await get(
+      `/skills/${String(skill["id"]).toUpperCase()}`,
+    );
     expect(projection.status).toBe(200);
     expect(projection.body["state"]).toBe("acquired");
     expect(projection.body["skillId"]).toBe(skill["id"]);
@@ -1280,12 +1311,16 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
       expectedRevision: 0,
       idempotencyKey: randomUUID(),
     });
-    const result = await recordInferredEstimate(masteryRepo, principalOf(ownerId), {
-      skillId: skill["id"],
-      estimate: "acquired",
-      rationale: "The profile suggests solid state physics training.",
-      idempotencyKey: randomUUID(),
-    });
+    const result = await recordInferredEstimate(
+      masteryRepo,
+      principalOf(ownerId),
+      {
+        skillId: skill["id"],
+        estimate: "acquired",
+        rationale: "The profile suggests solid state physics training.",
+        idempotencyKey: randomUUID(),
+      },
+    );
     // Admitted as history (the revision advances), estimate untouched.
     expect(result.mastery.state).toBe("not_acquired");
     expect(result.mastery.provenance).toBe("declared");
@@ -1531,7 +1566,12 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
 
     // A production app over the restored database reads the same mastery,
     // and the projection still equals the deterministic ledger replay.
-    const backupUrl = connString(parsedUrl, backupName, roles.app, passwords.app);
+    const backupUrl = connString(
+      parsedUrl,
+      backupName,
+      roles.app,
+      passwords.app,
+    );
     const savedUrl = appUrl;
     appUrl = backupUrl;
     const backupPool = createPool(backupUrl, "lemma-test-mastery-backup");
@@ -1576,15 +1616,11 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     expect(batch.status).toBe(200);
     const entries = batch.body["entries"] as JsonBody[];
     expect(entries.length).toBe(2);
-    const states = entries.map(
-      (entry) => entry["mastery"] as JsonBody,
-    );
+    const states = entries.map((entry) => entry["mastery"] as JsonBody);
     expect(states.map((m) => m["skillId"])).toEqual(
       expect.arrayContaining([observed["id"], unobserved["id"]]),
     );
-    const observedEntry = states.find(
-      (m) => m["skillId"] === observed["id"],
-    )!;
+    const observedEntry = states.find((m) => m["skillId"] === observed["id"])!;
     expect(observedEntry["state"]).toBe("acquired");
     expect(observedEntry["provenance"]).toBe("declared");
     const unobservedEntry = states.find(
@@ -1639,10 +1675,13 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     expect(invalid.status).toBe(400);
     const missingHistory = await get(`/skills/${randomUUID()}/observations`);
     expect(missingHistory.status).toBe(404);
-    const missingCorrection = await post(`/skills/${randomUUID()}/corrections`, {
-      estimate: "partial",
-      expectedRevision: 0,
-    });
+    const missingCorrection = await post(
+      `/skills/${randomUUID()}/corrections`,
+      {
+        estimate: "partial",
+        expectedRevision: 0,
+      },
+    );
     expect(missingCorrection.status).toBe(404);
   });
 

@@ -95,7 +95,6 @@ describe.skipIf(!superUrl)(
       const start = performance.now();
       const result = await fn();
       const ms = performance.now() - start;
-      // eslint-disable-next-line no-console -- qualification evidence
       console.log(`[mastery-scale] ${label}: ${ms.toFixed(1)} ms`);
       return { result, ms };
     }
@@ -109,14 +108,16 @@ describe.skipIf(!superUrl)(
       await client.connect();
       try {
         await client.query("BEGIN");
-        await client.query(
-          "SELECT set_config('app.principal_id', $1, true)",
-          [ownerId],
-        );
+        await client.query("SELECT set_config('app.principal_id', $1, true)", [
+          ownerId,
+        ]);
         await client.query(
           "SELECT set_config('app.principal_role', 'learner', true)",
         );
-        const result = await client.query(`EXPLAIN (ANALYZE, BUFFERS) ${text}`, values);
+        const result = await client.query(
+          `EXPLAIN (ANALYZE, BUFFERS) ${text}`,
+          values,
+        );
         await client.query("ROLLBACK");
         return result.rows.map((row) => Object.values(row)[0]).join("\n");
       } finally {
@@ -342,10 +343,7 @@ describe.skipIf(!superUrl)(
       );
       const all = ids.rows.map((row) => String(row["id"]));
       tripleSkillIds = all.slice(0, TRIPLE_COUNT);
-      inferredSkillIds = all.slice(
-        TRIPLE_COUNT,
-        TRIPLE_COUNT + INFERRED_COUNT,
-      );
+      inferredSkillIds = all.slice(TRIPLE_COUNT, TRIPLE_COUNT + INFERRED_COUNT);
       declaredSkillIds = all.slice(
         TRIPLE_COUNT + INFERRED_COUNT,
         TRIPLE_COUNT + INFERRED_COUNT + DECLARED_COUNT,
@@ -417,7 +415,6 @@ describe.skipIf(!superUrl)(
       appPool = createPool(appUrl, "lemma-test-mastery-scale");
       masteryRepo = { db: createDb(appPool) };
 
-      // eslint-disable-next-line no-console -- qualification evidence
       console.log(
         `[mastery-scale] fixture seeded in ${((performance.now() - seedStart) / 1000).toFixed(1)} s: ` +
           `${SKILL_COUNT} skills, ${TRIPLE_COUNT * 3 + INFERRED_COUNT + DECLARED_COUNT + HISTORY_SKILL_OBSERVATIONS} observations`,
@@ -433,9 +430,13 @@ describe.skipIf(!superUrl)(
             `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}'`,
           )
           .catch(() => undefined);
-        await superClient.query(`DROP DATABASE IF EXISTS ${dbName}`).catch(() => undefined);
+        await superClient
+          .query(`DROP DATABASE IF EXISTS ${dbName}`)
+          .catch(() => undefined);
         for (const value of Object.values(roles)) {
-          await superClient.query(`DROP ROLE IF EXISTS ${value}`).catch(() => undefined);
+          await superClient
+            .query(`DROP ROLE IF EXISTS ${value}`)
+            .catch(() => undefined);
         }
         await superClient.end();
       }
@@ -449,14 +450,27 @@ describe.skipIf(!superUrl)(
         untouchedSkillId,
       ];
       expect(batchIds.length).toBe(BATCH_SIZE);
-      const { result, ms } = await measure("batch mastery lookup (100 skills)", () =>
-        getSkillMasteryBatch(masteryRepo, principal, batchIds),
+      const { result, ms } = await measure(
+        "batch mastery lookup (100 skills)",
+        () => getSkillMasteryBatch(masteryRepo, principal, batchIds),
       );
       expect(result.entries.length).toBe(BATCH_SIZE);
       const states = result.entries.map((entry) => entry.mastery);
-      expect(states.filter((m) => m.state === "acquired" && m.provenance === "demonstrated").length).toBe(49);
-      expect(states.filter((m) => m.state === "partial" && m.provenance === "inferred").length).toBe(30);
-      expect(states.filter((m) => m.state === "not_acquired" && m.provenance === "declared").length).toBe(20);
+      expect(
+        states.filter(
+          (m) => m.state === "acquired" && m.provenance === "demonstrated",
+        ).length,
+      ).toBe(49);
+      expect(
+        states.filter(
+          (m) => m.state === "partial" && m.provenance === "inferred",
+        ).length,
+      ).toBe(30);
+      expect(
+        states.filter(
+          (m) => m.state === "not_acquired" && m.provenance === "declared",
+        ).length,
+      ).toBe(20);
       const untouched = states.find((m) => m.skillId === untouchedSkillId)!;
       expect(untouched.state).toBe("unknown");
       expect(untouched.revision).toBe(0);
@@ -464,8 +478,10 @@ describe.skipIf(!superUrl)(
     });
 
     it("serves point projections with derived demonstration dates", async () => {
-      const { ms } = await measure("point projection (demonstrated skill)", () =>
-        getSkillMasteryBatch(masteryRepo, principal, [tripleSkillIds[0]!]),
+      const { ms } = await measure(
+        "point projection (demonstrated skill)",
+        () =>
+          getSkillMasteryBatch(masteryRepo, principal, [tripleSkillIds[0]!]),
       );
       expect(ms).toBeLessThan(250);
       const plan = await explain(
@@ -480,7 +496,6 @@ describe.skipIf(!superUrl)(
          WHERE s.owner_id = $1 AND s.id = ANY($2::uuid[])`,
         [ownerId, [tripleSkillIds[0]!]],
       );
-      // eslint-disable-next-line no-console -- qualification evidence
       console.log(`[mastery-scale] projection EXPLAIN:\n${plan}`);
     });
 
@@ -501,7 +516,6 @@ describe.skipIf(!superUrl)(
          ORDER BY seq DESC LIMIT 26`,
         [ownerId, historySkillId],
       );
-      // eslint-disable-next-line no-console -- qualification evidence
       console.log(`[mastery-scale] history EXPLAIN:\n${plan}`);
     });
 
@@ -541,7 +555,8 @@ describe.skipIf(!superUrl)(
     it("reconstructs a projection over substantial history deterministically", async () => {
       const { result, ms } = await measure(
         "projection reconstruction (50 observations)",
-        () => verifySkillMasteryProjection(masteryRepo, principal, historySkillId),
+        () =>
+          verifySkillMasteryProjection(masteryRepo, principal, historySkillId),
       );
       expect(result.matches).toBe(true);
       expect(result.persisted.state).toBe("acquired");

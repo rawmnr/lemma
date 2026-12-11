@@ -95,9 +95,7 @@ const idempotencyKey = uuid;
  * truncated or rewritten.
  */
 function masteryTextField(max: number, label: string, required: boolean) {
-  const base = required
-    ? z.string().min(1).max(max)
-    : z.string().max(max);
+  const base = required ? z.string().min(1).max(max) : z.string().max(max);
   return base.superRefine((value, ctx) => {
     if (value.length === 0) return;
     if (!isWellFormedText(value)) {
@@ -190,8 +188,11 @@ export const masteryDeclarationInputSchema = z
   .object({
     skillId: uuid,
     estimate: masteryStateSchema,
-    note: masteryTextField(MAX_MASTERY_RATIONALE_LENGTH, "Note", false)
-      .optional(),
+    note: masteryTextField(
+      MAX_MASTERY_RATIONALE_LENGTH,
+      "Note",
+      false,
+    ).optional(),
     idempotencyKey: idempotencyKey.optional(),
     expectedRevision: z.number().int().nonnegative().optional(),
   })
@@ -209,8 +210,11 @@ export type MasteryDeclarationInput = z.input<
 export const masteryCorrectionInputSchema = z
   .object({
     estimate: masteryStateSchema,
-    note: masteryTextField(MAX_MASTERY_RATIONALE_LENGTH, "Note", false)
-      .optional(),
+    note: masteryTextField(
+      MAX_MASTERY_RATIONALE_LENGTH,
+      "Note",
+      false,
+    ).optional(),
     idempotencyKey: idempotencyKey.optional(),
     expectedRevision: z.number().int().nonnegative(),
   })
@@ -340,9 +344,7 @@ export const masteryMutationResultSchema = z
     replayed: z.boolean(),
   })
   .strict();
-export type MasteryMutationResult = z.infer<
-  typeof masteryMutationResultSchema
->;
+export type MasteryMutationResult = z.infer<typeof masteryMutationResultSchema>;
 
 /** One page of a skill's observation history, newest first. */
 export const masteryObservationPageSchema = z

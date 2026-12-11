@@ -52,7 +52,8 @@ export function mapObservation(row: ObservationRow): MasteryObservation {
     provenance: String(row["provenance"]),
     source: {
       kind: String(row["source_kind"]),
-      runId: row["source_run_id"] === null ? null : String(row["source_run_id"]),
+      runId:
+        row["source_run_id"] === null ? null : String(row["source_run_id"]),
       assessmentRunId:
         row["assessment_run_id"] === null
           ? null
@@ -70,9 +71,7 @@ export function mapObservation(row: ObservationRow): MasteryObservation {
     policyVersion: String(row["policy_version"]),
     fromState: String(row["from_state"]),
     fromProvenance:
-      row["from_provenance"] === null
-        ? null
-        : String(row["from_provenance"]),
+      row["from_provenance"] === null ? null : String(row["from_provenance"]),
     toState: String(row["to_state"]),
     toProvenance:
       row["to_provenance"] === null ? null : String(row["to_provenance"]),
