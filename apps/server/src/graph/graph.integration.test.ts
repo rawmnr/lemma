@@ -147,7 +147,11 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     }
   };
   const asOwner = (owner: string, text: string, values: unknown[] = []) =>
-    asApp(text, { "app.principal_id": owner, "app.principal_role": "learner" }, values);
+    asApp(
+      text,
+      { "app.principal_id": owner, "app.principal_role": "learner" },
+      values,
+    );
 
   async function post(path: string, body: unknown) {
     const response = await graphApp.request(`/api/graph${path}`, {
@@ -315,94 +319,93 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     await appPool?.end().catch(() => undefined);
     await appClient?.end().catch(() => undefined);
     await superDb?.end().catch(() => undefined);
-    await superClient.query(`DROP DATABASE IF EXISTS ${dbName}`).catch(() => undefined);
+    await superClient
+      .query(`DROP DATABASE IF EXISTS ${dbName}`)
+      .catch(() => undefined);
     for (const value of Object.values(roles)) {
-      await superClient.query(`DROP ROLE IF EXISTS ${value}`).catch(() => undefined);
+      await superClient
+        .query(`DROP ROLE IF EXISTS ${value}`)
+        .catch(() => undefined);
     }
     await superClient?.end().catch(() => undefined);
   });
 
-  it(
-    "creates a domain hierarchy with multiple roots and nested subdomains",
-    async () => {
-      const mathematics = await createDomain("Mathematics");
-      const physics = await createDomain("Physics");
-      expect(mathematics["parentId"]).toBeNull();
-      expect(physics["parentId"]).toBeNull();
+  it("creates a domain hierarchy with multiple roots and nested subdomains", async () => {
+    const mathematics = await createDomain("Mathematics");
+    const physics = await createDomain("Physics");
+    expect(mathematics["parentId"]).toBeNull();
+    expect(physics["parentId"]).toBeNull();
 
-      const calculus = await createDomain("Calculus", String(mathematics["id"]));
-      expect(calculus["parentId"]).toBe(String(mathematics["id"]));
+    const calculus = await createDomain("Calculus", String(mathematics["id"]));
+    expect(calculus["parentId"]).toBe(String(mathematics["id"]));
 
-      const roots = await get("/domains");
-      expect(roots.status).toBe(200);
-      const rootNames = (roots.body["domains"] as JsonBody[]).map((d) => d["name"]);
-      expect(rootNames).toContain("Mathematics");
-      expect(rootNames).toContain("Physics");
-      expect(rootNames).not.toContain("Calculus");
+    const roots = await get("/domains");
+    expect(roots.status).toBe(200);
+    const rootNames = (roots.body["domains"] as JsonBody[]).map(
+      (d) => d["name"],
+    );
+    expect(rootNames).toContain("Mathematics");
+    expect(rootNames).toContain("Physics");
+    expect(rootNames).not.toContain("Calculus");
 
-      const children = await get(`/domains?parentId=${mathematics["id"]}`);
-      expect(
-        (children.body["domains"] as JsonBody[]).map((d) => d["name"]),
-      ).toEqual(["Calculus"]);
+    const children = await get(`/domains?parentId=${mathematics["id"]}`);
+    expect(
+      (children.body["domains"] as JsonBody[]).map((d) => d["name"]),
+    ).toEqual(["Calculus"]);
 
-      const detail = await get(`/domains/${mathematics["id"]}`);
-      expect(detail.status).toBe(200);
-      expect(
-        (detail.body["children"] as JsonBody[]).map((d) => d["name"]),
-      ).toEqual(["Calculus"]);
-      expect(detail.body["parent"]).toBeNull();
-    },
-  );
+    const detail = await get(`/domains/${mathematics["id"]}`);
+    expect(detail.status).toBe(200);
+    expect(
+      (detail.body["children"] as JsonBody[]).map((d) => d["name"]),
+    ).toEqual(["Calculus"]);
+    expect(detail.body["parent"]).toBeNull();
+  });
 
-  it(
-    "reuses one concept and skill across domains with a stable identity, while a related capability stays distinct",
-    async () => {
-      // The Fourier example of the learning core: the same explain skill is
-      // reused when the Optics domain is created later; deriving an optical
-      // PSF is a different capability with its own identity.
-      const { concept: fourier, skill: explain } = await createMappedConcept(
-        "Fourier transform",
-      );
-      const mathematics = await createDomain("Mathematics");
-      const optics = await createDomain("Optics");
+  it("reuses one concept and skill across domains with a stable identity, while a related capability stays distinct", async () => {
+    // The Fourier example of the learning core: the same explain skill is
+    // reused when the Optics domain is created later; deriving an optical
+    // PSF is a different capability with its own identity.
+    const { concept: fourier, skill: explain } =
+      await createMappedConcept("Fourier transform");
+    const mathematics = await createDomain("Mathematics");
+    const optics = await createDomain("Optics");
 
-      const mapToMath = await relate({
-        kind: "domain_concept",
-        domainId: mathematics["id"],
-        conceptId: fourier["id"],
-      });
-      expect(mapToMath.status).toBe(200);
+    const mapToMath = await relate({
+      kind: "domain_concept",
+      domainId: mathematics["id"],
+      conceptId: fourier["id"],
+    });
+    expect(mapToMath.status).toBe(200);
 
-      const mapToOptics = await relate({
-        kind: "domain_concept",
-        domainId: optics["id"],
-        conceptId: fourier["id"],
-      });
-      expect(mapToOptics.status).toBe(200);
-      expect(mapToOptics.body["replayed"]).toBe(false);
+    const mapToOptics = await relate({
+      kind: "domain_concept",
+      domainId: optics["id"],
+      conceptId: fourier["id"],
+    });
+    expect(mapToOptics.status).toBe(200);
+    expect(mapToOptics.body["replayed"]).toBe(false);
 
-      const psf = await createSkill(
-        "Derive the optical PSF from a pupil function",
-        "advanced",
-      );
-      expect(String(psf["id"])).not.toBe(String(explain["id"]));
+    const psf = await createSkill(
+      "Derive the optical PSF from a pupil function",
+      "advanced",
+    );
+    expect(String(psf["id"])).not.toBe(String(explain["id"]));
 
-      const conceptDetail = await get(`/concepts/${fourier["id"]}`);
-      expect(
-        (conceptDetail.body["domains"] as JsonBody[]).map((d) => d["name"]),
-      ).toEqual(["Mathematics", "Optics"]);
-      expect(
-        (conceptDetail.body["skills"] as JsonBody[]).map((s) => s["id"]),
-      ).toEqual([explain["id"]]);
+    const conceptDetail = await get(`/concepts/${fourier["id"]}`);
+    expect(
+      (conceptDetail.body["domains"] as JsonBody[]).map((d) => d["name"]),
+    ).toEqual(["Mathematics", "Optics"]);
+    expect(
+      (conceptDetail.body["skills"] as JsonBody[]).map((s) => s["id"]),
+    ).toEqual([explain["id"]]);
 
-      // The original identity is untouched by the reuse.
-      const skillDetail = await get(`/skills/${explain["id"]}`);
-      expect(skillDetail.body["skill"]).toMatchObject({
-        id: explain["id"],
-        depth: "foundational",
-      });
-    },
-  );
+    // The original identity is untouched by the reuse.
+    const skillDetail = await get(`/skills/${explain["id"]}`);
+    expect(skillDetail.body["skill"]).toMatchObject({
+      id: explain["id"],
+      depth: "foundational",
+    });
+  });
 
   it("rejects duplicate relations in every direction", async () => {
     const { concept } = await createMappedConcept("Wavefront");
@@ -436,8 +439,14 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     });
     expect(edgeAgain.status).toBe(409);
 
-    const c1 = await createConcept("Aberration", "Deviations from an ideal wavefront.");
-    const c2 = await createConcept("Strehl ratio", "Metric of optical quality.");
+    const c1 = await createConcept(
+      "Aberration",
+      "Deviations from an ideal wavefront.",
+    );
+    const c2 = await createConcept(
+      "Strehl ratio",
+      "Metric of optical quality.",
+    );
     const pair = canonicalConceptPair(String(c1["id"]), String(c2["id"]));
     const assoc = await relate({
       kind: "association",
@@ -479,7 +488,10 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
 
   it("rejects prerequisite cycles", async () => {
     const s1 = await createSkill("Explain linear systems", "foundational");
-    const s2 = await createSkill("Solve a convolution integral", "intermediate");
+    const s2 = await createSkill(
+      "Solve a convolution integral",
+      "intermediate",
+    );
     const s3 = await createSkill("Design a matched filter", "advanced");
     const e1 = await relate({
       kind: "prerequisite",
@@ -510,7 +522,10 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
 
   it("proves concurrent opposite prerequisite edges cannot both apply", async () => {
     const a = await createSkill("Explain photon energy", "foundational");
-    const b = await createSkill("Compute photoelectric threshold", "intermediate");
+    const b = await createSkill(
+      "Compute photoelectric threshold",
+      "intermediate",
+    );
     const [forward, backward] = await Promise.all([
       relate({
         kind: "prerequisite",
@@ -566,132 +581,158 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     expect(redefine.error).toContain("permission denied");
   });
 
-  it(
-    "applies an atomic addition and replays idempotent retries without duplicating",
-    async () => {
-      const opKey = randomUUID();
-      const batch = {
-        idempotencyKey: opKey,
-        domains: [{ ref: "signals", name: "Signals and Systems" }],
-        concepts: [
-          {
-            ref: "sampling",
-            name: "Sampling theorem",
-            definition: "Bandlimited reconstruction.",
-          },
-        ],
-        skills: [
-          {
-            ref: "explain-sampling",
-            capability: "Explain the sampling theorem",
-            criterion: "States the bandlimit condition and its consequence.",
-            depth: "foundational",
-          },
-        ],
-        relations: [
-          { kind: "domain_concept", domainRef: "signals", conceptRef: "sampling" },
-          {
-            kind: "concept_skill",
-            conceptRef: "sampling",
-            skillRef: "explain-sampling",
-          },
-        ],
-      };
-      const applied = await post("/additions", batch);
-      expect(applied.status).toBe(200);
-      expect(applied.body["replayed"]).toBe(false);
-      const domainId = (applied.body["domains"] as JsonBody[])[0]!["id"];
+  it("applies an atomic addition and replays idempotent retries without duplicating", async () => {
+    const opKey = randomUUID();
+    const batch = {
+      idempotencyKey: opKey,
+      domains: [{ ref: "signals", name: "Signals and Systems" }],
+      concepts: [
+        {
+          ref: "sampling",
+          name: "Sampling theorem",
+          definition: "Bandlimited reconstruction.",
+        },
+      ],
+      skills: [
+        {
+          ref: "explain-sampling",
+          capability: "Explain the sampling theorem",
+          criterion: "States the bandlimit condition and its consequence.",
+          depth: "foundational",
+        },
+      ],
+      relations: [
+        {
+          kind: "domain_concept",
+          domainRef: "signals",
+          conceptRef: "sampling",
+        },
+        {
+          kind: "concept_skill",
+          conceptRef: "sampling",
+          skillRef: "explain-sampling",
+        },
+      ],
+    };
+    const applied = await post("/additions", batch);
+    expect(applied.status).toBe(200);
+    expect(applied.body["replayed"]).toBe(false);
+    const domainId = (applied.body["domains"] as JsonBody[])[0]!["id"];
 
-      // Retry with the same key and content: replay, same identities.
-      const retry = await post("/additions", batch);
-      expect(retry.status).toBe(200);
-      expect(retry.body["replayed"]).toBe(true);
-      expect((retry.body["domains"] as JsonBody[])[0]!["id"]).toBe(domainId);
-      const counts = await asOwner(
-        ownerId,
-        `SELECT
+    // Retry with the same key and content: replay, same identities.
+    const retry = await post("/additions", batch);
+    expect(retry.status).toBe(200);
+    expect(retry.body["replayed"]).toBe(true);
+    expect((retry.body["domains"] as JsonBody[])[0]!["id"]).toBe(domainId);
+    const counts = await asOwner(
+      ownerId,
+      `SELECT
            (SELECT count(*)::int FROM app.graph_domains
             WHERE owner_id = $1 AND name = 'Signals and Systems') AS domains_n,
            (SELECT count(*)::int FROM app.graph_concepts
             WHERE owner_id = $1 AND name = 'Sampling theorem') AS concepts_n`,
-        [ownerId],
-      );
-      expect(counts.rows[0]).toMatchObject({ domains_n: 1, concepts_n: 1 });
+      [ownerId],
+    );
+    expect(counts.rows[0]).toMatchObject({ domains_n: 1, concepts_n: 1 });
 
-      // Same key, different content: rejected as a conflict.
-      const conflict = await post("/additions", {
-        ...batch,
-        domains: [{ ref: "signals", name: "Signals and Systems v2" }],
-      });
-      expect(conflict.status).toBe(409);
-      expect(conflict.body["error"]).toBe("OPERATION_CONFLICT");
+    // Same key, different content: rejected as a conflict.
+    const conflict = await post("/additions", {
+      ...batch,
+      domains: [{ ref: "signals", name: "Signals and Systems v2" }],
+    });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body["error"]).toBe("OPERATION_CONFLICT");
 
-      // A failing addition commits nothing: the bad domain id rolls back the
-      // domain, the concept and every relation of the batch.
-      const before = await asOwner(
-        ownerId,
-        "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
-        [ownerId],
-      );
-      const failing = await post("/additions", {
-        idempotencyKey: randomUUID(),
-        domains: [{ ref: "orphan", name: "Orphan Domain" }],
-        concepts: [
-          { ref: "orphan-concept", name: "Orphan Concept", definition: "Never persisted." },
-        ],
-        relations: [
-          { kind: "domain_concept", domainId: randomUUID(), conceptRef: "orphan-concept" },
-        ],
-      });
-      expect(failing.status).toBe(404);
-      const after = await asOwner(
-        ownerId,
-        "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
-        [ownerId],
-      );
-      expect(after.rows[0]!["n"]).toBe(before.rows[0]!["n"]);
+    // A failing addition commits nothing: the bad domain id rolls back the
+    // domain, the concept and every relation of the batch.
+    const before = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+      [ownerId],
+    );
+    const failing = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [{ ref: "orphan", name: "Orphan Domain" }],
+      concepts: [
+        {
+          ref: "orphan-concept",
+          name: "Orphan Concept",
+          definition: "Never persisted.",
+        },
+      ],
+      relations: [
+        {
+          kind: "domain_concept",
+          domainId: randomUUID(),
+          conceptRef: "orphan-concept",
+        },
+      ],
+    });
+    expect(failing.status).toBe(404);
+    const after = await asOwner(
+      ownerId,
+      "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+      [ownerId],
+    );
+    expect(after.rows[0]!["n"]).toBe(before.rows[0]!["n"]);
 
-      // An addition whose edges close a cycle rolls back entirely.
-      const cyclical = await post("/additions", {
-        idempotencyKey: randomUUID(),
-        skills: [
-          { ref: "sa", capability: "Explain skill A", criterion: "c", depth: "foundational" },
-          { ref: "sb", capability: "Explain skill B", criterion: "c", depth: "foundational" },
-        ],
-        relations: [
-          { kind: "prerequisite", prerequisiteSkillRef: "sa", dependentSkillRef: "sb" },
-          { kind: "prerequisite", prerequisiteSkillRef: "sb", dependentSkillRef: "sa" },
-        ],
-      });
-      expect(cyclical.status).toBe(409);
-      expect(cyclical.body["error"]).toBe("GRAPH_CYCLE");
-      const orphanSkills = await asOwner(
-        ownerId,
-        `SELECT count(*)::int AS n FROM app.graph_skills
+    // An addition whose edges close a cycle rolls back entirely.
+    const cyclical = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      skills: [
+        {
+          ref: "sa",
+          capability: "Explain skill A",
+          criterion: "c",
+          depth: "foundational",
+        },
+        {
+          ref: "sb",
+          capability: "Explain skill B",
+          criterion: "c",
+          depth: "foundational",
+        },
+      ],
+      relations: [
+        {
+          kind: "prerequisite",
+          prerequisiteSkillRef: "sa",
+          dependentSkillRef: "sb",
+        },
+        {
+          kind: "prerequisite",
+          prerequisiteSkillRef: "sb",
+          dependentSkillRef: "sa",
+        },
+      ],
+    });
+    expect(cyclical.status).toBe(409);
+    expect(cyclical.body["error"]).toBe("GRAPH_CYCLE");
+    const orphanSkills = await asOwner(
+      ownerId,
+      `SELECT count(*)::int AS n FROM app.graph_skills
          WHERE owner_id = $1 AND capability IN ('Explain skill A', 'Explain skill B')`,
-        [ownerId],
-      );
-      expect(orphanSkills.rows[0]!["n"]).toBe(0);
+      [ownerId],
+    );
+    expect(orphanSkills.rows[0]!["n"]).toBe(0);
 
-      // Forward parent refs are rejected deterministically.
-      const forwardRef = await post("/additions", {
-        idempotencyKey: randomUUID(),
-        domains: [
-          { ref: "child-first", name: "Child First", parentRef: "parent-later" },
-          { ref: "parent-later", name: "Parent Later" },
-        ],
-      });
-      expect(forwardRef.status).toBe(400);
-      const orphans = await asOwner(
-        ownerId,
-        `SELECT count(*)::int AS n FROM app.graph_domains
+    // Forward parent refs are rejected deterministically.
+    const forwardRef = await post("/additions", {
+      idempotencyKey: randomUUID(),
+      domains: [
+        { ref: "child-first", name: "Child First", parentRef: "parent-later" },
+        { ref: "parent-later", name: "Parent Later" },
+      ],
+    });
+    expect(forwardRef.status).toBe(400);
+    const orphans = await asOwner(
+      ownerId,
+      `SELECT count(*)::int AS n FROM app.graph_domains
          WHERE owner_id = $1 AND name IN ('Child First', 'Parent Later')`,
-        [ownerId],
-      );
-      expect(orphans.rows[0]!["n"]).toBe(0);
-    },
-    30_000,
-  );
+      [ownerId],
+    );
+    expect(orphans.rows[0]!["n"]).toBe(0);
+  }, 30_000);
 
   it("requires an active foundational skill before a concept can be mapped", async () => {
     const concept = await createConcept(
@@ -707,7 +748,10 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     expect(bare.status).toBe(422);
     expect(bare.body["error"]).toBe("CONCEPT_NEEDS_SKILL");
 
-    const skill = await createSkill("Explain nuclear binding energy", "foundational");
+    const skill = await createSkill(
+      "Explain nuclear binding energy",
+      "foundational",
+    );
     await relate({
       kind: "concept_skill",
       conceptId: concept["id"],
@@ -723,7 +767,9 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     // A batch that maps a concept without providing a skill is rejected whole.
     const batch = await post("/additions", {
       idempotencyKey: randomUUID(),
-      concepts: [{ ref: "bare", name: "Bare Concept", definition: "No skill." }],
+      concepts: [
+        { ref: "bare", name: "Bare Concept", definition: "No skill." },
+      ],
       relations: [
         { kind: "domain_concept", domainId: domain["id"], conceptRef: "bare" },
       ],
@@ -738,74 +784,85 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     expect(leaked.rows[0]!["n"]).toBe(0);
   });
 
-  it(
-    "searches deterministically with normalization, aliases, ranks and stable pagination",
-    async () => {
-      await createConcept("Laplace transform", "Integral transform of a function.");
-      await createConcept("Integral transforms table", "Summary of transforms.", [
-        "Laplace transform",
-      ]);
-      await createConcept("Laplace transform applications", "Uses in engineering.");
-      await createConcept(
-        "Applications of the Laplace transform in control theory",
-        "Classical control design.",
-      );
+  it("searches deterministically with normalization, aliases, ranks and stable pagination", async () => {
+    await createConcept(
+      "Laplace transform",
+      "Integral transform of a function.",
+    );
+    await createConcept("Integral transforms table", "Summary of transforms.", [
+      "Laplace transform",
+    ]);
+    await createConcept(
+      "Laplace transform applications",
+      "Uses in engineering.",
+    );
+    await createConcept(
+      "Applications of the Laplace transform in control theory",
+      "Classical control design.",
+    );
 
-      const results = await get("/search?kind=concept&q=laplace%20transform");
-      expect(results.status).toBe(200);
-      const candidates = results.body["candidates"] as JsonBody[];
-      expect(candidates.map((candidate) => (candidate["concept"] as JsonBody)["name"])).toEqual([
-        "Laplace transform",
-        "Integral transforms table",
-        "Laplace transform applications",
-        "Applications of the Laplace transform in control theory",
-      ]);
-      expect(candidates.map((candidate) => candidate["match"])).toEqual([
-        "exact",
-        "alias",
-        "prefix",
-        "contains",
-      ]);
+    const results = await get("/search?kind=concept&q=laplace%20transform");
+    expect(results.status).toBe(200);
+    const candidates = results.body["candidates"] as JsonBody[];
+    expect(
+      candidates.map((candidate) => (candidate["concept"] as JsonBody)["name"]),
+    ).toEqual([
+      "Laplace transform",
+      "Integral transforms table",
+      "Laplace transform applications",
+      "Applications of the Laplace transform in control theory",
+    ]);
+    expect(candidates.map((candidate) => candidate["match"])).toEqual([
+      "exact",
+      "alias",
+      "prefix",
+      "contains",
+    ]);
 
-      // Normalized lookup: case and spacing differences find the same node.
-      const messy = await get("/search?kind=concept&q=LAPLACE   TRANSFORM");
-      expect((messy.body["candidates"] as JsonBody[])[0]!["match"]).toBe("exact");
+    // Normalized lookup: case and spacing differences find the same node.
+    const messy = await get("/search?kind=concept&q=LAPLACE   TRANSFORM");
+    expect((messy.body["candidates"] as JsonBody[])[0]!["match"]).toBe("exact");
 
-      // Skill search ranks capability matches before criterion text.
-      await createSkill("Explain the Rayleigh quotient", "foundational");
-      const criterionSkill = await createSkill(
-        "Estimate eigenvalues",
-        "intermediate",
-      );
-      void criterionSkill;
-      const skillSearch = await get("/search?kind=skill&q=explain%20the%20rayleigh");
-      const skillCandidates = skillSearch.body["candidates"] as JsonBody[];
-      expect(skillCandidates[0]!["match"]).toBe("prefix");
+    // Skill search ranks capability matches before criterion text.
+    await createSkill("Explain the Rayleigh quotient", "foundational");
+    const criterionSkill = await createSkill(
+      "Estimate eigenvalues",
+      "intermediate",
+    );
+    void criterionSkill;
+    const skillSearch = await get(
+      "/search?kind=skill&q=explain%20the%20rayleigh",
+    );
+    const skillCandidates = skillSearch.body["candidates"] as JsonBody[];
+    expect(skillCandidates[0]!["match"]).toBe("prefix");
 
-      // Bounded pagination with a stable (rank, name_norm, id) order.
-      for (let i = 0; i < 5; i += 1) {
-        await createDomain(`Pagination Domain ${i}`);
-      }
-      const page1 = await get("/search?kind=domain&q=pagination&limit=2");
-      expect((page1.body["candidates"] as JsonBody[]).length).toBe(2);
-      const nextAfter = page1.body["nextAfter"];
-      expect(typeof nextAfter).toBe("string");
-      const page2 = await get(
-        `/search?kind=domain&q=pagination&limit=2&after=${encodeURIComponent(String(nextAfter))}`,
-      );
-      expect(page2.status).toBe(200);
-      const names = [
-        ...(page1.body["candidates"] as JsonBody[]).map((c) => (c["domain"] as JsonBody)["name"]),
-        ...(page2.body["candidates"] as JsonBody[]).map((c) => (c["domain"] as JsonBody)["name"]),
-      ];
-      expect(names.length).toBe(4);
-      expect([...names].sort()).toEqual(names);
-      const invalidCursor = await get(
-        `/search?kind=domain&q=pagination&after=${encodeURIComponent("%%%")}`,
-      );
-      expect(invalidCursor.status).toBe(400);
-    },
-  );
+    // Bounded pagination with a stable (rank, name_norm, id) order.
+    for (let i = 0; i < 5; i += 1) {
+      await createDomain(`Pagination Domain ${i}`);
+    }
+    const page1 = await get("/search?kind=domain&q=pagination&limit=2");
+    expect((page1.body["candidates"] as JsonBody[]).length).toBe(2);
+    const nextAfter = page1.body["nextAfter"];
+    expect(typeof nextAfter).toBe("string");
+    const page2 = await get(
+      `/search?kind=domain&q=pagination&limit=2&after=${encodeURIComponent(String(nextAfter))}`,
+    );
+    expect(page2.status).toBe(200);
+    const names = [
+      ...(page1.body["candidates"] as JsonBody[]).map(
+        (c) => (c["domain"] as JsonBody)["name"],
+      ),
+      ...(page2.body["candidates"] as JsonBody[]).map(
+        (c) => (c["domain"] as JsonBody)["name"],
+      ),
+    ];
+    expect(names.length).toBe(4);
+    expect([...names].sort()).toEqual(names);
+    const invalidCursor = await get(
+      `/search?kind=domain&q=pagination&after=${encodeURIComponent("%%%")}`,
+    );
+    expect(invalidCursor.status).toBe(400);
+  });
 
   it("isolates two accounts at the service, HTTP and database level", async () => {
     const mine = await createDomain("Private Domain of A");
@@ -887,48 +944,47 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
       `UPDATE public."user" SET banned = false WHERE id = $1`,
       [ownerId],
     );
-    const recovered = await post("/domains", { name: "Recovered Owner Domain" });
+    const recovered = await post("/domains", {
+      name: "Recovered Owner Domain",
+    });
     expect(recovered.status).toBe(200);
   });
 
-  it(
-    "bounds retrieval and keeps listing pagination stable",
-    async () => {
-      const bulk = await createDomain("Bulk Parent");
-      for (let i = 0; i < 205; i += 1) {
-        const child = await post("/domains", {
-          name: `Bulk Child ${String(i).padStart(3, "0")}`,
-          parentId: String(bulk["id"]),
-        });
-        expect(child.status).toBe(200);
-      }
-      const detail = await get(`/domains/${bulk["id"]}`);
-      expect((detail.body["children"] as JsonBody[]).length).toBe(200);
-      expect(detail.body["childrenTruncated"]).toBe(true);
+  it("bounds retrieval and keeps listing pagination stable", async () => {
+    const bulk = await createDomain("Bulk Parent");
+    // Seed the overflow fixture with one set-based insert (the create path is
+    // covered by every other test); the assertions below still walk the
+    // production listing query.
+    await superDb.query(
+      `INSERT INTO app.graph_domains (owner_id, name, name_norm, parent_id)
+       SELECT $1, 'Bulk Child ' || lpad(g::text, 3, '0'),
+              'bulk child ' || lpad(g::text, 3, '0'), $2
+       FROM generate_series(0, 204) g`,
+      [ownerId, bulk["id"]],
+    );
+    const detail = await get(`/domains/${bulk["id"]}`);
+    expect((detail.body["children"] as JsonBody[]).length).toBe(200);
+    expect(detail.body["childrenTruncated"]).toBe(true);
 
-      // Full keyset walk: every child exactly once, no truncation.
-      const seen: string[] = [];
-      let after: string | null = null;
-      for (let guard = 0; guard < 10; guard += 1) {
-        const page = await get(
-          `/domains?parentId=${bulk["id"]}&limit=100` +
-            (after === null ? "" : `&after=${encodeURIComponent(after)}`),
-        );
-        expect(page.status).toBe(200);
-        for (const domain of page.body["domains"] as JsonBody[]) {
-          seen.push(String(domain["id"]));
-        }
-        after =
-          page.body["nextAfter"] === null
-            ? null
-            : String(page.body["nextAfter"]);
-        if (after === null) break;
+    // Full keyset walk: every child exactly once, no truncation.
+    const seen: string[] = [];
+    let after: string | null = null;
+    for (let guard = 0; guard < 10; guard += 1) {
+      const page = await get(
+        `/domains?parentId=${bulk["id"]}&limit=100` +
+          (after === null ? "" : `&after=${encodeURIComponent(after)}`),
+      );
+      expect(page.status).toBe(200);
+      for (const domain of page.body["domains"] as JsonBody[]) {
+        seen.push(String(domain["id"]));
       }
-      expect(seen.length).toBe(205);
-      expect(new Set(seen).size).toBe(seen.length);
-    },
-    60_000,
-  );
+      after =
+        page.body["nextAfter"] === null ? null : String(page.body["nextAfter"]);
+      if (after === null) break;
+    }
+    expect(seen.length).toBe(205);
+    expect(new Set(seen).size).toBe(seen.length);
+  }, 60_000);
 
   it("persists the graph across a server restart", async () => {
     const durable = await createDomain("Durable Domain");
@@ -936,149 +992,166 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
     // model: nothing is cached in the process.
     const restartedPool = createPool(appUrl, "lemma-test-graph-restarted");
     const restartedApp = buildApp(restartedPool);
-    const response = await restartedApp.request(`/api/graph/domains/${durable["id"]}`);
+    const response = await restartedApp.request(
+      `/api/graph/domains/${durable["id"]}`,
+    );
     expect(response.status).toBe(200);
     const body = (await response.json()) as JsonBody;
     expect((body["domain"] as JsonBody)["name"]).toBe("Durable Domain");
     await restartedPool.end();
   });
 
-  it(
-    "restores the graph tables from a backup into a fresh database",
-    async () => {
-      const tableNames = [
-        "graph_domains",
-        "graph_concepts",
-        "graph_skills",
-        "graph_domain_concepts",
-        "graph_concept_skills",
-        "graph_skill_prerequisites",
-        "graph_concept_associations",
-        "graph_operations",
-      ];
-      // Dump every graph row as superuser (the backup).
-      const dumped: Record<string, Record<string, unknown>[]> = {};
-      for (const table of tableNames) {
-        const result = await superDb.query(`SELECT * FROM app.${table}`);
-        dumped[table] = result.rows;
-      }
-      expect(dumped["graph_domains"]!.length).toBeGreaterThan(0);
+  it("restores the graph tables from a backup into a fresh database", async () => {
+    const tableNames = [
+      "graph_domains",
+      "graph_concepts",
+      "graph_skills",
+      "graph_domain_concepts",
+      "graph_concept_skills",
+      "graph_skill_prerequisites",
+      "graph_concept_associations",
+      "graph_operations",
+    ];
+    // Dump every graph row as superuser (the backup).
+    const dumped: Record<string, Record<string, unknown>[]> = {};
+    for (const table of tableNames) {
+      const result = await superDb.query(`SELECT * FROM app.${table}`);
+      dumped[table] = result.rows;
+    }
+    expect(dumped["graph_domains"]!.length).toBeGreaterThan(0);
 
-      // Restore into a fresh database built from the same reviewed schema.
-      const backupName = `${dbName}_restore`;
-      await superClient.query(`CREATE DATABASE ${backupName}`);
-      await superClient.query(
-        `GRANT CREATE ON DATABASE ${backupName} TO ${roles.migrator}`,
+    // Restore into a fresh database built from the same reviewed schema.
+    const backupName = `${dbName}_restore`;
+    await superClient.query(`CREATE DATABASE ${backupName}`);
+    await superClient.query(
+      `GRANT CREATE ON DATABASE ${backupName} TO ${roles.migrator}`,
+    );
+    await superClient.query(
+      `GRANT CONNECT ON DATABASE ${backupName} TO ${roles.migrator}, ${roles.app}`,
+    );
+    const backupAdmin = new Client({
+      connectionString: connString(parsedUrl, backupName),
+    });
+    await backupAdmin.connect();
+    try {
+      await backupAdmin.query(
+        `GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migrator}`,
       );
-      await superClient.query(
-        `GRANT CONNECT ON DATABASE ${backupName} TO ${roles.migrator}, ${roles.app}`,
-      );
-      const backupAdmin = new Client({
-        connectionString: connString(parsedUrl, backupName),
-      });
-      await backupAdmin.connect();
-      try {
-        await backupAdmin.query(
-          `GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migrator}`,
+    } finally {
+      await backupAdmin.end();
+    }
+    const schemaClient = new Client({
+      connectionString: connString(
+        parsedUrl,
+        backupName,
+        roles.migrator,
+        passwords.migrator,
+      ),
+    });
+    await schemaClient.connect();
+    try {
+      for (const file of [
+        "0001_platform.sql",
+        "0002_auth.sql",
+        "0013_learning_graph.sql",
+      ]) {
+        await schemaClient.query(
+          readFileSync(join(MIGRATIONS_DIR, file), "utf8")
+            .replaceAll("lemma_migrator", roles.migrator)
+            .replaceAll("lemma_app", roles.app)
+            .replaceAll("lemma_pgboss", roles.pgboss),
         );
-      } finally {
-        await backupAdmin.end();
       }
-      const schemaClient = new Client({
-        connectionString: connString(
-          parsedUrl,
-          backupName,
-          roles.migrator,
-          passwords.migrator,
-        ),
-      });
-      await schemaClient.connect();
-      try {
-        for (const file of [
-          "0001_platform.sql",
-          "0002_auth.sql",
-          "0013_learning_graph.sql",
-        ]) {
-          await schemaClient.query(
-            readFileSync(join(MIGRATIONS_DIR, file), "utf8")
-              .replaceAll("lemma_migrator", roles.migrator)
-              .replaceAll("lemma_app", roles.app)
-              .replaceAll("lemma_pgboss", roles.pgboss),
-          );
-        }
-      } finally {
-        await schemaClient.end();
-      }
-      const restoreClient = new Client({
-        connectionString: connString(parsedUrl, backupName),
-      });
-      await restoreClient.connect();
-      try {
-        for (const [id, role] of [
-          [ownerId, "user"],
-          [otherOwnerId, "user"],
-          [adminId, "admin"],
-        ] as const) {
-          await restoreClient.query(
-            `INSERT INTO public."user" (id, name, email, email_verified, role, banned, created_at, updated_at)
+    } finally {
+      await schemaClient.end();
+    }
+    const restoreClient = new Client({
+      connectionString: connString(parsedUrl, backupName),
+    });
+    await restoreClient.connect();
+    try {
+      for (const [id, role] of [
+        [ownerId, "user"],
+        [otherOwnerId, "user"],
+        [adminId, "admin"],
+      ] as const) {
+        await restoreClient.query(
+          `INSERT INTO public."user" (id, name, email, email_verified, role, banned, created_at, updated_at)
              VALUES ($1, 'Learner', $2, true, $3, false, now(), now())`,
-            [id, `${id}@lemma.test`, role],
-          );
-        }
-        for (const table of tableNames) {
-          for (const row of dumped[table]!) {
-            const columns = Object.keys(row);
-            const values = columns.map((column) => {
-              const value = row[column];
-              if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-                return JSON.stringify(value);
-              }
-              return value;
-            });
-            await restoreClient.query(
-              `INSERT INTO app.${table} (${columns.map((c) => `"${c}"`).join(", ")})
+          [id, `${id}@lemma.test`, role],
+        );
+      }
+      for (const table of tableNames) {
+        for (const row of dumped[table]!) {
+          const columns = Object.keys(row);
+          const values = columns.map((column) => {
+            const value = row[column];
+            if (
+              value !== null &&
+              typeof value === "object" &&
+              !Array.isArray(value)
+            ) {
+              return JSON.stringify(value);
+            }
+            return value;
+          });
+          await restoreClient.query(
+            `INSERT INTO app.${table} (${columns.map((c) => `"${c}"`).join(", ")})
                VALUES (${columns.map((_, i) => `$${i + 1}`).join(", ")})
                ON CONFLICT DO NOTHING`,
-              values,
-            );
-          }
+            values,
+          );
         }
-      } finally {
-        await restoreClient.end();
       }
+    } finally {
+      await restoreClient.end();
+    }
 
-      // The restored database enforces the same owner isolation.
-      const restoredApp = new Client({
-        connectionString: connString(parsedUrl, backupName, roles.app, passwords.app),
-      });
-      await restoredApp.connect();
-      try {
-        await restoredApp.query("BEGIN");
-        await restoredApp.query("SELECT set_config('app.principal_id', $1, true)", [ownerId]);
-        await restoredApp.query("SELECT set_config('app.principal_role', 'learner', true)");
-        const mine = await restoredApp.query(
-          "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
-          [ownerId],
-        );
-        expect(Number(mine.rows[0]!["n"])).toBe(
-          dumped["graph_domains"]!.filter((r) => r["owner_id"] === ownerId).length,
-        );
-        await restoredApp.query("SELECT set_config('app.principal_id', $1, true)", [otherOwnerId]);
-        const theirs = await restoredApp.query(
-          "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
-          [otherOwnerId],
-        );
-        expect(Number(theirs.rows[0]!["n"])).toBe(
-          dumped["graph_domains"]!.filter((r) => r["owner_id"] === otherOwnerId).length,
-        );
-        await restoredApp.query("COMMIT");
-      } finally {
-        await restoredApp.end();
-        await superClient.query(`DROP DATABASE IF EXISTS ${backupName}`);
-      }
-    },
-    60_000,
-  );
+    // The restored database enforces the same owner isolation.
+    const restoredApp = new Client({
+      connectionString: connString(
+        parsedUrl,
+        backupName,
+        roles.app,
+        passwords.app,
+      ),
+    });
+    await restoredApp.connect();
+    try {
+      await restoredApp.query("BEGIN");
+      await restoredApp.query(
+        "SELECT set_config('app.principal_id', $1, true)",
+        [ownerId],
+      );
+      await restoredApp.query(
+        "SELECT set_config('app.principal_role', 'learner', true)",
+      );
+      const mine = await restoredApp.query(
+        "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+        [ownerId],
+      );
+      expect(Number(mine.rows[0]!["n"])).toBe(
+        dumped["graph_domains"]!.filter((r) => r["owner_id"] === ownerId)
+          .length,
+      );
+      await restoredApp.query(
+        "SELECT set_config('app.principal_id', $1, true)",
+        [otherOwnerId],
+      );
+      const theirs = await restoredApp.query(
+        "SELECT count(*)::int AS n FROM app.graph_domains WHERE owner_id = $1",
+        [otherOwnerId],
+      );
+      expect(Number(theirs.rows[0]!["n"])).toBe(
+        dumped["graph_domains"]!.filter((r) => r["owner_id"] === otherOwnerId)
+          .length,
+      );
+      await restoredApp.query("COMMIT");
+    } finally {
+      await restoredApp.end();
+      await superClient.query(`DROP DATABASE IF EXISTS ${backupName}`);
+    }
+  }, 60_000);
 
   it("validates input contracts at the HTTP boundary", async () => {
     const badDepth = await post("/skills", {

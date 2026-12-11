@@ -1,0 +1,117 @@
+# P2.0-A — Knowledge graph foundation
+
+**Status:** implemented on `p2/knowledge-graph-foundation` (PR open, not merged). Report status: `P2_0_A_SOFTWARE_READY`. Primary requirement: MVP-021 (graph foundation slice). P2.0-B and later are **not** implemented or authorized by this increment.
+
+This is the first bounded increment of P2.0 ([learning core specification](p2-learning-core.md)): the authoritative personal knowledge graph itself. Domains, concepts and skills with stable per-learner identities, the five known relations of the learning core, owner isolation, concurrent-safe acyclicity, search-before-create primitives, and the transport-free business operations that the future owner-scoped agent tools and the Atlas will call. No evidence, mastery, USER.md/SOUL.md, goals, recommendations or UI exist yet.
+
+## 1. Relational model
+
+PostgreSQL stays the single authority (ADR 0002). Migration `0013_learning_graph.sql` (idempotent, run as `lemma_migrator`) adds eight owner-scoped tables to schema `app`; there is no graph database, graph service, generic edge store or vector index.
+
+| Table | Purpose and key constraints |
+|---|---|
+| `graph_domains` | One domain (the product concept earlier drafts called *topic*; there is one abstraction, not two). `id uuid PK`, `owner_id`, `name`/`name_norm` (≤200), `description` (≤2000, null), `parent_id` (forest; multiple roots), `lifecycle` (`active`/`archived`), `UNIQUE (id, owner_id)`, `CHECK parent_id <> id`, composite self-FK `(parent_id, owner_id) → (id, owner_id)` |
+| `graph_concepts` | Reusable knowledge object. `name`/`name_norm`, `definition` (1..2000), `aliases text[]` (≤8) + `aliases_norm`, `UNIQUE (id, owner_id)` |
+| `graph_skills` | Atomic assessable capability. `capability` (≤500) + `capability_norm`, `criterion` (≤1000) + `criterion_norm`, `depth` exactly `foundational`/`intermediate`/`advanced`, `UNIQUE (id, owner_id)` |
+| `graph_domain_concepts` | Domain ↔ concept membership. `PK (owner_id, domain_id, concept_id)`, composite owner FKs to both endpoints |
+| `graph_concept_skills` | Concept ↔ skill membership. `PK (owner_id, concept_id, skill_id)`, composite owner FKs |
+| `graph_skill_prerequisites` | Directed prerequisite → dependent edge. `PK (owner_id, prerequisite_skill_id, dependent_skill_id)`, `CHECK prerequisite <> dependent`, composite owner FKs |
+| `graph_concept_associations` | Symmetric concept association stored once in canonical order (lexicographically smaller id first). `PK (owner_id, concept_a_id, concept_b_id)`, `CHECK a <> b`, composite owner FKs |
+| `graph_operations` | Idempotency log. `PK (owner_id, op_key)`, `kind`, SHA-256 `fingerprint`, `outcome` (`pending`/`applied`), `result jsonb` |
+
+Indexes: `(owner_id, name_norm, id)` and `(owner_id, parent_id, name_norm, id)` on domains; `(owner_id, name_norm, id)` on concepts; `(owner_id, capability_norm, id)` and `(owner_id, depth, id)` on skills; reverse-lookup indexes `(owner_id, concept_id)`, `(owner_id, skill_id)`, `(owner_id, dependent_skill_id)`, `(owner_id, concept_b_id)`. The prerequisite walk uses the `graph_skill_prerequisites` PK's leading columns.
+
+No node column is updatable by the runtime role and no graph table grants `DELETE`: P2.0-A exposes no operation that redefines an existing node, and destructive merge/split/delete remain future, learner-approved work. A skill's depth and capability are therefore fixed at creation; a materially different capability is a new skill, never a redefinition of an existing identity.
+
+## 2. Ownership and authorization
+
+- Every table carries `owner_id`, and every relation row's `owner_id` participates in composite foreign keys to **both** endpoints (`(node_id, owner_id)`), so a relation referencing another learner's node is rejected by the database even if application validation were bypassed. Root nodes FK `owner_id → public."user"(id) ON DELETE RESTRICT`.
+- All eight tables have `ENABLE` + `FORCE ROW LEVEL SECURITY` with one policy `graph_owner_isolation: owner_id = app.principal()` (USING and WITH CHECK). Deny-by-default with no principal; FORCE applies to the table owner, so an ordinary administrator reading the database directly sees zero learner rows and an administrator principal attempting to write a learner's `owner_id` is refused by the policy. The runtime role `lemma_app` gets `SELECT`/`INSERT` plus `UPDATE (outcome, result)` on `graph_operations` only.
+- All mutations derive the owner from the authenticated principal (`withPrincipal`, Better Auth session) — never from request data — and a disabled owner (`lockUserBanned`) cannot mutate the graph (`403 OWNER_DISABLED`).
+- The graph routes require an authenticated session plus the same-origin guard as every other LEMMA mutation.
+
+## 3. Cycle prevention under concurrency
+
+- **Prerequisites:** every mutation takes the owner's transaction-local advisory lock `pg_advisory_xact_lock(hashtextextended('lemma:graph-mutation:' || owner, 0))` (the same convention as run admission) **before** touching rows, then inserts the edge and runs the reachability check `WITH RECURSIVE` (walk dependent → … via the PK's leading columns; if the candidate prerequisite is reachable, the edge would close a loop → `409 GRAPH_CYCLE`, transaction rolls back). Because all edge-writing transactions serialize on this lock, two concurrent writers can never both pass the check: the integration test races opposite edges A→B and B→A and observes exactly one `200` and one `409` with one edge persisted. Lock order is uniform (advisory first, then row locks), so graph mutations cannot deadlock each other.
+- **Domain hierarchy:** append-only. A new domain's parent must already exist or be created earlier in the same batch, a fresh node cannot be an ancestor of anything, and `CHECK parent_id <> id` plus the composite parent FK make every other hierarchy cycle unreachable. There is no reparent operation in P2.0-A (a future one must reuse the same advisory lock and a reachability check over `parent_id`).
+- **Associations:** canonicalized once by `canonicalConceptPair` (lexicographic uuid comparison), so A→B and B→A are one row and duplicates are rejected by the natural key.
+
+## 4. Transaction boundaries and idempotency
+
+One `withPrincipal` transaction per business operation. Bounded atomic addition (`POST /api/graph/additions`): all nodes, relations, validations and the mapped-concept rule commit together or not at all; a failing addition (stale id, duplicate relation, cycle, missing skill) persists nothing, verified by count assertions.
+
+Mutations may carry an idempotency key (required for additions, optional elsewhere). The service claims `(owner_id, op_key)` in `graph_operations` with `INSERT … ON CONFLICT DO NOTHING` before doing any work: a retry with the same key and the same content fingerprint (SHA-256 of canonical JSON of `{kind, input}`) replays the recorded result with `replayed: true` and no duplicate rows; a reused key with different content is rejected `409 OPERATION_CONFLICT`; PostgreSQL's speculative-insertion wait arbitrates concurrent same-key submissions. Only settled (`applied`) operations are durable — a rejected operation's claim disappears with its rolled-back transaction, so a later retry is re-evaluated against the current graph instead of replaying a stale refusal.
+
+**Mapped-concept rule** (learning core §2.1): mapping a concept to a domain — single relation or inside a batch, checked after all batch inserts — requires the concept to already have at least one *active foundational* skill (else `422 CONCEPT_NEEDS_SKILL`). Whether a skill is genuinely an explain/restate capability is the author's semantic responsibility; this is the structural floor.
+
+## 5. Identity and search-before-create
+
+`normalizeGraphName` (shared contract, browser-safe): Unicode NFKC → case-fold → collapse whitespace → trim. The service stores `*_norm` columns and normalized aliases; it never stores a merge decision. Search (`GET /api/graph/search?kind=domain|concept|skill&q=`) runs owner-scoped, bounded (default 25, max 100) with a stable order `(match rank, name_norm/capability_norm, id)` and an opaque keyset cursor. Ranks: exact name, exact alias, name/alias prefix, name/alias contains; skills rank capability exact/prefix/contains, then criterion contains. Similar text is a **candidate**, never proof of equivalence: nothing merges or deduplicates automatically, two same-name nodes remain distinct until a future learner-approved merge operation exists. Reuse is explicit by id (the Fourier test maps one concept and its explain skill into Mathematics and later Optics with one stable identity, while the PSF-derivation skill keeps its own).
+
+Batch refs (`graphAdditionInputSchema`) are local keys for nodes created in the same addition; existing nodes are referenced by id and validated in one pass per node type before any edge is inserted.
+
+## 6. Business-service contracts
+
+`apps/server/src/graph/graph-service.ts` — transport-free functions over `(repo, principal, input)`, reusable by future owner-scoped Pi tools without duplicating domain logic; `store.ts` holds all SQL; `graph.ts` is the Hono transport; Zod contracts live in `packages/contracts/src/graph.ts`.
+
+| Operation | Contract |
+|---|---|
+| `createDomain` / `addConcept` / `addSkill` | Node creation, optional `idempotencyKey`, returns the node + `replayed` |
+| `addRelation` | `domain_concept` (mapped-concept rule), `concept_skill`, `prerequisite` (cycle-safe), `association` (canonical) |
+| `applyGraphAddition` | Bounded atomic addition: ≤12 domains, ≤50 concepts, ≤50 skills, ≤150 relations per batch; required `idempotencyKey` |
+| `listDomains` | Roots by default, children via `parentId`; keyset `(name_norm, id)`, limit ≤100 |
+| `searchGraph` | See §5 |
+| `getDomain` / `getConcept` / `getSkill` | Local neighborhood sections, each capped at 200 with a `truncated` flag |
+
+HTTP surface (authenticated, same-origin on mutations): `POST/GET /api/graph/domains`, `GET /api/graph/domains/:id`, `POST /api/graph/concepts`, `GET /api/graph/concepts/:id`, `POST /api/graph/skills`, `GET /api/graph/skills/:id`, `POST /api/graph/relations`, `POST /api/graph/additions`, `GET /api/graph/search`. Error codes: `VALIDATION_ERROR` (400), `INVALID_REQUEST` (400), `SELF_EDGE` (400), `NOT_FOUND` (404), `OWNER_DISABLED` (403), `DUPLICATE_RELATION` (409), `GRAPH_CYCLE` (409), `OPERATION_CONFLICT` (409), `CONCEPT_NEEDS_SKILL` (422).
+
+## 7. Migration strategy
+
+`0013_learning_graph.sql` is additive, idempotent and self-contained; it applies on top of the exact schema of current main. The integration harness applies the full reviewed chain `0001…0013` in the migrator's order with substituted role names, proving the new migration on a main-shaped database. No existing table, grant or P1 path is touched; `pnpm db:migrate` picks the file up by filename order.
+
+## 8. Test evidence
+
+All evidence below ran on a real PostgreSQL 18.6 instance with the mandatory DB skip guard (a run that silently skipped integration suites exits 1). Labeled **automated checks**; no claim of on-device or real-provider qualification is made here.
+
+- **Contract unit tests** (`packages/contracts/src/graph.test.ts`, 21 tests): NFKC/whitespace/case-fold normalization and idempotence, canonical pair symmetry and stability, depth enum rejection, name/alias/definition bounds, unknown relation kinds and keys, addition size bounds, duplicate batch refs, missing idempotency key.
+- **Server unit tests:** 159 existing tests pass unchanged (`test:unit`).
+- **Graph integration tests** (`apps/server/src/graph/graph.integration.test.ts`, 17 tests, real PostgreSQL): hierarchy with multiple roots and nesting; cross-domain concept and skill reuse with stable identity and a distinct sibling capability; duplicate relation rejection in every direction (including reversed association); self-edge rejection; 2-node and 3-node prerequisite cycle rejection; **concurrent opposite edges** (exactly one commits); append-only proof (self-parent `CHECK` fires, runtime `UPDATE` refused by grants); atomic addition with idempotent replay, key-content conflict, full rollback on stale id and on batch-internal cycles, forward-parent-ref rejection; mapped-concept rule (bare concept refused, batch rollback); deterministic search ranking with aliases, normalization, stable pagination and invalid-cursor rejection; two-account isolation at HTTP, service and composite-FK level; administrator lockout at database and HTTP level; disabled-owner refusal; bounded retrieval (200-cap neighborhood with `truncated`, full 205-row keyset walk with no duplicates); restart persistence via a fresh pool/app instance; backup/restore round-trip of all eight tables into a fresh database with owner isolation re-verified; HTTP-boundary contract validation.
+- **Scale qualification** (`graph.scale.integration.test.ts`, 4 tests): see §9.
+- **Regression:** `pnpm check:eol`, `pnpm format:check`, `pnpm lint`, `pnpm typecheck` and the full server suite (unit + integration) pass locally; CI runs the same matrix plus the deployment/browser workflow.
+
+## 9. Scale measurements (A11)
+
+Synthetic fixture seeded in 2.6 s: **10,000 skills**, 800 concepts, 12 domains, 10,000 concept-skill links, 9,099 prerequisite edges (900 chains of 10 plus one 1,000-skill chain), 800 associations. All numbers below are **measured locally** (PostgreSQL 18.6, Docker, this workstation), through the production service path (pool round trip and Zod parse included):
+
+| Query | Measured |
+|---|---|
+| Skill search `q='principle 42'` (contains + criterion ranks over 10k rows, 25 results) | 38 ms |
+| Concept alias search `q='cluster 77'` | 14 ms |
+| Concept exact search | 10 ms |
+| No-match search (empty, `nextAfter` null) | 9 ms |
+| `getConcept` detail (12 skills) | 16 ms |
+| `getSkill` detail (chain middle) | 14 ms |
+| Cycle-closing edge rejected over the 1,000-skill chain (nothing persisted) | 18 ms |
+
+`EXPLAIN (ANALYZE, BUFFERS)`: skill search runs a bitmap index scan on `graph_skills_owner_depth_idx` (owner filter), rank `CASE` filter, top-N heapsort — **5.0 ms** execution, 459 buffers. The recursive reachability walk is an index-only scan on `graph_skill_prerequisites_pkey` per step — 1,000 steps in **~3.4 ms**, 2,997 buffers. **Index decision:** no additional index added; the observed workload is served by the existing b-trees and PKs, and a `text_pattern_ops` index cannot serve `%contains%` matching anyway. No search engine, trigram extension or embedding was introduced to optimize the benchmark. The suite asserts bounded outputs, rank-stable ordering and generous latency ceilings; CI re-runs it on the same PostgreSQL 18.6 image.
+
+## 10. Remaining limitations
+
+- No reparent, rename, update, merge, split, archive or delete operations (deliberate; destructive changes need learner approval per the learning core). `lifecycle` exists as data but no operation sets `archived`.
+- The mapped-concept rule is structural (≥1 active foundational skill); it cannot judge whether a capability is semantically an explain/restate skill.
+- Names are not unique per owner; two nodes with the same normalized name stay distinct until an approved merge exists. Search-before-create is a caller workflow over deterministic search.
+- The owner-wide advisory lock serializes all graph mutations of one learner. For a personal learning graph this is the intended minimal serialization; it has not been measured under multi-tenant write bursts (none exist in P2).
+- Neighborhood sections cap at 200 rows with a `truncated` flag instead of per-section cursors; the Atlas may add filtered listing when a section overflows.
+- No evidence, mastery, goals, documents-skills links, USER.md/SOUL.md, agent tools, MCP adapter or UI exist; qualification is software-level only.
+
+## 11. Integration contract for P2.0-B (evidence and mastery)
+
+P2.0-B builds on the following frozen surfaces; anything not listed here is not a contract yet.
+
+1. **Identity:** `graph_skills.id` (and `(id, owner_id)`) is the only mastery key. Evidence and mastery projections reference skills by id; they must not copy capability text.
+2. **Reuse the service, not SQL:** evidence submission, estimate transitions and P2.0-B tools call the business operations in `graph-service.ts` (or new siblings in the same module) under `withPrincipal`; they must not open direct SQL paths around ownership, cycle and idempotency rules.
+3. **Mutation protocol:** any new mutation follows `runMutation` — advisory lock, `lockUserBanned`, claim-or-replay idempotency, settle-in-transaction — so concurrent evidence writes and retried submissions stay exactly-once.
+4. **Depth is fixed:** the three-depth vocabulary and its per-row CHECK are the classification P2.0-B reads; no mastery semantics may be attached to `depth`.
+5. **Search:** `searchGraph` and the `graphMatchSchema` ranks are the candidate-discovery primitive for tool proposals; P2.0-B must present candidates, not auto-merge.
+6. **Schema extension:** new tables (evidence, projections) FK `(skill_id, owner_id)` into `graph_skills(id, owner_id)` with `ON DELETE RESTRICT`, follow the same FORCE RLS + explicit-grants pattern in a new numbered migration, and add no UPDATE/DELETE grants on the P2.0-A tables.
+7. **No propagation:** mastery is per skill; edges are advisory and must not carry or trigger propagated estimates.
