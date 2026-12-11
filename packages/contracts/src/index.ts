@@ -279,4 +279,5 @@ export * from "./ask.js";
 export * from "./stt.js";
 export * from "./ink.js";
 export * from "./graph.js";
+export * from "./mastery.js";
 export * from "./json.js";
