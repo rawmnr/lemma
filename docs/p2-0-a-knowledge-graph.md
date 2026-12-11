@@ -1,6 +1,6 @@
 # P2.0-A — Knowledge graph foundation
 
-**Status:** implemented on `p2/knowledge-graph-foundation` (PR open, not merged). Report status: `P2_0_A_SOFTWARE_READY`. Primary requirement: MVP-021 (graph foundation slice). P2.0-B and later are **not** implemented or authorized by this increment.
+**Status:** merged through PR #26 (accepted qualification: 480/480 tests, both CI jobs green). Report status: `P2_0_A_SOFTWARE_READY`. Primary requirement: MVP-021 (graph foundation slice). P2.0-B is implemented separately; P2.0-C and later are **not** implemented or authorized.
 
 This is the first bounded increment of P2.0 ([learning core specification](p2-learning-core.md)): the authoritative personal knowledge graph itself. Domains, concepts and skills with stable per-learner identities, the five known relations of the learning core, owner isolation, concurrent-safe acyclicity, search-before-create primitives, and the transport-free business operations that the future owner-scoped agent tools and the Atlas will call. No evidence, mastery, USER.md/SOUL.md, goals, recommendations or UI exist yet.
 

@@ -36,3 +36,15 @@ A directed, advisory edge from one skill to the skill that depends on it. It nev
 
 **Association**:
 A symmetric, non-blocking link between two concepts, stored once in canonical order so direction cannot matter. _Avoid_: related-topic pointer.
+
+**Mastery**:
+The current estimate of one learner's hold on one skill, with exactly four states — unknown (no adequate information, not failure), not_acquired, partial, acquired — and an independent provenance (inferred, declared, demonstrated) naming the basis of the estimate. Mastery belongs exclusively to skills; there are no numeric grades, confidence percentages or intermediate levels. _Avoid_: grade, score, progress percentage.
+
+**Observation**:
+One admitted, immutable record of evidence about a skill: its provenance, a typed source reference, the assessment outcome and autonomy when applicable, and the policy's previous and resulting estimate. Invalid or inadmissible proposals never enter the ledger; admitted observations may leave the projection unchanged. Reading, agent answers and bare agreement are activity, never observations. _Avoid_: activity event, log entry.
+
+**Projection (mastery)**:
+The materialized current estimate per skill (`unknown` with no provenance and revision 0 until the first observation), derived from the observation ledger and always reproducible from it by deterministic replay. The supporting observation names the admission that set the current estimate; the last successful independent demonstration date is derived from the ledger, never stored. _Avoid_: cached score.
+
+**Provenance**:
+The independent basis of a mastery estimate — inferred (agent hypothesis from background/context), declared (the learner's explicit assertion or correction), demonstrated (an observable learner performance). Provenance is assigned by the operation that records it, never taken from client input, and is not a second mastery scale. _Avoid_: confidence, certainty.
