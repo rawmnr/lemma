@@ -165,7 +165,7 @@ describe("atomic addition bounds and refs", () => {
         ...base,
         relations: Array.from(
           { length: MAX_GRAPH_ADDITION_RELATIONS + 1 },
-          (_, i) => ({
+          () => ({
             kind: "association" as const,
             conceptAId: uuid("a"),
             conceptBId: uuid("b"),

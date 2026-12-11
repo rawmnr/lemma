@@ -18,6 +18,7 @@ import { documentsApi } from "./documents/documents.js";
 import { askApi } from "./ask/ask.js";
 import { sttApi } from "./stt/stt.js";
 import { inkApi } from "./ink/ink.js";
+import { graphApi } from "./graph/graph.js";
 
 export interface AppContext {
   config: AppConfig;
@@ -82,6 +83,7 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
   app.route("/api/ask", askApi(ctx));
   app.route("/api/stt", sttApi(ctx));
   app.route("/api/ink", inkApi(ctx));
+  app.route("/api/graph", graphApi(ctx));
   app.route("/api/admin", adminApi(ctx));
   app.get("/api/*", (c) => httpError(c, 404, "NOT_FOUND", "Not found."));
   const webRoot = fileURLToPath(new URL("../../web/dist/", import.meta.url));
