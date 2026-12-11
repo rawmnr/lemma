@@ -112,7 +112,7 @@ export async function insertConcept(
     INSERT INTO app.graph_concepts
       (owner_id, name, name_norm, definition, aliases, aliases_norm)
     VALUES (${input.ownerId}, ${input.name}, ${input.nameNorm}, ${input.definition},
-            ${input.aliases}, ${input.aliasesNorm})
+            ${sql.param(input.aliases)}, ${sql.param(input.aliasesNorm)})
     RETURNING ${CONCEPT_COLUMNS}
   `);
   return mapConcept(result.rows[0]!);
@@ -317,7 +317,7 @@ async function firstMissingId(
   if (ids.length === 0) return null;
   const result = await tx.execute(sql`
     SELECT id FROM app.${sql.raw(table)}
-    WHERE owner_id = ${ownerId} AND id = ANY(${[...ids]}::uuid[])
+    WHERE owner_id = ${ownerId} AND id = ANY(${sql.param([...ids])}::uuid[])
   `);
   const found = new Set(result.rows.map((row) => String(row["id"])));
   for (const id of ids) {
@@ -483,7 +483,9 @@ export async function listDomainPage(
   const afterNorm = query.after?.norm ?? null;
   const afterId = query.after?.id ?? null;
   const result = await tx.execute(sql`
-    SELECT ${DOMAIN_COLUMNS} FROM app.graph_domains
+    SELECT id, name, description, parent_id, lifecycle, created_at, updated_at,
+           name_norm
+    FROM app.graph_domains
     WHERE owner_id = ${ownerId}
       AND (
         ${query.parentId}::uuid IS NULL AND parent_id IS NULL
@@ -651,7 +653,9 @@ export async function conceptsOfDomain(
   domainId: string,
 ): Promise<Neighborhood<GraphConcept>> {
   const result = await tx.execute(sql`
-    SELECT ${CONCEPT_COLUMNS} FROM app.graph_domain_concepts m
+    SELECT c.id, c.name, c.definition, c.aliases, c.lifecycle,
+           c.created_at, c.updated_at
+    FROM app.graph_domain_concepts m
     JOIN app.graph_concepts c ON (c.id, c.owner_id) = (m.concept_id, m.owner_id)
     WHERE m.owner_id = ${ownerId} AND m.domain_id = ${domainId}
     ORDER BY c.name_norm, c.id
@@ -666,7 +670,9 @@ export async function domainsOfConcept(
   conceptId: string,
 ): Promise<Neighborhood<GraphDomain>> {
   const result = await tx.execute(sql`
-    SELECT ${DOMAIN_COLUMNS} FROM app.graph_domain_concepts m
+    SELECT d.id, d.name, d.description, d.parent_id, d.lifecycle,
+           d.created_at, d.updated_at
+    FROM app.graph_domain_concepts m
     JOIN app.graph_domains d ON (d.id, d.owner_id) = (m.domain_id, m.owner_id)
     WHERE m.owner_id = ${ownerId} AND m.concept_id = ${conceptId}
     ORDER BY d.name_norm, d.id
@@ -681,7 +687,9 @@ export async function skillsOfConcept(
   conceptId: string,
 ): Promise<Neighborhood<GraphSkill>> {
   const result = await tx.execute(sql`
-    SELECT ${SKILL_COLUMNS} FROM app.graph_concept_skills m
+    SELECT s.id, s.capability, s.criterion, s.depth, s.lifecycle,
+           s.created_at, s.updated_at
+    FROM app.graph_concept_skills m
     JOIN app.graph_skills s ON (s.id, s.owner_id) = (m.skill_id, m.owner_id)
     WHERE m.owner_id = ${ownerId} AND m.concept_id = ${conceptId}
     ORDER BY s.capability_norm, s.id
@@ -696,7 +704,9 @@ export async function conceptsOfSkill(
   skillId: string,
 ): Promise<Neighborhood<GraphConcept>> {
   const result = await tx.execute(sql`
-    SELECT ${CONCEPT_COLUMNS} FROM app.graph_concept_skills m
+    SELECT c.id, c.name, c.definition, c.aliases, c.lifecycle,
+           c.created_at, c.updated_at
+    FROM app.graph_concept_skills m
     JOIN app.graph_concepts c ON (c.id, c.owner_id) = (m.concept_id, m.owner_id)
     WHERE m.owner_id = ${ownerId} AND m.skill_id = ${skillId}
     ORDER BY c.name_norm, c.id

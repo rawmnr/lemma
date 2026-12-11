@@ -203,12 +203,15 @@ export type GraphSkillCreateInput = z.input<typeof graphSkillCreateInputSchema>;
 export const graphDomainCreatedSchema = z
   .object({ domain: graphDomainSchema, replayed: z.boolean() })
   .strict();
+export type GraphDomainCreated = z.infer<typeof graphDomainCreatedSchema>;
 export const graphConceptCreatedSchema = z
   .object({ concept: graphConceptSchema, replayed: z.boolean() })
   .strict();
+export type GraphConceptCreated = z.infer<typeof graphConceptCreatedSchema>;
 export const graphSkillCreatedSchema = z
   .object({ skill: graphSkillSchema, replayed: z.boolean() })
   .strict();
+export type GraphSkillCreated = z.infer<typeof graphSkillCreatedSchema>;
 
 /** One stored relation, as it exists in exactly one relation table. */
 const domainConceptRelationSchema = z
@@ -398,14 +401,22 @@ export type GraphAdditionRelation = z.input<
 >;
 
 const additionArrays = {
-  domains: z.array(graphAdditionDomainSchema).max(MAX_GRAPH_ADDITION_DOMAINS),
+  domains: z
+    .array(graphAdditionDomainSchema)
+    .max(MAX_GRAPH_ADDITION_DOMAINS)
+    .default([]),
   concepts: z
     .array(graphAdditionConceptSchema)
-    .max(MAX_GRAPH_ADDITION_CONCEPTS),
-  skills: z.array(graphAdditionSkillSchema).max(MAX_GRAPH_ADDITION_SKILLS),
+    .max(MAX_GRAPH_ADDITION_CONCEPTS)
+    .default([]),
+  skills: z
+    .array(graphAdditionSkillSchema)
+    .max(MAX_GRAPH_ADDITION_SKILLS)
+    .default([]),
   relations: z
     .array(graphAdditionRelationSchema)
-    .max(MAX_GRAPH_ADDITION_RELATIONS),
+    .max(MAX_GRAPH_ADDITION_RELATIONS)
+    .default([]),
 };
 
 /**
@@ -496,7 +507,6 @@ export const graphDomainDetailSchema = z
   })
   .strict();
 export type GraphDomainDetail = z.infer<typeof graphDomainDetailSchema>;
-
 export const graphConceptDetailSchema = z
   .object({
     concept: graphConceptSchema,
