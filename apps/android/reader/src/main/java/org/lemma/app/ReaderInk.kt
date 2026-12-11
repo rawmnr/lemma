@@ -14,10 +14,14 @@ import org.lemma.hardwarelab.PageGeometry
 import org.lemma.hardwarelab.PageKey
 import org.lemma.hardwarelab.PageStore
 import org.lemma.hardwarelab.Point
+import org.lemma.hardwarelab.Selection
 import org.lemma.hardwarelab.Sheet
 import org.lemma.hardwarelab.Stroke
 import org.lemma.hardwarelab.Tool
+import org.lemma.hardwarelab.marqueeAccumulate
+import org.lemma.hardwarelab.marqueeHits
 import org.lemma.hardwarelab.select
+import org.lemma.hardwarelab.selectVisible
 
 /**
  * Production-reader ink controller (P1.2-C, experimental).
@@ -81,12 +85,21 @@ internal class ReaderInk(
     private var focused = false
     private var uiActive = true
     private var panelOpen = false
+    /** P1.2-D2 explicit multi-stroke selection mode (marquee over visible ink). */
+    private var selectionMode = false
+    /** Accumulated authoritative marquee selection (stroke ids, bounded). */
+    private val selectedStrokeIds = linkedSetOf<String>()
 
     companion object {
         // The production reader has no margin column: every stroke resolves by
         // direct intersection with block bounds (marginLeft = 1 disables the
         // lab's margin-note branch).
         const val MARGIN_LEFT = 1f
+        // Mirrors the P1.2-D2 contract bound (MAX_ASK_INK_STROKES): a marquee that
+        // would exceed it is refused with an explicit error, never truncated.
+        const val MAX_SELECTION_STROKES = 64
+        // Small expansion so a tight loop around an expression still catches it.
+        const val MARQUEE_PAD = 0.01f
     }
 
     /**
@@ -139,6 +152,7 @@ internal class ReaderInk(
             is InkMessages.In.Leave -> onLeave()
             is InkMessages.In.Clear -> onClear()
             is InkMessages.In.Panel -> onPanel(message.open)
+            is InkMessages.In.SelectionMode -> onSelectionMode(message.active)
             is InkMessages.In.Logout -> onLogout(message.accountId)
             is InkMessages.In.SyncResponse -> sync?.onTransportResponse(message.reqId, message.ok, message.body)
             is InkMessages.In.SyncRetry -> {
@@ -402,6 +416,9 @@ internal class ReaderInk(
         if (persist) persistCurrent()
         val key = pageKey
         if (key != null) sync?.onPageLeft(key)
+        selectionMode = false
+        selectedStrokeIds.clear()
+        ink.selectionMode = false
         ink.inputEligible = false
         backend.clearPage(ink)
         ink.geometry = null
@@ -429,14 +446,78 @@ internal class ReaderInk(
 
     /** Called on the main thread for every committed stroke (pen or eraser). */
     fun onStroke(stroke: Stroke) {
+        // P1.2-D2 review fix: in selection mode a pen stroke is a marquee over
+        // previously written ink — it was never appended to the sheet, so it is
+        // never persisted; it accumulates the touched visible strokes into the
+        // authoritative native selection instead.
+        if (selectionMode && stroke.tool == Tool.PEN) {
+            onMarquee(stroke)
+            return
+        }
         dirty = true
         persistCurrent()
         if (stroke.tool == Tool.PEN && blocks.isNotEmpty()) {
             // Resolve only the newly committed stroke so earlier annotations on
             // other blocks never bleed into an unwanted ambiguity prompt.
-            val selection = select(sheet, blocks, MARGIN_LEFT, setOf(stroke.id))
-            bridge.post(InkMessages.Out.Selection(selection.blocks.map { it.id }, selection.strokes.size))
+            postSelection(select(sheet, blocks, MARGIN_LEFT, setOf(stroke.id)))
         }
+    }
+
+    /**
+     * One marquee stroke: every visible pen stroke whose bounds intersect the
+     * marquee joins the accumulated selection (bounded, atomic — a marquee that
+     * would exceed the cap is refused with an explicit error, never truncated).
+     */
+    private fun onMarquee(marquee: Stroke) {
+        if (blocks.isEmpty()) return
+        val hits = marqueeHits(sheet, marquee.bounds, MARQUEE_PAD).map { it.id }
+        if (hits.isEmpty()) return
+        // Atomic and bounded: an oversized marquee is refused whole, never truncated.
+        val next = marqueeAccumulate(selectedStrokeIds, hits, MAX_SELECTION_STROKES)
+        if (next == null) {
+            bridge.post(
+                InkMessages.Out.Error(
+                    "Selection exceeds $MAX_SELECTION_STROKES strokes; select a smaller area.",
+                ),
+            )
+            return
+        }
+        selectedStrokeIds.clear()
+        selectedStrokeIds.addAll(next)
+        postSelection(selectVisible(sheet, blocks, MARGIN_LEFT, selectedStrokeIds))
+    }
+
+    /** Posts one Selection event with the bounded immutable snapshot (P1.2-D2). */
+    private fun postSelection(selection: Selection) {
+        // P1.2-D2: attach the bounded immutable snapshot of the selected
+        // original strokes (page-normalized vectors + immutable page
+        // identity) so the web app can attach it to one contextual Ask.
+        // Oversized selections fall back to the bare form (snapshot = null).
+        val key = pageKey
+        val snapshot = if (key != null) {
+            SelectionSnapshotCodec.build(
+                key,
+                selection.blocks.map { it.id },
+                selection.strokes,
+                sheet,
+            )
+        } else {
+            null
+        }
+        bridge.post(
+            InkMessages.Out.Selection(
+                selection.blocks.map { it.id },
+                selection.strokes.size,
+                snapshot,
+            ),
+        )
+    }
+
+    private fun onSelectionMode(active: Boolean) {
+        selectionMode = active
+        ink.selectionMode = active
+        selectedStrokeIds.clear()
+        log.event("Selection mode ${if (active) "ON (marquee accumulates visible ink)" else "OFF"}")
     }
 
     fun onOriginChanged(newOrigin: String) {
