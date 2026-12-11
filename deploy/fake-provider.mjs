@@ -81,6 +81,25 @@ const server = createServer(async (request, response) => {
       .end(JSON.stringify({ error: { message: "invalid JSON" } }));
     return;
   }
+  // P1.2-D2 qualification: metadata-only delivery proof (counts and byte
+  // lengths, never image content) that image parts reached the provider.
+  let imageParts = 0;
+  let imageDataBytes = 0;
+  for (const message of payload.messages ?? []) {
+    const parts = Array.isArray(message.content) ? message.content : [];
+    for (const part of parts) {
+      const dataUrl = part?.image_url?.url;
+      if (part?.type === "image_url" && typeof dataUrl === "string") {
+        imageParts += 1;
+        imageDataBytes += dataUrl.length;
+      }
+    }
+  }
+  if (imageParts > 0) {
+    stdout.write(
+      `[fake-provider] chat image parts=${imageParts} dataBytes=${imageDataBytes}\n`,
+    );
+  }
   const documentOutput = payload.messages?.some(
     (message) =>
       message.role === "system" &&

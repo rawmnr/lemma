@@ -19,6 +19,13 @@ export interface DiagnosticModelRef {
   apiKey: string | null;
   timeoutMs: number;
   maxOutputTokens: number;
+  /**
+   * P1.2-D2: whether the routed model actually supports image input (from the
+   * admin-probed `models.capabilities.image`). When true the constructed
+   * pi-ai model advertises `input: ["text", "image"]` so image content blocks
+   * are forwarded to the provider instead of being dropped.
+   */
+  vision?: boolean;
 }
 
 export interface DiagnosticOutcome {
@@ -86,6 +93,7 @@ function baseModel(
   baseUrl: string,
   api: "openai-completions",
   maxTokens: number,
+  vision = false,
 ): Model<"openai-completions"> {
   return {
     id: modelId,
@@ -94,7 +102,7 @@ function baseModel(
     provider: providerName,
     baseUrl,
     reasoning: false,
-    input: ["text"],
+    input: vision ? ["text", "image"] : ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
     maxTokens,
@@ -120,6 +128,7 @@ function resolveModel(ref: DiagnosticModelRef): {
       ref.baseUrl!,
       "openai-completions",
       cap,
+      ref.vision === true,
     );
     models.setProvider(
       createProvider({
@@ -148,11 +157,14 @@ function resolveModel(ref: DiagnosticModelRef): {
   const catalogued = models.getModel("openai", ref.modelId!);
   if (catalogued) {
     // The catalog's API union is narrower than its runtime OpenAI-compatible value.
+    // P1.2-D2: when the routed model is vision-capable, advertise image input so
+    // image content blocks are forwarded instead of omitted by the API adapter.
     return {
       models,
       model: {
         ...catalogued,
         maxTokens: Math.min(catalogued.maxTokens ?? cap, cap),
+        input: ref.vision === true ? ["text", "image"] : catalogued.input,
       } as unknown as Model<"openai-completions">,
     };
   }
@@ -162,6 +174,7 @@ function resolveModel(ref: DiagnosticModelRef): {
     OPENAI_DEFAULT_BASE_URL,
     "openai-completions",
     cap,
+    ref.vision === true,
   );
   models.setProvider(
     createProvider({

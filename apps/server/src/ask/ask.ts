@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  MAX_ASK_BODY_BYTES,
   askInteractionListSchema,
   askInteractionSchema,
   contextualAskRequestSchema,
@@ -10,11 +11,13 @@ import {
 } from "@lemma/contracts";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
-import { httpError, parseBody } from "../http/errors.js";
+import { DEFAULT_BODY_DEADLINE_MS } from "../http/body.js";
+import { httpError, parseBody, parseBoundedBody } from "../http/errors.js";
 import { makeRequireUser } from "../http/middleware.js";
 import {
   createContextualAsk,
   getConversationDetail,
+  getRunAttachment,
   listBlockInteractions,
   listConversations,
   startConversation,
@@ -35,11 +38,18 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
   app.use("*", requireUser);
   const repo: AskRepo = { db: ctx.db };
 
-  // Submit a contextual Ask: document ID, revision ID, block ID, question and
-  // idempotency key. The server resolves and authorizes the source content
-  // from the immutable revision before admitting the durable run.
+  // Submit a contextual Ask: document ID, revision ID, block ID, question,
+  // optional multimodal attachments and an idempotency key. The body is read
+  // with a hard byte cap (P1.2-D2 attachments can carry a bounded base64
+  // crop); the server resolves and authorizes the source content from the
+  // immutable revision before admitting the durable run.
   app.post("/", async (c) => {
-    const body = await parseBody(c, contextualAskRequestSchema);
+    const body = await parseBoundedBody(
+      c,
+      contextualAskRequestSchema,
+      MAX_ASK_BODY_BYTES,
+      DEFAULT_BODY_DEADLINE_MS,
+    );
     if (!body.ok) return body.response;
     const user = c.get("user");
     const { run, created } = await createContextualAsk(
@@ -122,6 +132,44 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
       );
     }
     return c.json(tutorConversationDetailSchema.parse(detail));
+  });
+
+  // Fetch one persisted attachment of an owner-authorized run (preview of the
+  // accepted immutable context after reopening history). Binary crops are
+  // returned as base64 JSON; ink snapshots and transcriptions as their payload.
+  app.get("/turns/:runId/attachments/:kind", async (c) => {
+    const runId = c.req.param("runId");
+    const kind = c.req.param("kind");
+    if (!UUID_RE.test(runId)) {
+      return httpError(c, 400, "VALIDATION_ERROR", "Run id must be a UUID.");
+    }
+    if (kind !== "ink" && kind !== "image" && kind !== "transcription") {
+      return httpError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Attachment kind must be ink, image or transcription.",
+      );
+    }
+    const user = c.get("user");
+    const attachment = await getRunAttachment(
+      repo,
+      principalOf(user),
+      runId,
+      kind,
+    );
+    if (!attachment) {
+      return httpError(c, 404, "ATTACHMENT_NOT_FOUND", "Attachment not found.");
+    }
+    return c.json({
+      ...attachment.summary,
+      ...(attachment.data
+        ? { dataBase64: attachment.data.toString("base64") }
+        : {}),
+      ...(attachment.payload !== null && attachment.payload !== undefined
+        ? { payload: attachment.payload }
+        : {}),
+    });
   });
 
   // Reopen previous interactions anchored to a semantic block. The revision

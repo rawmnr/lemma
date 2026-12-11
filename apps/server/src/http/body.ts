@@ -9,6 +9,13 @@
 /** Default deadline for one bounded body read. */
 export const DEFAULT_BODY_DEADLINE_MS = 30_000;
 
+/**
+ * Hard cap for JSON API bodies. Every JSON route goes through parseBody, which
+ * applies this cap BEFORE JSON.parse, so an oversized body (or a lying
+ * Content-Length) is rejected with 413 instead of being buffered and parsed.
+ */
+export const MAX_JSON_BODY_BYTES = 256 * 1024;
+
 export type BodyReadFailure = "too_large" | "timeout" | "aborted";
 
 export class BodyReadError extends Error {
@@ -100,6 +107,21 @@ export async function readBoundedBody(
     );
   }
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+}
+
+/**
+ * Reads a JSON request body under the same hard byte cap and deadline as
+ * binary uploads, then parses it. The cap is enforced while streaming, before
+ * JSON.parse, so the parsed value can never exceed maxBytes.
+ */
+export async function readBoundedJson(
+  stream: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+  deadlineMs: number = DEFAULT_BODY_DEADLINE_MS,
+): Promise<unknown> {
+  const bytes = await readBoundedBody(stream, maxBytes, deadlineMs, signal);
+  return JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
 }
 
 /**
