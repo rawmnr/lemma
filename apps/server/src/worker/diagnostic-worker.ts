@@ -37,10 +37,16 @@ import {
   runDurableDocument,
 } from "../llm/pi-durable.js";
 import {
+  blockExcerptText,
   resolveAuthorizedBlockTx,
   storeAnswerMessage,
 } from "../ask/ask-service.js";
-import { loadAskAttachment } from "../ask/attachments.js";
+import {
+  loadAskAttachment,
+  requestAttachmentSummaries,
+  verifyLoadedAttachments,
+  type StoredAttachment,
+} from "../ask/attachments.js";
 import {
   claimRun,
   finalizeRun,
@@ -163,6 +169,7 @@ export async function handleDiagnosticJob(
     committedAnswers: number;
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
+    contextBlocks: { id: string; excerpt: string }[];
   } | null = null;
   if (askRun && askRequest) {
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
@@ -190,14 +197,45 @@ export async function handleDiagnosticJob(
         committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
-      // (revalidated here: the run must still be owner-authorized).
-      const ink = await loadAskAttachment(tx, runId, ownerId, "ink");
-      const image = await loadAskAttachment(tx, runId, ownerId, "image");
+      // (revalidated here: the run must still be owner-authorized) and verify
+      // the loaded rows against the accepted manifest stored in the run
+      // request — an accepted image that cannot be loaded fails closed
+      // instead of silently becoming a text-only turn.
+      const manifest = requestAttachmentSummaries(askRequest);
+      const loaded = new Map<string, StoredAttachment | null>();
+      for (const summary of manifest) {
+        loaded.set(
+          summary.kind,
+          await loadAskAttachment(tx, runId, ownerId, summary.kind),
+        );
+      }
+      verifyLoadedAttachments(manifest, loaded);
+      const ink = loaded.get("ink");
+      const image = loaded.get("image");
+      // Validated semantic context for additional selected blocks: resolved
+      // server-side from the same immutable revision the ink snapshot is
+      // anchored to (the primary anchor block is already carried in full).
+      const inkSnapshot = ink?.payload as
+        { blocks?: unknown } | null | undefined;
+      const astBlocks = block.kind === "ok" ? block.ast.blocks : [];
+      const byId = new Map(astBlocks.map((b) => [b.id, b]));
+      const contextBlocks = Array.isArray(inkSnapshot?.blocks)
+        ? (inkSnapshot.blocks as unknown[])
+            .filter(
+              (id): id is string =>
+                typeof id === "string" && id !== askRequest.blockId,
+            )
+            .slice(0, 8)
+            .map((id) => byId.get(id))
+            .filter((b) => b !== undefined)
+            .map((b) => ({ id: b.id, excerpt: blockExcerptText(b) }))
+        : [];
       return {
         ...block,
         conversationId,
         committedAnswers,
         ink: ink?.payload ?? null,
+        contextBlocks,
         image:
           image?.data != null
             ? {
@@ -219,6 +257,7 @@ export async function handleDiagnosticJob(
       committedAnswers: resolved.committedAnswers,
       ink: resolved.ink,
       image: resolved.image,
+      contextBlocks: resolved.contextBlocks,
     };
   }
 

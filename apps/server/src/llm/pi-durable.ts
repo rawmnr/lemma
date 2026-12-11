@@ -73,6 +73,12 @@ export interface AskRunInput {
    */
   ink?: unknown;
   image?: { dataBase64: string; mimeType: string } | null;
+  /**
+   * P1.2-D2 follow-up turns: validated excerpts of additional selected blocks
+   * (resolved server-side from the same immutable revision), so a multimodal
+   * follow-up carries meaningful semantic context beyond the primary anchor.
+   */
+  contextBlocks?: { id: string; excerpt: string }[];
 }
 
 /**
@@ -111,6 +117,25 @@ function askTextPart(input: AskRunInput): string {
     documentTitle: input.documentTitle,
     block: input.block,
     ...(input.ink === undefined ? {} : { ink: input.ink }),
+  });
+}
+
+/**
+ * The text part of a follow-up conversation turn. Plain legacy follow-ups
+ * (no attachments) keep the exact historical shape — the bare question string;
+ * the transcript already carries the anchor. A turn with attachments must not
+ * silently drop them: it carries the new immutable vector snapshot (and the
+ * validated excerpts of any additional selected blocks) in ITS OWN new user
+ * message, alongside the image content block added by askContent.
+ */
+function followUpTextPart(input: AskRunInput): string {
+  if (input.ink == null && !input.image) return input.question;
+  return JSON.stringify({
+    question: input.question,
+    ...(input.ink == null ? {} : { ink: input.ink }),
+    ...(input.contextBlocks && input.contextBlocks.length > 0
+      ? { contextBlocks: input.contextBlocks }
+      : {}),
   });
 }
 
@@ -220,7 +245,10 @@ export async function runDurableConversationTurn(
     // The first turn (no committed answers yet) always carries the authorized
     // anchor as its opening message: an empty session is (re)initialized from
     // it, and a session whose first turn was cancelled before execution is too.
-    // Later turns send the plain question; the transcript carries the anchor.
+    // Later turns send the plain question when they carry no attachments (the
+    // transcript already carries the anchor); a multimodal follow-up instead
+    // sends its own question + newly attached vector context in the new user
+    // message — never relying on the previous turn's image being replayed.
     const firstTurn = committed === 0;
     if (!firstTurn) {
       // Route/model compatibility: the persisted agent model must match the
@@ -279,7 +307,7 @@ export async function runDurableConversationTurn(
           type: "input",
           content: askContent(
             input,
-            firstTurn ? askTextPart(input) : input.question,
+            firstTurn ? askTextPart(input) : followUpTextPart(input),
             model,
           ),
           requestId: runId,

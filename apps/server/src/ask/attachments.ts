@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { crc32 } from "node:zlib";
 
 import { sql } from "drizzle-orm";
 
 import {
   MAX_ASK_IMAGE_BYTES,
+  MAX_ASK_IMAGE_DIMENSION,
   MAX_ASK_INK_SNAPSHOT_BYTES,
   askAttachmentSchema,
   askAttachmentSummarySchema,
@@ -20,6 +22,73 @@ import { ApiError } from "../http/errors.js";
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const BASE64_RE =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+/** Bounded structural walk: chunk count and pixel ceilings keep validation cheap. */
+const MAX_PNG_CHUNKS = 1024;
+const MAX_PNG_PIXELS = MAX_ASK_IMAGE_DIMENSION * MAX_ASK_IMAGE_DIMENSION;
+const PNG_CHUNK_TYPE_RE = /^[A-Za-z]{4}$/;
+
+/**
+ * Structural PNG validation with explicit ceilings. Walks the chunk list and
+ * verifies every chunk CRC, so a forged 24-byte prefix (magic + IHDR only), a
+ * truncated file or a corrupt IDAT all fail: the first chunk must be a 13-byte
+ * IHDR whose dimensions match the declared ones, at least one IDAT must be
+ * present, IEND must be the last chunk with no trailing bytes, and
+ * width*height is capped. This is bounded validation (no inflate decode); the
+ * byte cap is enforced by the caller.
+ */
+function validatePngStructure(bytes: Buffer, width: number, height: number) {
+  const fail = (message: string): never => {
+    throw new ApiError(400, "VALIDATION_ERROR", message);
+  };
+  if (bytes.length < 8 + 12 + 13 || !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
+    fail("Image crop is not a PNG.");
+  }
+  if (width * height > MAX_PNG_PIXELS) {
+    fail("Image crop pixel count exceeds the ceiling.");
+  }
+  let offset = 8;
+  let chunks = 0;
+  let sawIhdr = false;
+  let sawIdat = false;
+  let sawIend = false;
+  while (offset < bytes.length) {
+    if (sawIend) fail("Image crop has trailing data after IEND.");
+    if (++chunks > MAX_PNG_CHUNKS) fail("Image crop has too many chunks.");
+    if (offset + 8 > bytes.length)
+      fail("Image crop chunk header is truncated.");
+    const length = bytes.readUInt32BE(offset);
+    const type = bytes.subarray(offset + 4, offset + 8).toString("latin1");
+    if (!PNG_CHUNK_TYPE_RE.test(type))
+      fail("Image crop has an invalid chunk type.");
+    if (length > bytes.length - offset - 12) {
+      fail("Image crop chunk is truncated.");
+    }
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const expectedCrc = bytes.readUInt32BE(dataEnd);
+    const actualCrc = crc32(bytes.subarray(offset + 4, dataEnd)) >>> 0;
+    if (actualCrc !== expectedCrc) {
+      fail(`Image crop chunk ${type} has a corrupt CRC.`);
+    }
+    if (!sawIhdr) {
+      if (type !== "IHDR" || length !== 13) {
+        fail("Image crop PNG header is malformed.");
+      }
+      sawIhdr = true;
+    } else if (type === "IHDR") {
+      fail("Image crop has a duplicate IHDR chunk.");
+    }
+    if (type === "IDAT") sawIdat = true;
+    if (type === "IEND") {
+      if (length !== 0) fail("Image crop IEND chunk is malformed.");
+      sawIend = true;
+    }
+    offset = dataEnd + 4;
+  }
+  if (!sawIhdr || !sawIdat || !sawIend) {
+    fail("Image crop is incomplete (missing IHDR, IDAT or IEND).");
+  }
+}
 
 export interface PreparedAttachment {
   summary: AskAttachmentSummary;
@@ -34,9 +103,11 @@ function sha256Hex(buffer: Buffer | string): string {
 }
 
 /**
- * Decodes and validates one PNG crop: strict base64, PNG magic bytes, IHDR
- * dimensions matching the declared ones, the decoded byte cap and the
- * declared sha256. Anything else is rejected as malformed learner data.
+ * Decodes and validates one PNG crop: strict base64, full structural PNG
+ * validation (chunk walk with CRC checks — forged/truncated/corrupt files
+ * fail), IHDR dimensions matching the declared ones, the decoded byte cap, the
+ * pixel ceiling and the declared sha256. Anything else is rejected as
+ * malformed learner data.
  */
 export function decodePngCrop(attachment: {
   dataBase64: string;
@@ -60,16 +131,7 @@ export function decodePngCrop(attachment: {
       `Image crop must be between 1 and ${MAX_ASK_IMAGE_BYTES} bytes.`,
     );
   }
-  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
-    throw new ApiError(400, "VALIDATION_ERROR", "Image crop is not a PNG.");
-  }
-  if (bytes.subarray(12, 16).toString("latin1") !== "IHDR") {
-    throw new ApiError(
-      400,
-      "VALIDATION_ERROR",
-      "Image crop PNG header is malformed.",
-    );
-  }
+  validatePngStructure(bytes, width, height);
   const ihdrWidth = bytes.readUInt32BE(16);
   const ihdrHeight = bytes.readUInt32BE(20);
   if (ihdrWidth !== width || ihdrHeight !== height) {
@@ -281,4 +343,52 @@ export async function loadAskAttachment(
     data: row["data"] as Buffer | null,
     payload: row["payload"] as unknown,
   };
+}
+
+/**
+ * Worker-side manifest check: every attachment the admission accepted (the
+ * fingerprints stored in the run request) must be present in storage with
+ * exactly the accepted mime/sha256/size, and binary/JSON content must exist for
+ * the kinds that carry it. Fails closed — an accepted image that cannot be
+ * loaded is an error, never a silent text-only turn.
+ */
+export function verifyLoadedAttachments(
+  manifest: AskAttachmentSummary[],
+  loaded: ReadonlyMap<string, StoredAttachment | null>,
+): void {
+  for (const summary of manifest) {
+    const row = loaded.get(summary.kind);
+    if (!row) {
+      throw new ApiError(
+        500,
+        "ATTACHMENT_MISSING",
+        `Accepted ${summary.kind} attachment is missing from storage.`,
+      );
+    }
+    if (
+      row.mime !== summary.mime ||
+      row.sha256 !== summary.sha256 ||
+      row.sizeBytes !== summary.sizeBytes
+    ) {
+      throw new ApiError(
+        500,
+        "ATTACHMENT_MANIFEST_MISMATCH",
+        `Stored ${summary.kind} attachment does not match the accepted manifest.`,
+      );
+    }
+    if (summary.kind === "image" && row.data == null) {
+      throw new ApiError(
+        500,
+        "ATTACHMENT_MISSING",
+        "Accepted image attachment has no binary content.",
+      );
+    }
+    if (summary.kind !== "image" && row.payload == null) {
+      throw new ApiError(
+        500,
+        "ATTACHMENT_MISSING",
+        `Accepted ${summary.kind} attachment has no payload.`,
+      );
+    }
+  }
 }

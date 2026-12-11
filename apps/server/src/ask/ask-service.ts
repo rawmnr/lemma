@@ -38,6 +38,32 @@ export interface AskRepo {
   db: AppDb;
 }
 
+const CONTEXT_EXCERPT_MAX = 200;
+
+/**
+ * Short single-line excerpt of a block for multimodal context (additional
+ * selected blocks). Mirrors the web preview: heading/paragraph text, equation
+ * in TeX delimiters, code, example title+text, exercise prompt.
+ */
+export function blockExcerptText(block: DocumentAst["blocks"][number]): string {
+  const raw =
+    block.type === "heading"
+      ? block.text
+      : block.type === "paragraph"
+        ? block.text
+        : block.type === "equation"
+          ? `$${block.latex}$`
+          : block.type === "code"
+            ? block.code
+            : block.type === "example"
+              ? `${block.title} — ${block.text}`
+              : block.prompt;
+  const flat = raw.replace(/\s+/g, " ").trim();
+  return flat.length > CONTEXT_EXCERPT_MAX
+    ? `${flat.slice(0, CONTEXT_EXCERPT_MAX - 1)}…`
+    : flat;
+}
+
 export type ResolvedBlock =
   | {
       kind: "ok";
