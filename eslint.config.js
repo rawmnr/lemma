@@ -62,6 +62,10 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
+    files: ["scripts/**/*.mjs"],
+    rules: { "no-undef": "off" },
+  },
+  {
     files: ["apps/server/src/**/*.ts"],
     ignores: ["**/*.test.ts", "**/dist/**"],
     plugins: {

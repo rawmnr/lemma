@@ -1,0 +1,23 @@
+# LEMMA is LF-only. This file makes every checkout LF on every platform,
+# regardless of core.autocrlf, so `pnpm format:check` is stable and no agent
+# ever rewrites line endings repo-wide again.
+* text=auto eol=lf
+
+# Binary files must never be normalized.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.apk binary
+*.jar binary
+*.keystore binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.db binary
+*.sqlite binary
+*.pdf binary

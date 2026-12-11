@@ -26,6 +26,7 @@ P1.1-A is software-qualified, P1.1-B is browser-qualified, P1.1-C is software-re
 - No root, bootloader unlock, firmware replacement or unsupported device changes without explicit approval.
 - Never commit credentials, provider auth files, personal documents or handwritten learner data.
 - Prefer the minimum dependencies needed for the current phase; pin verified versions when introduced.
+- The repo is LF-only (`.gitattributes` `eol=lf`, prettier `endOfLine: lf`, CI runs `pnpm check:eol`). Never commit CRLF and never "fix" formatting with a repo-wide `prettier --write` from a CRLF worktree; set `core.autocrlf false` and re-checkout instead.
 - Update documentation when decisions change. Do not mark a phase complete until its exit gate is met.
 
 ## Working method

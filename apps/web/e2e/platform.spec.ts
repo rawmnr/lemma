@@ -55,105 +55,123 @@ async function restartAppAndWorker(page: Page) {
   await page.reload();
 }
 
-test(
-  "admin configures a provider, learners run privately, and task results are recoverable",
-  { timeout: 300_000 },
-  async ({ page }) => {
-    const runText = /A concept is an idea or category/;
+test.describe("platform end-to-end", () => {
+  let learnerA: string;
+  let learnerB: string;
+  let runId = "";
+  let documentUrl = "";
+
+  test.beforeAll(async ({ browser }) => {
     const runSuffix = randomUUID().slice(0, 8);
-    const learnerA = `learner-a-${runSuffix}@lemma.test`;
-    const learnerB = `learner-b-${runSuffix}@lemma.test`;
+    learnerA = `learner-a-${runSuffix}@lemma.test`;
+    learnerB = `learner-b-${runSuffix}@lemma.test`;
     const providerName = `CI local provider ${runSuffix}`;
     const modelName = `LEMMA CI model ${runSuffix}`;
 
+    const page = await browser.newPage({ trace: "off" });
+    try {
+      await page.goto("/");
+      await signIn(page, adminEmail, adminPassword);
+
+      await page.getByRole("button", { name: "Admin" }).click();
+      await page.getByPlaceholder("Name").fill("Learner A");
+      await page.getByPlaceholder("Email").fill(learnerA);
+      await page.getByPlaceholder("Initial password").fill(learnerPassword);
+      await page.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByText(learnerA)).toBeVisible();
+      await page.getByPlaceholder("Name").fill("Learner B");
+      await page.getByPlaceholder("Email").fill(learnerB);
+      await page.getByPlaceholder("Initial password").fill(learnerPassword);
+      await page.getByRole("button", { name: "Create account" }).click();
+      await expect(page.getByText(learnerB)).toBeVisible();
+
+      const learnerBRow = page.locator("tr").filter({ hasText: learnerB });
+      await learnerBRow.getByRole("button", { name: "Reset password" }).click();
+      await page
+        .getByPlaceholder("Your administrator password")
+        .fill(adminPassword);
+      await page.getByPlaceholder("New password").fill(resetLearnerPassword);
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.getByPlaceholder("New password")).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Providers" }).click();
+      const providerForm = page
+        .locator("form")
+        .filter({ has: page.getByPlaceholder("Base URL") });
+      await providerForm.getByPlaceholder("Name").fill(providerName);
+      await providerForm.getByPlaceholder("Base URL").fill(providerUrl);
+      await providerForm
+        .getByPlaceholder("API key (optional)")
+        .fill("lemma-ci-key");
+      await providerForm.getByLabel("Allow private network").check();
+      await providerForm.getByRole("button", { name: "Add provider" }).click();
+      const providerRow = page
+        .locator(".row")
+        .filter({ hasText: providerName });
+      await expect(providerRow).toBeVisible();
+
+      await page.getByRole("button", { name: "Models" }).click();
+      const modelForm = page
+        .locator("form")
+        .filter({ has: page.getByPlaceholder("Display name") });
+      await modelForm
+        .locator("select")
+        .first()
+        .selectOption({ label: providerName });
+      await modelForm.getByPlaceholder("Display name").fill(modelName);
+      await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
+      await modelForm.getByRole("button", { name: "Register model" }).click();
+      await expect(page.getByText(modelName)).toBeVisible();
+      await page.getByRole("button", { name: "Providers" }).click();
+      await providerRow.getByRole("button", { name: "Test" }).click();
+      await expect(
+        providerRow.getByText("Provider reached and answered the probe."),
+      ).toBeVisible({ timeout: 60_000 });
+
+      await page.getByRole("button", { name: "Routing" }).click();
+      const routeRow = page
+        .locator(".row")
+        .filter({ hasText: "General reasoning" });
+      await routeRow.locator("select").selectOption({ label: modelName });
+      await routeRow.getByRole("button", { name: "Save" }).click();
+      await expect(routeRow.getByText(`currently ${modelName}`)).toBeVisible();
+      const documentRouteRow = page
+        .locator(".row")
+        .filter({ hasText: "Document generation" });
+      await documentRouteRow
+        .locator("select")
+        .selectOption({ label: modelName });
+      await documentRouteRow.getByRole("button", { name: "Save" }).click();
+      await expect(
+        documentRouteRow.getByText(`currently ${modelName}`),
+      ).toBeVisible();
+      // P1.2-A: the margin tutor route is implemented and configurable in the UI.
+      const marginRouteRow = page
+        .locator(".row")
+        .filter({ hasText: "Margin tutoring" });
+      await expect(marginRouteRow.getByText("Implemented")).toBeVisible();
+      await marginRouteRow.locator("select").selectOption({ label: modelName });
+      await marginRouteRow.getByRole("button", { name: "Save" }).click();
+      await expect(
+        marginRouteRow.getByText(`currently ${modelName}`),
+      ).toBeVisible();
+
+      await page.getByRole("button", { name: "Sign out" }).click();
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("a learner runs privately and task results are recoverable", async ({
+    page,
+  }) => {
+    const runText = /A concept is an idea or category/;
     await page.goto("/");
-    await signIn(page, adminEmail, adminPassword);
-
-    await page.getByRole("button", { name: "Admin" }).click();
-    await page.getByPlaceholder("Name").fill("Learner A");
-    await page.getByPlaceholder("Email").fill(learnerA);
-    await page.getByPlaceholder("Initial password").fill(learnerPassword);
-    await page.getByRole("button", { name: "Create account" }).click();
-    await expect(page.getByText(learnerA)).toBeVisible();
-    await page.getByPlaceholder("Name").fill("Learner B");
-    await page.getByPlaceholder("Email").fill(learnerB);
-    await page.getByPlaceholder("Initial password").fill(learnerPassword);
-    await page.getByRole("button", { name: "Create account" }).click();
-    await expect(page.getByText(learnerB)).toBeVisible();
-
-    const learnerBRow = page.locator("tr").filter({ hasText: learnerB });
-    await learnerBRow.getByRole("button", { name: "Reset password" }).click();
-    await page
-      .getByPlaceholder("Your administrator password")
-      .fill(adminPassword);
-    await page.getByPlaceholder("New password").fill(resetLearnerPassword);
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByPlaceholder("New password")).toHaveCount(0);
-
-    await page.getByRole("button", { name: "Providers" }).click();
-    const providerForm = page
-      .locator("form")
-      .filter({ has: page.getByPlaceholder("Base URL") });
-    await providerForm.getByPlaceholder("Name").fill(providerName);
-    await providerForm.getByPlaceholder("Base URL").fill(providerUrl);
-    await providerForm
-      .getByPlaceholder("API key (optional)")
-      .fill("lemma-ci-key");
-    await providerForm.getByLabel("Allow private network").check();
-    await providerForm.getByRole("button", { name: "Add provider" }).click();
-    const providerRow = page.locator(".row").filter({ hasText: providerName });
-    await expect(providerRow).toBeVisible();
-
-    await page.getByRole("button", { name: "Models" }).click();
-    const modelForm = page
-      .locator("form")
-      .filter({ has: page.getByPlaceholder("Display name") });
-    await modelForm
-      .locator("select")
-      .first()
-      .selectOption({ label: providerName });
-    await modelForm.getByPlaceholder("Display name").fill(modelName);
-    await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
-    await modelForm.getByRole("button", { name: "Register model" }).click();
-    await expect(page.getByText(modelName)).toBeVisible();
-    await page.getByRole("button", { name: "Providers" }).click();
-    await providerRow.getByRole("button", { name: "Test" }).click();
-    await expect(
-      providerRow.getByText("Provider reached and answered the probe."),
-    ).toBeVisible({ timeout: 60_000 });
-
-    await page.getByRole("button", { name: "Routing" }).click();
-    const routeRow = page
-      .locator(".row")
-      .filter({ hasText: "General reasoning" });
-    await routeRow.locator("select").selectOption({ label: modelName });
-    await routeRow.getByRole("button", { name: "Save" }).click();
-    await expect(routeRow.getByText(`currently ${modelName}`)).toBeVisible();
-    const documentRouteRow = page
-      .locator(".row")
-      .filter({ hasText: "Document generation" });
-    await documentRouteRow.locator("select").selectOption({ label: modelName });
-    await documentRouteRow.getByRole("button", { name: "Save" }).click();
-    await expect(
-      documentRouteRow.getByText(`currently ${modelName}`),
-    ).toBeVisible();
-    // P1.2-A: the margin tutor route is implemented and configurable in the UI.
-    const marginRouteRow = page
-      .locator(".row")
-      .filter({ hasText: "Margin tutoring" });
-    await expect(marginRouteRow.getByText("Implemented")).toBeVisible();
-    await marginRouteRow.locator("select").selectOption({ label: modelName });
-    await marginRouteRow.getByRole("button", { name: "Save" }).click();
-    await expect(
-      marginRouteRow.getByText(`currently ${modelName}`),
-    ).toBeVisible();
-
-    await page.getByRole("button", { name: "Sign out" }).click();
     await signIn(page, learnerA, learnerPassword);
     await page.getByRole("button", { name: "Diagnose" }).click();
     await page.getByRole("button", { name: "Run diagnostic" }).click();
     await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
-    const runId = await page.locator("dd.mono").first().innerText();
+    runId = await page.locator("dd.mono").first().innerText();
     expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
     await page.getByRole("button", { name: "History" }).click();
     const runLink = page.locator("button.row-link").filter({ hasText: runId });
@@ -280,8 +298,14 @@ test(
     ).toContainText("Margin tutor answer");
     await resumedPanel.getByRole("button", { name: "Close" }).click();
     await expect(page.getByTestId("ask-panel")).toHaveCount(0);
-    const documentUrl = page.url();
+    documentUrl = page.url();
     await page.getByRole("button", { name: "Sign out" }).click();
+  });
+
+  test("a second learner cannot see the first learner's data", async ({
+    page,
+  }) => {
+    await page.goto("/");
     await signIn(page, learnerB, resetLearnerPassword);
     await page.goto(documentUrl);
     await expect(page.getByText(/Document not found/i)).toBeVisible();
@@ -291,8 +315,8 @@ test(
     await expect(
       page.getByText("Nothing here yet — start your first diagnostic above."),
     ).toBeVisible();
-  },
-);
+  });
+});
 
 test("admin probes an explicit keyless provider without any API key", async ({
   page,

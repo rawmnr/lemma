@@ -40,3 +40,8 @@ Thumbs.db
 # Playwright output
 apps/web/test-results/
 apps/android/prefill.local
+
+# Local scratch that must never be swept in by `git add -A`
+.audit/
+LICENSE-root.txt
+README-gh.md

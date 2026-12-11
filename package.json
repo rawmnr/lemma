@@ -13,9 +13,10 @@
     "db:migrate": "pnpm --filter @lemma/server migrate:dev",
     "db:migrate:jobs": "pnpm --filter @lemma/server migrate:jobs:dev",
     "test:e2e": "pnpm --filter @lemma/web test:e2e",
-    "format": "prettier --write \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
-    "format:check": "prettier --check \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
+    "format": "prettier --write \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js .prettierrc.json pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
+    "format:check": "prettier --check \"apps/server/src/**/*.{ts,tsx}\" \"apps/web/src/**/*.{ts,tsx,css}\" \"apps/web/e2e/**/*.ts\" apps/web/playwright.config.ts apps/web/vite.config.ts apps/web/vitest.config.ts \"packages/contracts/src/**/*.ts\" \"deploy/**/*.{yaml,yml,mjs}\" package.json tsconfig.json eslint.config.js .prettierrc.json pnpm-workspace.yaml .github/workflows/platform.yml \"apps/server/*.json\" \"apps/web/*.json\" \"packages/contracts/*.json\"",
     "lint": "eslint .",
+    "check:eol": "node scripts/check-eol.mjs",
     "typecheck": "pnpm --filter @lemma/contracts build && pnpm -r typecheck",
     "test": "pnpm -r build && pnpm -r test"
   },
