@@ -251,7 +251,12 @@ experimental SQLite sync store was never opened.
    is invalidated on any anchor/layout/page change; ambiguous multi-block
    selections keep the snapshot pending until the learner explicitly confirms
    the primary anchor. e2e: wrong page/layout snapshots ignored, live-keyed
-   snapshot attaches.
+   snapshot attaches. Final review correction (6295367861): a snapshot-bearing
+   selection event whose full PageKey does not match the active page is now
+   discarded ENTIRELY — it no longer changes the selected block, clears the
+   live attachment or opens ambiguous candidates; bare legacy selection
+   events (no snapshot) are processed as before. e2e: valid selection B
+   followed by delayed snapshot A leaves B and its preview unchanged.
 4. **Multimodal conversation continuity** — `runDurableConversationTurn` now
    sends a follow-up's own question + new ink vectors (+ server-resolved
    excerpts of additional selected blocks) in the NEW user message, with the
@@ -265,7 +270,22 @@ experimental SQLite sync store was never opened.
    truncated and corrupt files all rejected (400). The worker verifies the
    loaded attachment rows against the accepted run-request manifest and fails
    closed (`ATTACHMENT_MISSING` / `ATTACHMENT_MANIFEST_MISMATCH`) when an
-   accepted image is missing or drifted.
+   accepted image is missing or drifted. Final review correction (6295367861):
+   content fingerprints and sizes are RECOMPUTED from the loaded binary or
+   canonical JSON payload (never trusted from the duplicated metadata columns),
+   and the known integrity failures after the run claim are finalized through
+   the fenced `finalizePostClaim` path with the exact error code persisted —
+   no queue retry, no generic RUN_UNSETTLED reconciliation, no provider
+   invocation, no committed answer (worker integration test on PostgreSQL).
+6. **Synchronous attachment validity (review 6295367861)** — AskPanel derives
+   ONE effective attachment-ready state in render (`readyAttachment` =
+   inkDisplayed && prep.status === 'ready' && prep.scope === inkScope) and
+   uses it for the preview, submit gating and payload assembly, so a removed,
+   replaced or page-invalidated selection can never submit a stale attachment
+   even in the transition commit before passive effects run. Component-level
+   regression tests (jsdom) assert the actual submitted payload for: ready A →
+   removal (text-only), ready A → replacement B (B's payload, stale submit
+   refused), page invalidation while ready (text-only), ink-only submit.
 
 ## Not qualified here (explicit gates)
 

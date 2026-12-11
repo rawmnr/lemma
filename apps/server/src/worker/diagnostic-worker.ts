@@ -47,6 +47,7 @@ import {
   verifyLoadedAttachments,
   type StoredAttachment,
 } from "../ask/attachments.js";
+import { ApiError } from "../http/errors.js";
 import {
   claimRun,
   finalizeRun,
@@ -172,6 +173,8 @@ export async function handleDiagnosticJob(
     contextBlocks: { id: string; excerpt: string }[];
   } | null = null;
   if (askRun && askRequest) {
+    const manifest = requestAttachmentSummaries(askRequest);
+    const loaded = new Map<string, StoredAttachment | null>();
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
       const block = await resolveAuthorizedBlockTx(
         tx,
@@ -197,19 +200,17 @@ export async function handleDiagnosticJob(
         committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
-      // (revalidated here: the run must still be owner-authorized) and verify
-      // the loaded rows against the accepted manifest stored in the run
-      // request — an accepted image that cannot be loaded fails closed
-      // instead of silently becoming a text-only turn.
-      const manifest = requestAttachmentSummaries(askRequest);
-      const loaded = new Map<string, StoredAttachment | null>();
+      // (revalidated here: the run must still be owner-authorized). The loaded
+      // rows are verified against the accepted manifest stored in the run
+      // request AFTER the transaction (see below) — an accepted image that
+      // cannot be loaded fails closed instead of silently becoming a
+      // text-only turn.
       for (const summary of manifest) {
         loaded.set(
           summary.kind,
           await loadAskAttachment(tx, runId, ownerId, summary.kind),
         );
       }
-      verifyLoadedAttachments(manifest, loaded);
       const ink = loaded.get("ink");
       const image = loaded.get("image");
       // Validated semantic context for additional selected blocks: resolved
@@ -245,6 +246,24 @@ export async function handleDiagnosticJob(
             : null,
       };
     });
+    // Known attachment integrity failures after the run claim are terminal:
+    // finalize through the fenced post-claim path with the EXACT error code.
+    // Letting the ApiError escape here would make the queue retry the job and
+    // the reconciler downgrade it to a generic RUN_UNSETTLED instead of
+    // persisting ATTACHMENT_MISSING / ATTACHMENT_MANIFEST_MISMATCH.
+    try {
+      verifyLoadedAttachments(manifest, loaded);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === "ATTACHMENT_MISSING" ||
+          err.code === "ATTACHMENT_MANIFEST_MISMATCH")
+      ) {
+        await finalizePostClaim(ctx, job, owner, runId, err.code);
+        return;
+      }
+      throw err;
+    }
     if (resolved.kind !== "ok") {
       await finalizePostClaim(ctx, job, owner, runId, "BLOCK_NOT_FOUND");
       return;

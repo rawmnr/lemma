@@ -38,7 +38,10 @@ import {
 } from "./ask-service.js";
 import { canonicalJson } from "../ink/fingerprint.js";
 import { makePng } from "../testing/png.js";
-import { verifyLoadedAttachments } from "./attachments.js";
+import {
+  verifyLoadedAttachments,
+  type StoredAttachment,
+} from "./attachments.js";
 import type { AskAttachment, AskAttachmentSummary } from "@lemma/contracts";
 
 const MIGRATIONS_DIR = join(
@@ -1269,68 +1272,73 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
   });
 
   it("fails closed when a stored attachment is missing or drifted from the accepted manifest", () => {
+    // Fingerprints are RECOMPUTED from the loaded content (binary or canonical
+    // JSON), so the manifest below carries the true sha256/size of the rows.
+    const imageBytes = Buffer.alloc(100, 7);
+    const imageSha = createHash("sha256").update(imageBytes).digest("hex");
+    const inkPayload = { blocks: ["block-1"], strokes: [] };
+    const inkCanonical = canonicalJson(inkPayload);
+    const inkSha = createHash("sha256").update(inkCanonical).digest("hex");
+    const inkSize = Buffer.byteLength(inkCanonical, "utf8");
     const manifest: AskAttachmentSummary[] = [
       {
         kind: "image",
         mime: "image/png",
-        sha256: "a".repeat(64),
-        sizeBytes: 100,
+        sha256: imageSha,
+        sizeBytes: imageBytes.length,
         width: 64,
         height: 48,
       },
       {
         kind: "ink",
         mime: "application/json",
-        sha256: "b".repeat(64),
-        sizeBytes: 50,
+        sha256: inkSha,
+        sizeBytes: inkSize,
       },
     ];
+    const imageRow: StoredAttachment = {
+      kind: "image",
+      mime: "image/png",
+      sha256: imageSha,
+      sizeBytes: imageBytes.length,
+      data: imageBytes,
+      payload: null,
+    };
+    const inkRow: StoredAttachment = {
+      kind: "ink",
+      mime: "application/json",
+      sha256: inkSha,
+      sizeBytes: inkSize,
+      data: null,
+      payload: inkPayload,
+    };
     // Missing image row entirely.
     expect(() =>
       verifyLoadedAttachments(
         manifest,
-        new Map([
-          [
-            "ink",
-            {
-              kind: "ink",
-              mime: "application/json",
-              sha256: "b".repeat(64),
-              sizeBytes: 50,
-              data: null,
-              payload: { blocks: [] },
-            },
-          ],
-        ]),
+        new Map<string, StoredAttachment | null>([["ink", inkRow]]),
       ),
     ).toThrowError(/missing/i);
-    // Image present but sha drifted from the accepted manifest.
+    // Image content tampered while the metadata columns still match the
+    // manifest: the recomputed fingerprint must catch it.
+    const tampered = Buffer.from(imageBytes);
+    tampered[0] = tampered[0]! ^ 0xff;
     expect(() =>
       verifyLoadedAttachments(
         manifest,
-        new Map([
-          [
-            "image",
-            {
-              kind: "image",
-              mime: "image/png",
-              sha256: "c".repeat(64),
-              sizeBytes: 100,
-              data: Buffer.alloc(100),
-              payload: null,
-            },
-          ],
-          [
-            "ink",
-            {
-              kind: "ink",
-              mime: "application/json",
-              sha256: "b".repeat(64),
-              sizeBytes: 50,
-              data: null,
-              payload: { blocks: [] },
-            },
-          ],
+        new Map<string, StoredAttachment | null>([
+          ["image", { ...imageRow, data: tampered }],
+          ["ink", inkRow],
+        ]),
+      ),
+    ).toThrowError(/manifest/i);
+    // Ink payload swapped for different content (same length, columns intact).
+    expect(() =>
+      verifyLoadedAttachments(
+        manifest,
+        new Map<string, StoredAttachment | null>([
+          ["image", imageRow],
+          ["ink", { ...inkRow, payload: { blocks: ["block-2"], strokes: [] } }],
         ]),
       ),
     ).toThrowError(/manifest/i);
@@ -1338,62 +1346,146 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     expect(() =>
       verifyLoadedAttachments(
         manifest,
-        new Map([
-          [
-            "image",
-            {
-              kind: "image",
-              mime: "image/png",
-              sha256: "a".repeat(64),
-              sizeBytes: 100,
-              data: null,
-              payload: null,
-            },
-          ],
-          [
-            "ink",
-            {
-              kind: "ink",
-              mime: "application/json",
-              sha256: "b".repeat(64),
-              sizeBytes: 50,
-              data: null,
-              payload: { blocks: [] },
-            },
-          ],
+        new Map<string, StoredAttachment | null>([
+          ["image", { ...imageRow, data: null }],
+          ["ink", inkRow],
         ]),
       ),
     ).toThrowError(/no binary content/i);
+    // Ink row present but without payload.
+    expect(() =>
+      verifyLoadedAttachments(
+        manifest,
+        new Map<string, StoredAttachment | null>([
+          ["image", imageRow],
+          ["ink", { ...inkRow, payload: null }],
+        ]),
+      ),
+    ).toThrowError(/no payload/i);
+    // Mime drift from the accepted manifest.
+    expect(() =>
+      verifyLoadedAttachments(
+        manifest,
+        new Map<string, StoredAttachment | null>([
+          ["image", { ...imageRow, mime: "image/jpeg" }],
+          ["ink", inkRow],
+        ]),
+      ),
+    ).toThrowError(/manifest/i);
     // Matching manifest passes.
     expect(() =>
       verifyLoadedAttachments(
         manifest,
-        new Map([
-          [
-            "image",
-            {
-              kind: "image",
-              mime: "image/png",
-              sha256: "a".repeat(64),
-              sizeBytes: 100,
-              data: Buffer.alloc(100),
-              payload: null,
-            },
-          ],
-          [
-            "ink",
-            {
-              kind: "ink",
-              mime: "application/json",
-              sha256: "b".repeat(64),
-              sizeBytes: 50,
-              data: null,
-              payload: { blocks: [] },
-            },
-          ],
+        new Map<string, StoredAttachment | null>([
+          ["image", imageRow],
+          ["ink", inkRow],
         ]),
       ),
     ).not.toThrow();
+  });
+
+  it("finalizes post-claim attachment integrity failures with the exact code, no provider call and no answer", async () => {
+    // Worker-level regression: a known attachment integrity failure after the
+    // run claim must go through the fenced finalizePostClaim path with the
+    // exact error code persisted — not escape as an ApiError (queue retry /
+    // generic RUN_UNSETTLED reconciliation).
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const snapshot = mmSnapshot(document.id, document.revisionId, block.id);
+    const image = mmImage();
+    const submitAsk = (question: string) =>
+      createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question,
+          attachments: [{ kind: "ink", snapshot }, image],
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+    const jobStateOf = async (runId: string) => {
+      const result = await appClient.query(
+        `SELECT state::text AS state FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
+        [DIAGNOSTIC_QUEUE, runId],
+      );
+      return result.rows[0]?.["state"] as string | undefined;
+    };
+    // Storage-level tampering is simulated as the database superuser: the
+    // table is FORCE RLS with no UPDATE/DELETE grants for the app role, and
+    // the integrity check exists precisely for drift below the app layer.
+    const superDb = new Client({
+      connectionString: connString(new URL(superUrl!), dbName),
+    });
+    await superDb.connect();
+
+    // (a) Missing attachment: the accepted image row is gone at worker time.
+    const missing = await submitAsk("missing attachment");
+    await superDb.query(
+      `DELETE FROM app.ask_attachments WHERE run_id = $1 AND kind = 'image'`,
+      [missing.run.id],
+    );
+    const bodiesBeforeMissing = fake.bodies().length;
+    await handleOwn(missing.run.id);
+    const missingAfter = await readRun(missing.run.id, owner);
+    expect(missingAfter.status).toBe("failed");
+    expect(missingAfter.error_code).toBe("ATTACHMENT_MISSING");
+    expect(missingAfter.output).toBeNull();
+    // No provider invocation, and the job is settled (not retried).
+    expect(fake.bodies().length).toBe(bodiesBeforeMissing);
+    expect(await jobStateOf(missing.run.id)).toBe("completed");
+    const missingInteractions = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+      document.revisionId,
+    );
+    const missingTurn = missingInteractions.find(
+      (item) => item.id === missing.run.id,
+    )!;
+    expect(missingTurn.answer).toBeNull();
+    expect(missingTurn.attachments.map((a) => a.kind).sort()).toEqual([
+      "image",
+      "ink",
+    ]);
+
+    // (b) Content/manifest mismatch: the stored image bytes are tampered
+    // (same length) while the metadata columns still match the accepted
+    // manifest — the recomputed content fingerprint must catch it.
+    const drifted = await submitAsk("drifted attachment");
+    const tampered = Buffer.from(makePng(64, 48));
+    tampered[10] = tampered[10]! ^ 0xff;
+    await superDb.query(
+      `UPDATE app.ask_attachments SET data = $1 WHERE run_id = $2 AND kind = 'image'`,
+      [tampered, drifted.run.id],
+    );
+    const bodiesBeforeDrifted = fake.bodies().length;
+    await handleOwn(drifted.run.id);
+    const driftedAfter = await readRun(drifted.run.id, owner);
+    expect(driftedAfter.status).toBe("failed");
+    expect(driftedAfter.error_code).toBe("ATTACHMENT_MANIFEST_MISMATCH");
+    expect(driftedAfter.output).toBeNull();
+    expect(fake.bodies().length).toBe(bodiesBeforeDrifted);
+    expect(await jobStateOf(drifted.run.id)).toBe("completed");
+    const driftedInteractions = await listBlockInteractions(
+      repo,
+      principalOf(owner),
+      document.id,
+      block.id,
+      document.revisionId,
+    );
+    const driftedTurn = driftedInteractions.find(
+      (item) => item.id === drifted.run.id,
+    )!;
+    expect(driftedTurn.answer).toBeNull();
+    await superDb.end();
   });
 
   it("delivers a multimodal first turn and a text follow-up in one conversation", async () => {

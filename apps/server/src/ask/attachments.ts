@@ -347,10 +347,14 @@ export async function loadAskAttachment(
 
 /**
  * Worker-side manifest check: every attachment the admission accepted (the
- * fingerprints stored in the run request) must be present in storage with
- * exactly the accepted mime/sha256/size, and binary/JSON content must exist for
- * the kinds that carry it. Fails closed — an accepted image that cannot be
- * loaded is an error, never a silent text-only turn.
+ * fingerprints stored in the run request) must be present in storage with the
+ * accepted mime, and its content fingerprint and size are RECOMPUTED from
+ * the loaded binary (image) or canonical JSON payload (ink/transcription) and
+ * compared against the manifest — the duplicated metadata columns are never
+ * trusted on their own, so tampered content with intact columns still fails.
+ * Binary/JSON content must exist for the kinds that carry it. Fails closed —
+ * an accepted image that cannot be loaded is an error, never a silent
+ * text-only turn.
  */
 export function verifyLoadedAttachments(
   manifest: AskAttachmentSummary[],
@@ -365,29 +369,45 @@ export function verifyLoadedAttachments(
         `Accepted ${summary.kind} attachment is missing from storage.`,
       );
     }
+    if (row.mime !== summary.mime) {
+      throw new ApiError(
+        500,
+        "ATTACHMENT_MANIFEST_MISMATCH",
+        `Stored ${summary.kind} attachment mime does not match the accepted manifest.`,
+      );
+    }
+    let contentSha256: string;
+    let contentSizeBytes: number;
+    if (summary.kind === "image") {
+      if (row.data == null) {
+        throw new ApiError(
+          500,
+          "ATTACHMENT_MISSING",
+          "Accepted image attachment has no binary content.",
+        );
+      }
+      contentSha256 = sha256Hex(row.data);
+      contentSizeBytes = row.data.length;
+    } else {
+      if (row.payload == null) {
+        throw new ApiError(
+          500,
+          "ATTACHMENT_MISSING",
+          `Accepted ${summary.kind} attachment has no payload.`,
+        );
+      }
+      const canonical = canonicalJson(row.payload);
+      contentSha256 = sha256Hex(canonical);
+      contentSizeBytes = Buffer.byteLength(canonical, "utf8");
+    }
     if (
-      row.mime !== summary.mime ||
-      row.sha256 !== summary.sha256 ||
-      row.sizeBytes !== summary.sizeBytes
+      contentSha256 !== summary.sha256 ||
+      contentSizeBytes !== summary.sizeBytes
     ) {
       throw new ApiError(
         500,
         "ATTACHMENT_MANIFEST_MISMATCH",
-        `Stored ${summary.kind} attachment does not match the accepted manifest.`,
-      );
-    }
-    if (summary.kind === "image" && row.data == null) {
-      throw new ApiError(
-        500,
-        "ATTACHMENT_MISSING",
-        "Accepted image attachment has no binary content.",
-      );
-    }
-    if (summary.kind !== "image" && row.payload == null) {
-      throw new ApiError(
-        500,
-        "ATTACHMENT_MISSING",
-        `Accepted ${summary.kind} attachment has no payload.`,
+        `Stored ${summary.kind} attachment content does not match the accepted manifest.`,
       );
     }
   }

@@ -117,19 +117,44 @@ export function fencePageKey(
   );
 }
 
+/** A preparation that reached ready for its own scope. */
+export type ReadyPrep = Extract<PrepState, { status: "ready" }>;
+
 /**
- * Submit gating. While handwriting is displayed as attached (a selection
- * exists and was not removed), submission is allowed ONLY when preparation is
- * ready — never while preparing, and never after a failure (the learner must
- * retry or explicitly remove the attachment; the request then honestly carries
- * no attachment instead of silently omitting the image). Without a displayed
- * attachment, a non-empty question alone is submittable.
+ * The SINGLE effective attachment-ready state, derived synchronously in
+ * render (never via passive effects): handwriting must currently be displayed
+ * (a selection exists and was not removed), preparation must be ready, AND
+ * the preparation scope must equal the current selection scope. Preview,
+ * submit gating and payload assembly all consume this one value, so a
+ * removed, replaced or page-invalidated selection can never be previewed or
+ * submitted as a stale attachment — even in the render before any effect
+ * resets the prep state.
+ */
+export function readyAttachment(
+  prep: PrepState,
+  inkDisplayed: boolean,
+  inkScope: string | null,
+): ReadyPrep | null {
+  if (!inkDisplayed || inkScope === null) return null;
+  if (prep.status !== "ready" || prep.scope !== inkScope) return null;
+  return prep;
+}
+
+/**
+ * Submit gating on the same synchronous effective state. While handwriting is
+ * displayed as attached (a selection exists and was not removed), submission
+ * is allowed ONLY when the attachment is effectively ready — never while
+ * preparing, and never after a failure (the learner must retry or explicitly
+ * remove the attachment; the request then honestly carries no attachment
+ * instead of silently omitting the image). Without a displayed attachment, a
+ * non-empty question alone is submittable.
  */
 export function canSubmit(
   prep: PrepState,
   inkDisplayed: boolean,
+  inkScope: string | null,
   question: string,
 ): boolean {
-  if (inkDisplayed) return prep.status === "ready";
+  if (inkDisplayed) return readyAttachment(prep, true, inkScope) !== null;
   return question.trim().length > 0;
 }

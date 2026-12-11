@@ -3,6 +3,7 @@ import {
   canSubmit,
   fencePageKey,
   prepReducer,
+  readyAttachment,
   selectionScope,
   type PrepState,
 } from "./attachmentPrep";
@@ -115,12 +116,49 @@ describe("prepReducer lifecycle", () => {
   });
 });
 
+describe("readyAttachment — the single synchronous effective ready state", () => {
+  const readyA: PrepState = {
+    status: "ready",
+    scope: "A",
+    snapshot: signed,
+    crop,
+  };
+  it("returns the ready prep only when displayed, ready and scope-matched", () => {
+    expect(readyAttachment(readyA, true, "A")).toEqual(readyA);
+  });
+  it("is null after removal even while prep is still ready (no effect needed)", () => {
+    // Ready selection A, then the learner removes it: inkDisplayed=false must
+    // synchronously drop the ready payload.
+    expect(readyAttachment(readyA, false, "A")).toBeNull();
+  });
+  it("is null when the selection was replaced (prep scope A, current scope B)", () => {
+    expect(readyAttachment(readyA, true, "B")).toBeNull();
+  });
+  it("is null on page invalidation (no snapshot => no scope) while prep is still ready", () => {
+    expect(readyAttachment(readyA, false, null)).toBeNull();
+    expect(readyAttachment(readyA, true, null)).toBeNull();
+  });
+  it("is null while preparing or failed, even for the matching scope", () => {
+    expect(
+      readyAttachment({ status: "preparing", scope: "A" }, true, "A"),
+    ).toBeNull();
+    expect(
+      readyAttachment(
+        { status: "failed", scope: "A", error: "crop failed" },
+        true,
+        "A",
+      ),
+    ).toBeNull();
+    expect(readyAttachment({ status: "none" }, true, "A")).toBeNull();
+  });
+});
+
 describe("canSubmit gating (atomic preparation)", () => {
   it("blocks submission while handwriting is displayed but still preparing", () => {
     // Early submission with a typed question must not send text-only while
     // the ink chip is shown.
     expect(
-      canSubmit({ status: "preparing", scope: "A" }, true, "my question"),
+      canSubmit({ status: "preparing", scope: "A" }, true, "A", "my question"),
     ).toBe(false);
   });
   it("blocks submission after a failed preparation until retry/remove", () => {
@@ -128,23 +166,47 @@ describe("canSubmit gating (atomic preparation)", () => {
       canSubmit(
         { status: "failed", scope: "A", error: "crop failed" },
         true,
+        "A",
         "q",
       ),
     ).toBe(false);
   });
-  it("allows submission only when preparation is ready", () => {
+  it("blocks a stale ready prep whose scope no longer matches the selection", () => {
+    const readyA: PrepState = {
+      status: "ready",
+      scope: "A",
+      snapshot: signed,
+      crop,
+    };
+    // Ready A then replaced by B: before any effect resets prep, submission
+    // for scope B must not be allowed on A's ready state.
+    expect(canSubmit(readyA, true, "B", "q")).toBe(false);
+    // Ready A then removed: inkDisplayed=false falls back to text-only rules.
+    expect(canSubmit(readyA, false, "A", "q")).toBe(true);
+    expect(canSubmit(readyA, false, "A", "  ")).toBe(false);
+  });
+  it("allows submission only when preparation is ready for the current scope", () => {
     const ready: PrepState = {
       status: "ready",
       scope: "A",
       snapshot: signed,
       crop,
     };
-    expect(canSubmit(ready, true, "")).toBe(true); // ink-only submit
-    expect(canSubmit(ready, true, "q")).toBe(true);
+    expect(canSubmit(ready, true, "A", "")).toBe(true); // ink-only submit
+    expect(canSubmit(ready, true, "A", "q")).toBe(true);
   });
   it("keeps plain text-only submission without any displayed attachment", () => {
-    expect(canSubmit({ status: "none" }, false, "q")).toBe(true);
-    expect(canSubmit({ status: "none" }, false, "  ")).toBe(false);
+    expect(canSubmit({ status: "none" }, false, null, "q")).toBe(true);
+    expect(canSubmit({ status: "none" }, false, null, "  ")).toBe(false);
+    // Page invalidation while a previous prep is ready: no snapshot means
+    // text-only rules apply, and the stale ready prep must not leak in.
+    const readyA: PrepState = {
+      status: "ready",
+      scope: "A",
+      snapshot: signed,
+      crop,
+    };
+    expect(canSubmit(readyA, false, null, "q")).toBe(true);
   });
 });
 

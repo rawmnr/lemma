@@ -14,9 +14,14 @@ import { scientificLesson } from "./fixtures/scientific-lesson";
 const documentId = scientificLesson.id;
 const revisionId = scientificLesson.revisionId;
 const blockA = "10000000-0000-4000-8000-000000000002"; // paragraph with $E = mc^2$
+const blockB = "10000000-0000-4000-8000-000000000003"; // next paragraph, same page
 const runId = "40000000-0000-4000-8000-000000000009";
 
-function makeSnapshot(pageKey: { layoutId: string; pageId: string }) {
+function makeSnapshot(
+  pageKey: { layoutId: string; pageId: string },
+  blocks: string[] = [blockA],
+  strokeIds: string[] = ["stroke-1"],
+) {
   return {
     pageKey: {
       documentId,
@@ -24,19 +29,17 @@ function makeSnapshot(pageKey: { layoutId: string; pageId: string }) {
       layoutId: pageKey.layoutId,
       pageId: pageKey.pageId,
     },
-    blocks: [blockA],
-    strokes: [
-      {
-        id: "stroke-1",
-        tool: "pen",
-        order: 0,
-        samples: [
-          [0.2, 0.3, 0, 0.5],
-          [0.25, 0.35, 8, 0.6],
-          [0.3, 0.4, 16, null],
-        ],
-      },
-    ],
+    blocks,
+    strokes: strokeIds.map((id, order) => ({
+      id,
+      tool: "pen",
+      order,
+      samples: [
+        [0.2, 0.3, 0, 0.5],
+        [0.25, 0.35, 8, 0.6],
+        [0.3, 0.4, 16, null],
+      ],
+    })),
   };
 }
 
@@ -356,7 +359,9 @@ test("a selection snapshot fenced to another revision is ignored", async ({
     reader.locator(`.reader-page-block[data-block-id="${blockA}"]`),
   ).toBeVisible();
 
-  // Stale snapshot: different revision than the open anchor.
+  // Stale snapshot: different revision than the open anchor. The ENTIRE
+  // snapshot-bearing envelope is discarded — it must not open the Ask panel,
+  // change the selection or touch any attachment state.
   const liveKey = await currentPageKey(page);
   await emitSelection(page, {
     v: 1,
@@ -380,8 +385,7 @@ test("a selection snapshot fenced to another revision is ignored", async ({
     }),
   );
   const panel = page.getByTestId("ask-panel");
-  await expect(panel).toBeVisible();
-  await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
+  await expect(panel).toHaveCount(0);
   // A bare legacy selection (no snapshot) still opens Ask without attachments.
   await emitSelection(page, {
     v: 1,
@@ -389,6 +393,7 @@ test("a selection snapshot fenced to another revision is ignored", async ({
     blocks: [blockA],
     strokes: 1,
   });
+  await expect(panel).toBeVisible();
   await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
   await expect(panel.getByTestId("ask-submit")).toBeDisabled(); // empty question, no attachments
 });
@@ -398,7 +403,8 @@ test("a late selection from another page/layout of the same revision is ignored"
   context,
 }) => {
   // Full PageKey fencing: document and revision match, but the layout or page
-  // does not — the snapshot must not be attached (and never rasterized over
+  // does not — the ENTIRE snapshot-bearing envelope is discarded (no panel, no
+  // selection change, no attachment, and the snapshot is never rasterized over
   // the page the learner is looking at).
   meRoute(context);
   documentRoute(context);
@@ -425,10 +431,7 @@ test("a late selection from another page/layout of the same revision is ignored"
       strokes: 1,
       snapshot: makeSnapshot(wrongKey),
     });
-    const panel = page.getByTestId("ask-panel");
-    await expect(panel).toBeVisible();
-    await expect(panel.getByTestId("ask-attachments")).toHaveCount(0);
-    await expect(panel.getByTestId("ask-crop-preview")).toHaveCount(0);
+    await expect(page.getByTestId("ask-panel")).toHaveCount(0);
   }
 
   // The correctly fenced snapshot still attaches.
@@ -442,4 +445,81 @@ test("a late selection from another page/layout of the same revision is ignored"
   const panel = page.getByTestId("ask-panel");
   await expect(panel.getByTestId("ask-ink-attachment")).toBeVisible();
   await expect(panel.getByTestId("ask-crop-preview")).toBeVisible();
+});
+
+test("a delayed snapshot-bearing selection from a stale page leaves the live selection B and its preview untouched", async ({
+  page,
+  context,
+}) => {
+  // Review regression: the ENTIRE snapshot-bearing envelope is discarded when
+  // its full PageKey does not match the active page — a delayed invalid event
+  // must not change the selected block, clear the live attachment or open
+  // ambiguous candidates. Bare legacy events (no snapshot) stay compatible.
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  const calls: Record<string, unknown>[] = [];
+  askSubmitRoute(context, calls);
+  runDetailRoute(context);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  const reader = page.locator(".reader-page");
+  await expect(
+    reader.locator(`.reader-page-block[data-block-id="${blockB}"]`),
+  ).toBeVisible();
+  const liveKey = await currentPageKey(page);
+
+  // Valid selection B: snapshot fenced to the live page.
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockB],
+    strokes: 1,
+    snapshot: makeSnapshot(liveKey, [blockB], ["stroke-B"]),
+  });
+  const panel = page.getByTestId("ask-panel");
+  await expect(panel).toHaveAttribute("data-block-id", blockB);
+  const preview = panel.getByTestId("ask-crop-preview");
+  await expect(preview).toBeVisible();
+  const previewSrcB = await preview.getAttribute("src");
+
+  // Delayed snapshot-bearing events from a stale page (wrong pageId): one
+  // naming block A, one ambiguous (A + B). Both envelopes are discarded.
+  const staleKey = { ...liveKey, pageId: `${liveKey.pageId}-stale` };
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot: makeSnapshot(staleKey, [blockA], ["stroke-A"]),
+  });
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA, blockB],
+    strokes: 2,
+    snapshot: makeSnapshot(staleKey, [blockA, blockB], ["stroke-A"]),
+  });
+
+  // B and its preview are unchanged; no ambiguity chooser opened.
+  await expect(panel).toHaveAttribute("data-block-id", blockB);
+  await expect(preview).toBeVisible();
+  expect(await preview.getAttribute("src")).toBe(previewSrcB);
+  await expect(page.locator(".ink-candidates")).toHaveCount(0);
+
+  // The submitted payload carries B's attachment, not the stale A's.
+  await panel.getByLabel("Your question").fill("Question about B");
+  await panel.getByTestId("ask-submit").click();
+  await expect(calls).toHaveLength(1);
+  const attachments = calls[0]!["attachments"] as Array<
+    Record<string, unknown>
+  >;
+  expect(attachments.map((a) => a["kind"]).sort()).toEqual(["image", "ink"]);
+  const ink = attachments.find((a) => a["kind"] === "ink") as {
+    snapshot: { blocks: string[]; strokes: { id: string }[] };
+  };
+  expect(ink.snapshot.blocks).toEqual([blockB]);
+  expect(ink.snapshot.strokes.map((s) => s.id)).toEqual(["stroke-B"]);
 });

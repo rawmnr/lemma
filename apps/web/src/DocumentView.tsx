@@ -420,18 +420,25 @@ function Reader({
     if (!shellInk) return;
     return onInkOut((message) => {
       if (message.type === "selection") {
-        const valid = new Set(ast.blocks.map((block) => block.id));
-        const resolution = resolveSelection(message.blocks, valid);
-        const snapshot =
+        // P1.2-D2 review fix: a snapshot-bearing event whose FULL PageKey
+        // does not match the active page is stale — discard the ENTIRE
+        // envelope. A delayed invalid event must not change the selected
+        // block, clear the live attachment or open ambiguous candidates.
+        // Bare legacy selection events (no snapshot) are processed as before.
+        if (
           message.snapshot &&
-          fencePageKey(message.snapshot.pageKey, {
+          !fencePageKey(message.snapshot.pageKey, {
             documentId,
             revisionId,
             layoutId,
             pageId,
           })
-            ? message.snapshot
-            : null;
+        ) {
+          return;
+        }
+        const snapshot = message.snapshot ?? null;
+        const valid = new Set(ast.blocks.map((block) => block.id));
+        const resolution = resolveSelection(message.blocks, valid);
         if (resolution.kind === "single") {
           setInkCandidates(null);
           setInkNote(null);

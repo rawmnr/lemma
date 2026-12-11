@@ -31,6 +31,7 @@ import { signSnapshot } from "./snapshotSign";
 import {
   canSubmit,
   prepReducer,
+  readyAttachment,
   selectionScope,
   type PrepState,
 } from "./attachmentPrep";
@@ -588,16 +589,24 @@ export function AskPanel({
   // selection) and the raw STT transcription. Nothing is ever submitted
   // hidden — the chips below show exactly what will be sent.
   const inkDisplayed = !!inkSnapshot && !inkRemoved;
+  // Single effective attachment-ready state, derived SYNCHRONOUSLY in this
+  // render (never via passive effects): handwriting currently displayed and
+  // not removed + prep ready + prep scope equal to the current selection
+  // scope. Preview, submit gating and payload assembly all use this one
+  // value, so a removed, replaced or page-invalidated selection can never
+  // submit the stale ready payload — even in the render before the prep
+  // effect resets state.
+  const readyPrep = readyAttachment(prep, inkDisplayed, inkScope);
   const attachments: AskAttachment[] = [];
-  if (prep.status === "ready") {
-    attachments.push({ kind: "ink", snapshot: prep.snapshot });
+  if (readyPrep) {
+    attachments.push({ kind: "ink", snapshot: readyPrep.snapshot });
     attachments.push({
       kind: "image",
       mime: "image/png",
-      dataBase64: prep.crop.dataBase64,
-      width: prep.crop.width,
-      height: prep.crop.height,
-      sha256: prep.crop.sha256,
+      dataBase64: readyPrep.crop.dataBase64,
+      width: readyPrep.crop.width,
+      height: readyPrep.crop.height,
+      sha256: readyPrep.crop.sha256,
     });
   }
   if (rawTranscription !== null) {
@@ -614,8 +623,9 @@ export function AskPanel({
     .join("|");
   // Handwritten-only submission is an explicit action, and while handwriting
   // is displayed as attached the turn is submittable ONLY once its vectors,
-  // signature and crop are all ready (atomic preparation).
-  const canSubmitNow = canSubmit(prep, inkDisplayed, question);
+  // signature and crop are all ready for the exact current selection scope
+  // (atomic preparation, synchronous effective state).
+  const canSubmitNow = canSubmit(prep, inkDisplayed, inkScope, question);
 
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
@@ -854,35 +864,39 @@ export function AskPanel({
                 {inkSnapshot.blocks.length === 1 ? "block" : "blocks"}
                 {inkRemoved ? " — removed from this question" : ""}
               </span>
-              {!inkRemoved && prep.status === "preparing" && (
-                <span className="muted small" data-testid="ask-ink-preparing">
-                  Preparing attachment…
-                </span>
-              )}
-              {!inkRemoved && prep.status === "ready" && (
+              {!inkRemoved &&
+                prep.status === "preparing" &&
+                prep.scope === inkScope && (
+                  <span className="muted small" data-testid="ask-ink-preparing">
+                    Preparing attachment…
+                  </span>
+                )}
+              {readyPrep !== null && (
                 <img
                   className="ask-crop-preview"
-                  src={`data:image/png;base64,${prep.crop.dataBase64}`}
+                  src={`data:image/png;base64,${readyPrep.crop.dataBase64}`}
                   alt="Crop of the selected passage with your handwriting"
                   data-testid="ask-crop-preview"
                 />
               )}
-              {!inkRemoved && prep.status === "failed" && (
-                <span
-                  className="muted small"
-                  role="alert"
-                  data-testid="ask-ink-failed"
-                >
-                  {prep.error}{" "}
-                  <button
-                    className="secondary small"
-                    data-testid="ask-retry-prep"
-                    onClick={() => setPrepRetry((n) => n + 1)}
+              {!inkRemoved &&
+                prep.status === "failed" &&
+                prep.scope === inkScope && (
+                  <span
+                    className="muted small"
+                    role="alert"
+                    data-testid="ask-ink-failed"
                   >
-                    Retry
-                  </button>
-                </span>
-              )}
+                    {prep.error}{" "}
+                    <button
+                      className="secondary small"
+                      data-testid="ask-retry-prep"
+                      onClick={() => setPrepRetry((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </span>
+                )}
               {inkRemoved ? (
                 <button
                   className="secondary small"
