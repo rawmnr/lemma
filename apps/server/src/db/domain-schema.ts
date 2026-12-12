@@ -14,7 +14,10 @@ import {
 } from "drizzle-orm/pg-core";
 import { user } from "./auth-schema.js";
 
-import type { AskAttachmentSummary } from "@lemma/contracts";
+import type {
+  AskAttachmentSummary,
+  PersonalContextBinding,
+} from "@lemma/contracts";
 
 /** drizzle 0.45 has no `bytea` builder in pg-core; declare the column type. */
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
@@ -133,7 +136,12 @@ export const agentRuns = app.table(
     idempotencyKey: uuid("idempotency_key").notNull(),
     request: jsonb("request")
       .$type<
-        | { idempotencyKey: string; prompt?: string }
+        | {
+            idempotencyKey: string;
+            prompt?: string;
+            /** P2.0-D1: server-generated admitted-context binding. */
+            personalContext?: PersonalContextBinding;
+          }
         | {
             idempotencyKey: string;
             documentId: string;
@@ -143,6 +151,8 @@ export const agentRuns = app.table(
             conversationId?: string;
             /** P1.2-D2: content fingerprints of the accepted attachments. */
             attachments?: AskAttachmentSummary[];
+            /** P2.0-D1: server-generated admitted-context binding. */
+            personalContext?: PersonalContextBinding;
           }
       >()
       .notNull(),
