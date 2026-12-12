@@ -201,7 +201,7 @@ On a **fresh installation only**, create the independent secret files referenced
 )
 ```
 
-Keep these files protected and back them up separately. Do not commit them or paste credentials into shell arguments. On Windows, use the [PowerShell/local development instructions](deploy/README.md#local-development-on-windows) and restrict file access using OS permissions.
+Keep these files protected and back them up separately. Do not commit them or paste credentials into shell arguments. On Linux, Compose file-backed secrets retain host filesystem permissions: the application image runs as the non-root `node` user. The example assumes a compatible host UID (normally 1000 with a standard Docker setup). If your deployment uses a different UID or user-namespace mapping, grant only the mapped service identities read access to their mounted secret files before starting Compose; do not make secrets world-readable. On Windows, use the [PowerShell/local development instructions](deploy/README.md#local-development-on-windows) and restrict file access using OS permissions.
 
 Start the application and bootstrap the first administrator:
 
