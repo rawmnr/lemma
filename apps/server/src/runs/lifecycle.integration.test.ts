@@ -674,6 +674,10 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     } catch {
       /* best effort */
     }
+    appPool?.on("error", (error) => {
+      if ("code" in error && error.code === "57P01") return;
+      throw error;
+    });
     try {
       await superClient.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       for (const role of Object.values(roles)) {
