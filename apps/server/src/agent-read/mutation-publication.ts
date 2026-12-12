@@ -113,8 +113,22 @@ export async function loadStagedProposal(
 export type LineageVerdict = { ok: true } | { ok: false; reason: string };
 
 /**
+ * Verifies that the ACTUAL PostgreSQL plan column canonicalizes to the row's
+ * recorded content hash — not just the native tool arguments. A tampered
+ * plan JSON that preserves its original content hash, task identity and
+ * proposal identity fails this check. It runs during initial lineage
+ * verification (below) and again on the row reloaded inside the fenced
+ * publication transaction (diagnostic-worker.ts), so the exact verified
+ * content is the content the business mutation services receive.
+ */
+export function planMatchesContentHash(row: StagedProposalRow): boolean {
+  return mutationPlanSha256(row.plan) === row.contentSha256;
+}
+
+/**
  * Verifies the staged proposal's lineage against the exact admitted native
- * submission and its recorded tool results in Pi Durable SQLite: the
+ * submission and its recorded tool results in Pi Durable SQLite: the actual
+ * PostgreSQL plan must canonicalize to the row's content hash; the
  * submission for this run id must be done; a `propose_workspace_update`
  * ToolResultEntry appended by the staged task must carry a receipt whose
  * proposalId and content hash equal the PostgreSQL row; and the recorded
@@ -130,6 +144,11 @@ export async function verifyProposalLineage(
   const storage = await openNodeSqliteStorage(databasePath);
   const fail = (reason: string): LineageVerdict => ({ ok: false, reason });
   try {
+    // The stored PostgreSQL plan itself must hash to the recorded content
+    // identity: a plan column tampered independently of the hash fails here.
+    if (!planMatchesContentHash(row)) {
+      return fail("PLAN_DIVERGED");
+    }
     const context = BACKGROUND_CONTEXT;
     const submission = await storage.submissionByRequest(
       ROOT_CONVERSATION_ID,
@@ -259,6 +278,13 @@ export async function publishStagedProposalTx(
   runId: string,
   row: StagedProposalRow,
 ): Promise<PublicationOutcome> {
+  // Defense in depth: the exact content handed to the business mutation
+  // services must be the lineage-verified content. A plan that no longer
+  // hashes to its recorded identity fails the whole fenced transaction
+  // closed (non-ApiError propagates past the savepoint handler).
+  if (!planMatchesContentHash(row)) {
+    throw new Error("MUTATION_LINEAGE_INVALID");
+  }
   const plan = row.plan;
   const savepoint = "lemma_d3_plan";
   await tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));

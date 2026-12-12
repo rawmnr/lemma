@@ -13,6 +13,7 @@ import {
   hasPersonalContextField,
   personalContextOfRequest,
   providerCapabilitiesSchema,
+  type AgentMutationReceipt,
   type DocumentAst,
 } from "@lemma/contracts";
 import type { Envelope } from "../crypto/envelope.js";
@@ -79,6 +80,7 @@ import {
 import {
   loadStagedProposal,
   loadStagedProposalTx,
+  planMatchesContentHash,
   publishStagedProposalTx,
   verifyProposalLineage,
   type StagedProposalRow,
@@ -94,6 +96,20 @@ export interface WorkerContext extends LifecycleContext {
   diagnosticMaxOutputTokens: number;
   maxActiveRunsPerOwner: number;
   piDurableDir: string;
+  /**
+   * Test-only deterministic recovery seams — never set by production entry
+   * points (worker.ts leaves them undefined). Native recovery tests use them
+   * to terminate a real worker child process at an exact cross-store
+   * boundary: `onProposalSettled` fires right after the staging transaction
+   * has committed (the native tool result is not yet durable), and
+   * `onPublicationFence` fires inside the fenced successful-run transaction
+   * immediately before the verified plan is applied (before commit).
+   */
+  onProposalSettled?: (settled: {
+    proposalId: string;
+    receipt: AgentMutationReceipt;
+  }) => void;
+  onPublicationFence?: () => void;
 }
 
 const UUID_RE =
@@ -548,6 +564,9 @@ export async function handleDiagnosticJob(
           jobId: job.id,
           attempt: job.retryCount,
           onInvalidated: () => controller.abort(),
+          ...(ctx.onProposalSettled !== undefined
+            ? { onProposalSettled: ctx.onProposalSettled }
+            : {}),
         }),
       };
     }
@@ -805,18 +824,26 @@ export async function handleDiagnosticJob(
       if (stagedProposal !== null) {
         const current = await loadStagedProposalTx(tx, ownerId, runId);
         // The published row must be exactly the lineage-verified row: same
-        // proposal identity and content hash. Anything else fails closed.
+        // proposal identity and content hash, and the ACTUAL reloaded plan
+        // must still canonicalize to that hash. Anything else fails closed.
         if (
           current === null ||
           current.proposalId !== stagedProposal.proposalId ||
           current.contentSha256 !== stagedProposal.contentSha256 ||
-          current.taskId !== stagedProposal.taskId
+          current.taskId !== stagedProposal.taskId ||
+          !planMatchesContentHash(current) ||
+          !planMatchesContentHash(stagedProposal)
         ) {
           throw new ProviderCallError(
             "MUTATION_LINEAGE_INVALID",
             "The staged proposal changed between lineage verification and publication.",
           );
         }
+        // Test-only recovery seam: terminate inside the fenced transaction
+        // before the plan is applied (the commit never happens).
+        ctx.onPublicationFence?.();
+        // The exact reloaded, hash-reverified row is the content the business
+        // mutation services receive.
         await publishStagedProposalTx(tx, owner, runId, current);
       }
       await tx
@@ -837,8 +864,10 @@ export async function handleDiagnosticJob(
     let code =
       err instanceof ProviderCallError
         ? err.code
-        : err instanceof Error && err.message === "INVALID_OUTPUT"
-          ? "INVALID_OUTPUT"
+        : err instanceof Error &&
+            (err.message === "INVALID_OUTPUT" ||
+              err.message === "MUTATION_LINEAGE_INVALID")
+          ? err.message
           : "PROVIDER_FAILED";
     if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;
     if (!shutdownSignal.aborted && controller.signal.aborted) {

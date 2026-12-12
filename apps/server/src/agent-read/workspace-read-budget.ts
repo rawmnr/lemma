@@ -4,6 +4,7 @@ import {
   personalContextOfRequest,
   PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
   PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
+  type AgentMutationReceipt,
 } from "@lemma/contracts";
 import {
   withPrincipal,
@@ -37,6 +38,18 @@ export interface WorkspaceReadRunIdentity {
    * Exceptions thrown by the callback are ignored.
    */
   onInvalidated?: () => void;
+  /**
+   * Test-only deterministic recovery seam, consumed only by the P2.0-D3
+   * mutation staging control (never set by production entry points): fires
+   * right after the single staging transaction has COMMITTED, with the
+   * effective durable receipt. Native recovery tests use it to terminate a
+   * real worker child process at the exact "PostgreSQL staging committed,
+   * native tool result not yet durable" boundary.
+   */
+  onProposalSettled?: (settled: {
+    proposalId: string;
+    receipt: AgentMutationReceipt;
+  }) => void;
 }
 
 /**

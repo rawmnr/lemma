@@ -11,6 +11,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  ROOT_CONVERSATION_ID,
+  ToolResultEntry,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
@@ -71,12 +77,15 @@ function startScriptedProvider(): Promise<{
   url: string;
   bodies: () => unknown[];
   script: (question: string, replies: Reply[]) => void;
-  onRequest: (hook: (count: number, payload: unknown) => void) => void;
+  onRequest: (
+    hook: (count: number, payload: unknown) => void | Promise<void>,
+  ) => void;
   close: () => Promise<void>;
 }> {
   const bodies: unknown[] = [];
   const scripts = new Map<string, { replies: Reply[]; index: number }>();
-  let hook: ((count: number, payload: unknown) => void) | null = null;
+  let hook: ((count: number, payload: unknown) => void | Promise<void>) | null =
+    null;
   let resolveClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
@@ -88,7 +97,9 @@ function startScriptedProvider(): Promise<{
       messages?: { role: string; content?: unknown }[];
     };
     bodies.push(payload);
-    hook?.(bodies.length, payload);
+    // Awaited so a test hook can land a deterministic state change (e.g. a
+    // store-level tamper) before the worker receives this response.
+    await hook?.(bodies.length, payload);
     const systemText = (payload.messages ?? [])
       .filter((m) => m.role === "system")
       .map((m) => String(m.content ?? ""))
@@ -646,6 +657,192 @@ describe.skipIf(!superUrl)(
       name: "propose_workspace_update",
       args: { plan },
     });
+
+    /** Superuser connection to the test database (store-level tampering only). */
+    const asSuper = async (text: string, values: unknown[] = []) => {
+      const client = new Client({
+        connectionString: connString(new URL(superUrl!), dbName),
+      });
+      await client.connect();
+      try {
+        return (await client.query(text, values)).rows;
+      } finally {
+        await client.end();
+      }
+    };
+
+    /**
+     * Spawns a REAL worker child process running the production
+     * `handleDiagnosticJob` against the real PostgreSQL and Pi Durable
+     * stores. Env seams (test-only, never set by production worker.ts):
+     * LEMMA_D3_ABORT_AFTER_SETTLE=1 aborts the child right after the staging
+     * transaction commits (native tool result not yet durable);
+     * LEMMA_D3_ABORT_AT_PUBLICATION=1 aborts inside the fenced publication
+     * transaction before commit.
+     */
+    const spawnWorkerChild = (
+      runId: string,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      const childScript = `
+      import { createPool, createDb } from "./src/db/pool.ts";
+      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
+      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
+      const pool = createPool(process.env.LEMMA_APP_URL, "d3-child");
+      const db = createDb(pool);
+      const runtime = await createRuntimeBoss(pool);
+      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
+      let job = null;
+      for (let i = 0; i < 16 && !job; i++) {
+        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const fetched = jobs[0];
+        if (!fetched) break;
+        if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
+        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+      }
+      if (!job) throw new Error("child: job not found");
+      await handleDiagnosticJob(
+        {
+          db,
+          boss: runtime.boss,
+          envelope: null,
+          maxRunSeconds: 60,
+          maxActiveRunsPerOwner: 5,
+          diagnosticMaxOutputTokens: 512,
+          log: () => {},
+          piDurableDir: process.env.LEMMA_PI_DIR,
+          ...(process.env.LEMMA_D3_ABORT_AFTER_SETTLE === "1" ? { onProposalSettled: () => process.abort() } : {}),
+          ...(process.env.LEMMA_D3_ABORT_AT_PUBLICATION === "1" ? { onPublicationFence: () => process.abort() } : {}),
+        },
+        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        new AbortController().signal,
+      );
+      // Natural completion: exit explicitly (the pg pool would otherwise keep
+      // the child's event loop alive). Test-abort seams fire before this.
+      process.exit(0);
+    `;
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrl,
+            LEMMA_RUN_ID: runId,
+            LEMMA_PI_DIR: workerCtx.piDurableDir,
+            ...extraEnv,
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      );
+      let childStderr = "";
+      child.stderr.setEncoding("utf8").on("data", (c: string) => {
+        childStderr += c;
+      });
+      const exit = new Promise<{ code: number | null; signal: string | null }>(
+        (resolve) => {
+          child.once("exit", (code, signal) => resolve({ code, signal }));
+        },
+      );
+      return { child, exit, stderr: () => childStderr };
+    };
+
+    /** Native durable state of a run's Pi SQLite: submission status + tool result texts. */
+    const nativeStateOf = async (conversationId: string, runId: string) => {
+      const storage = await openNodeSqliteStorage(
+        join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
+      );
+      try {
+        const submission = await storage.submissionByRequest(
+          ROOT_CONVERSATION_ID,
+          runId,
+          BACKGROUND_CONTEXT,
+        );
+        const toolResults: string[] = [];
+        let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+        do {
+          const page = await storage.scanEntries(
+            {
+              conversationId: ROOT_CONVERSATION_ID,
+              order: "ascending",
+            },
+            64,
+            cursor,
+            BACKGROUND_CONTEXT,
+          );
+          for (const entry of page.items) {
+            if (ToolResultEntry.is(entry)) {
+              const message = entry.model?.[0];
+              const text =
+                message?.role === "toolResult"
+                  ? message.content.find((item) => item.type === "text")
+                  : undefined;
+              toolResults.push(text?.type === "text" ? text.text : "");
+            }
+          }
+          cursor = page.next;
+        } while (cursor !== undefined);
+        return { status: submission?.status ?? null, toolResults };
+      } finally {
+        await storage.close(BACKGROUND_CONTEXT);
+      }
+    };
+
+    /** Business-mutation counters for one owner (seed baseline: 1 skill, 2 relations, 1 op). */
+    const mutationCounts = async (owner: string) => {
+      const one = async (text: string) =>
+        Number(((await asOwner(owner, text))[0] as { n: number }).n);
+      return {
+        skills: await one(`SELECT count(*)::int AS n FROM app.graph_skills`),
+        relations: await one(
+          `SELECT (SELECT count(*)::int FROM app.graph_domain_concepts)
+                 + (SELECT count(*)::int FROM app.graph_concept_skills)
+                 + (SELECT count(*)::int FROM app.graph_skill_prerequisites)
+                 + (SELECT count(*)::int FROM app.graph_concept_associations) AS n`,
+        ),
+        observations: await one(
+          `SELECT count(*)::int AS n FROM app.skill_observations`,
+        ),
+        mastery: await one(`SELECT count(*)::int AS n FROM app.skill_mastery`),
+        memory: await one(
+          `SELECT count(*)::int AS n FROM app.personal_memory_revisions WHERE kind = 'user'`,
+        ),
+        operations: await one(
+          `SELECT count(*)::int AS n FROM app.graph_operations`,
+        ),
+      };
+    };
+
+    /** A test-seam termination is a real process kill: SIGABRT on POSIX, exit code 134 on Windows. */
+    const expectSeamTermination = (
+      result: { code: number | null; signal: string | null },
+      stderrText: string,
+    ) =>
+      expect(
+        result.signal === "SIGABRT" || result.code === 134,
+        `expected seam termination, got ${JSON.stringify(result)}; child stderr: ${stderrText}`,
+      ).toBe(true);
+
+    const ledgerRowsOf = async (owner: string, runId: string) =>
+      (await asOwner(
+        owner,
+        `SELECT task_id, operation, result_bytes FROM app.workspace_read_tool_calls WHERE run_id = '${runId}' ORDER BY task_id`,
+      )) as { task_id: string; operation: string; result_bytes: number }[];
+
+    const wireToolTextsSince = (from: number) =>
+      fake
+        .bodies()
+        .slice(from)
+        .flatMap(
+          (b) =>
+            (b as { messages?: { role: string; content?: unknown }[] })
+              .messages ?? [],
+        )
+        .filter((m) => m.role === "tool")
+        .map((m) => String(m.content));
 
     it("publishes one staged plan atomically with a succeeded conversation turn", async () => {
       const owner = ownerId();
@@ -1350,7 +1547,7 @@ describe.skipIf(!superUrl)(
     });
 
     it(
-      "recovers a durably staged proposal after process termination and publishes exactly once",
+      "M5: durable native result committed, final inference interrupted — redelivery publishes exactly once",
       { timeout: 90_000 },
       async () => {
         const owner = ownerId();
@@ -1407,8 +1604,15 @@ describe.skipIf(!superUrl)(
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
       await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
-      const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
-      const job = jobs.find((j) => j.data?.runId === process.env.LEMMA_RUN_ID);
+      // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
+      let job = null;
+      for (let i = 0; i < 16 && !job; i++) {
+        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const fetched = jobs[0];
+        if (!fetched) break;
+        if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
+        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+      }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
         {
@@ -1462,8 +1666,13 @@ describe.skipIf(!superUrl)(
         expect(killed.signal).toBe("SIGTERM");
         fake.onRequest(() => {});
 
-        // Boundary state: the proposal is staged in PostgreSQL, the run is not
+        // Boundary state: the proposal is staged in PostgreSQL, the native
+        // tool result IS durable (one ToolResultEntry), the run is not
         // terminal, and no business mutation exists yet.
+        const native = await nativeStateOf(conversation.id, turn.run.id);
+        expect(native.status).not.toBe("done");
+        expect(native.toolResults).toHaveLength(1);
+        expect(native.toolResults[0]).toContain('"status":"staged"');
         const stagedBefore = await proposalsOf(owner, turn.run.id);
         expect(stagedBefore).toHaveLength(1);
         expect(stagedBefore[0]!.status).toBe("staged");
@@ -1561,8 +1770,16 @@ describe.skipIf(!superUrl)(
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
       await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
-      const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
-      const job = jobs.find((j) => j.data?.runId === process.env.LEMMA_RUN_ID);
+      // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
+      let job = null;
+      for (let i = 0; i < 16 && !job; i++) {
+        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const fetched = jobs[0];
+        if (!fetched) break;
+        if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
+        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+      }
+      if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
         { db, boss: runtime.boss, envelope: null, maxRunSeconds: 60, maxActiveRunsPerOwner: 5, diagnosticMaxOutputTokens: 512, log: () => {}, piDurableDir: process.env.LEMMA_PI_DIR },
         { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
@@ -1804,7 +2021,7 @@ describe.skipIf(!superUrl)(
         attempt: 0,
       };
       const mutationControl = createWorkspaceMutationControl(identity);
-      const receipt = await mutationControl.stageProposal("task-v3", {
+      const admission = await mutationControl.admitProposal("task-v3", {
         observations: [
           {
             kind: "inferred",
@@ -1815,10 +2032,8 @@ describe.skipIf(!superUrl)(
           },
         ],
       });
-      expect(receipt).toEqual({
-        status: "rejected",
-        reason: "UNAUTHORIZED_PRINCIPAL",
-      });
+      // A v3 run is not authorized for staging at all.
+      expect(admission).toBeNull();
       // The read control still accepts the same v3 run: reads are unaffected.
       const readControl = createWorkspaceReadControl(identity);
       expect(await readControl.authorize()).toBe(true);
@@ -1850,7 +2065,7 @@ describe.skipIf(!superUrl)(
         jobId,
         attempt: 0,
       });
-      const receipt = await control.stageProposal("task-deadline", {
+      const admission = await control.admitProposal("task-deadline", {
         observations: [
           {
             kind: "inferred",
@@ -1861,7 +2076,8 @@ describe.skipIf(!superUrl)(
           },
         ],
       });
-      expect(receipt.status).toBe("staged");
+      expect(admission?.kind).toBe("admitted");
+      expect(admission?.receipt?.status).toBe("staged");
       // Expire the deadline, then deliver the job: the claim path terminalizes
       // RUN_TIMEOUT before any execution or publication.
       await asOwner(
@@ -1909,7 +2125,7 @@ describe.skipIf(!superUrl)(
         jobId,
         attempt: 0,
       });
-      await control.stageProposal("task-rls", {
+      await control.admitProposal("task-rls", {
         observations: [
           {
             kind: "inferred",
@@ -1935,5 +2151,863 @@ describe.skipIf(!superUrl)(
       ).catch((error: unknown) => error);
       expect(inserted).toBeInstanceOf(Error); // RLS/FK violation, never a silent write
     });
+
+    it(
+      "fails closed when the stored plan JSON is tampered while its content hash, task and proposal identities are preserved",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-plantamper-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "Original rationale.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "Should never publish." },
+        ]);
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // Tamper the plan column (superuser only — the app role's grant is
+        // column-scoped) between staging and lineage verification, preserving
+        // content_sha256, task_id and proposal_id. The awaited hook makes the
+        // tamper land before the worker sees the post-tool response.
+        let tampered = false;
+        fake.onRequest(async (_count, payload) => {
+          const messages =
+            (payload as { messages?: { role: string }[] }).messages ?? [];
+          if (!tampered && messages.some((m) => m.role === "tool")) {
+            tampered = true;
+            await asSuper(
+              `UPDATE app.workspace_mutation_proposals
+               SET plan = jsonb_set(plan, '{observations,0,rationale}', '"TAMPERED BY REVIEW"')
+               WHERE run_id = '${turn.run.id}'`,
+            );
+          }
+        });
+        await handleOwn(turn.run.id);
+        fake.onRequest(() => {});
+
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("failed");
+        expect(run.error_code).toBe("MUTATION_LINEAGE_INVALID");
+        // Zero graph, evidence, mastery or memory mutations.
+        expect(await mutationCounts(owner)).toEqual({
+          skills: 1, // seed only
+          relations: 2, // seed only
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+          operations: 1, // seed only
+        });
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("staged"); // never published
+        expect(JSON.stringify(proposals[0]!.plan)).toContain(
+          "TAMPERED BY REVIEW",
+        );
+        expect(proposals[0]!.content_sha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(proposals[0]!.proposal_id).toBe(
+          `${turn.run.id}:${proposals[0]!.task_id}`,
+        );
+        // Immutable plan/hash privileges: the app role can neither rewrite
+        // the plan nor the content hash.
+        const planWrite = await asOwner(
+          owner,
+          `UPDATE app.workspace_mutation_proposals SET plan = '{}'::jsonb WHERE run_id = '${turn.run.id}'`,
+        ).catch((error: unknown) => error);
+        expect(planWrite).toBeInstanceOf(Error);
+        const hashWrite = await asOwner(
+          owner,
+          `UPDATE app.workspace_mutation_proposals SET content_sha256 = '${"cd".repeat(32)}' WHERE run_id = '${turn.run.id}'`,
+        ).catch((error: unknown) => error);
+        expect(hashWrite).toBeInstanceOf(Error);
+      },
+    );
+
+    it("re-verifies the reloaded plan hash inside the fenced publication path and fails closed", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        `Q-intx-${randomUUID().slice(0, 8)}`,
+      );
+      const jobId = await jobIdForRun(turn.run.id);
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'running', job_id = '${jobId}', attempt = 0 WHERE id = '${turn.run.id}'`,
+      );
+      const { createWorkspaceMutationControl } =
+        await import("./workspace-mutation.js");
+      const control = createWorkspaceMutationControl({
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      });
+      const plan = {
+        observations: [
+          {
+            kind: "inferred" as const,
+            skillId: graph.skillId,
+            estimate: "acquired" as const,
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      };
+      const admission = await control.admitProposal("task-intx", plan);
+      expect(admission?.kind).toBe("admitted");
+      expect(admission?.receipt?.status).toBe("staged");
+      // Store-level tamper: plan JSON changed, hash and identities intact.
+      await asSuper(
+        `UPDATE app.workspace_mutation_proposals
+           SET plan = jsonb_set(plan, '{observations,0,rationale}', '"TAMPERED"')
+           WHERE run_id = '${turn.run.id}'`,
+      );
+      const {
+        loadStagedProposalTx,
+        planMatchesContentHash,
+        publishStagedProposalTx,
+      } = await import("./mutation-publication.js");
+      const { withPrincipal } = await import("../db/principal.js");
+      let publishError = "";
+      await withPrincipal(createDb(appPool), principalOf(owner), async (tx) => {
+        const row = await loadStagedProposalTx(tx, owner, turn.run.id);
+        expect(row).not.toBeNull();
+        // The in-transaction re-verification detects the divergence.
+        expect(planMatchesContentHash(row!)).toBe(false);
+        try {
+          await publishStagedProposalTx(
+            tx,
+            principalOf(owner),
+            turn.run.id,
+            row!,
+          );
+        } catch (error) {
+          publishError = (error as Error).message;
+        }
+        throw new Error("test-rollback");
+      }).catch((error: unknown) => {
+        expect((error as Error).message).toBe("test-rollback");
+      });
+      expect(publishError).toBe("MUTATION_LINEAGE_INVALID");
+      expect(await mutationCounts(owner)).toMatchObject({
+        observations: 0,
+        mastery: 0,
+        memory: 0,
+      });
+      expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe("staged");
+    });
+
+    it("settles a budget-refused staging as rejected in one transaction and never replays a stale accepted receipt", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        `Q-settle-${randomUUID().slice(0, 8)}`,
+      );
+      const jobId = await jobIdForRun(turn.run.id);
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'running', job_id = '${jobId}', attempt = 0 WHERE id = '${turn.run.id}'`,
+      );
+      // Exhaust the shared 128 KiB result budget with four max-size calls.
+      for (let i = 0; i < 4; i++) {
+        await asOwner(
+          owner,
+          `INSERT INTO app.workspace_read_tool_calls (owner_id, run_id, task_id, operation, result_bytes)
+             VALUES ('${owner}', '${turn.run.id}', 'seed-${i}', 'search_graph', 32768)`,
+        );
+      }
+      const { createWorkspaceMutationControl } =
+        await import("./workspace-mutation.js");
+      const control = createWorkspaceMutationControl({
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      });
+      const plan = {
+        observations: [
+          {
+            kind: "inferred" as const,
+            skillId: graph.skillId,
+            estimate: "partial" as const,
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      };
+      const first = await control.admitProposal("task-settle", plan);
+      expect(first?.kind).toBe("refused");
+      expect(first?.receipt).toEqual({
+        status: "rejected",
+        reason: "EXECUTION_BUDGET_EXHAUSTED",
+      });
+      // Deterministic replay of the same identity: the SAME rejected
+      // receipt, derived from the durable decision — never a stale staged
+      // one.
+      const replay = await control.admitProposal("task-settle", plan);
+      expect(replay?.kind).toBe("refused");
+      expect(replay?.receipt).toEqual({
+        status: "rejected",
+        reason: "EXECUTION_BUDGET_EXHAUSTED",
+      });
+      const rows = await proposalsOf(owner, turn.run.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe("rejected");
+      expect(rows[0]!.outcome).toEqual({
+        published: false,
+        reason: "EXECUTION_BUDGET_EXHAUSTED",
+      });
+      // The immutable original receipt column keeps the staging-time
+      // receipt; the effective receipt comes from status + outcome.
+      expect(JSON.stringify(rows[0]!.plan)).toContain("partial");
+      // Same identity with different content fails closed, row untouched.
+      const conflict = await control.admitProposal("task-settle", {
+        observations: [
+          {
+            kind: "inferred" as const,
+            skillId: graph.skillId,
+            estimate: "acquired" as const,
+            rationale: "different content",
+            expectedRevision: 0,
+          },
+        ],
+      });
+      expect(conflict?.receipt).toEqual({
+        status: "rejected",
+        reason: "MUTATION_IDENTITY_CONFLICT",
+      });
+      expect(await proposalsOf(owner, turn.run.id)).toHaveLength(1);
+      // Budget accounting: the attempt was reserved, its result bytes were
+      // NOT admitted (the budget was already exhausted).
+      const ledger = await ledgerRowsOf(owner, turn.run.id);
+      const proposeRow = ledger.find(
+        (r) => r.operation === "propose_workspace_update",
+      );
+      expect(proposeRow).toBeDefined();
+      expect(proposeRow!.result_bytes).toBe(0);
+      expect(ledger.reduce((sum, r) => sum + r.result_bytes, 0)).toBe(
+        4 * 32768,
+      );
+    });
+
+    it("does not persist the payload of an oversized rejected plan", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        `Q-oversized-${randomUUID().slice(0, 8)}`,
+      );
+      const jobId = await jobIdForRun(turn.run.id);
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'running', job_id = '${jobId}', attempt = 0 WHERE id = '${turn.run.id}'`,
+      );
+      const { createWorkspaceMutationControl, mutationPlanSha256 } =
+        await import("./workspace-mutation.js");
+      const control = createWorkspaceMutationControl({
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      });
+      // Schema-valid but over the 16 KiB canonical plan ceiling (and under
+      // the 64 KiB raw-argument ceiling): 8 max-length rationales.
+      const plan = {
+        observations: Array.from({ length: 8 }, () => ({
+          kind: "inferred" as const,
+          skillId: graph.skillId,
+          estimate: "partial" as const,
+          rationale: "r".repeat(2_000),
+          expectedRevision: 0,
+        })),
+      };
+      const admission = await control.admitProposal("task-big", plan);
+      expect(admission?.kind).toBe("admitted");
+      expect(admission?.receipt).toEqual({
+        status: "rejected",
+        reason: "PLAN_TOO_LARGE",
+      });
+      const rows = await proposalsOf(owner, turn.run.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe("rejected");
+      // The oversized payload is not persisted; identity and hash are.
+      expect(rows[0]!.plan).toEqual({ redacted: true });
+      expect(rows[0]!.content_sha256).toBe(mutationPlanSha256(plan));
+    });
+
+    it(
+      "M1: interruption before staging commits — recovery stages and publishes exactly once",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m1-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "M1 plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M1 recovered answer." },
+        ]);
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // Kill the child the moment the first provider request arrives —
+        // before any response bytes, so the tool never executed.
+        const requestsBefore = fake.bodies().length;
+        let killed = false;
+        fake.onRequest((count) => {
+          if (!killed && count === requestsBefore + 1) {
+            killed = true;
+            child.kill();
+          }
+        });
+        const { child, exit, stderr } = spawnWorkerChild(turn.run.id);
+        const result = await exit;
+        expect(result.signal, `child stderr: ${stderr()}`).toBe("SIGTERM");
+        fake.onRequest(() => {});
+        // The killed child never received a response, but the script index
+        // advanced when the (dead) socket's reply was computed — reset it so
+        // the recovery's first request gets the tool call again.
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M1 recovered answer." },
+        ]);
+        // Boundary: nothing staged, nothing reserved, run still active.
+        expect(await proposalsOf(owner, turn.run.id)).toHaveLength(0);
+        expect(await ledgerRowsOf(owner, turn.run.id)).toHaveLength(0);
+        expect((await readRun(turn.run.id, owner)).status).toBe("running");
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+        });
+        // Recovery: the whole native run re-executes, stages and publishes.
+        await redeliver(turn.run.id, 0);
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        expect(run.output?.text).toBe("M1 recovered answer.");
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("published");
+        expect(proposals[0]!.proposal_id).toBe(
+          `${turn.run.id}:${proposals[0]!.task_id}`,
+        );
+        expect(await ledgerRowsOf(owner, turn.run.id)).toEqual([
+          {
+            task_id: proposals[0]!.task_id,
+            operation: "propose_workspace_update",
+            result_bytes: expect.any(Number),
+          },
+        ]);
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2, // seed + observation
+        });
+        // Exactly once under redelivery.
+        await redeliver(turn.run.id, 0);
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+        expect(await proposalsOf(owner, turn.run.id)).toHaveLength(1);
+        void stderr;
+      },
+    );
+
+    it(
+      "M2/M3: staging committed but native result not durable — reexecution replays the original receipt and publishes exactly once",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m2-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "M2 plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M2 recovered answer." },
+        ]);
+        const bodiesBefore = fake.bodies().length;
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // The child aborts itself (real process termination) right after the
+        // staging transaction commits — the native tool result is not durable.
+        const { exit, stderr } = spawnWorkerChild(turn.run.id, {
+          LEMMA_D3_ABORT_AFTER_SETTLE: "1",
+        });
+        const result = await exit;
+        expectSeamTermination(result, stderr());
+        // Boundary: PostgreSQL row staged, ledger reserved AND result bytes
+        // admitted atomically; no native ToolResultEntry; run not terminal.
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("staged");
+        const ledger = await ledgerRowsOf(owner, turn.run.id);
+        expect(ledger).toHaveLength(1);
+        expect(ledger[0]!.operation).toBe("propose_workspace_update");
+        expect(ledger[0]!.result_bytes).toBeGreaterThan(0);
+        const native = await nativeStateOf(conversation.id, turn.run.id);
+        expect(native.status).not.toBe("done");
+        expect(native.toolResults).toHaveLength(0); // M2 boundary
+        expect((await readRun(turn.run.id, owner)).status).toBe("running");
+        // M3: recovery re-executes the safe tool; it must replay the original
+        // effective receipt (already_staged), not re-validate against state.
+        await redeliver(turn.run.id, 0);
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        expect(run.output?.text).toBe("M2 recovered answer.");
+        expect(
+          wireToolTextsSince(bodiesBefore).some((c) =>
+            c.includes('"already_staged"'),
+          ),
+        ).toBe(true);
+        const after = await proposalsOf(owner, turn.run.id);
+        expect(after).toHaveLength(1);
+        expect(after[0]!.status).toBe("published");
+        expect(after[0]!.content_sha256).toBe(proposals[0]!.content_sha256);
+        // Consistent budget accounting: still exactly one reserved call; the
+        // re-executed receipt (already_staged) was re-admitted within budget.
+        const ledgerAfter = await ledgerRowsOf(owner, turn.run.id);
+        expect(ledgerAfter).toHaveLength(1);
+        expect(ledgerAfter[0]!.operation).toBe("propose_workspace_update");
+        expect(ledgerAfter[0]!.result_bytes).toBeGreaterThan(0);
+        expect(
+          ledgerAfter.reduce((sum, r) => sum + r.result_bytes, 0),
+        ).toBeLessThanOrEqual(128 * 1024);
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+        // Exactly-once under further redelivery.
+        await redeliver(turn.run.id, 0);
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+        expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe(
+          "published",
+        );
+      },
+    );
+
+    it(
+      "M4: recovery of a staging-rejected proposal replays the same rejected receipt — never a stale accepted one",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        const other = ownerId();
+        await createUser(owner);
+        await createUser(other);
+        const otherGraph = await seedGraph(other);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m4a-${randomUUID().slice(0, 8)}`;
+        // Foreign reference: rejected at staging.
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: otherGraph.skillId,
+              estimate: "acquired",
+              rationale: "Foreign skill.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M4 answer." },
+        ]);
+        const bodiesBefore = fake.bodies().length;
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        const { exit, stderr } = spawnWorkerChild(turn.run.id, {
+          LEMMA_D3_ABORT_AFTER_SETTLE: "1",
+        });
+        const result = await exit;
+        expectSeamTermination(result, stderr());
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("rejected");
+        expect(proposals[0]!.outcome).toBeNull();
+        const native = await nativeStateOf(conversation.id, turn.run.id);
+        expect(native.toolResults).toHaveLength(0);
+        // Recovery re-executes the rejected proposal: same rejected receipt on
+        // the wire, run answer still commits, zero business mutations.
+        await redeliver(turn.run.id, 0);
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        const toolTexts = wireToolTextsSince(bodiesBefore);
+        expect(toolTexts.some((c) => c.includes("FOREIGN_REFERENCE"))).toBe(
+          true,
+        );
+        expect(toolTexts.some((c) => c.includes('"status":"staged"'))).toBe(
+          false,
+        );
+        expect(await mutationCounts(owner)).toEqual({
+          skills: 0, // only the OTHER owner was seeded
+          relations: 0,
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+          operations: 0,
+        });
+        expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe(
+          "rejected",
+        );
+      },
+    );
+
+    it(
+      "M4: exhausted result-byte budget settles staging rejected atomically; recovery stays consistent",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m4b-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "partial",
+              rationale: "M4b plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M4b answer." },
+        ]);
+        const bodiesBefore = fake.bodies().length;
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // Exhaust the shared 128 KiB result budget for this run.
+        for (let i = 0; i < 4; i++) {
+          await asOwner(
+            owner,
+            `INSERT INTO app.workspace_read_tool_calls (owner_id, run_id, task_id, operation, result_bytes)
+             VALUES ('${owner}', '${turn.run.id}', 'seed-${i}', 'search_graph', 32768)`,
+          );
+        }
+        const { exit, stderr } = spawnWorkerChild(turn.run.id, {
+          LEMMA_D3_ABORT_AFTER_SETTLE: "1",
+        });
+        const result = await exit;
+        expectSeamTermination(result, stderr());
+        // The staging decision AND the failed byte admission settled in one
+        // committed transaction: row rejected with the budget reason, the
+        // immutable receipt column keeps the original staging receipt, and
+        // the ledger row carries no result bytes.
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("rejected");
+        expect(proposals[0]!.outcome).toEqual({
+          published: false,
+          reason: "EXECUTION_BUDGET_EXHAUSTED",
+        });
+        const ledger = await ledgerRowsOf(owner, turn.run.id);
+        const proposeRow = ledger.find(
+          (r) => r.operation === "propose_workspace_update",
+        );
+        expect(proposeRow).toBeDefined();
+        expect(proposeRow!.result_bytes).toBe(0);
+        expect(ledger.reduce((s, r) => s + r.result_bytes, 0)).toBe(4 * 32768);
+        const native = await nativeStateOf(conversation.id, turn.run.id);
+        expect(native.toolResults).toHaveLength(0);
+        // Recovery: the re-executed proposal is refused consistently — the
+        // wire never shows a staged receipt, and no business mutation happens.
+        await redeliver(turn.run.id, 0);
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        expect(run.output?.text).toBe("M4b answer.");
+        const toolTexts = wireToolTextsSince(bodiesBefore);
+        expect(
+          toolTexts.some((c) => c.includes("EXECUTION_BUDGET_EXHAUSTED")),
+        ).toBe(true);
+        expect(toolTexts.some((c) => c.includes('"status":"staged"'))).toBe(
+          false,
+        );
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+          operations: 1,
+        });
+        const after = await proposalsOf(owner, turn.run.id);
+        expect(after).toHaveLength(1);
+        expect(after[0]!.status).toBe("rejected");
+        // Budget accounting unchanged after recovery.
+        const ledgerAfter = await ledgerRowsOf(owner, turn.run.id);
+        expect(ledgerAfter).toEqual(ledger);
+      },
+    );
+
+    it(
+      "M6: interruption inside the fenced publication transaction before commit — rollback, then exactly-once publication",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m6-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "M6 plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M6 answer." },
+        ]);
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // The child aborts inside the fenced successful-run transaction,
+        // after the run-row success update but before commit.
+        const { exit, stderr } = spawnWorkerChild(turn.run.id, {
+          LEMMA_D3_ABORT_AT_PUBLICATION: "1",
+        });
+        const result = await exit;
+        expectSeamTermination(result, stderr());
+        // The whole fenced transaction rolled back: run not terminal, no
+        // partial business mutation, proposal still staged.
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("running");
+        expect(run.error_code).toBeNull();
+        expect(await mutationCounts(owner)).toEqual({
+          skills: 1,
+          relations: 2,
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+          operations: 1,
+        });
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("staged");
+        // The native submission completed (inference finished before the fence).
+        const native = await nativeStateOf(conversation.id, turn.run.id);
+        expect(native.status).toBe("done");
+        expect(native.toolResults).toHaveLength(1);
+        // Recovery redelivers: the fenced publication now commits exactly once.
+        await redeliver(turn.run.id, 0);
+        const recovered = await readRun(turn.run.id, owner);
+        expect(recovered.status).toBe("succeeded");
+        expect(recovered.output?.text).toBe("M6 answer.");
+        expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe(
+          "published",
+        );
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+        await redeliver(turn.run.id, 0);
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+      },
+    );
+
+    it(
+      "M7: successful PostgreSQL commit followed by worker redelivery creates no duplicates",
+      { timeout: 120_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const question = `Q-m7-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "M7 plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "M7 answer." },
+        ]);
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        // Uninterrupted child: the fenced publication commits.
+        const { exit, stderr } = spawnWorkerChild(turn.run.id);
+        const result = await exit;
+        expect(result.code, `child stderr: ${stderr()}`).toBe(0);
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe(
+          "published",
+        );
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          operations: 2,
+        });
+        const ledger = await ledgerRowsOf(owner, turn.run.id);
+        // M7: worker redelivery after the commit — no duplicate publication,
+        // no duplicate observations/revisions/relations/idempotency records.
+        await redeliver(turn.run.id, 0);
+        expect((await readRun(turn.run.id, owner)).status).toBe("succeeded");
+        expect(await mutationCounts(owner)).toMatchObject({
+          observations: 1,
+          mastery: 1,
+          memory: 0,
+          operations: 2,
+        });
+        expect(await proposalsOf(owner, turn.run.id)).toHaveLength(1);
+        expect(await ledgerRowsOf(owner, turn.run.id)).toEqual(ledger);
+      },
+    );
   },
 );

@@ -190,6 +190,8 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
   const stagedByTask = new Map<string, AgentMutationReceipt>();
   const stagedByRun = new Set<string>();
   const reservations: string[] = [];
+  const receiptText = (receipt: AgentMutationReceipt) =>
+    JSON.stringify({ ok: true, data: receipt });
   const control: WorkspaceMutationControl = {
     authorize: async () => true,
     reserveCall: async (taskId, operation) => {
@@ -197,13 +199,17 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
       return true;
     },
     recordResult: async () => true,
-    rejectStagedProposal: async () => {},
-    stageProposal: async (taskId, plan) => {
+    admitProposal: async (taskId, plan) => {
+      // The production control reserves the ledger call inside the same
+      // transaction as staging; mirror that here.
+      reservations.push(`${taskId}:${WORKSPACE_MUTATION_OPERATION}`);
       const existing = stagedByTask.get(taskId);
       if (existing) {
-        return existing.status === "staged"
-          ? { ...existing, status: "already_staged" }
-          : existing;
+        const receipt: AgentMutationReceipt =
+          existing.status === "staged"
+            ? { ...existing, status: "already_staged" }
+            : existing;
+        return { kind: "admitted", receipt, text: receiptText(receipt) };
       }
       if (stagedByRun.size > 0) {
         const receipt: AgentMutationReceipt = {
@@ -211,7 +217,7 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
           reason: "PLAN_ALREADY_STAGED",
         };
         stagedByTask.set(taskId, receipt);
-        return receipt;
+        return { kind: "admitted", receipt, text: receiptText(receipt) };
       }
       const receipt: AgentMutationReceipt = {
         status: "staged",
@@ -220,7 +226,7 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
       };
       stagedByTask.set(taskId, receipt);
       stagedByRun.add(taskId);
-      return receipt;
+      return { kind: "admitted", receipt, text: receiptText(receipt) };
     },
   };
 

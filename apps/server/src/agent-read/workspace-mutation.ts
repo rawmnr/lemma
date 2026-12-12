@@ -50,19 +50,21 @@ import {
  * validates the typed plan as far as read-only checks allow (bounds, plan
  * refs, owned existing references, source-run status, expected revisions)
  * and records a staging receipt in `app.workspace_mutation_proposals` under
- * the server-derived identity `${runId}:${taskId}`. The receipt explicitly
+ * the server-derived identity `${runId}:${taskId}`. Staging acceptance or
+ * rejection, the shared result-byte budget admission and the durable receipt
+ * settlement happen in ONE authorized run transaction, so the effective
+ * receipt is deterministic and crash-consistent. The receipt explicitly
  * says `staged` (accepted for publication), `already_staged` (deterministic
- * replay of the same identity) or `rejected` — never a business-mutation
- * success. Publication happens only in the worker's fenced successful-run
- * transaction (see mutation-publication.ts).
+ * replay of the same identity) or `rejected`. Publication happens only in
+ * the worker's fenced successful-run transaction (see mutation-publication.ts).
  *
  * Pi Durable 1.8.0 qualification: a `replay: "safe"` tool whose execution was
  * interrupted before its result entry commits is EXECUTED AGAIN on recovery
  * (harness/tool.js execute phase re-runs safe tools "from scratch"); only a
  * committed ToolResultEntry makes the task terminal. The staging row is
  * therefore the minimal persistence the native replay contract requires: it
- * makes a re-executed proposal return its original receipt by trusted
- * run/task identity instead of re-validating against changed state.
+ * makes a re-executed proposal return its original effective receipt by
+ * trusted run/task identity instead of re-validating against changed state.
  */
 
 export const WORKSPACE_MUTATION_CAPABILITY_VERSION = 1;
@@ -128,25 +130,33 @@ export const workspaceMutationCapabilitySha256 = createHash("sha256")
   )
   .digest("hex");
 
+/**
+ * The outcome of one `admitProposal` call. `admitted` means the receipt text
+ * was byte-admitted in the same transaction that made the staging decision;
+ * `refused` means the shared budget refused the call or the result bytes —
+ * in the latter case the staging row was settled `rejected` in that same
+ * transaction, so the effective receipt is always consistent with the
+ * durable staging decision after any interruption.
+ */
+export type ProposalAdmission =
+  | { kind: "admitted"; receipt: AgentMutationReceipt; text: string }
+  | { kind: "refused"; receipt: AgentMutationReceipt | null; text: string };
+
 export interface WorkspaceMutationControl extends WorkspaceReadControl {
   /**
-   * Stages one proposal under the server-derived identity
-   * `${runId}:${taskId}`. Deterministic per identity: a re-executed call
-   * with a recorded row returns `already_staged` (or the original rejected
-   * receipt) without re-validating. Same identity with different canonical
-   * content fails closed.
+   * Stages (or deterministically replays) one proposal and admits its result
+   * bytes in ONE authorized run transaction: existing task/proposal identity
+   * lookup, canonical content identity validation, staging acceptance or
+   * rejection, exact result-byte budget admission and durable receipt
+   * settlement all commit atomically. A crash at any point therefore leaves
+   * either no row or a fully settled row — never a staged row whose durable
+   * receipt disagrees. Same identity with different canonical content fails
+   * closed. Returns null when the run is no longer authorized.
    */
-  stageProposal(
+  admitProposal(
     taskId: string,
     plan: AgentMutationPlanData,
-  ): Promise<AgentMutationReceipt>;
-  /**
-   * Reconciles a staged proposal whose native result could not be recorded
-   * (e.g. the result-byte budget was exhausted after staging): marks the row
-   * rejected so publication never sees a staged row whose durable receipt
-   * disagrees. No-op when the row is not staged.
-   */
-  rejectStagedProposal(taskId: string, reason: string): Promise<void>;
+  ): Promise<ProposalAdmission | null>;
 }
 
 /** SHA-256 of the canonical plan JSON — the proposal's content identity. */
@@ -296,7 +306,51 @@ async function validatePlanForStaging(
   return null;
 }
 
-/** PostgreSQL staging of one proposal; the only write the mutation tool makes. */
+/**
+ * The effective receipt of a recorded proposal row, derived DETERMINISTICALLY
+ * from the durable staging decision (status + outcome), never from the
+ * immutable original receipt column alone: a row settled `rejected` after a
+ * failed result-byte admission replays the rejection reason from `outcome`,
+ * so a re-executed rejected proposal can never return a stale accepted
+ * receipt. Staged/published rows replay as `already_staged`; staging-time
+ * rejections (no outcome) replay their original receipt verbatim.
+ */
+function effectiveReceiptOf(row: {
+  status: string;
+  proposal_id: string;
+  content_sha256: string;
+  receipt: unknown;
+  outcome: unknown;
+}): AgentMutationReceipt {
+  if (row.status === "staged" || row.status === "published") {
+    return {
+      status: "already_staged",
+      proposalId: row.proposal_id,
+      contentSha256: row.content_sha256,
+    };
+  }
+  const outcome = (row.outcome ?? null) as { reason?: unknown } | null;
+  if (typeof outcome?.reason === "string") {
+    return { status: "rejected", reason: outcome.reason };
+  }
+  return agentMutationReceiptSchema.parse(row.receipt);
+}
+
+/**
+ * Staging-data retention marker: a rejected oversized plan does not persist
+ * its entire payload — only its identity, content hash and receipt are kept.
+ */
+const REDACTED_PLAN = Object.freeze({ redacted: true });
+
+/**
+ * PostgreSQL staging of one proposal in a single authorized run
+ * transaction; the only write the mutation tool makes. Identity lookup,
+ * content validation, staging acceptance/rejection, exact result-byte budget
+ * admission and durable receipt settlement commit atomically, so the
+ * effective staging receipt is deterministic and consistent with the durable
+ * staging decision after any interruption (a replayed re-executed tool call
+ * re-derives the same receipt from the committed row).
+ */
 export function createWorkspaceMutationControl(
   identity: WorkspaceReadRunIdentity,
 ): WorkspaceMutationControl {
@@ -305,15 +359,16 @@ export function createWorkspaceMutationControl(
     requireMutationSha256: workspaceMutationCapabilitySha256,
   });
 
-  const stageProposal = async (
+  const admitProposal = async (
     taskId: string,
     plan: AgentMutationPlanData,
-  ): Promise<AgentMutationReceipt> => {
+  ): Promise<ProposalAdmission | null> => {
     const proposalId = `${identity.runId}:${taskId}`;
     const contentSha256 = mutationPlanSha256(plan);
-    const result = await scope.withAuthorizedRun(async (tx) => {
+    const admission = await scope.withAuthorizedRun(async (tx) => {
+      // 1. Existing task/proposal identity lookup.
       const existing = await tx.execute(sql`
-        SELECT status, proposal_id, content_sha256, receipt
+        SELECT status, proposal_id, content_sha256, receipt, outcome
         FROM app.workspace_mutation_proposals
         WHERE run_id = ${identity.runId} AND task_id = ${taskId}
         LIMIT 1
@@ -324,96 +379,184 @@ export function createWorkspaceMutationControl(
             proposal_id: string;
             content_sha256: string;
             receipt: unknown;
+            outcome: unknown;
           }
         | undefined;
-      if (row) {
-        // Deterministic replay by trusted identity: a re-executed staged
-        // proposal reports already_staged; a recorded rejection replays
-        // verbatim. Same identity with DIFFERENT canonical content fails
-        // closed for every recorded status.
-        if (row.content_sha256 !== contentSha256) {
-          throw new Error("MUTATION_IDENTITY_CONFLICT");
+      // 2. Shared 16-call ledger reservation, before any staging write: an
+      //    attempt beyond the call budget is refused without a staging row.
+      const ledger = await tx.execute(sql`
+        SELECT operation, result_bytes
+        FROM app.workspace_read_tool_calls
+        WHERE run_id = ${identity.runId} AND task_id = ${taskId}
+        FOR UPDATE
+      `);
+      let priorBytes = Number(
+        (ledger.rows[0] as { result_bytes: number } | undefined)
+          ?.result_bytes ?? 0,
+      );
+      if (ledger.rows.length === 0) {
+        const count = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.workspace_read_tool_calls
+          WHERE run_id = ${identity.runId}
+        `);
+        if (
+          Number(count.rows[0]?.["n"] ?? 0) >=
+          WORKSPACE_READ_EXECUTION_BUDGET.calls
+        ) {
+          return { recorded: false, receipt: null, text: "" } as const;
         }
-        if (row.status === "staged" || row.status === "published") {
-          return {
-            status: "already_staged",
-            proposalId: row.proposal_id,
-            contentSha256: row.content_sha256,
-          } satisfies AgentMutationReceipt;
-        }
-        return agentMutationReceiptSchema.parse(row.receipt);
+        await tx.execute(sql`
+          INSERT INTO app.workspace_read_tool_calls (owner_id, run_id, task_id, operation)
+          VALUES (${identity.principal.id}, ${identity.runId}, ${taskId}, ${WORKSPACE_MUTATION_OPERATION})
+        `);
+        priorBytes = 0;
       }
-      const staged = await tx.execute(sql`
-        SELECT count(*)::int AS n
-        FROM app.workspace_mutation_proposals
-        WHERE run_id = ${identity.runId} AND status = 'staged'
-      `);
-      const rejection =
-        Number(staged.rows[0]?.["n"] ?? 0) > 0
-          ? ({
-              status: "rejected",
-              reason: "PLAN_ALREADY_STAGED",
-            } satisfies AgentMutationReceipt)
-          : await validatePlanForStaging(
-              tx,
-              identity.principal.id,
-              identity.runId,
-              plan,
-            );
-      const receipt: AgentMutationReceipt =
-        rejection ??
-        ({
-          status: "staged",
-          proposalId,
-          contentSha256,
-        } satisfies AgentMutationReceipt);
-      // Every attempt (staged or rejected) is recorded under its task
-      // identity, so a re-executed interrupted call replays the same receipt.
-      await tx.execute(sql`
-        INSERT INTO app.workspace_mutation_proposals
-          (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
-        VALUES (
-          ${identity.principal.id},
-          ${identity.runId},
-          ${taskId},
-          ${proposalId},
-          ${contentSha256},
-          ${receipt.status === "rejected" ? "rejected" : "staged"},
-          ${JSON.stringify(plan)}::jsonb,
-          ${JSON.stringify(receipt)}::jsonb
-        )
-      `);
-      return receipt;
+      // 3. Staging acceptance or rejection (or deterministic replay).
+      let receipt: AgentMutationReceipt;
+      let rowStatus: string | null = null;
+      if (row) {
+        // Deterministic replay by trusted identity. Same identity with
+        // DIFFERENT canonical content fails closed for every recorded status.
+        if (row.content_sha256 !== contentSha256) {
+          receipt = {
+            status: "rejected",
+            reason: "MUTATION_IDENTITY_CONFLICT",
+          };
+        } else {
+          receipt = effectiveReceiptOf(row);
+          rowStatus = row.status;
+        }
+      } else {
+        const staged = await tx.execute(sql`
+          SELECT count(*)::int AS n
+          FROM app.workspace_mutation_proposals
+          WHERE run_id = ${identity.runId} AND status = 'staged'
+        `);
+        const rejection =
+          Number(staged.rows[0]?.["n"] ?? 0) > 0
+            ? ({
+                status: "rejected",
+                reason: "PLAN_ALREADY_STAGED",
+              } satisfies AgentMutationReceipt)
+            : await validatePlanForStaging(
+                tx,
+                identity.principal.id,
+                identity.runId,
+                plan,
+              );
+        receipt =
+          rejection ??
+          ({
+            status: "staged",
+            proposalId,
+            contentSha256,
+          } satisfies AgentMutationReceipt);
+        rowStatus = receipt.status === "rejected" ? "rejected" : "staged";
+        // Every attempt (staged or rejected) is recorded under its task
+        // identity, so a re-executed interrupted call replays the same
+        // decision. A rejected oversized plan does not persist its payload.
+        const storedPlan =
+          rejection !== null &&
+          rejection.status === "rejected" &&
+          rejection.reason === "PLAN_TOO_LARGE"
+            ? REDACTED_PLAN
+            : plan;
+        await tx.execute(sql`
+          INSERT INTO app.workspace_mutation_proposals
+            (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
+          VALUES (
+            ${identity.principal.id},
+            ${identity.runId},
+            ${taskId},
+            ${proposalId},
+            ${contentSha256},
+            ${rowStatus},
+            ${JSON.stringify(storedPlan)}::jsonb,
+            ${JSON.stringify(receipt)}::jsonb
+          )
+        `);
+      }
+      // 4. Exact result-byte budget admission in the SAME transaction.
+      const text = JSON.stringify({
+        ok: true,
+        data: agentMutationReceiptSchema.parse(receipt),
+      });
+      const bytes = Buffer.byteLength(text, "utf8");
+      let recorded = false;
+      if (bytes <= MAX_AGENT_READ_RESULT_BYTES) {
+        if (priorBytes === bytes) {
+          recorded = true;
+        } else {
+          const total = await tx.execute(sql`
+            SELECT COALESCE(sum(result_bytes), 0)::int AS bytes
+            FROM app.workspace_read_tool_calls
+            WHERE run_id = ${identity.runId}
+          `);
+          if (
+            Number(total.rows[0]?.["bytes"] ?? 0) - priorBytes + bytes <=
+            WORKSPACE_READ_EXECUTION_BUDGET.resultBytes
+          ) {
+            await tx.execute(sql`
+              UPDATE app.workspace_read_tool_calls
+              SET result_bytes = ${bytes}
+              WHERE run_id = ${identity.runId} AND task_id = ${taskId}
+            `);
+            recorded = true;
+          }
+        }
+      }
+      // 5. Durable receipt settlement: a staged row (fresh or replayed
+      //    already_staged) whose result bytes could not be admitted is
+      //    settled `rejected` in THIS transaction — no separate
+      //    reconciliation step that could itself be interrupted. The
+      //    immutable original receipt column is never rewritten; replays
+      //    derive the effective receipt from status + outcome.
+      if (!recorded && rowStatus === "staged") {
+        await tx.execute(sql`
+          UPDATE app.workspace_mutation_proposals
+          SET status = 'rejected',
+              outcome = ${JSON.stringify({ published: false, reason: "EXECUTION_BUDGET_EXHAUSTED" })}::jsonb,
+              updated_at = now()
+          WHERE run_id = ${identity.runId}
+            AND task_id = ${taskId}
+            AND status = 'staged'
+        `);
+        receipt = { status: "rejected", reason: "EXECUTION_BUDGET_EXHAUSTED" };
+      }
+      return { recorded, receipt, text } as const;
     });
-    if (result === null) {
-      return { status: "rejected", reason: "UNAUTHORIZED_PRINCIPAL" };
+    if (admission === null) return null;
+    // Test-only recovery seam: fire only after the staging transaction has
+    // committed, with the effective durable receipt.
+    if (
+      admission.receipt !== null &&
+      identity.onProposalSettled !== undefined
+    ) {
+      const settledProposalId =
+        "proposalId" in admission.receipt
+          ? admission.receipt.proposalId
+          : proposalId;
+      try {
+        identity.onProposalSettled({
+          proposalId: settledProposalId,
+          receipt: admission.receipt,
+        });
+      } catch {
+        // Hook errors are ignored, like onInvalidated: the durable decision
+        // is already committed and the admission stands.
+      }
     }
-    return result;
-  };
-
-  const rejectStagedProposal = async (
-    taskId: string,
-    reason: string,
-  ): Promise<void> => {
-    await scope.withAuthorizedRun(async (tx) => {
-      await tx.execute(sql`
-        UPDATE app.workspace_mutation_proposals
-        SET status = 'rejected',
-            outcome = ${JSON.stringify({ published: false, reason })}::jsonb,
-            updated_at = now()
-        WHERE run_id = ${identity.runId}
-          AND task_id = ${taskId}
-          AND status = 'staged'
-      `);
-    });
+    return admission.recorded
+      ? { kind: "admitted", receipt: admission.receipt, text: admission.text }
+      : { kind: "refused", receipt: admission.receipt, text: budgetExhausted };
   };
 
   return {
     authorize: scope.authorize,
     reserveCall: scope.reserveCall,
     recordResult: scope.recordResult,
-    stageProposal,
-    rejectStagedProposal,
+    admitProposal,
   };
 }
 
@@ -456,61 +599,40 @@ export function createWorkspaceMutationExtension({
         };
       }
       const taskId = String(api.taskId);
-      if (!(await control.reserveCall(taskId, WORKSPACE_MUTATION_OPERATION))) {
-        return {
-          output: [{ type: "text", text: budgetExhausted }],
-          isError: true,
-        };
-      }
-      let receipt: AgentMutationReceipt;
-      let staged = false;
+      let admission: ProposalAdmission | null;
       try {
         // prepareArguments already parsed once; parsing the prepared value
         // again is idempotent and gives the typed plan (defaults applied).
         const parsed = agentProposeWorkspaceUpdateInputSchema.parse(args);
-        receipt = await control.stageProposal(taskId, parsed.plan);
-        staged = receipt.status === "staged";
-      } catch (error) {
-        receipt =
-          error instanceof Error &&
-          error.message === "MUTATION_IDENTITY_CONFLICT"
-            ? { status: "rejected", reason: "MUTATION_IDENTITY_CONFLICT" }
-            : { status: "rejected", reason: "INTERNAL_ERROR" };
-      }
-      let text: string;
-      try {
-        text = JSON.stringify({
-          ok: true,
-          data: agentMutationReceiptSchema.parse(receipt),
-        });
+        // One authorized transaction: identity lookup, content validation,
+        // staging acceptance/rejection, result-byte admission and receipt
+        // settlement. The effective receipt is deterministic per identity.
+        admission = await control.admitProposal(taskId, parsed.plan);
       } catch {
-        text = JSON.stringify({
+        // Unexpected failure outside the atomic path: answer a controlled
+        // rejected receipt and keep the attempt budgeted (best effort).
+        const text = JSON.stringify({
           ok: true,
           data: { status: "rejected", reason: "INTERNAL_ERROR" },
         });
-      }
-      const bytes = Buffer.byteLength(text, "utf8");
-      const recorded =
-        bytes <= MAX_AGENT_READ_RESULT_BYTES &&
-        (await control.recordResult(
-          taskId,
-          WORKSPACE_MUTATION_OPERATION,
-          bytes,
-        ));
-      if (!recorded) {
-        // The durable native receipt must agree with the PostgreSQL staging
-        // row: if a staged plan's result could not be recorded (result-byte
-        // budget), reconcile the row to rejected so publication never sees a
-        // staged row whose recorded receipt disagrees.
-        if (staged) {
-          await control.rejectStagedProposal(
-            taskId,
-            "EXECUTION_BUDGET_EXHAUSTED",
-          );
+        if (await control.reserveCall(taskId, WORKSPACE_MUTATION_OPERATION)) {
+          await control
+            .recordResult(
+              taskId,
+              WORKSPACE_MUTATION_OPERATION,
+              Buffer.byteLength(text, "utf8"),
+            )
+            .catch(() => false);
         }
-        text = budgetExhausted;
+        return { output: [{ type: "text", text }], isError: false };
       }
-      return { output: [{ type: "text", text }], isError: !recorded };
+      if (admission === null) {
+        throw new WorkspaceReadAuthorizationError();
+      }
+      return {
+        output: [{ type: "text", text: admission.text }],
+        isError: admission.kind === "refused",
+      };
     },
   });
 
