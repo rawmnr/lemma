@@ -1,6 +1,6 @@
 # P2.0-D2-A — Agent Read Tool Foundation
 
-Status: implementation and local qualification complete; final software readiness requires green CI on the PR HEAD.
+Status: `P2_0_D2_A_SOFTWARE_READY`. PR #30 passed platform CI, browser qualification, and clean-database backup/restore.
 
 ## 1. Scope and references
 
@@ -115,6 +115,8 @@ No goals, document-skill mapping, semantic text search, embeddings, semantic mem
 
 ## 12. Regression results and readiness decision
 
-Post-merge local checks: contracts 131/131; focused D2-A PostgreSQL and scale tests 81/81; D1 admission/recovery tests 45/45; `memory.integration.test.ts` 36/36, including memory backup/restore; `db/integration.test.ts` 11/11. Typecheck, lint, format, EOL, and workspace builds passed. The guarded full `pnpm test` run passed contracts (131) and web (119), but the server run had 475/478 tests pass. Under parallel database load, two existing five-second lifecycle reconciliation tests, memory backup/restore, and two `afterAll` hooks timed out. The memory suite and platform invariant suite passed in isolation. The lifecycle disabled-owner reconciliation test still exceeds five seconds in isolation; the other timed-out lifecycle test passes in isolation at 4.5 seconds. No timeout or safeguard was changed. The host pnpm reports Node 24.13.0 against the repository's `>=24.23.0` requirement; the attempted Node 24.23.0 package shim did not change the active Node runtime. Final GitHub CI qualification is pending.
+Post-merge local checks: contracts 131/131; focused D2-A PostgreSQL and scale tests 81/81; D1 admission/recovery tests 45/45; `memory.integration.test.ts` 36/36, including memory backup/restore; `db/integration.test.ts` 11/11. Typecheck, lint, format, EOL, and workspace builds passed. The guarded full `pnpm test` run passed contracts (131) and web (119), but the server run had 475/478 tests pass. Under parallel database load, two existing five-second lifecycle reconciliation tests, memory backup/restore, and two `afterAll` hooks timed out. The memory suite and platform invariant suite passed in isolation. The lifecycle disabled-owner reconciliation test still exceeds five seconds in isolation; the other timed-out lifecycle test passes in isolation at 4.5 seconds. No timeout or safeguard was changed. The host pnpm reports Node 24.13.0 against the repository's `>=24.23.0` requirement; the attempted Node 24.23.0 package shim did not change the active Node runtime.
 
-D2-A supplies twelve reusable read handlers and strict contracts, delegates domain truth to existing services, implements only the missing graph-neighbor, published-library, bounded document, owner-wide conversation, and committed-message read operations, proves authorization and read-only behavior against PostgreSQL, and remains independent of D1. No native Pi integration was started. Readiness remains pending CI, deployment/browser, and backup/restore qualification.
+GitHub Platform CI on PR #30 code head `becc83b6a3d37cd2069816eaf05084d608f6f06b` passed in [run 48956313067](https://github.com/rawmnr/lemma/actions/runs/48956313067): contracts 131/131, server 478/478, and web 119/119. The deployment/browser job passed all 35 Playwright tests and the clean-database backup/restore qualification. Both CI jobs passed.
+
+D2-A supplies twelve reusable read handlers and strict contracts, delegates domain truth to existing services, implements only the missing graph-neighbor, published-library, bounded document, owner-wide conversation, and committed-message read operations, proves authorization and read-only behavior against PostgreSQL, and remains independent of D1. No native Pi integration was started. Readiness is `P2_0_D2_A_SOFTWARE_READY`; PR #30 remains at the maintainer review gate.
