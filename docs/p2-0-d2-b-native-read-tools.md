@@ -47,7 +47,7 @@ Pi `Harness.usage()` aggregated both fake-provider rounds in that probe. The wor
 
 Real PostgreSQL runs passed: `memory.integration.test.ts` **37/37**, including budget races/limits, Fourier catalogue, D1 tool-free conversation continuation into D2-B, document generation, and backup restore; `personal-context.integration.test.ts` **32/32**, including D1 admission and actual tool-free process-kill recovery boundaries. Native schema/extension probes passed **4 tests** across three files. Lint, format, LF check, server typecheck, and workspace build passed. Local Node was 24.13.0; the repo requires `>=24.23.0`.
 
-The serialized full server regression completed **483/484 tests**. One unrelated lifecycle test, `advances disabled-owner reconciliation past over 25 settled runs`, exceeded its default 5-second timeout by 6 ms; all other server tests passed. Playwright completed **28/35**, with five failures and two later tests not run: three stale-selection fencing cases in `multimodal.spec.ts` and two sign-in cases in `platform.spec.ts`. These web failures are outside the changed files; they remain regression failures, not passes.
+On local Node 24.13.0, the serialized server regression completed **483/484 tests**. The unrelated lifecycle test `advances disabled-owner reconciliation past over 25 settled runs` exceeded its default 5-second timeout by 6 ms. The local Playwright run completed **28/35**, with five failures and two later tests not run. Those local results are superseded by final CI on the repository-pinned Node 24.23.0.
 
 ## Recovery qualification boundary
 
@@ -68,6 +68,8 @@ The independent standards review found a full-history Pi submission scan on ever
 
 ## Remaining gates and D3 handoff
 
-The full local suite is not green: one existing server lifecycle timeout and five Playwright failures are recorded above. The 10k graph/mastery scale and backup/restore tests passed in the serialized server run. Review findings are remediated. CI on the final pushed HEAD remains pending. Real-provider qualification remains pending; no device validation was performed or is claimed. Provider usage metadata currently has the undercount described above. Cancellation, disabled-account, stale-attempt, malicious-argument, and two-owner protections have focused/source and D1/D2-A evidence, but are not yet all exercised end-to-end through a process-killed D2 worker.
+Final CI passed on commit `51ab3da22460e703a7557857b6680f441a2aeb09`: 132 contract tests, 119 web tests, 484 server tests, and all 35 Playwright tests. Both Platform CI jobs passed, including the 10k graph/mastery scale tests and clean-database backup/restore. The workflow run is [Platform CI #48973811258](https://github.com/rawmnr/lemma/actions/runs/48973811258). A browser regression found that the CI fake model did not declare native tool support; `platform.spec.ts` now registers it with `tools: true`, and the rerun passed.
+
+The earlier local Node 24.13.0 run had one server lifecycle timeout and five Playwright failures. The 10k graph/mastery scale and backup/restore tests also passed locally. Review findings are remediated. Real-provider qualification remains pending; no device validation was performed or is claimed. Provider usage metadata currently has the undercount described above. Cancellation, disabled-account, stale-attempt, malicious-argument, and two-owner protections have focused/source and D1/D2-A evidence, but are not yet all exercised end-to-end through a process-killed D2 worker.
 
 **D3 is not started and is not authorized by this increment.** Do not add mutations, mastery/evidence writes, memory enrichment, reflection, onboarding, embeddings/RAG, MCP, subagents, or orchestration as part of D2-B.
