@@ -1,0 +1,402 @@
+import { createHash } from "node:crypto";
+import { sql } from "drizzle-orm";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  AssistantEntry,
+  ROOT_CONVERSATION_ID,
+  ToolResultEntry,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+  agentMutationReceiptSchema,
+  agentProposeWorkspaceUpdateInputSchema,
+  WORKSPACE_MUTATION_OPERATION,
+  type AgentMutationPlanData,
+} from "@lemma/contracts";
+import type { DbExecutor, Principal } from "../db/principal.js";
+import { withPrincipal } from "../db/principal.js";
+import type { AppDb } from "../db/pool.js";
+import { ApiError } from "../http/errors.js";
+import { applyGraphAdditionTx } from "../graph/graph-service.js";
+import {
+  recordDemonstratedObservationTx,
+  recordInferredEstimateTx,
+} from "../mastery/mastery-service.js";
+import { updateLearnerProfileFromAgentTx } from "../memory/memory-service.js";
+import { mutationPlanSha256 } from "./workspace-mutation.js";
+
+/**
+ * P2.0-D3 transactional publication of a staged mutation plan.
+ *
+ * Publication runs only inside the worker's fenced successful-run
+ * transaction, after the run row has won its success transition and the
+ * committed source records (answer message, question lineage) exist
+ * transactionally. The staged plan is first verified against the exact
+ * admitted native submission and its durable tool results — never against
+ * assistant text — then applied through the shared business services as one
+ * all-or-nothing savepoint: graph addition, evidence observations and the
+ * USER.md revision commit together with the run, or the plan is rejected
+ * with a recorded reason while the run answer still commits. Exactly one
+ * committed business publication per run follows from the single fenced
+ * transaction; a replayed worker redelivery finds the run terminal and
+ * publishes nothing again.
+ */
+
+/** One staged proposal row loaded from PostgreSQL. */
+export interface StagedProposalRow {
+  runId: string;
+  taskId: string;
+  proposalId: string;
+  contentSha256: string;
+  plan: AgentMutationPlanData;
+}
+
+/**
+ * Server-derived operation identity for one mutation inside a run. Never
+ * model-generated: a deterministic UUID-shaped digest of the trusted run id
+ * and the operation coordinates, so replay of the same logical operation
+ * hits the same `graph_operations` idempotency record.
+ */
+export function deterministicOperationKey(
+  runId: string,
+  ...parts: readonly string[]
+): string {
+  const hex = createHash("sha256")
+    .update(`lemma:d3:${runId}:${parts.join(":")}`, "utf8")
+    .digest("hex");
+  const variant = "89ab"[Number.parseInt(hex[16]!, 16) % 4];
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Loads the one staged proposal of a run inside the caller's transaction. */
+export async function loadStagedProposalTx(
+  tx: DbExecutor,
+  ownerId: string,
+  runId: string,
+): Promise<StagedProposalRow | null> {
+  const result = await tx.execute(sql`
+    SELECT run_id, task_id, proposal_id, content_sha256, plan
+    FROM app.workspace_mutation_proposals
+    WHERE run_id = ${runId} AND owner_id = ${ownerId} AND status = 'staged'
+    LIMIT 1
+  `);
+  const row = result.rows[0] as
+    | {
+        run_id: string;
+        task_id: string;
+        proposal_id: string;
+        content_sha256: string;
+        plan: unknown;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    runId: String(row.run_id),
+    taskId: String(row.task_id),
+    proposalId: String(row.proposal_id),
+    contentSha256: String(row.content_sha256),
+    plan: agentProposeWorkspaceUpdateInputSchema.shape.plan.parse(row.plan),
+  };
+}
+
+/** Read-only load of the staged proposal (separate small transaction). */
+export async function loadStagedProposal(
+  db: AppDb,
+  principal: Principal,
+  runId: string,
+): Promise<StagedProposalRow | null> {
+  return withPrincipal(db, principal, async (tx) =>
+    loadStagedProposalTx(tx, principal.id, runId),
+  );
+}
+
+export type LineageVerdict = { ok: true } | { ok: false; reason: string };
+
+/**
+ * Verifies the staged proposal's lineage against the exact admitted native
+ * submission and its recorded tool results in Pi Durable SQLite: the
+ * submission for this run id must be done; a `propose_workspace_update`
+ * ToolResultEntry appended by the staged task must carry a receipt whose
+ * proposalId and content hash equal the PostgreSQL row; and the recorded
+ * tool-call arguments, parsed through the contract, must canonicalize to the
+ * same content hash. Same identity with different canonical content fails
+ * closed. Arbitrary assistant text is never a mutation plan.
+ */
+export async function verifyProposalLineage(
+  databasePath: string,
+  runId: string,
+  row: StagedProposalRow,
+): Promise<LineageVerdict> {
+  const storage = await openNodeSqliteStorage(databasePath);
+  const fail = (reason: string): LineageVerdict => ({ ok: false, reason });
+  try {
+    const context = BACKGROUND_CONTEXT;
+    const submission = await storage.submissionByRequest(
+      ROOT_CONVERSATION_ID,
+      runId,
+      context,
+    );
+    if (
+      !submission ||
+      submission.type !== "input" ||
+      submission.status !== "done"
+    ) {
+      return fail("SUBMISSION_NOT_DONE");
+    }
+    const calls = new Map<string, { name: string; arguments: unknown }>();
+    const results = new Map<
+      string,
+      { toolCallId: string; toolName: string; text: string | null }
+    >();
+    let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+    do {
+      const page = await storage.scanEntries(
+        {
+          conversationId: ROOT_CONVERSATION_ID,
+          minEntryId: submission.entry,
+          maxEntryId: submission.answer,
+          order: "ascending",
+        },
+        64,
+        cursor,
+        context,
+      );
+      for (const entry of page.items) {
+        if (AssistantEntry.is(entry)) {
+          for (const message of entry.model ?? []) {
+            if (message.role !== "assistant") continue;
+            for (const block of message.content) {
+              if (block.type === "toolCall") {
+                calls.set(block.id, {
+                  name: block.name,
+                  arguments: block.arguments,
+                });
+              }
+            }
+          }
+        } else if (ToolResultEntry.is(entry)) {
+          const message = entry.model?.[0];
+          if (message?.role !== "toolResult") continue;
+          const text = message.content.find((item) => item.type === "text");
+          results.set(String(entry.byTaskId ?? ""), {
+            toolCallId: message.toolCallId,
+            toolName: message.toolName,
+            text: text?.type === "text" ? text.text : null,
+          });
+        }
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+
+    {
+      const result = results.get(row.taskId);
+      if (
+        !result ||
+        result.toolName !== WORKSPACE_MUTATION_OPERATION ||
+        result.text === null
+      ) {
+        return fail("TOOL_RESULT_MISSING");
+      }
+      let envelope: unknown;
+      try {
+        envelope = JSON.parse(result.text);
+      } catch {
+        return fail("RECEIPT_UNREADABLE");
+      }
+      const parsed =
+        typeof envelope === "object" &&
+        envelope !== null &&
+        "ok" in envelope &&
+        envelope.ok === true &&
+        "data" in envelope
+          ? agentMutationReceiptSchema.safeParse(envelope.data)
+          : undefined;
+      if (!parsed?.success) return fail("RECEIPT_INVALID");
+      const receipt = parsed.data;
+      if (
+        receipt.status === "rejected" ||
+        receipt.proposalId !== row.proposalId ||
+        receipt.contentSha256 !== row.contentSha256
+      ) {
+        return fail("RECEIPT_MISMATCH");
+      }
+      const call = calls.get(result.toolCallId);
+      if (!call || call.name !== WORKSPACE_MUTATION_OPERATION) {
+        return fail("TOOL_CALL_MISSING");
+      }
+      const args = agentProposeWorkspaceUpdateInputSchema.safeParse(
+        call.arguments,
+      );
+      if (!args.success) return fail("TOOL_CALL_INVALID");
+      if (mutationPlanSha256(args.data.plan) !== row.contentSha256) {
+        return fail("CONTENT_DIVERGED");
+      }
+      return { ok: true };
+    }
+  } finally {
+    await storage.close(BACKGROUND_CONTEXT);
+  }
+}
+
+export interface PublicationOutcome {
+  published: boolean;
+  reason?: string;
+  identities?: Record<string, unknown>;
+}
+
+/**
+ * Applies the staged plan inside the caller's (already fenced successful)
+ * transaction as one all-or-nothing savepoint. Controlled domain rejections
+ * (stale revisions, duplicate relations, cycles, foreign references, policy
+ * rejections) roll the plan back and record a `rejected` receipt — the run
+ * answer still commits, and no misleading successful mutation receipt is
+ * produced. Unexpected errors propagate and fail the whole transaction
+ * closed. Committed identities are recorded in the proposal row's outcome.
+ */
+export async function publishStagedProposalTx(
+  tx: DbExecutor,
+  principal: Principal,
+  runId: string,
+  row: StagedProposalRow,
+): Promise<PublicationOutcome> {
+  const plan = row.plan;
+  const savepoint = "lemma_d3_plan";
+  await tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
+  try {
+    const identities: Record<string, unknown> = {};
+    const skillRefToId = new Map<string, string>();
+    const addition = plan.graphAddition;
+    if (
+      addition &&
+      (addition.domains.length > 0 ||
+        addition.concepts.length > 0 ||
+        addition.skills.length > 0 ||
+        addition.relations.length > 0)
+    ) {
+      const opKey = deterministicOperationKey(runId, "graph.addition");
+      const result = await applyGraphAdditionTx(tx, principal, addition, opKey);
+      const createdSkills =
+        (result["skills"] as { id: string }[] | undefined) ?? [];
+      addition.skills.forEach((skill, index) => {
+        const created = createdSkills[index];
+        if (created) skillRefToId.set(skill.ref, created.id);
+      });
+      identities["graphAddition"] = {
+        replayed: result["replayed"] === true,
+        domainIds: (
+          (result["domains"] as { id: string }[] | undefined) ?? []
+        ).map((d) => d.id),
+        conceptIds: (
+          (result["concepts"] as { id: string }[] | undefined) ?? []
+        ).map((c) => c.id),
+        skillIds: createdSkills.map((s) => s.id),
+        relationCount: ((result["relations"] as unknown[] | undefined) ?? [])
+          .length,
+      };
+    }
+    const observations = plan.observations ?? [];
+    for (const [index, observation] of observations.entries()) {
+      const opKey = deterministicOperationKey(
+        runId,
+        "observation",
+        String(index),
+      );
+      const skillId =
+        observation.skillId ?? skillRefToId.get(observation.skillRef ?? "");
+      if (skillId === undefined) {
+        throw new ApiError(400, "VALIDATION_ERROR", "Unknown skill target.");
+      }
+      if (observation.kind === "inferred") {
+        const result = await recordInferredEstimateTx(tx, principal, {
+          skillId,
+          estimate: observation.estimate,
+          rationale: observation.rationale,
+          runId,
+          idempotencyKey: opKey,
+          expectedRevision: observation.expectedRevision,
+        });
+        identities[`observation:${index}`] = {
+          kind: "inferred",
+          observationId:
+            (result["observation"] as { id: string } | null)?.id ?? null,
+          replayed: result["replayed"] === true,
+        };
+      } else {
+        const sourceRunId =
+          observation.source.runId === "current"
+            ? runId
+            : observation.source.runId;
+        const result = await recordDemonstratedObservationTx(tx, principal, {
+          skillId,
+          source: { kind: "tutor_question", runId: sourceRunId },
+          outcome: observation.outcome,
+          autonomy: observation.autonomy,
+          ...(observation.contrary === undefined
+            ? {}
+            : { contrary: { targetState: observation.contrary.targetState } }),
+          rationale: observation.rationale,
+          assessmentRunId: runId,
+          idempotencyKey: opKey,
+          ...(observation.expectedRevision === undefined
+            ? {}
+            : { expectedRevision: observation.expectedRevision }),
+        });
+        identities[`observation:${index}`] = {
+          kind: "demonstrated",
+          observationId:
+            (result["observation"] as { id: string } | null)?.id ?? null,
+          replayed: result["replayed"] === true,
+        };
+      }
+    }
+    if (plan.memoryUpdate !== undefined) {
+      const opKey = deterministicOperationKey(runId, "memory.update");
+      const result = await updateLearnerProfileFromAgentTx(tx, principal, {
+        kind: "user",
+        content: plan.memoryUpdate.content,
+        expectedRevision: plan.memoryUpdate.expectedRevision,
+        idempotencyKey: opKey,
+        rationale: plan.memoryUpdate.rationale,
+        runId,
+      });
+      identities["memoryUpdate"] = {
+        revision: result["revision"],
+        unchanged: result["unchanged"] === true,
+        replayed: result["replayed"] === true,
+      };
+    }
+    await tx.execute(sql.raw(`RELEASE SAVEPOINT ${savepoint}`));
+    const outcome: PublicationOutcome = { published: true, identities };
+    await tx.execute(sql`
+      UPDATE app.workspace_mutation_proposals
+      SET status = 'published',
+          outcome = ${JSON.stringify(outcome)}::jsonb,
+          updated_at = now()
+      WHERE run_id = ${runId}
+        AND owner_id = ${principal.id}
+        AND task_id = ${row.taskId}
+        AND status = 'staged'
+    `);
+    return outcome;
+  } catch (error) {
+    await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
+    if (error instanceof ApiError) {
+      const outcome: PublicationOutcome = {
+        published: false,
+        reason: error.code,
+      };
+      await tx.execute(sql`
+        UPDATE app.workspace_mutation_proposals
+        SET status = 'rejected',
+            outcome = ${JSON.stringify(outcome)}::jsonb,
+            updated_at = now()
+        WHERE run_id = ${runId}
+          AND owner_id = ${principal.id}
+          AND task_id = ${row.taskId}
+          AND status = 'staged'
+      `);
+      return outcome;
+    }
+    throw error;
+  }
+}

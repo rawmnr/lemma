@@ -73,6 +73,17 @@ import {
 import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
 import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 import {
+  createWorkspaceMutationControl,
+  workspaceMutationCapabilitySha256,
+} from "../agent-read/workspace-mutation.js";
+import {
+  loadStagedProposal,
+  loadStagedProposalTx,
+  publishStagedProposalTx,
+  verifyProposalLineage,
+  type StagedProposalRow,
+} from "../agent-read/mutation-publication.js";
+import {
   instructionContractSha256,
   readTaskSkill,
 } from "../llm/instructions.js";
@@ -206,8 +217,13 @@ export async function handleDiagnosticJob(
         user: resolved.user,
         soul: resolved.soul,
         instructionsSha256: resolved.binding.instructionsSha256,
-        ...(resolved.binding.version === 3
+        ...(resolved.binding.version === 3 || resolved.binding.version === 4
           ? { workspaceReadSha256: resolved.binding.workspaceReadSha256 }
+          : {}),
+        ...(resolved.binding.version === 4
+          ? {
+              workspaceMutationSha256: resolved.binding.workspaceMutationSha256,
+            }
           : {}),
       };
     } catch (err) {
@@ -476,6 +492,23 @@ export async function handleDiagnosticJob(
       );
       return;
     }
+    // P2.0-D3: only a v4 binding carries the admitted mutation fingerprint;
+    // a drift before the first native submission fails the run closed, and a
+    // read-only v3 run never receives the mutation tool.
+    if (
+      !completedSubmission &&
+      personal.workspaceMutationSha256 !== undefined &&
+      personal.workspaceMutationSha256 !== workspaceMutationCapabilitySha256
+    ) {
+      await finalizePostClaim(
+        ctx,
+        job,
+        owner,
+        runId,
+        "CAPABILITY_CONTRACT_MISMATCH",
+      );
+      return;
+    }
     if (
       !completedSubmission &&
       personal.workspaceReadSha256 !== undefined &&
@@ -497,6 +530,18 @@ export async function handleDiagnosticJob(
       personal.workspaceRead = {
         handlers: createAgentReadHandlers(readContext),
         control: createWorkspaceReadControl({
+          db: ctx.db,
+          principal: owner,
+          runId,
+          jobId: job.id,
+          attempt: job.retryCount,
+          onInvalidated: () => controller.abort(),
+        }),
+      };
+    }
+    if (personal.workspaceMutationSha256 !== undefined) {
+      personal.workspaceMutation = {
+        control: createWorkspaceMutationControl({
           db: ctx.db,
           principal: owner,
           runId,
@@ -546,6 +591,14 @@ export async function handleDiagnosticJob(
     shutdownSignal.removeEventListener("abort", onShutdown);
   };
 
+  // P2.0-D3: the durable session of this run (conversation turns keep the
+  // conversation database; standalone runs use the run database). The
+  // staged mutation proposal's native lineage is verified against it.
+  const databasePath = join(
+    ctx.piDurableDir,
+    `${askContext?.conversationId ?? runId}.sqlite`,
+  );
+
   try {
     let outcome: DiagnosticOutcome;
     let documentAst: DocumentAst | null = null;
@@ -554,7 +607,7 @@ export async function handleDiagnosticJob(
         ? await runDurableConversationTurn(
             ref,
             runId,
-            join(ctx.piDurableDir, `${askContext.conversationId}.sqlite`),
+            databasePath,
             askContext,
             AbortSignal.any([
               controller.signal,
@@ -565,7 +618,7 @@ export async function handleDiagnosticJob(
         : await runDurableAsk(
             ref,
             runId,
-            join(ctx.piDurableDir, `${runId}.sqlite`),
+            databasePath,
             askContext,
             AbortSignal.any([
               controller.signal,
@@ -577,7 +630,7 @@ export async function handleDiagnosticJob(
       const result = await runDurableDocument(
         ref,
         runId,
-        join(ctx.piDurableDir, `${runId}.sqlite`),
+        databasePath,
         prompt!,
         AbortSignal.any([
           controller.signal,
@@ -597,12 +650,37 @@ export async function handleDiagnosticJob(
       outcome = await runDurableDiagnostic(
         ref,
         runId,
-        join(ctx.piDurableDir, `${runId}.sqlite`),
+        databasePath,
         AbortSignal.any([
           controller.signal,
           AbortSignal.timeout(ref.timeoutMs + 10_000),
         ]),
       );
+    }
+    // P2.0-D3: before any publication write, verify a staged proposal's
+    // lineage against the exact admitted native submission and its recorded
+    // tool results. Divergent native submissions fail the run closed — no
+    // mutation is ever published from assistant text or a tampered record.
+    let stagedProposal: StagedProposalRow | null = null;
+    if (personal?.workspaceMutation !== undefined) {
+      stagedProposal = await loadStagedProposal(ctx.db, owner, runId);
+      if (stagedProposal !== null) {
+        const lineage = await verifyProposalLineage(
+          databasePath,
+          runId,
+          stagedProposal,
+        );
+        if (!lineage.ok) {
+          await finalizePostClaim(
+            ctx,
+            job,
+            owner,
+            runId,
+            "MUTATION_LINEAGE_INVALID",
+          );
+          return;
+        }
+      }
     }
     await withPrincipal(ctx.db, owner, async (tx) => {
       const banned = await lockUserBanned(tx, ownerId);
@@ -714,6 +792,33 @@ export async function handleDiagnosticJob(
           askContext.conversationId,
           validated.data.text,
         );
+      // P2.0-D3: publish the staged mutation plan in this same fenced
+      // transaction, after the run has won its success transition and the
+      // committed source records (answer message, question lineage) exist
+      // transactionally — so current-run demonstrated evidence resolves
+      // against the succeeded run inside this transaction. The plan applies
+      // all-or-nothing (savepoint); a controlled rejection records a
+      // rejected receipt and still commits the run answer. Account/job/run
+      // locks were already taken in order; the shared services take the
+      // owner-wide mutation advisory lock next, preserving the established
+      // ordering.
+      if (stagedProposal !== null) {
+        const current = await loadStagedProposalTx(tx, ownerId, runId);
+        // The published row must be exactly the lineage-verified row: same
+        // proposal identity and content hash. Anything else fails closed.
+        if (
+          current === null ||
+          current.proposalId !== stagedProposal.proposalId ||
+          current.contentSha256 !== stagedProposal.contentSha256 ||
+          current.taskId !== stagedProposal.taskId
+        ) {
+          throw new ProviderCallError(
+            "MUTATION_LINEAGE_INVALID",
+            "The staged proposal changed between lineage verification and publication.",
+          );
+        }
+        await publishStagedProposalTx(tx, owner, runId, current);
+      }
       await tx
         .insert(usageEvents)
         .values({

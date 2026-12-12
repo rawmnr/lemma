@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   PERSONAL_CONTEXT_BINDING_VERSION,
   PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+  PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
   hasPersonalContextField,
   personalContextBindingSchema,
   personalContextOfRequest,
@@ -161,5 +162,62 @@ describe("personalContextOfRequest (P2.0-D1 extraction)", () => {
     expect(personalContextOfRequest({ personalContext: binding })).toEqual(
       binding,
     );
+  });
+});
+
+describe("personalContextBindingSchema (P2.0-D3 mutation binding v4)", () => {
+  const mutationBinding = () => ({
+    ...validBinding(),
+    version: PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
+    workspaceReadSha256: HASH,
+    workspaceMutationSha256: "cd".repeat(32),
+  });
+
+  it("accepts v4 with both capability fingerprints and keeps v3 read-only", () => {
+    const parsed = personalContextBindingSchema.parse(mutationBinding());
+    expect(parsed.version).toBe(4);
+    if (parsed.version === 4) {
+      expect(parsed.workspaceMutationSha256).toBe("cd".repeat(32));
+      expect(parsed.workspaceReadSha256).toBe(HASH);
+    }
+    const v3 = {
+      ...validBinding(),
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      workspaceReadSha256: HASH,
+    };
+    const parsedV3 = personalContextBindingSchema.parse(v3);
+    expect(parsedV3.version).toBe(3);
+    expect("workspaceMutationSha256" in parsedV3).toBe(false);
+  });
+
+  it("rejects v4 without the mutation fingerprint or with a bad one", () => {
+    const without = { ...mutationBinding() } as Record<string, unknown>;
+    delete without["workspaceMutationSha256"];
+    expect(personalContextBindingSchema.safeParse(without).success).toBe(false);
+    expect(
+      personalContextBindingSchema.safeParse({
+        ...mutationBinding(),
+        workspaceMutationSha256: "xyz",
+      }).success,
+    ).toBe(false);
+    // A v3-shaped binding claiming version 4 is invalid, not legacy.
+    expect(
+      personalContextBindingSchema.safeParse({
+        ...validBinding(),
+        version: PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("extracts a valid v4 binding from a request", () => {
+    const binding = mutationBinding();
+    expect(personalContextOfRequest({ personalContext: binding })).toEqual(
+      binding,
+    );
+    expect(
+      personalContextOfRequest({
+        personalContext: { ...binding, version: 42 },
+      }),
+    ).toBeNull();
   });
 });

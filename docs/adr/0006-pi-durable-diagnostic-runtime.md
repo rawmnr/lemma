@@ -34,6 +34,10 @@ D2 per-run token and duration accounting sums assistant entries between the curr
 
 See the [D2-B qualification report](../p2-0-d2-b-native-read-tools.md) for the process-kill boundaries, budget persistence and recovery evidence.
 
+## P2.0-D3 mutation staging semantics
+
+D3 adds one side-effecting native tool, `propose_workspace_update`, under the idempotency contract this ADR requires. Qualified in 1.8.0 (`harness/tool.js`): a `replay: "safe"` tool interrupted before its result entry commits is **executed again** on recovery, so the tool handler is idempotent per trusted task identity — the staging receipt is recorded in PostgreSQL (`app.workspace_mutation_proposals`, keyed run/task, at most one staged plan per run) and a re-executed call returns the recorded receipt (`staged`/`already_staged`/`rejected`) instead of re-validating against changed state. The staged plan is never applied by the tool: publication happens only in the worker's fenced successful-run PostgreSQL transaction, after lineage verification against the admitted submission's durable tool call/result entries. Exactly-once business publication follows from that single fenced transaction; proposal execution and inference may still repeat after a crash, as with reads. See the [D3 qualification report](../p2-0-d3-validated-mutation-tools.md).
+
 ## Limitations and P1.1 gate
 
 The package is experimental and pinned to 1.8.0. SQLite and PostgreSQL cannot commit atomically. Provider inference can repeat after a crash. A production tool with an external side effect needs its own idempotency contract; the qualification tool has no side effect. SQLite WAL durability does not cover loss of the host, and backup restore must coordinate both stores.
