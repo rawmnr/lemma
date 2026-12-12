@@ -79,7 +79,6 @@ const MIGRATIONS_DIR = join(
 
 const superUrl = process.env["TEST_DATABASE_URL"];
 
-/** The full reviewed migration chain of current main plus 0015, in order. */
 const ALL_MIGRATIONS = [
   "0001_platform.sql",
   "0002_auth.sql",
@@ -3336,6 +3335,10 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       timeoutMs: 5_000,
       maxOutputTokens: 256,
       vision: false,
+      beforeProviderSend: async () => {
+        if (!(await control.authorize())) controller.abort();
+        controller.signal.throwIfAborted();
+      },
     });
     const storage = await openNodeSqliteStorage(database);
     const context = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
