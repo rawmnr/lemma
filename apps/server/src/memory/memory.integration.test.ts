@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -26,7 +26,10 @@ import * as domainSchema from "../db/domain-schema.js";
 import { createDb, createPool } from "../db/pool.js";
 import type { AppDb } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  BACKGROUND_CONTEXT,
+  withAbortSignal,
+} from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { diagnosticModel } from "../llm/pi.js";
@@ -42,6 +45,7 @@ import {
 import { createAgentReadHandlers } from "../agent-read/agent-read.js";
 import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
 import {
+  WORKSPACE_READ_EXECUTION_BUDGET,
   createWorkspaceReadExtension,
   workspaceReadCapabilitySha256,
 } from "../agent-read/workspace-read.js";
@@ -1404,15 +1408,64 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       attempt: 1,
     });
     expect(await staleAttempt.authorize()).toBe(false);
+    const disabledRunId = await createRun(ownerId, "running");
+    const disabledJobId = randomUUID();
+    await asOwner(
+      ownerId,
+      `UPDATE app.agent_runs
+       SET job_id = $1,
+           deadline_at = now() + interval '1 minute',
+           request = $2::jsonb
+       WHERE id = $3`,
+      [
+        disabledJobId,
+        JSON.stringify({ personalContext: binding }),
+        disabledRunId,
+      ],
+    );
+    const disabledIdentity = {
+      ...identity,
+      runId: disabledRunId,
+      jobId: disabledJobId,
+    };
+    let disablementEvents = 0;
+    const disablementControl = createWorkspaceReadControl({
+      ...disabledIdentity,
+      onInvalidated: () => {
+        disablementEvents += 1;
+      },
+    });
     await superDb.query(
       `UPDATE public."user" SET banned = true WHERE id = $1`,
       [ownerId],
     );
-    expect(await restartedControl.authorize()).toBe(false);
+    expect(await disablementControl.authorize()).toBe(false);
     await superDb.query(
       `UPDATE public."user" SET banned = false WHERE id = $1`,
       [ownerId],
     );
+    expect(await disablementControl.authorize()).toBe(false);
+    expect(
+      await disablementControl.reserveCall("after-restoration", "list_domains"),
+    ).toBe(false);
+    expect(
+      await disablementControl.recordResult("parallel-0", "list_domains", 0),
+    ).toBe(false);
+    expect(disablementEvents).toBe(1);
+    const recoveredDisablementControl =
+      createWorkspaceReadControl(disabledIdentity);
+    expect(await recoveredDisablementControl.authorize()).toBe(false);
+    const disabledRun = await asOwner(
+      ownerId,
+      `SELECT status, cancel_requested_at
+       FROM app.agent_runs WHERE id = $1`,
+      [disabledRunId],
+    );
+    expect(disabledRun.rows[0]).toMatchObject({
+      status: "cancellation_requested",
+    });
+    expect(disabledRun.rows[0]?.["cancel_requested_at"]).not.toBeNull();
+    expect(await restartedControl.authorize()).toBe(true);
     await asOwner(
       ownerId,
       `UPDATE app.agent_runs SET deadline_at = now() - interval '1 second' WHERE id = $1`,
@@ -1430,6 +1483,33 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       [runId],
     );
     expect(await restartedControl.authorize()).toBe(false);
+    let authorizationLossEvents = 0;
+    const abortingControl = createWorkspaceReadControl({
+      ...identity,
+      onInvalidated: () => {
+        authorizationLossEvents += 1;
+      },
+    });
+    expect(await abortingControl.authorize()).toBe(false);
+    expect(authorizationLossEvents).toBe(1);
+    expect(
+      await abortingControl.reserveCall("post-cancel", "list_domains"),
+    ).toBe(false);
+    expect(authorizationLossEvents).toBe(1);
+    expect(
+      await createWorkspaceReadControl({
+        ...identity,
+        jobId: randomUUID(),
+      }).authorize(),
+    ).toBe(false);
+    const foreignControl = createWorkspaceReadControl({
+      ...identity,
+      principal: principalOf(otherOwnerId),
+    });
+    expect(await foreignControl.authorize()).toBe(false);
+    expect(await foreignControl.reserveCall("foreign", "list_domains")).toBe(
+      false,
+    );
   });
 
   it("returns bounded input errors before any database query", async () => {
@@ -2655,8 +2735,7 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
           question: "Why is the transform useful?",
           documentTitle: "Fourier optics and diffraction",
           block: tutorBlock,
-          committedAnswers: 0,
-          committedRunIds: [],
+          committedAnswers: [],
         },
         new AbortController().signal,
         tutorD1Personal,
@@ -2695,8 +2774,9 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
           question: "What changes in the far field?",
           documentTitle: "Fourier optics and diffraction",
           block: tutorBlock,
-          committedAnswers: 1,
-          committedRunIds: [firstTutorRunId],
+          committedAnswers: [
+            { runId: firstTutorRunId, text: firstTutorOutcome.text },
+          ],
         },
         new AbortController().signal,
         {
@@ -2713,6 +2793,29 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       expect(
         nativeRequests[6]?.messages.filter(({ role }) => role === "tool"),
       ).toHaveLength(1);
+      expect(firstToolTutorOutcome.inputTokens).toBe(1_000);
+      expect(firstToolTutorOutcome.outputTokens).toBe(40);
+      expect(firstToolTutorOutcome.costUsd).toBeNull();
+      const replayedTutorOutcome = await runDurableConversationTurn(
+        tutorRoute,
+        secondTutorRunId,
+        conversationDatabase,
+        {
+          question: "What changes in the far field?",
+          documentTitle: "Fourier optics and diffraction",
+          block: tutorBlock,
+          committedAnswers: [
+            { runId: firstTutorRunId, text: firstTutorOutcome.text },
+          ],
+        },
+        new AbortController().signal,
+        {
+          ...tutorPersonal,
+          workspaceRead: { handlers, control: secondTutorControl },
+        },
+      );
+      expect(replayedTutorOutcome).toEqual(firstToolTutorOutcome);
+      expect(nativeRequests).toHaveLength(7);
       await superDb.query(
         `UPDATE app.agent_runs SET status = 'succeeded' WHERE id = $1`,
         [secondTutorRunId],
@@ -2730,6 +2833,57 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
           firstToolTutorOutcome.text,
         ],
       );
+      const lineage = (
+        committedAnswers: {
+          runId: string;
+          text: string;
+        }[],
+      ) =>
+        runDurableConversationTurn(
+          tutorRoute,
+          randomUUID(),
+          conversationDatabase,
+          {
+            question: "Why is the transform useful?",
+            documentTitle: "Fourier optics and diffraction",
+            block: tutorBlock,
+            committedAnswers,
+          },
+          new AbortController().signal,
+          {
+            ...tutorPersonal,
+            workspaceRead: { handlers, control: secondTutorControl },
+          },
+        );
+      await expect(
+        lineage([
+          { runId: firstTutorRunId, text: firstTutorOutcome.text },
+          {
+            runId: secondTutorRunId,
+            text: "Mismatched expected answer.",
+          },
+        ]),
+      ).rejects.toMatchObject({ code: "SESSION_INCONSISTENT" });
+      await expect(
+        lineage([
+          { runId: firstTutorRunId, text: firstTutorOutcome.text },
+          {
+            runId: randomUUID(),
+            text: "No native submission exists.",
+          },
+        ]),
+      ).rejects.toMatchObject({ code: "SESSION_INCONSISTENT" });
+      await expect(
+        lineage([{ runId: firstTutorRunId, text: firstTutorOutcome.text }]),
+      ).rejects.toMatchObject({ code: "SESSION_INCONSISTENT" });
+      expect(nativeRequests).toHaveLength(7);
+      const publishedMessages = await superDb.query(
+        `SELECT count(*)::int AS n
+         FROM app.tutor_messages
+         WHERE conversation_id = $1`,
+        [tutorConversationId],
+      );
+      expect(Number(publishedMessages.rows[0]?.["n"] ?? 0)).toBe(4);
       const firstToolTurnState = await state();
       const thirdTutorControl = createWorkspaceReadControl({
         db,
@@ -2751,8 +2905,13 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
               "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/GcQAAAAASUVORK5CYII=",
             mimeType: "image/png",
           },
-          committedAnswers: 2,
-          committedRunIds: [firstTutorRunId, secondTutorRunId],
+          committedAnswers: [
+            { runId: firstTutorRunId, text: firstTutorOutcome.text },
+            {
+              runId: secondTutorRunId,
+              text: firstToolTutorOutcome.text,
+            },
+          ],
         },
         new AbortController().signal,
         {
@@ -2879,6 +3038,548 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       );
     }
     console.log("[agent-read-qualification]", JSON.stringify(measurements));
+  });
+
+  it("refuses native reads past eight tool-response rounds without consuming budget", async () => {
+    const principal = principalOf(ownerId);
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+    }) as AppDb;
+    const repo = { db };
+    const runId = randomUUID();
+    const jobId = randomUUID();
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, job_id,
+          attempt, deadline_at)
+       VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+               now() + interval '1 minute')`,
+      [
+        runId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "contextual_ask",
+          personalContext: {
+            version: 3,
+            instructionsSha256: "a".repeat(64),
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            user: { revision: 0, defaultSha256: "b".repeat(64) },
+            soul: { revision: 0, defaultSha256: "c".repeat(64) },
+          },
+        },
+        jobId,
+      ],
+    );
+    const readHandlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    let handlerCalls = 0;
+    const handlers = {
+      ...readHandlers,
+      listDomains: async () => {
+        handlerCalls += 1;
+        return readHandlers.listDomains({});
+      },
+    };
+    const control = createWorkspaceReadControl({
+      db,
+      principal,
+      runId,
+      jobId,
+      attempt: 0,
+    });
+    const extension = createWorkspaceReadExtension({ handlers, control });
+    const registry = createRegistry();
+    registry.install(extension);
+    const directory = await mkdtemp(join(tmpdir(), "lemma-d2b-rounds-"));
+    const database = join(directory, "rounds.sqlite");
+    const requests: { messages: { role: string; content?: unknown }[] }[] = [];
+    const provider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body) as (typeof requests)[number]);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: "rounds-native",
+            object: "chat.completion.chunk",
+            model: "rounds-native-model",
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`,
+        );
+      };
+      chunk(
+        {
+          tool_calls: [
+            {
+              id: `round-${requests.length}`,
+              index: 0,
+              type: "function",
+              function: { name: "list_domains", arguments: "{}" },
+            },
+          ],
+        },
+        null,
+      );
+      chunk({}, "tool_calls");
+      res.end("data: [DONE]\n\n");
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    const address = provider.address() as AddressInfo;
+    const { models, model } = diagnosticModel({
+      protocol: "openai_compatible",
+      providerName: "fake-rounds",
+      modelId: "rounds-native-model",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: null,
+      timeoutMs: 5_000,
+      maxOutputTokens: 256,
+      vision: false,
+    });
+    const storage = await openNodeSqliteStorage(database);
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        settings: { afterFailedRun: "withdraw", toolExecution: "parallel" },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: { provider: model.provider, modelId: model.id },
+          extensions: [extension],
+          maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+        },
+      });
+      const settled = await root
+        .submit(
+          {
+            type: "input",
+            requestId: runId,
+            content: "Keep reading the workspaces.",
+          },
+          BACKGROUND_CONTEXT,
+        )
+        .then((submission) => submission.wait(BACKGROUND_CONTEXT));
+      expect(settled).toMatchObject({ status: "unanswered", type: "input" });
+      expect(requests).toHaveLength(
+        WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+      );
+      expect(handlerCalls).toBe(
+        WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds,
+      );
+      const reservationCount = await superDb.query(
+        `SELECT count(*)::int AS n
+         FROM app.workspace_read_tool_calls
+         WHERE run_id = $1`,
+        [runId],
+      );
+      expect(Number(reservationCount.rows[0]?.["n"] ?? 0)).toBe(
+        WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds,
+      );
+      const transcript = await root.context(BACKGROUND_CONTEXT);
+      const toolResults = transcript.messages.filter(
+        ({ role }) => role === "toolResult",
+      );
+      expect(toolResults).toHaveLength(
+        WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+      );
+      const refusedResult =
+        toolResults[WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds];
+      if (refusedResult === undefined) {
+        throw new Error("the refused ninth round left no transcript result");
+      }
+      const refusedText =
+        typeof refusedResult.content === "string"
+          ? refusedResult.content
+          : (refusedResult.content ?? [])
+              .map((part) => (part.type === "text" ? part.text : ""))
+              .join("");
+      expect(refusedText).toContain("EXECUTION_BUDGET_EXHAUSTED");
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      provider.closeAllConnections();
+      await new Promise<void>((resolve) => provider.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+      await superDb.query(`DELETE FROM app.agent_runs WHERE id = $1`, [runId]);
+    }
+  });
+
+  it("aborts a native run when cancellation arrives during a tool read", async () => {
+    const principal = principalOf(ownerId);
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+    }) as AppDb;
+    const repo = { db };
+    const runId = randomUUID();
+    const jobId = randomUUID();
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, job_id,
+          attempt, deadline_at)
+       VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+               now() + interval '1 minute')`,
+      [
+        runId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "contextual_ask",
+          personalContext: {
+            version: 3,
+            instructionsSha256: "a".repeat(64),
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            user: { revision: 0, defaultSha256: "b".repeat(64) },
+            soul: { revision: 0, defaultSha256: "c".repeat(64) },
+          },
+        },
+        jobId,
+      ],
+    );
+    const readHandlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    let handlerCalls = 0;
+    const readBarrier = new EventEmitter();
+    const readStarted = once(readBarrier, "read-started");
+    const readGate = once(readBarrier, "release-read");
+    const handlers = {
+      ...readHandlers,
+      listDomains: async () => {
+        handlerCalls += 1;
+        readBarrier.emit("read-started");
+        await readGate;
+        return readHandlers.listDomains({});
+      },
+    };
+    const controller = new AbortController();
+    let authorizationLossEvents = 0;
+    const control = createWorkspaceReadControl({
+      db,
+      principal,
+      runId,
+      jobId,
+      attempt: 0,
+      onInvalidated: () => {
+        authorizationLossEvents += 1;
+        controller.abort();
+      },
+    });
+    const extension = createWorkspaceReadExtension({ handlers, control });
+    const registry = createRegistry();
+    registry.install(extension);
+    const directory = await mkdtemp(join(tmpdir(), "lemma-d2b-authloss-"));
+    const database = join(directory, "authloss.sqlite");
+    const requests: {
+      messages: { role: string; content?: unknown }[];
+    }[] = [];
+    const provider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body) as (typeof requests)[number]);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: "authloss-native",
+            object: "chat.completion.chunk",
+            model: "authloss-native-model",
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`,
+        );
+      };
+      chunk(
+        {
+          tool_calls: [
+            {
+              id: `read-${requests.length}`,
+              index: 0,
+              type: "function",
+              function: { name: "list_domains", arguments: "{}" },
+            },
+          ],
+        },
+        null,
+      );
+      chunk({}, "tool_calls");
+      res.end("data: [DONE]\n\n");
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    const address = provider.address() as AddressInfo;
+    const { models, model } = diagnosticModel({
+      protocol: "openai_compatible",
+      providerName: "fake-authloss",
+      modelId: "authloss-native-model",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: null,
+      timeoutMs: 5_000,
+      maxOutputTokens: 256,
+      vision: false,
+    });
+    const storage = await openNodeSqliteStorage(database);
+    const context = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        settings: { afterFailedRun: "withdraw", toolExecution: "parallel" },
+      },
+      context,
+    );
+    try {
+      const root = await harness.root(context, {
+        agent: {
+          model: { provider: model.provider, modelId: model.id },
+          extensions: [extension],
+          maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+        },
+      });
+      const handling = root
+        .submit(
+          {
+            type: "input",
+            requestId: runId,
+            content: "Read once more.",
+          },
+          context,
+        )
+        .then((submission) => submission.wait(context))
+        .then((outcome) => ({ status: outcome.status }))
+        .catch((error: unknown) => ({ error }));
+      await readStarted;
+      await superDb.query(
+        `UPDATE app.agent_runs
+         SET cancel_requested_at = now()
+         WHERE id = $1`,
+        [runId],
+      );
+      readBarrier.emit("release-read");
+      const outcome = await handling;
+      const reservationCount = await superDb.query(
+        `SELECT count(*)::int AS n
+         FROM app.workspace_read_tool_calls
+         WHERE run_id = $1`,
+        [runId],
+      );
+      expect(Number(reservationCount.rows[0]?.["n"] ?? 0)).toBe(1);
+      expect(
+        Number(
+          (
+            await superDb.query(
+              `SELECT result_bytes FROM app.workspace_read_tool_calls
+               WHERE run_id = $1`,
+              [runId],
+            )
+          ).rows[0]?.["result_bytes"] ?? 0,
+        ),
+      ).toBe(0);
+      expect(handlerCalls).toBe(1);
+      expect(authorizationLossEvents).toBe(1);
+      expect(requests).toHaveLength(1);
+      if ("status" in outcome) expect(outcome.status).not.toBe("done");
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      provider.closeAllConnections();
+      await new Promise<void>((resolve) => provider.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+      await superDb.query(`DELETE FROM app.agent_runs WHERE id = $1`, [runId]);
+    }
+  });
+
+  it("reaches the 16-call aggregate boundary in one parallel native round", async () => {
+    const principal = principalOf(ownerId);
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+    }) as AppDb;
+    const repo = { db };
+    const runId = randomUUID();
+    const jobId = randomUUID();
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, job_id,
+          attempt, deadline_at)
+       VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+               now() + interval '1 minute')`,
+      [
+        runId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "contextual_ask",
+          personalContext: {
+            version: 3,
+            instructionsSha256: "a".repeat(64),
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            user: { revision: 0, defaultSha256: "b".repeat(64) },
+            soul: { revision: 0, defaultSha256: "c".repeat(64) },
+          },
+        },
+        jobId,
+      ],
+    );
+    const readHandlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    let handlerCalls = 0;
+    const handlers = {
+      ...readHandlers,
+      listDomains: async () => {
+        handlerCalls += 1;
+        return readHandlers.listDomains({});
+      },
+    };
+    const control = createWorkspaceReadControl({
+      db,
+      principal,
+      runId,
+      jobId,
+      attempt: 0,
+    });
+    const extension = createWorkspaceReadExtension({ handlers, control });
+    const registry = createRegistry();
+    registry.install(extension);
+    const directory = await mkdtemp(join(tmpdir(), "lemma-d2b-boundary-"));
+    const database = join(directory, "boundary.sqlite");
+    const parallelCalls = WORKSPACE_READ_EXECUTION_BUDGET.calls + 4;
+    const requests: {
+      messages: { role: string; content?: unknown }[];
+    }[] = [];
+    const provider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      requests.push(JSON.parse(body) as (typeof requests)[number]);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: "boundary-native",
+            object: "chat.completion.chunk",
+            model: "boundary-native-model",
+            choices: [{ index: 0, delta, finish_reason: finish }],
+          })}\n\n`,
+        );
+      };
+      if (requests.length === 1) {
+        chunk(
+          {
+            tool_calls: Array.from({ length: parallelCalls }, (_, index) => ({
+              id: `parallel-${index}`,
+              index,
+              type: "function",
+              function: { name: "list_domains", arguments: "{}" },
+            })),
+          },
+          null,
+        );
+        chunk({}, "tool_calls");
+      } else {
+        chunk({ content: "The workspace read finished within budget." }, null);
+        chunk({}, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    const address = provider.address() as AddressInfo;
+    const { models, model } = diagnosticModel({
+      protocol: "openai_compatible",
+      providerName: "fake-boundary",
+      modelId: "boundary-native-model",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: null,
+      timeoutMs: 5_000,
+      maxOutputTokens: 256,
+      vision: false,
+    });
+    const storage = await openNodeSqliteStorage(database);
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        settings: { afterFailedRun: "withdraw", toolExecution: "parallel" },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: { provider: model.provider, modelId: model.id },
+          extensions: [extension],
+          maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+        },
+      });
+      const settled = await root
+        .submit(
+          {
+            type: "input",
+            requestId: runId,
+            content: "Survey the workspaces.",
+          },
+          BACKGROUND_CONTEXT,
+        )
+        .then((submission) => submission.wait(BACKGROUND_CONTEXT));
+      expect(settled).toMatchObject({ status: "done", type: "input" });
+      expect(requests).toHaveLength(2);
+      expect(handlerCalls).toBe(WORKSPACE_READ_EXECUTION_BUDGET.calls);
+      const reservationCount = await superDb.query(
+        `SELECT count(*)::int AS n
+         FROM app.workspace_read_tool_calls
+         WHERE run_id = $1`,
+        [runId],
+      );
+      expect(Number(reservationCount.rows[0]?.["n"] ?? 0)).toBe(
+        WORKSPACE_READ_EXECUTION_BUDGET.calls,
+      );
+      const roundResults = requests[1]?.messages.filter(
+        ({ role }) => role === "tool",
+      );
+      expect(roundResults).toHaveLength(parallelCalls);
+      const decoded = roundResults?.map(({ content }) =>
+        JSON.parse(String(content)),
+      );
+      expect(decoded?.filter((result) => result.ok === true)).toHaveLength(
+        WORKSPACE_READ_EXECUTION_BUDGET.calls,
+      );
+      expect(decoded?.filter((result) => result.ok === false)).toHaveLength(
+        parallelCalls - WORKSPACE_READ_EXECUTION_BUDGET.calls,
+      );
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      provider.closeAllConnections();
+      await new Promise<void>((resolve) => provider.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+      await superDb.query(`DELETE FROM app.agent_runs WHERE id = $1`, [runId]);
+    }
   });
 
   it("resolves a coherent bounded snapshot of both documents", async () => {

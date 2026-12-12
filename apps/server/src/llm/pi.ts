@@ -26,6 +26,7 @@ export interface DiagnosticModelRef {
    * are forwarded to the provider instead of being dropped.
    */
   vision?: boolean;
+  beforeProviderSend?: () => Promise<void>;
 }
 
 export interface DiagnosticOutcome {
@@ -220,7 +221,13 @@ export function diagnosticModel(ref: DiagnosticModelRef) {
     const source = stream(selected, context, {
       ...opts,
       apiKey: ref.apiKey ?? KEYLESS_CLIENT_API_KEY,
-      fetch: fetchFn,
+      fetch: ref.beforeProviderSend
+        ? async (input, init) => {
+            await ref.beforeProviderSend?.();
+            signal.throwIfAborted();
+            return fetchFn(input, init);
+          }
+        : fetchFn,
       signal,
       maxRetries: 0,
       timeoutMs: ref.timeoutMs,

@@ -21,7 +21,11 @@ it("runs the actual twelve-tool extension through native Pi and persists its too
   const database = join(dir, "native.sqlite");
   const requests: {
     tools?: { function: { name: string } }[];
-    messages: { role: string; content?: unknown }[];
+    messages: {
+      role: string;
+      content?: unknown;
+      tool_call_id?: string;
+    }[];
   }[] = [];
   const server = createServer(async (req, res) => {
     let body = "";
@@ -180,9 +184,9 @@ it("runs the actual twelve-tool extension through native Pi and persists its too
       reservations.push(operation);
       return true;
     },
-    recordResult: async (_taskId, _operation, bytes) => {
+    recordResult: async (_taskId, operation, bytes) => {
       recordedBytes.push(bytes);
-      return true;
+      return !(requests.length === 1 && operation === "list_domains");
     },
   };
   const registry = createRegistry();
@@ -231,6 +235,16 @@ it("runs the actual twelve-tool extension through native Pi and persists its too
     expect(
       requests[1]?.messages.filter(({ role }) => role === "tool"),
     ).toHaveLength(12);
+    const failedResult = requests[1]?.messages.find(
+      ({ role, tool_call_id }) =>
+        role === "tool" && tool_call_id === "native-0",
+    );
+    expect(String(failedResult?.content)).toContain(
+      "EXECUTION_BUDGET_EXHAUSTED",
+    );
+    expect(String(failedResult?.content)).not.toContain(
+      "Requested resource was not found.",
+    );
     expect(calls).toHaveLength(12);
     expect(new Set(calls)).toEqual(new Set(agentReadOperationNames));
     const transcript = await root.context(context);

@@ -22,6 +22,17 @@ export interface WorkspaceReadRunIdentity {
   runId: string;
   jobId: string;
   attempt: number;
+  /**
+   * Called at most once, synchronously, when a control transaction determines
+   * the run can no longer read: the owner is disabled, the run cancelled or
+   * past its deadline, the job/attempt no longer owns it, or the admitted
+   * capability no longer matches. Disablement is also persisted as
+   * cancellation_requested for this exact run/job/attempt before the worker
+   * aborts, so account restoration cannot make a recovered run eligible.
+   * Absent (tests, direct consumers): `authorize()` merely reports false.
+   * Exceptions thrown by the callback are ignored.
+   */
+  onInvalidated?: () => void;
 }
 
 /** PostgreSQL counters are content-free and survive Pi worker restarts. */
@@ -30,12 +41,43 @@ export function createWorkspaceReadControl(
 ): WorkspaceReadControl {
   const { db, principal, runId, jobId, attempt } = identity;
 
+  let authorizationLost = false;
+  const loseAuthorization = () => {
+    if (authorizationLost) return;
+    authorizationLost = true;
+    try {
+      identity.onInvalidated?.();
+    } catch {
+      return;
+    }
+  };
+
   const withAuthorizedRun = async <T>(
     operation: (tx: DbExecutor) => Promise<T>,
-  ): Promise<T | null> =>
-    withPrincipal(db, principal, async (tx) => {
+  ): Promise<T | null> => {
+    if (authorizationLost) return null;
+    return withPrincipal(db, principal, async (tx) => {
       const disabled = await lockUserBanned(tx, principal.id);
-      if (disabled) return null;
+      if (disabled) {
+        await tx
+          .update(agentRuns)
+          .set({
+            status: "cancellation_requested",
+            cancelRequestedAt: sql`COALESCE(${agentRuns.cancelRequestedAt}, now())`,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              eq(agentRuns.id, runId),
+              eq(agentRuns.ownerId, principal.id),
+              eq(agentRuns.jobId, jobId),
+              eq(agentRuns.attempt, attempt),
+              eq(agentRuns.status, "running"),
+            ),
+          );
+        loseAuthorization();
+        return null;
+      }
       await tx.execute(sql`
         SELECT pg_advisory_xact_lock(
           hashtextextended('lemma:workspace-read-budget:' || ${runId}, 0)
@@ -56,16 +98,21 @@ export function createWorkspaceReadControl(
           ),
         )
         .limit(1);
-      if (!run) return null;
+      if (!run) {
+        loseAuthorization();
+        return null;
+      }
       const binding = personalContextOfRequest(run.request);
       if (
         binding?.version !== 3 ||
         binding.workspaceReadSha256 !== workspaceReadCapabilitySha256
       ) {
+        loseAuthorization();
         return null;
       }
       return operation(tx);
     });
+  };
 
   const reserveCall = async (
     taskId: string,

@@ -1167,6 +1167,12 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     ).toBe("cancelled");
     const globalOwners = [ownerId(), ownerId()];
     await Promise.all(globalOwners.map(createUser));
+    const queued = await appClient.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM pgboss.job
+       WHERE name = $1 AND state IN ('created', 'retry', 'active')`,
+      [DIAGNOSTIC_QUEUE],
+    );
+    const oneMoreThanBaseline = queued.rows[0]!.n + 1;
     const globalRequests = globalOwners.map((owner) => ({
       owner,
       key: randomUUID(),
@@ -1179,7 +1185,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
           key,
           MAX_RUN_SECONDS,
           2,
-          1,
+          oneMoreThanBaseline,
           10,
         ),
       ),
@@ -1791,31 +1797,39 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
   });
   it("advances terminal reconciliation past over 25 already-settled jobs", async () => {
     const staleCount = 26;
-    for (let index = 0; index < staleCount; index++) {
-      const owner = ownerId();
-      await createUser(owner);
-      const { run } = await createDiagnosticRun(
-        repo,
-        principalOf(owner),
-        randomUUID(),
-        MAX_RUN_SECONDS,
-        2,
-      );
-      await handleOwn(run.id);
-      const settled = await readRun(run.id, owner);
-      expect(settled.status).toBe("succeeded");
-      expect(settled.jobId).not.toBeNull();
-      await appClient.query(
-        `UPDATE app.run_ownership
-         SET reconciliation_pending = true WHERE run_id = $1`,
-        [run.id],
-      );
-      await appClient.query(
-        `UPDATE pgboss.job SET completed_on = now() - interval '1 minute'
-         WHERE id = $1`,
-        [settled.jobId],
-      );
-    }
+    const owners = Array.from({ length: staleCount }, ownerId);
+    await Promise.all(owners.map(createUser));
+    const settledRuns = await Promise.all(
+      owners.map((owner) =>
+        createDiagnosticRun(
+          repo,
+          principalOf(owner),
+          randomUUID(),
+          MAX_RUN_SECONDS,
+          2,
+        ),
+      ),
+    );
+    const runIds = settledRuns.map(({ run }) => run.id);
+    const jobIds = await Promise.all(runIds.map(jobIdForRun));
+    await asApp(
+      `UPDATE app.agent_runs
+       SET status = 'succeeded', finished_at = now()
+       WHERE id = ANY($1::uuid[])`,
+      { "app.principal_id": "system", "app.principal_role": "admin" },
+      [runIds],
+    );
+    await appClient.query(
+      `UPDATE app.run_ownership
+       SET reconciliation_pending = true WHERE run_id = ANY($1::uuid[])`,
+      [runIds],
+    );
+    await appClient.query(
+      `UPDATE pgboss.job
+       SET state = 'completed', completed_on = now() - interval '1 minute'
+       WHERE id = ANY($1::uuid[])`,
+      [jobIds],
+    );
 
     const owner = ownerId();
     await createUser(owner);
@@ -1841,32 +1855,40 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
   });
 
   it("advances disabled-owner reconciliation past over 25 settled runs", async () => {
-    for (let index = 0; index < 26; index++) {
-      const owner = ownerId();
-      await createUser(owner);
-      const { run } = await createDiagnosticRun(
-        repo,
-        principalOf(owner),
-        randomUUID(),
-        MAX_RUN_SECONDS,
-        2,
-      );
-      await handleOwn(run.id);
-      const settled = await readRun(run.id, owner);
-      expect(settled.status).toBe("succeeded");
-      expect(settled.jobId).not.toBeNull();
-      await appClient.query(
-        `UPDATE app.run_ownership
-         SET reconciliation_pending = true WHERE run_id = $1`,
-        [run.id],
-      );
-      await appClient.query(
-        `UPDATE pgboss.job SET created_on = now() - interval '1 minute'
-         WHERE id = $1`,
-        [settled.jobId],
-      );
-      await banUser(owner);
-    }
+    const owners = Array.from({ length: 26 }, ownerId);
+    await Promise.all(owners.map(createUser));
+    const settledRuns = await Promise.all(
+      owners.map((owner) =>
+        createDiagnosticRun(
+          repo,
+          principalOf(owner),
+          randomUUID(),
+          MAX_RUN_SECONDS,
+          2,
+        ),
+      ),
+    );
+    const runIds = settledRuns.map(({ run }) => run.id);
+    const jobIds = await Promise.all(runIds.map(jobIdForRun));
+    await asApp(
+      `UPDATE app.agent_runs
+       SET status = 'succeeded', finished_at = now()
+       WHERE id = ANY($1::uuid[])`,
+      { "app.principal_id": "system", "app.principal_role": "admin" },
+      [runIds],
+    );
+    await appClient.query(
+      `UPDATE app.run_ownership
+       SET reconciliation_pending = true WHERE run_id = ANY($1::uuid[])`,
+      [runIds],
+    );
+    await appClient.query(
+      `UPDATE pgboss.job
+       SET state = 'completed', created_on = now() - interval '1 minute'
+       WHERE id = ANY($1::uuid[])`,
+      [jobIds],
+    );
+    await Promise.all(owners.map(banUser));
 
     const owner = ownerId();
     await createUser(owner);

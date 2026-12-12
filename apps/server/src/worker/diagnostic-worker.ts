@@ -109,7 +109,8 @@ async function finalizePostClaim(
 ): Promise<void> {
   await withPrincipal(ctx.db, owner, async (tx) => {
     const banned = await lockUserBanned(tx, owner.id);
-    if (banned) {
+    const run = await readRun(tx, runId);
+    if (banned || run?.status === "cancellation_requested") {
       await finalizeRun(ctx, tx, runId, "cancelled", null, {
         jobId: job.id,
         jobRetryCount: job.retryCount,
@@ -226,8 +227,7 @@ export async function handleDiagnosticJob(
     documentTitle: string;
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
-    committedAnswers: number;
-    committedRunIds: string[];
+    committedAnswers: { runId: string; text: string }[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
@@ -244,23 +244,20 @@ export async function handleDiagnosticJob(
         askRequest.blockId,
       );
       if (block.kind !== "ok") return block;
-      // A conversation turn resumes the per-conversation Pi Durable session.
-      // committedAnswers is the authoritative lineage the durable session is
-      // verified against before continuation — an admitted question row alone
-      // does not prove the session was initialized.
-      let committedAnswers = 0;
-      let committedRunIds: string[] = [];
+      let committedAnswers: { runId: string; text: string }[] = [];
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
-        const answers = await tx.execute(sql`
-          SELECT run_id
+        const answers = await tx.execute<{ run_id: string; text: string }>(sql`
+          SELECT run_id, text
           FROM app.tutor_messages
           WHERE conversation_id = ${conversationId}
             AND role = 'answer'
           ORDER BY created_at, id
         `);
-        committedRunIds = answers.rows.map((row) => String(row["run_id"]));
-        committedAnswers = committedRunIds.length;
+        committedAnswers = answers.rows.map(({ run_id, text }) => ({
+          runId: run_id,
+          text,
+        }));
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
       // (revalidated here: the run must still be owner-authorized). The loaded
@@ -298,7 +295,6 @@ export async function handleDiagnosticJob(
         ...block,
         conversationId,
         committedAnswers,
-        committedRunIds,
         ink: ink?.payload ?? null,
         contextBlocks,
         image:
@@ -338,7 +334,6 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
-      committedRunIds: resolved.committedRunIds,
       ink: resolved.ink,
       image: resolved.image,
       contextBlocks: resolved.contextBlocks,
@@ -430,6 +425,7 @@ export async function handleDiagnosticJob(
     apiKey = ctx.envelope.open(secret.payload, SECRET_CONTEXT(provider.id));
   }
 
+  const controller = new AbortController();
   if (personal !== null) {
     const databasePath = join(
       ctx.piDurableDir,
@@ -506,10 +502,12 @@ export async function handleDiagnosticJob(
           runId,
           jobId: job.id,
           attempt: job.retryCount,
+          onInvalidated: () => controller.abort(),
         }),
       };
     }
   }
+  const readControl = personal?.workspaceRead?.control;
   const ref: DiagnosticModelRef = {
     protocol: provider.protocol as "pi_native" | "openai_compatible",
     providerName: provider.name,
@@ -523,11 +521,19 @@ export async function handleDiagnosticJob(
         ? model.outputLimit
         : ctx.diagnosticMaxOutputTokens,
     vision: visionCapable,
+    ...(readControl === undefined
+      ? {}
+      : {
+          beforeProviderSend: async () => {
+            if (!(await readControl.authorize())) controller.abort();
+            controller.signal.throwIfAborted();
+          },
+        }),
   };
 
-  const controller = new AbortController();
   const onShutdown = () => controller.abort();
   shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+  if (shutdownSignal.aborted) onShutdown();
   const cancelPoll = setInterval(() => {
     isCancellationRequested(ctx, ownerId, runId)
       .then((requested) => {
@@ -624,8 +630,17 @@ export async function handleDiagnosticJob(
         });
         return;
       }
-      if (run.attempt !== job.retryCount) {
-        await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+      if (run.jobId !== job.id || run.attempt !== job.retryCount) return;
+      if (
+        readControl !== undefined &&
+        run.deadlineAt &&
+        run.deadlineAt <= new Date()
+      ) {
+        await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
+          jobId: job.id,
+          jobRetryCount: job.retryCount,
+          requireClaim: true,
+        });
         return;
       }
       const validated = documentAst
@@ -713,20 +728,28 @@ export async function handleDiagnosticJob(
         })
         .onConflictDoNothing();
     });
-    cleanup();
   } catch (err) {
-    const code =
+    let code =
       err instanceof ProviderCallError
         ? err.code
         : err instanceof Error && err.message === "INVALID_OUTPUT"
           ? "INVALID_OUTPUT"
           : "PROVIDER_FAILED";
-    if (shutdownSignal.aborted && code === "REQUEST_ABORTED") {
-      cleanup();
-      throw err;
+    if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;
+    if (!shutdownSignal.aborted && controller.signal.aborted) {
+      const expired = await withPrincipal(ctx.db, owner, async (tx) => {
+        const run = await readRun(tx, runId);
+        const deadlineAt =
+          run?.deadlineAt ??
+          (run?.createdAt
+            ? new Date(run.createdAt.getTime() + ctx.maxRunSeconds * 1_000)
+            : null);
+        return deadlineAt !== null && deadlineAt.getTime() <= Date.now();
+      });
+      if (expired) code = "RUN_TIMEOUT";
     }
-    const cancelled = await isCancellationRequested(ctx, ownerId, runId);
-    await finalizePostClaim(ctx, job, owner, runId, cancelled ? null : code);
+    await finalizePostClaim(ctx, job, owner, runId, code);
+  } finally {
     cleanup();
   }
 }

@@ -22,6 +22,18 @@ SQLite commits survive process termination. The newest commit can be lost on hos
 
 Pi Durable replaces application-owned transcript, model-attempt checkpoint, and tool-result orchestration for this diagnostic. pg-boss retains admission, worker dispatch, heartbeat-based crash recovery, bounded redelivery, and queue state. PostgreSQL retains domain state and the final fenced commit. This does not introduce a custom PostgreSQL storage adapter or a second queue.
 
+## P2.0-D2-B qualification semantics
+
+D2-B keeps the run ID as the stable native submission ID and Pi Durable task IDs as the stable tool-call identities. Process-kill qualification shows that a tool result already committed to SQLite is reused without another handler call. If execution stops before that native result commit, the read can execute again and observe newer committed workspace data. A PostgreSQL budget reservation or result-byte count does not contain the read result and cannot make an unrecorded tool result replayable.
+
+Pi Durable commits the terminal assistant answer and submission completion together. PostgreSQL publication can still be absent after that native commit; redelivery recovers the same answer and the PostgreSQL terminal fence prevents duplicate publication. PostgreSQL and SQLite do not commit atomically, so restore both stores from a matching backup. Do not claim exactly-once inference or read execution.
+
+When an authorization check observes a disabled owner, persist `cancellation_requested` and `cancel_requested_at` on the exact active run/job/attempt before aborting the native run. This reuses the existing run lifecycle state; a later account restoration cannot make a redelivered run eligible. Deadline invalidation still terminalizes as `RUN_TIMEOUT`.
+
+D2 per-run token and duration accounting sums assistant entries between the current submission's exact input and terminal-answer entry, excluding prior turns and replays. Pi's conversation-wide `Harness.usage()` also includes prior turns and internal compaction; compaction usage has no per-submission entry, so it remains outside exact per-run accounting.
+
+See the [D2-B qualification report](../p2-0-d2-b-native-read-tools.md) for the process-kill boundaries, budget persistence and recovery evidence.
+
 ## Limitations and P1.1 gate
 
 The package is experimental and pinned to 1.8.0. SQLite and PostgreSQL cannot commit atomically. Provider inference can repeat after a crash. A production tool with an external side effect needs its own idempotency contract; the qualification tool has no side effect. SQLite WAL durability does not cover loss of the host, and backup restore must coordinate both stores.

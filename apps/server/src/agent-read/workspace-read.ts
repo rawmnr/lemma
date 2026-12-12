@@ -34,8 +34,11 @@ import {
   defineTool,
   ToolTask,
   hook,
+  LiveDoc,
+  type HookApi,
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
 import type { createAgentReadHandlers } from "./agent-read.js";
 import { agentReadOperationDescriptions } from "./agent-read-descriptions.js";
 import { canonicalJson } from "../ink/fingerprint.js";
@@ -47,6 +50,20 @@ export const WORKSPACE_READ_EXECUTION_BUDGET = {
   toolResponseRounds: 8,
   replay: "safe" as const,
 };
+
+/**
+ * Thrown when the control reports the run is no longer authorized to read:
+ * the owner is disabled, the run cancelled or past its deadline, the
+ * job/attempt no longer owns it, or the admitted capability no longer
+ * matches. The control aborts the run controller at the same moment, so the
+ * native run fails instead of repeating per-tool authorization errors.
+ */
+export class WorkspaceReadAuthorizationError extends Error {
+  constructor(message = "Workspace-read authorization for this run was lost.") {
+    super(message);
+    this.name = "WorkspaceReadAuthorizationError";
+  }
+}
 
 const operations = [
   ["list_domains", agentListDomainsInputSchema, agentListDomainsResultSchema],
@@ -143,20 +160,30 @@ export interface WorkspaceReadExtensionInput {
   control: WorkspaceReadControl;
 }
 
-const blocked = (code: "UNAUTHORIZED_PRINCIPAL" | "INTERNAL_ERROR") =>
-  JSON.stringify({
-    ok: false,
-    error: agentReadErrorSchema.parse({
-      code,
-      message:
-        code === "UNAUTHORIZED_PRINCIPAL"
-          ? "Learner authorization is required."
-          : "Read operation failed.",
-    }),
-  });
+const internalErrorText = JSON.stringify({
+  ok: false,
+  error: agentReadErrorSchema.parse({
+    code: "INTERNAL_ERROR",
+    message: "Read operation failed.",
+  }),
+});
 
 const budgetExhausted =
   '{"ok":false,"error":{"code":"EXECUTION_BUDGET_EXHAUSTED","message":"Workspace-read execution budget exhausted."}}';
+
+const unauthorized =
+  '{"ok":false,"error":{"code":"UNAUTHORIZED_PRINCIPAL","message":"Learner authorization is required."}}';
+
+const withinToolResponseRounds = async (
+  api: Pick<HookApi, "conversationId" | "snapshot">,
+  context: Context,
+): Promise<boolean> => {
+  const live = await api.snapshot(LiveDoc, api.conversationId, context);
+  return (
+    live?.run !== undefined &&
+    live.run.turns <= WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds
+  );
+};
 
 export function createWorkspaceReadExtension({
   handlers,
@@ -195,10 +222,13 @@ export function createWorkspaceReadExtension({
       prepareArguments(args: unknown) {
         return schema.parse(args);
       },
-      async execute(args, api) {
+      async execute(args, api, context) {
         if (!(await control.authorize())) {
+          throw new WorkspaceReadAuthorizationError();
+        }
+        if (!(await withinToolResponseRounds(api, context))) {
           return {
-            output: [{ type: "text", text: blocked("UNAUTHORIZED_PRINCIPAL") }],
+            output: [{ type: "text", text: budgetExhausted }],
             isError: true,
           };
         }
@@ -250,18 +280,16 @@ export function createWorkspaceReadExtension({
         }
         let text: string;
         try {
-          text = JSON.stringify(response) ?? blocked("INTERNAL_ERROR");
+          text = JSON.stringify(response) ?? internalErrorText;
         } catch {
-          text = blocked("INTERNAL_ERROR");
+          text = internalErrorText;
         }
         const bytes = Buffer.byteLength(text, "utf8");
-        if (
-          bytes > MAX_AGENT_READ_RESULT_BYTES ||
-          !(await control.recordResult(String(api.taskId), name, bytes))
-        ) {
-          text = budgetExhausted;
-        }
-        return { output: [{ type: "text", text }] };
+        const recorded =
+          bytes <= MAX_AGENT_READ_RESULT_BYTES &&
+          (await control.recordResult(String(api.taskId), name, bytes));
+        if (!recorded) text = budgetExhausted;
+        return { output: [{ type: "text", text }], isError: !recorded };
       },
     });
   });
@@ -271,7 +299,7 @@ export function createWorkspaceReadExtension({
     tools,
     hooks: [
       hook(ToolTask, {
-        async afterTool(call, result, api) {
+        async afterTool(call, result, api, context) {
           const operation = agentReadOperationNames.find(
             (name) => name === call.name,
           );
@@ -279,11 +307,12 @@ export function createWorkspaceReadExtension({
           if (!(await control.authorize())) {
             return {
               isError: true,
-              output: [
-                { type: "text", text: blocked("UNAUTHORIZED_PRINCIPAL") },
-              ],
+              output: [{ type: "text", text: unauthorized }],
               diagnostics: [],
             } satisfies ToolExecutionResult;
+          }
+          if (!(await withinToolResponseRounds(api, context))) {
+            return result;
           }
           if (
             result.diagnostics?.some(({ code }) => code === "invalid_arguments")

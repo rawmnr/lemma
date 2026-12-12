@@ -13,15 +13,22 @@ import type {
 import {
   AssistantEntry,
   Harness,
+  LiveDoc,
+  SystemEntry,
+  ToolResultEntry,
+  UserEntry,
   createRegistry,
   defineExtension,
   defineTool,
   type Conversation,
+  type EntryId,
   type Extension,
+  type SubmissionRecord,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
   createWorkspaceReadExtension,
+  workspaceReadCapabilitySha256,
   WORKSPACE_READ_EXECUTION_BUDGET,
   type WorkspaceReadExtensionInput,
 } from "../agent-read/workspace-read.js";
@@ -43,8 +50,6 @@ import {
   instructionContractSha256,
   readTaskSkill,
 } from "./instructions.js";
-import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
-
 /**
  * P2.0-D1: the exact personal-memory contents an admitted run was bound to
  * (resolved server-side from the immutable run binding, never from the
@@ -265,113 +270,155 @@ function followUpTextPart(input: AskRunInput): string {
   });
 }
 
-/**
- * One turn of a persistent tutor conversation (P1.2-B). The SQLite database
- * is per conversation (`<conversationId>.sqlite`): the root conversation is
- * created with the margin-tutor instructions on the first turn and resumed
- * on every later turn, so the provider sees the full committed transcript
- * without the server reconstructing the prompt. `runId` is the submission
- * request id, so pg-boss redelivery after a worker crash reattaches to the
- * same submission instead of duplicating it.
- *
- * Consistency with authoritative PostgreSQL (review P1.2-B #1/#2): before
- * submitting, the worker-passed `committedAnswers` (answer rows in
- * app.tutor_messages) is verified against the model-visible transcript —
- * every committed answer must have exactly one assistant message and every
- * assistant message exactly one user message. A durably completed turn whose
- * SQL success never happened (crash between Pi commit and the PG fence) is
- * recovered natively via `submissionByRequest` without a new provider call.
- * When no safe recovery exists, the turn throws SESSION_INCONSISTENT and the
- * conversation becomes read-only; a persisted agent model that no longer
- * matches the current route throws SESSION_MODEL_MISMATCH.
- */
-async function nativeLineageAssistantCount(
-  storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
-  conversationId: Conversation["id"],
-  runIds: readonly string[],
-  context: Context,
-): Promise<number | null> {
-  const submissions = await Promise.all(
-    runIds.map((id) =>
-      storage.submissionByRequest(conversationId, id, context),
-    ),
+type NativeStorage = Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+type NativeInput = Extract<SubmissionRecord, { type: "input" }>;
+type NativeAnswer = Extract<NativeInput, { status: "done" }>;
+type CommittedAnswer = { runId: string; text: string };
+
+function terminalAssistant(message: AssistantMessage): boolean {
+  return (
+    message.stopReason !== "error" &&
+    message.stopReason !== "aborted" &&
+    !message.content.some(({ type }) => type === "toolCall")
   );
-  if (
-    submissions.some(
-      (submission) =>
-        submission?.type !== "input" ||
-        (submission.status !== "done" && submission.status !== "placed") ||
-        submission.entry === undefined,
+}
+
+async function nativeLineageMatches(
+  storage: NativeStorage,
+  conversation: Conversation,
+  committed: readonly CommittedAnswer[],
+  current: SubmissionRecord | undefined,
+  context: Context,
+): Promise<boolean> {
+  const ranges: { entry: EntryId; answer?: EntryId; text?: string }[] = [];
+  for (const { runId, text } of committed) {
+    const historical = await storage.submissionByRequest(
+      conversation.id,
+      runId,
+      context,
+    );
+    if (historical?.type !== "input" || historical.status !== "done")
+      return false;
+    ranges.push({ entry: historical.entry, answer: historical.answer, text });
+  }
+  if (current !== undefined) {
+    if (
+      current.type !== "input" ||
+      (current.status !== "queued" &&
+        current.status !== "placed" &&
+        current.status !== "done")
     )
-  ) {
-    return null;
+      return false;
+    if (current.status === "placed" || current.status === "done") {
+      ranges.push(
+        current.status === "done"
+          ? { entry: current.entry, answer: current.answer }
+          : { entry: current.entry },
+      );
+    }
   }
 
-  const entries: { id: string; assistant: number; user: number }[] = [];
-  let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+  const view = await conversation.context(context);
+  if (view.head !== undefined) return false;
+  let index = 0;
+  let placed = false;
+  for (const entry of view.entries) {
+    const messages = entry.model;
+    if (entry.edits?.length) return false;
+    if (!messages?.length || SystemEntry.is(entry)) continue;
+    const message = messages[0];
+    const range = ranges[index];
+    if (!range || messages.length !== 1 || !message) return false;
+    if (!placed) {
+      if (
+        entry.id !== range.entry ||
+        !UserEntry.is(entry) ||
+        message.role !== "user"
+      )
+        return false;
+      placed = true;
+    } else if (AssistantEntry.is(entry) && message.role === "assistant") {
+      const terminal = terminalAssistant(message);
+      if (entry.id === range.answer) {
+        if (
+          !terminal ||
+          (range.text !== undefined &&
+            diagnosticAnswer(message).text.trim() !== range.text)
+        )
+          return false;
+        placed = false;
+        index += 1;
+      } else if (terminal) {
+        return false;
+      }
+    } else if (!ToolResultEntry.is(entry) || message.role !== "toolResult") {
+      return false;
+    }
+  }
+  return current?.status === "placed"
+    ? placed && index === ranges.length - 1
+    : !placed && index === ranges.length;
+}
+
+async function readNativeOutcome(
+  storage: NativeStorage,
+  conversation: Conversation,
+  settled: NativeAnswer,
+  aggregateUsage: boolean,
+  context: Context,
+): Promise<DiagnosticOutcome> {
+  const record = (await storage.entry(settled.answer, context))?.entry;
+  const message = record?.model?.[0];
+  if (
+    !AssistantEntry.is(record) ||
+    record.conversationId !== conversation.id ||
+    message?.role !== "assistant" ||
+    !terminalAssistant(message)
+  ) {
+    throw new Error("INVALID_OUTPUT");
+  }
+  const outcome = diagnosticAnswer(message);
+  if (!aggregateUsage) return outcome;
+
+  outcome.inputTokens = null;
+  outcome.outputTokens = null;
+  outcome.costUsd = null;
+  outcome.durationMs = 0;
+  let cursor: Awaited<ReturnType<Conversation["entries"]>>["next"];
   do {
-    const page = await storage.scanEntries(
-      { conversationId, order: "ascending" },
-      1_000,
+    const page = await conversation.entries(
+      {
+        minEntryId: settled.entry,
+        maxEntryId: settled.answer,
+        order: "ascending",
+      },
+      64,
       cursor,
       context,
     );
-    for (const record of page.items) {
-      entries.push({
-        id: String(record.id),
-        assistant:
-          record.model?.filter((message) => message.role === "assistant")
-            .length ?? 0,
-        user:
-          record.model?.filter((message) => message.role === "user").length ??
-          0,
-      });
+    for (const entry of page.items) {
+      if (!AssistantEntry.is(entry)) continue;
+      const response = entry.model?.[0];
+      if (response?.role !== "assistant") continue;
+      const { usage } = response;
+      if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0) {
+        outcome.inputTokens = (outcome.inputTokens ?? 0) + usage.input;
+        outcome.outputTokens = (outcome.outputTokens ?? 0) + usage.output;
+        if (usage.cost.total > 0)
+          outcome.costUsd = (outcome.costUsd ?? 0) + usage.cost.total;
+      }
+      outcome.durationMs += response.durationMs ?? 0;
     }
     cursor = page.next;
   } while (cursor !== undefined);
-
-  const expected = submissions.map((submission) => {
-    if (!submission || submission.type !== "input") return null;
-    const start = entries.findIndex(
-      (entry) => entry.id === String(submission.entry),
-    );
-    const end =
-      submission.status === "done"
-        ? entries.findIndex((entry) => entry.id === String(submission.answer))
-        : entries.length - 1;
-    return start >= 0 && end >= start ? { start, end } : null;
-  });
-  if (expected.some((range) => range === null)) return null;
-  const ranges = expected as { start: number; end: number }[];
-  ranges.sort((left, right) => left.start - right.start);
-  let assistant = 0;
-  let users = 0;
-  let previousEnd = -1;
-  for (const range of ranges) {
-    if (range.start <= previousEnd) return null;
-    for (let index = range.start; index <= range.end; index += 1) {
-      assistant += entries[index]?.assistant ?? 0;
-      users += entries[index]?.user ?? 0;
-    }
-    previousEnd = range.end;
-  }
-  if (
-    users !== runIds.length ||
-    assistant !== entries.reduce((sum, entry) => sum + entry.assistant, 0)
-  ) {
-    return null;
-  }
-  return assistant;
+  return outcome;
 }
 
 export async function runDurableConversationTurn(
   ref: DiagnosticModelRef,
   runId: string,
   databasePath: string,
-  input: AskRunInput & {
-    committedAnswers: number;
-    committedRunIds?: readonly string[];
-  },
+  input: AskRunInput & { committedAnswers: readonly CommittedAnswer[] },
   signal: AbortSignal,
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
@@ -446,80 +493,46 @@ export async function runDurableConversationTurn(
         "SESSION_INCONSISTENT",
         "The durable session does not match the committed conversation turns.",
       );
-    // Extract the answer that belongs to one specific submission's answer
-    // entry — never an arbitrary last assistant message.
-    const extractFromEntry = async (answerId: unknown) => {
-      const record = await storage.entry(answerId as never, context);
-      const message = record?.entry.model?.find((m) => m.role === "assistant");
-      if (!message) throw new Error("INVALID_OUTPUT");
-      const outcome = diagnosticAnswer(message as AssistantMessage);
-      if (!outcome.text || outcome.text.length > 12_000) {
-        throw new Error("INVALID_OUTPUT");
-      }
-      return outcome;
-    };
-
-    // Session lineage is verified against the committed PostgreSQL answers
-    // (worker-passed `committedAnswers`) AND the exact native submission with
-    // requestId === runId. Message counts or question text alone never
-    // establish run identity — two turns may carry identical question text.
-    const view = await conversation.context(context);
-    const userCount = view.messages.filter((m) => m.role === "user").length;
-    const assistantCount = view.messages.filter(
-      (m) => m.role === "assistant",
-    ).length;
-    const committed = input.committedAnswers;
     const prior = await storage.submissionByRequest(
       conversation.id,
       runId,
       context,
     );
-    const committedAssistantCount = input.committedRunIds
-      ? await nativeLineageAssistantCount(
-          storage,
-          conversation.id,
-          input.committedRunIds,
-          context,
-        )
-      : committed;
-    const activeAssistantCount =
-      input.committedRunIds &&
-      prior?.type === "input" &&
-      (prior.status === "done" || prior.status === "placed")
-        ? await nativeLineageAssistantCount(
-            storage,
-            conversation.id,
-            [...input.committedRunIds, runId],
-            context,
-          )
-        : prior?.type === "input" && prior.status === "done"
-          ? committed + 1
-          : committed;
-    const fresh =
-      committedAssistantCount !== null &&
-      userCount === committed &&
-      assistantCount === committedAssistantCount;
-    const placedShape =
-      userCount === committed + 1 &&
-      (input.committedRunIds === undefined
-        ? assistantCount === committed
-        : activeAssistantCount !== null);
-    const recoveredShape =
-      userCount === committed + 1 &&
-      (input.committedRunIds === undefined
-        ? assistantCount === committed + 1
-        : prior?.type === "input" &&
-          prior.status === "done" &&
-          activeAssistantCount !== null);
+    const live = (await harness.snapshot(LiveDoc, conversation.id, context))
+      ?.run;
+    const { submissions } = await harness.inspect(context);
+    if (
+      submissions.some((submission) => submission.id !== prior?.id) ||
+      (prior?.status === "placed"
+        ? live?.first !== prior.entry ||
+          live?.inputs.length !== 1 ||
+          live?.inputs[0] !== prior.id
+        : live !== undefined) ||
+      !(await nativeLineageMatches(
+        storage,
+        conversation,
+        input.committedAnswers,
+        prior,
+        context,
+      ))
+    ) {
+      throw inconsistent();
+    }
 
-    // The first turn (no committed answers yet) always carries the authorized
-    // anchor as its opening message: an empty session is (re)initialized from
-    // it, and a session whose first turn was cancelled before execution is too.
-    // Later turns send the plain question when they carry no attachments (the
-    // transcript already carries the anchor); a multimodal follow-up instead
-    // sends its own question + newly attached vector context in the new user
-    // message — never relying on the previous turn's image being replayed.
-    const firstTurn = committed === 0;
+    const readAnswer = async (answer: NativeAnswer) => {
+      const outcome = await readNativeOutcome(
+        storage,
+        conversation,
+        answer,
+        workspace.extension !== undefined,
+        context,
+      );
+      if (!outcome.text || outcome.text.length > 12_000)
+        throw new Error("INVALID_OUTPUT");
+      return outcome;
+    };
+
+    const firstTurn = input.committedAnswers.length === 0;
     if (!firstTurn) {
       // Route/model compatibility: the persisted agent model must match the
       // currently routed model, otherwise continuation is refused rather than
@@ -537,28 +550,9 @@ export async function runDurableConversationTurn(
       }
     }
 
-    // Single-writer contract: turn admission locks the conversation row FOR
-    // UPDATE and refuses a second active run (CONVERSATION_BUSY), so at most
-    // one worker executes this conversation at a time.
-    if (prior?.type === "input" && prior.status === "done") {
-      // Native recovery: this exact runId already completed in the durable
-      // session. Replay its recorded answer — no new provider call, no new
-      // submission. Two durable sub-boundaries are distinguished: the answer
-      // entry already committed (recoveredShape) vs. a crash between
-      // submission settlement and the entry commit (placedShape) — there
-      // the recorded answer entry is committed now (re-committing an already
-      // committed entry is a safe no-op).
-      if (!recoveredShape && !placedShape) throw inconsistent();
-      await conversation.commit(
-        (tx) => tx.entry(AssistantEntry, prior.answer),
-        context,
-      );
-      return extractFromEntry(prior.answer);
-    }
-    if (prior) {
-      // A placed/queued submission from a crashed worker: the reopened
-      // harness resumes its run and the exact request id reacquires it.
-      if (!placedShape) throw inconsistent();
+    if (prior?.type === "input" && prior.status === "done")
+      return await readAnswer(prior);
+    if (prior !== undefined) {
       const submission = await harness.submission(prior.id, context);
       if (!submission) throw inconsistent();
       const settled = await submission.wait(context);
@@ -568,17 +562,8 @@ export async function runDurableConversationTurn(
           "The conversation turn failed.",
         );
       }
-      await conversation.commit(
-        (tx) => tx.entry(AssistantEntry, settled.answer),
-        context,
-      );
-      return extractFromEntry(settled.answer);
+      return await readAnswer(settled);
     }
-    // No prior submission for this runId: only a fresh lineage may submit a
-    // new request. A non-fresh transcript without this run's submission is a
-    // divergent session (e.g. another turn completed durably but was
-    // cancelled in PG) — fail closed, never submit on it.
-    if (!fresh) throw inconsistent();
     // P2.0-D1: reconcile the native configuration with the admitted context
     // (no-op when a submission already exists, when the root was just created
     // with these instructions, or when memory is unchanged since the last
@@ -618,11 +603,7 @@ export async function runDurableConversationTurn(
         "The conversation turn failed.",
       );
     }
-    await conversation.commit(
-      (tx) => tx.entry(AssistantEntry, settled.answer),
-      context,
-    );
-    return extractFromEntry(settled.answer);
+    return await readAnswer(settled);
   } catch (error) {
     if (signal.aborted) {
       throw new ProviderCallError(
@@ -802,22 +783,22 @@ export async function runDurableDocument(
         "The document provider request failed.",
       );
     }
-    const answer = await root.commit(
-      (tx) => tx.entry(AssistantEntry, settled.answer),
+    const outcome = await readNativeOutcome(
+      storage,
+      root,
+      settled,
+      workspace.extension !== undefined,
       context,
     );
-    const message = answer?.model?.find((entry) => entry.role === "assistant");
-    if (!message || message.role !== "assistant")
-      throw new Error("INVALID_OUTPUT");
     let value: unknown;
     try {
-      value = JSON.parse(diagnosticAnswer(message).text);
+      value = JSON.parse(outcome.text);
     } catch {
       throw new Error("INVALID_OUTPUT");
     }
     const result = generatedDocumentSchema.safeParse(value);
     if (!result.success) throw new Error("INVALID_OUTPUT");
-    return { document: result.data, ...diagnosticAnswer(message) };
+    return { document: result.data, ...outcome };
   } catch (error) {
     if (signal.aborted) {
       throw new ProviderCallError(
@@ -927,14 +908,13 @@ export async function runDurableAsk(
         "The ask provider request failed.",
       );
     }
-    const answer = await root.commit(
-      (tx) => tx.entry(AssistantEntry, settled.answer),
+    const outcome = await readNativeOutcome(
+      storage,
+      root,
+      settled,
+      workspace.extension !== undefined,
       context,
     );
-    const message = answer?.model?.find((entry) => entry.role === "assistant");
-    if (!message || message.role !== "assistant")
-      throw new Error("INVALID_OUTPUT");
-    const outcome = diagnosticAnswer(message);
     if (!outcome.text || outcome.text.length > 12_000) {
       throw new Error("INVALID_OUTPUT");
     }

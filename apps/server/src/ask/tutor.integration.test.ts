@@ -846,7 +846,7 @@ describe.skipIf(!superUrl)(
       block: DocumentAst["blocks"][number],
       documentTitle: string,
       question: string,
-      committedAnswers: number,
+      committedAnswers: readonly { runId: string; text: string }[],
     ) =>
       runDurableConversationTurn(
         tutorRef(),
@@ -953,7 +953,12 @@ describe.skipIf(!superUrl)(
         block,
         document.ast.title,
         "Second?",
-        1,
+        [
+          {
+            runId: turn1.run.id,
+            text: "Margin answer. Question: First?",
+          },
+        ],
       );
       expect(outcome.text).toContain("Margin answer. Question: Second?");
       expect(marginBodies().length).toBe(bodiesBefore + 1);
@@ -1020,7 +1025,7 @@ describe.skipIf(!superUrl)(
         block,
         document.ast.title,
         "Will diverge?",
-        0,
+        [],
       );
       expect(
         (await requestCancelRun(repo, principalOf(owner), turn1.run.id)).status,

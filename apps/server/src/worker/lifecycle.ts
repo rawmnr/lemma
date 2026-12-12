@@ -200,6 +200,7 @@ export async function claimRun(
   const banned = await lockUserBanned(tx, ownerId);
   const run = await readRun(tx, runId);
   if (!run) return "gone";
+  if (run.jobId !== job.id || run.attempt > job.retryCount) return "lost";
   if (banned) {
     await finalizeRun(ctx, tx, runId, "cancelled", null, {
       jobId: job.id,
@@ -274,6 +275,7 @@ export async function claimRun(
     WHERE id = ${runId}
       AND status IN (${CLAIMABLE_RUN_STATUS_SQL})
       AND job_id = ${job.id}
+      AND attempt <= ${job.retryCount}
     RETURNING id
   `);
   return claimed.rows.length > 0 ? "claimed" : "lost";
