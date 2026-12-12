@@ -804,9 +804,20 @@ export async function handleDiagnosticJob(
       // ordering.
       if (stagedProposal !== null) {
         const current = await loadStagedProposalTx(tx, ownerId, runId);
-        if (current !== null) {
-          await publishStagedProposalTx(tx, owner, runId, current);
+        // The published row must be exactly the lineage-verified row: same
+        // proposal identity and content hash. Anything else fails closed.
+        if (
+          current === null ||
+          current.proposalId !== stagedProposal.proposalId ||
+          current.contentSha256 !== stagedProposal.contentSha256 ||
+          current.taskId !== stagedProposal.taskId
+        ) {
+          throw new ProviderCallError(
+            "MUTATION_LINEAGE_INVALID",
+            "The staged proposal changed between lineage verification and publication.",
+          );
         }
+        await publishStagedProposalTx(tx, owner, runId, current);
       }
       await tx
         .insert(usageEvents)

@@ -1604,11 +1604,20 @@ describe.skipIf(!superUrl)(
         expect((await proposalsOf(owner, turn.run.id))[0]!.status).toBe(
           "staged",
         );
-        // Tamper: same identity, different recorded content hash.
-        await asOwner(
-          owner,
-          `UPDATE app.workspace_mutation_proposals SET content_sha256 = '${"ff".repeat(32)}' WHERE run_id = '${turn.run.id}'`,
-        );
+        // Tamper at the store level (superuser on the test database; the app
+        // role's column-scoped grant can no longer rewrite the hash): same
+        // identity, different recorded content hash.
+        const tamperClient = new Client({
+          connectionString: connString(new URL(superUrl!), dbName),
+        });
+        await tamperClient.connect();
+        try {
+          await tamperClient.query(
+            `UPDATE app.workspace_mutation_proposals SET content_sha256 = '${"ff".repeat(32)}' WHERE run_id = '${turn.run.id}'`,
+          );
+        } finally {
+          await tamperClient.end();
+        }
         await redeliver(turn.run.id, 1);
         const run = await readRun(turn.run.id, owner);
         expect(run.status).toBe("failed");
@@ -1641,6 +1650,290 @@ describe.skipIf(!superUrl)(
         memoryUpdate: undefined,
       };
       expect(canonicalJson(plan)).toContain('"kind":"inferred"');
+    });
+
+    it("accepts a corrected plan after a rejected one (rejections never block)", async () => {
+      const owner = ownerId();
+      const other = ownerId();
+      await createUser(owner);
+      await createUser(other);
+      const graph = await seedGraph(owner);
+      const otherGraph = await seedGraph(other);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const question = `Q-correct-${randomUUID().slice(0, 8)}`;
+      fake.script(question, [
+        {
+          toolCalls: [
+            proposeCall("c-bad", {
+              observations: [
+                {
+                  kind: "inferred",
+                  skillId: otherGraph.skillId,
+                  estimate: "acquired",
+                  rationale: "Foreign first.",
+                  expectedRevision: 0,
+                },
+              ],
+            }),
+          ],
+        },
+        {
+          toolCalls: [
+            proposeCall("c-good", {
+              observations: [
+                {
+                  kind: "inferred",
+                  skillId: graph.skillId,
+                  estimate: "partial",
+                  rationale: "Corrected plan.",
+                  expectedRevision: 0,
+                },
+              ],
+            }),
+          ],
+        },
+        { text: "Corrected and recorded." },
+      ]);
+      const turn = await askTurn(owner, document, block.id, question);
+      await handleOwn(turn.run.id);
+      expect((await readRun(turn.run.id, owner)).status).toBe("succeeded");
+      const proposals = await proposalsOf(owner, turn.run.id);
+      expect(proposals).toHaveLength(2);
+      expect(proposals.filter((p) => p.status === "rejected")).toHaveLength(1);
+      expect(proposals.filter((p) => p.status === "published")).toHaveLength(1);
+      const obs = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.skill_observations`,
+      );
+      expect(Number((obs[0] as { n: number }).n)).toBe(1);
+    });
+
+    it("counts proposal attempts against the shared 16-call ledger and refuses the 17th", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const question = `Q-budget-${randomUUID().slice(0, 8)}`;
+      const plan = {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: graph.skillId,
+            estimate: "partial",
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      };
+      fake.script(question, [
+        {
+          toolCalls: Array.from({ length: 17 }, (_, i) =>
+            proposeCall(`c-${i}`, plan),
+          ),
+        },
+        { text: "Budget held." },
+      ]);
+      const turn = await askTurn(owner, document, block.id, question);
+      await handleOwn(turn.run.id);
+      expect((await readRun(turn.run.id, owner)).status).toBe("succeeded");
+      // Exactly 16 logical calls were reserved; the 17th was refused without a
+      // handler execution or reservation.
+      const calls = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.workspace_read_tool_calls WHERE run_id = '${turn.run.id}'`,
+      );
+      expect(Number((calls[0] as { n: number }).n)).toBe(16);
+      const proposals = await proposalsOf(owner, turn.run.id);
+      expect(proposals).toHaveLength(16);
+      expect(proposals.filter((p) => p.status === "published")).toHaveLength(1);
+      const budgetRefusals = fake
+        .bodies()
+        .flatMap(
+          (b) =>
+            (b as { messages?: { role: string; content?: unknown }[] })
+              .messages ?? [],
+        )
+        .filter((m) => m.role === "tool")
+        .map((m) => String(m.content))
+        .filter((c) => c.includes("EXECUTION_BUDGET_EXHAUSTED"));
+      expect(budgetRefusals).toHaveLength(1);
+      // The one staged plan still published.
+      const obs = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.skill_observations`,
+      );
+      expect(Number((obs[0] as { n: number }).n)).toBe(1);
+    });
+
+    it("a v3 (read-only) binding is refused by the mutation control but keeps its reads", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        `Q-v3-${randomUUID().slice(0, 8)}`,
+      );
+      const jobId = await jobIdForRun(turn.run.id);
+      // Test-only SQL: downgrade the admitted binding to v3 (read-only) and put
+      // the run into the claimed state the control expects.
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs
+       SET status = 'running', job_id = '${jobId}', attempt = 0,
+           request = jsonb_set(
+             request, '{personalContext}',
+             ((request->'personalContext') - 'workspaceMutationSha256') || '{"version": 3}'::jsonb
+           )
+       WHERE id = '${turn.run.id}'`,
+      );
+      const { createWorkspaceMutationControl } =
+        await import("./workspace-mutation.js");
+      const { createWorkspaceReadControl } =
+        await import("./workspace-read-budget.js");
+      const identity = {
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      };
+      const mutationControl = createWorkspaceMutationControl(identity);
+      const receipt = await mutationControl.stageProposal("task-v3", {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: graph.skillId,
+            estimate: "partial",
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      });
+      expect(receipt).toEqual({
+        status: "rejected",
+        reason: "UNAUTHORIZED_PRINCIPAL",
+      });
+      // The read control still accepts the same v3 run: reads are unaffected.
+      const readControl = createWorkspaceReadControl(identity);
+      expect(await readControl.authorize()).toBe(true);
+      // No staging row was written.
+      expect(await proposalsOf(owner, turn.run.id)).toHaveLength(0);
+    });
+
+    it("never publishes a staged proposal when the run deadline expired", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const question = `Q-deadline-${randomUUID().slice(0, 8)}`;
+      fake.script(question, [{ text: "too late" }]);
+      const turn = await askTurn(owner, document, block.id, question);
+      const jobId = await jobIdForRun(turn.run.id);
+      // Stage a proposal directly through the production control (run claimed).
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'running', job_id = '${jobId}', attempt = 0 WHERE id = '${turn.run.id}'`,
+      );
+      const { createWorkspaceMutationControl } =
+        await import("./workspace-mutation.js");
+      const control = createWorkspaceMutationControl({
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      });
+      const receipt = await control.stageProposal("task-deadline", {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: graph.skillId,
+            estimate: "acquired",
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      });
+      expect(receipt.status).toBe("staged");
+      // Expire the deadline, then deliver the job: the claim path terminalizes
+      // RUN_TIMEOUT before any execution or publication.
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET deadline_at = now() - interval '1 second' WHERE id = '${turn.run.id}'`,
+      );
+      await handleOwn(turn.run.id);
+      const run = await readRun(turn.run.id, owner);
+      expect(run.status).toBe("failed");
+      expect(run.error_code).toBe("RUN_TIMEOUT");
+      const obs = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.skill_observations`,
+      );
+      expect(Number((obs[0] as { n: number }).n)).toBe(0);
+      const proposals = await proposalsOf(owner, turn.run.id);
+      expect(proposals[0]!.status).toBe("staged"); // never published
+    });
+
+    it("enforces owner isolation on the proposals table (FORCE RLS)", async () => {
+      const owner = ownerId();
+      const other = ownerId();
+      await createUser(owner);
+      await createUser(other);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        `Q-rls-${randomUUID().slice(0, 8)}`,
+      );
+      const jobId = await jobIdForRun(turn.run.id);
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'running', job_id = '${jobId}', attempt = 0 WHERE id = '${turn.run.id}'`,
+      );
+      const { createWorkspaceMutationControl } =
+        await import("./workspace-mutation.js");
+      const control = createWorkspaceMutationControl({
+        db: createDb(appPool),
+        principal: principalOf(owner),
+        runId: turn.run.id,
+        jobId,
+        attempt: 0,
+      });
+      await control.stageProposal("task-rls", {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: graph.skillId,
+            estimate: "partial",
+            rationale: "x",
+            expectedRevision: 0,
+          },
+        ],
+      });
+      // The other learner cannot see the row.
+      const seen = await asOwner(
+        other,
+        `SELECT count(*)::int AS n FROM app.workspace_mutation_proposals WHERE run_id = '${turn.run.id}'`,
+      );
+      expect(Number((seen[0] as { n: number }).n)).toBe(0);
+      // And cannot write a row referencing the owner's run.
+      const inserted = await asOwner(
+        other,
+        `INSERT INTO app.workspace_mutation_proposals
+         (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
+       VALUES ('${other}', '${turn.run.id}', 'task-x', 'p', '${"ab".repeat(32)}', 'staged', '{}', '{}')`,
+      ).catch((error: unknown) => error);
+      expect(inserted).toBeInstanceOf(Error); // RLS/FK violation, never a silent write
     });
   },
 );

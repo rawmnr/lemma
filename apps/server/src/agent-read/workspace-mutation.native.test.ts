@@ -197,6 +197,7 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
       return true;
     },
     recordResult: async () => true,
+    rejectStagedProposal: async () => {},
     stageProposal: async (taskId, plan) => {
       const existing = stagedByTask.get(taskId);
       if (existing) {

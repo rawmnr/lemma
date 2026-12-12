@@ -69,6 +69,12 @@ export const MAX_MUTATION_OBSERVATIONS = 8;
 /** Maximum serialized UTF-8 bytes of the canonical plan JSON. */
 export const MAX_AGENT_MUTATION_PLAN_BYTES = 16 * 1024;
 
+/**
+ * Raw tool-argument ceiling checked before parsing, so an oversized plan
+ * never reaches the handler or the staging store.
+ */
+export const MAX_AGENT_MUTATION_RAW_ARGUMENT_BYTES = 64 * 1024;
+
 /** Maximum length of a server-derived proposal identity (`runId:taskId`). */
 export const MAX_MUTATION_PROPOSAL_ID_LENGTH = 240;
 
@@ -228,14 +234,20 @@ export const agentMutationPlanSchema = z
     memoryUpdate: mutationMemoryUpdateSchema.optional(),
   })
   .superRefine((plan, ctx) => {
+    const nonEmptyAddition =
+      plan.graphAddition !== undefined &&
+      ((plan.graphAddition.domains?.length ?? 0) > 0 ||
+        (plan.graphAddition.concepts?.length ?? 0) > 0 ||
+        (plan.graphAddition.skills?.length ?? 0) > 0 ||
+        (plan.graphAddition.relations?.length ?? 0) > 0);
     if (
-      plan.graphAddition === undefined &&
-      plan.observations === undefined &&
+      !nonEmptyAddition &&
+      (plan.observations === undefined || plan.observations.length === 0) &&
       plan.memoryUpdate === undefined
     ) {
       ctx.addIssue({
         code: "custom",
-        message: "A mutation plan needs at least one section.",
+        message: "A mutation plan needs at least one non-empty section.",
       });
       return;
     }
@@ -329,6 +341,7 @@ export const mutationRejectReasonSchema = z.enum([
   "STALE_REVISION",
   "EXECUTION_BUDGET_EXHAUSTED",
   "UNAUTHORIZED_PRINCIPAL",
+  "MUTATION_IDENTITY_CONFLICT",
   "INTERNAL_ERROR",
 ]);
 export type MutationRejectReason = z.infer<typeof mutationRejectReasonSchema>;

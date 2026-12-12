@@ -58,5 +58,8 @@ CREATE POLICY workspace_mutation_proposals_owner_isolation
   WITH CHECK (owner_id = app.principal());
 
 REVOKE ALL ON app.workspace_mutation_proposals FROM PUBLIC;
-GRANT SELECT, INSERT, UPDATE
+-- Column-scoped like the 0016 ledger: the app role may insert full staging
+-- rows and later update only the publication outcome — never rewrite the
+-- plan, receipt or content hash that lineage verification trusts.
+GRANT SELECT, INSERT, UPDATE (status, outcome, updated_at)
   ON app.workspace_mutation_proposals TO lemma_app;

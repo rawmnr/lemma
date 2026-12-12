@@ -5,6 +5,7 @@ import {
   agentProposeWorkspaceUpdateInputSchema,
   agentProposeWorkspaceUpdateResultSchema,
   MAX_AGENT_MUTATION_PLAN_BYTES,
+  MAX_AGENT_MUTATION_RAW_ARGUMENT_BYTES,
   MAX_MUTATION_OBSERVATIONS,
   WORKSPACE_MUTATION_OPERATION,
   type AgentMutationPlanData,
@@ -132,12 +133,20 @@ export interface WorkspaceMutationControl extends WorkspaceReadControl {
    * Stages one proposal under the server-derived identity
    * `${runId}:${taskId}`. Deterministic per identity: a re-executed call
    * with a recorded row returns `already_staged` (or the original rejected
-   * receipt) without re-validating.
+   * receipt) without re-validating. Same identity with different canonical
+   * content fails closed.
    */
   stageProposal(
     taskId: string,
     plan: AgentMutationPlanData,
   ): Promise<AgentMutationReceipt>;
+  /**
+   * Reconciles a staged proposal whose native result could not be recorded
+   * (e.g. the result-byte budget was exhausted after staging): marks the row
+   * rejected so publication never sees a staged row whose durable receipt
+   * disagrees. No-op when the row is not staged.
+   */
+  rejectStagedProposal(taskId: string, reason: string): Promise<void>;
 }
 
 /** SHA-256 of the canonical plan JSON — the proposal's content identity. */
@@ -320,12 +329,12 @@ export function createWorkspaceMutationControl(
       if (row) {
         // Deterministic replay by trusted identity: a re-executed staged
         // proposal reports already_staged; a recorded rejection replays
-        // verbatim. Same identity with different content fails closed below
-        // only if the recorded hash differs from this call's content.
+        // verbatim. Same identity with DIFFERENT canonical content fails
+        // closed for every recorded status.
+        if (row.content_sha256 !== contentSha256) {
+          throw new Error("MUTATION_IDENTITY_CONFLICT");
+        }
         if (row.status === "staged" || row.status === "published") {
-          if (row.content_sha256 !== contentSha256) {
-            throw new Error("MUTATION_IDENTITY_CONFLICT");
-          }
           return {
             status: "already_staged",
             proposalId: row.proposal_id,
@@ -382,11 +391,29 @@ export function createWorkspaceMutationControl(
     return result;
   };
 
+  const rejectStagedProposal = async (
+    taskId: string,
+    reason: string,
+  ): Promise<void> => {
+    await scope.withAuthorizedRun(async (tx) => {
+      await tx.execute(sql`
+        UPDATE app.workspace_mutation_proposals
+        SET status = 'rejected',
+            outcome = ${JSON.stringify({ published: false, reason })}::jsonb,
+            updated_at = now()
+        WHERE run_id = ${identity.runId}
+          AND task_id = ${taskId}
+          AND status = 'staged'
+      `);
+    });
+  };
+
   return {
     authorize: scope.authorize,
     reserveCall: scope.reserveCall,
     recordResult: scope.recordResult,
     stageProposal,
+    rejectStagedProposal,
   };
 }
 
@@ -408,6 +435,14 @@ export function createWorkspaceMutationExtension({
     replay: "safe",
     outputLimits: { maxBytes: MAX_AGENT_READ_RESULT_BYTES },
     prepareArguments(args: unknown) {
+      // Bound the raw arguments before parsing, so an oversized plan cannot
+      // reach the handler or the staging store even when it would parse.
+      if (
+        Buffer.byteLength(JSON.stringify(args) ?? "null", "utf8") >
+        MAX_AGENT_MUTATION_RAW_ARGUMENT_BYTES
+      ) {
+        throw new Error("Mutation plan arguments too large.");
+      }
       return agentProposeWorkspaceUpdateInputSchema.parse(args);
     },
     async execute(args, api, context) {
@@ -428,13 +463,19 @@ export function createWorkspaceMutationExtension({
         };
       }
       let receipt: AgentMutationReceipt;
+      let staged = false;
       try {
         // prepareArguments already parsed once; parsing the prepared value
         // again is idempotent and gives the typed plan (defaults applied).
         const parsed = agentProposeWorkspaceUpdateInputSchema.parse(args);
         receipt = await control.stageProposal(taskId, parsed.plan);
-      } catch {
-        receipt = { status: "rejected", reason: "INTERNAL_ERROR" };
+        staged = receipt.status === "staged";
+      } catch (error) {
+        receipt =
+          error instanceof Error &&
+          error.message === "MUTATION_IDENTITY_CONFLICT"
+            ? { status: "rejected", reason: "MUTATION_IDENTITY_CONFLICT" }
+            : { status: "rejected", reason: "INTERNAL_ERROR" };
       }
       let text: string;
       try {
@@ -456,7 +497,19 @@ export function createWorkspaceMutationExtension({
           WORKSPACE_MUTATION_OPERATION,
           bytes,
         ));
-      if (!recorded) text = budgetExhausted;
+      if (!recorded) {
+        // The durable native receipt must agree with the PostgreSQL staging
+        // row: if a staged plan's result could not be recorded (result-byte
+        // budget), reconcile the row to rejected so publication never sees a
+        // staged row whose recorded receipt disagrees.
+        if (staged) {
+          await control.rejectStagedProposal(
+            taskId,
+            "EXECUTION_BUDGET_EXHAUSTED",
+          );
+        }
+        text = budgetExhausted;
+      }
       return { output: [{ type: "text", text }], isError: !recorded };
     },
   });
