@@ -1,0 +1,139 @@
+name: Notify Ready to Merge
+
+on:
+  workflow_run:
+    workflows: ["Platform CI", "Android CI"]
+    types: [completed]
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+# Serialize scans, including scans triggered by simultaneous CI completions.
+concurrency:
+  group: notify-ready-to-merge
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Trusted base workflow only: never check out PR code or consume CI artifacts.
+      - name: Notify maintainer once per qualified PR head
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const repo = context.repo;
+            const recipient = 'rawmnr';
+            const getPR = (number) => github.rest.pulls.get({
+              ...repo, pull_number: number,
+            }).then(response => response.data);
+
+            async function getMergeablePR(number) {
+              for (let attempt = 0; attempt < 4; attempt++) {
+                const pr = await getPR(number);
+                if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main') {
+                  return null;
+                }
+                if (pr.mergeable !== null && pr.mergeable_state !== 'unknown') {
+                  return pr.mergeable === true && pr.mergeable_state === 'clean'
+                    ? pr : null;
+                }
+                if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 3000));
+              }
+              core.info('Mergeability still unknown for PR #' + number);
+              return null;
+            }
+
+            async function latestRun(pr, workflow_id) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...repo, workflow_id, event: 'pull_request',
+                head_sha: pr.head.sha, branch: pr.head.ref, per_page: 100,
+              });
+              return runs.filter(run =>
+                run.head_sha === pr.head.sha &&
+                run.head_branch === pr.head.ref &&
+                run.head_repository?.id === pr.head.repo?.id &&
+                (run.pull_requests ?? []).some(link =>
+                  link.number === pr.number && link.base?.ref === pr.base.ref
+                )
+              ).sort((a, b) => b.run_number - a.run_number)[0];
+            }
+
+            function passed(run) {
+              return run?.status === 'completed' && run.conclusion === 'success';
+            }
+
+            async function requiredRuns(pr) {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...repo, pull_number: pr.number, per_page: 100,
+              });
+              // GitHub limits the files API to 3,000 entries. Fail closed if truncated.
+              if (files.length !== pr.changed_files || files.length >= 3000) return null;
+              const touchesAndroid = files.some(file =>
+                [file.filename, file.previous_filename].some(path =>
+                  path?.startsWith('apps/android/') ||
+                  path === '.github/workflows/android.yml'
+                )
+              );
+              const platform = await latestRun(pr, 'platform.yml');
+              if (!passed(platform)) return null;
+              const runs = [platform];
+              if (touchesAndroid) {
+                const android = await latestRun(pr, 'android.yml');
+                if (!passed(android)) return null;
+                runs.push(android);
+              }
+              return runs;
+            }
+
+            const openPRs = await github.paginate(github.rest.pulls.list, {
+              ...repo, state: 'open', base: 'main', per_page: 100,
+            });
+
+            for (const candidate of openPRs) {
+              const pr = await getMergeablePR(candidate.number);
+              if (!pr) continue;
+              const marker = '<!-- lemma-ready-to-merge:' + pr.head.sha + ' -->';
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...repo, issue_number: pr.number, per_page: 100,
+              });
+              if (comments.some(comment =>
+                comment.user?.login === 'github-actions[bot]' &&
+                comment.body?.includes(marker)
+              )) continue;
+
+              const runs = await requiredRuns(pr);
+              if (!runs) continue;
+
+              // Recheck head/base and draft state after reading CI data.
+              const current = await getMergeablePR(pr.number);
+              if (!current || current.head.sha !== pr.head.sha ||
+                  current.base.sha !== pr.base.sha) continue;
+
+              const checks = runs.map(run => '- [' + run.name + '](' + run.html_url + '): passed');
+              await github.rest.issues.createComment({
+                ...repo,
+                issue_number: pr.number,
+                body: [
+                  '@' + recipient + ' — **Ready to merge**',
+                  '',
+                  'All applicable LEMMA CI workflows passed; this PR is not a draft and GitHub reports it as clean.',
+                  '',
+                  'Head: `' + pr.head.sha.slice(0, 12) + '`',
+                  ...checks,
+                  '',
+                  'Manual maintainer review and merge remain required.',
+                  marker,
+                ].join('\n'),
+              });
+              core.info('Notified PR #' + pr.number + ' at ' + pr.head.sha);
+            }
