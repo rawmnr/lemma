@@ -7,7 +7,6 @@ import {
   askInteractionSchema,
   contextualAskRequestSchema,
   documentAstSchema,
-  MAX_AGENT_CONVERSATION_CURSOR_LENGTH,
   MAX_AGENT_READ_RESULT_BYTES,
   startConversationRequestSchema,
   tutorConversationDetailSchema,
