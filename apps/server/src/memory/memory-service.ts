@@ -25,7 +25,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError, firstZodIssueMessage } from "../http/errors.js";
-import { runMutation } from "../graph/graph-service.js";
+import { runMutation, runMutationTx } from "../graph/graph-service.js";
 import { findRunStatus } from "../mastery/store.js";
 import {
   decodeHistoryCursor,
@@ -457,4 +457,29 @@ export async function updateLearnerProfileFromAgent(
     rationale: await rationaleOfRevision(repo, principal, "user", revision),
     replayed: result["replayed"] === true,
   });
+}
+
+/**
+ * P2.0-D3: transaction-aware variant of the trusted agent USER.md update
+ * for publication inside the worker's fenced success transaction. The
+ * input must already be parsed; `idempotencyKey` and `runId` are
+ * server-derived (the finalizing run, which this transaction has already
+ * marked succeeded, so the authoritative source-run check passes inside
+ * the same transaction). The result carries revision identity only — no
+ * Markdown — exactly like the idempotency-log convention.
+ */
+export async function updateLearnerProfileFromAgentTx(
+  tx: DbExecutor,
+  principal: Principal,
+  input: z.output<typeof memoryAgentUpdateInputSchema>,
+): Promise<Record<string, unknown>> {
+  return runMutationTx(
+    tx,
+    principal,
+    "memory.agent-update",
+    input,
+    input.idempotencyKey,
+    (tx2) =>
+      applyMemoryUpdate(tx2, principal.id, "user", input, "agent", input.runId),
+  );
 }

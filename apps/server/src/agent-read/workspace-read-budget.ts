@@ -1,6 +1,10 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentRuns } from "../db/domain-schema.js";
-import { personalContextOfRequest } from "@lemma/contracts";
+import {
+  personalContextOfRequest,
+  PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+  PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
+} from "@lemma/contracts";
 import {
   withPrincipal,
   type DbExecutor,
@@ -14,7 +18,7 @@ import {
 } from "./workspace-read.js";
 import { MAX_AGENT_READ_RESULT_BYTES } from "@lemma/contracts";
 import type { WorkspaceReadControl } from "./workspace-read.js";
-import type { AgentReadOperationName } from "@lemma/contracts";
+import type { WorkspaceLedgerOperation } from "@lemma/contracts";
 
 export interface WorkspaceReadRunIdentity {
   db: AppDb;
@@ -35,10 +39,35 @@ export interface WorkspaceReadRunIdentity {
   onInvalidated?: () => void;
 }
 
+/**
+ * Which admitted bindings a control accepts. Read controls accept v3 (D2-B)
+ * and v4 (D3) bindings whose read fingerprint matches — historical read-only
+ * runs keep their reads; the mutation control additionally requires v4 and
+ * the mutation fingerprint, so a v3 run can never stage a proposal.
+ */
+export interface WorkspaceControlBindingPolicy {
+  acceptVersions: readonly number[];
+  requireMutationSha256?: string;
+}
+
+export interface WorkspaceRunScope extends WorkspaceReadControl {
+  /**
+   * Runs `operation` inside the authorized run transaction, or returns null
+   * when the run is no longer authorized (and latches the loss). Exported
+   * for the P2.0-D3 mutation staging control, which shares the exact
+   * authorization semantics (account, run, deadline, job/attempt, capability
+   * fingerprint) with the read budget.
+   */
+  withAuthorizedRun<T>(
+    operation: (tx: DbExecutor) => Promise<T>,
+  ): Promise<T | null>;
+}
+
 /** PostgreSQL counters are content-free and survive Pi worker restarts. */
-export function createWorkspaceReadControl(
+export function createAuthorizedRunScope(
   identity: WorkspaceReadRunIdentity,
-): WorkspaceReadControl {
+  policy: WorkspaceControlBindingPolicy,
+): WorkspaceRunScope {
   const { db, principal, runId, jobId, attempt } = identity;
 
   let authorizationLost = false;
@@ -50,6 +79,24 @@ export function createWorkspaceReadControl(
     } catch {
       return;
     }
+  };
+
+  const bindingAccepted = (
+    binding: ReturnType<typeof personalContextOfRequest>,
+  ) => {
+    if (binding === null) return false;
+    if (!policy.acceptVersions.includes(binding.version)) return false;
+    if (!("workspaceReadSha256" in binding)) return false;
+    if (binding.workspaceReadSha256 !== workspaceReadCapabilitySha256)
+      return false;
+    if (policy.requireMutationSha256 !== undefined) {
+      return (
+        binding.version === PERSONAL_CONTEXT_MUTATION_BINDING_VERSION &&
+        "workspaceMutationSha256" in binding &&
+        binding.workspaceMutationSha256 === policy.requireMutationSha256
+      );
+    }
+    return true;
   };
 
   const withAuthorizedRun = async <T>(
@@ -102,11 +149,7 @@ export function createWorkspaceReadControl(
         loseAuthorization();
         return null;
       }
-      const binding = personalContextOfRequest(run.request);
-      if (
-        binding?.version !== 3 ||
-        binding.workspaceReadSha256 !== workspaceReadCapabilitySha256
-      ) {
+      if (!bindingAccepted(personalContextOfRequest(run.request))) {
         loseAuthorization();
         return null;
       }
@@ -116,7 +159,7 @@ export function createWorkspaceReadControl(
 
   const reserveCall = async (
     taskId: string,
-    operation: AgentReadOperationName,
+    operation: WorkspaceLedgerOperation,
   ): Promise<boolean> => {
     const result = await withAuthorizedRun(async (tx) => {
       const existing = await tx.execute(sql`
@@ -147,7 +190,7 @@ export function createWorkspaceReadControl(
 
   const recordResult = async (
     taskId: string,
-    operation: AgentReadOperationName,
+    operation: WorkspaceLedgerOperation,
     bytes: number,
   ): Promise<boolean> => {
     const result = await withAuthorizedRun(async (tx) => {
@@ -190,5 +233,27 @@ export function createWorkspaceReadControl(
     authorize: async () => (await withAuthorizedRun(async () => true)) === true,
     reserveCall,
     recordResult,
+    withAuthorizedRun,
+  };
+}
+
+/**
+ * The D2-B read budget. v3 (D2-B) and v4 (D3) runs whose admitted read
+ * capability fingerprint matches may read; a v4 run additionally carries the
+ * mutation fingerprint checked by the mutation control.
+ */
+export function createWorkspaceReadControl(
+  identity: WorkspaceReadRunIdentity,
+): WorkspaceReadControl {
+  const scope = createAuthorizedRunScope(identity, {
+    acceptVersions: [
+      PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
+    ],
+  });
+  return {
+    authorize: scope.authorize,
+    reserveCall: scope.reserveCall,
+    recordResult: scope.recordResult,
   };
 }

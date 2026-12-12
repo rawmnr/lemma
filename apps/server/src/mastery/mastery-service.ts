@@ -26,7 +26,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError, firstZodIssueMessage } from "../http/errors.js";
-import { runMutation } from "../graph/graph-service.js";
+import { runMutation, runMutationTx } from "../graph/graph-service.js";
 import { findSkill } from "../graph/store.js";
 import {
   decodeHistoryCursor,
@@ -390,6 +390,29 @@ async function applyObservation(
  * depend on the caller remembering to mint one (P2.0-A §11.8), and a
  * run-less inference has no committed source to deduplicate on.
  */
+/** The apply body of one inferred-estimate admission, shared by both paths. */
+async function applyInferred(
+  tx: DbExecutor,
+  ownerId: string,
+  input: z.output<typeof masteryInferredInputSchema>,
+): Promise<Record<string, unknown>> {
+  return applyObservation(tx, ownerId, {
+    skillId: input.skillId,
+    provenance: "inferred",
+    sourceKind: "agent_inference",
+    sourceRunId: input.runId ?? null,
+    assessmentRunId: null,
+    outcome: null,
+    autonomy: null,
+    proposedEstimate: input.estimate,
+    contraryTarget: null,
+    rationale: input.rationale,
+    observation: { kind: "inference", estimate: input.estimate },
+    expectedRevision: input.expectedRevision,
+    opKey: input.idempotencyKey,
+  });
+}
+
 export async function recordInferredEstimate(
   repo: MasteryRepo,
   principal: Principal,
@@ -402,24 +425,32 @@ export async function recordInferredEstimate(
     "mastery.inference",
     input,
     input.idempotencyKey,
-    (tx) =>
-      applyObservation(tx, principal.id, {
-        skillId: input.skillId,
-        provenance: "inferred",
-        sourceKind: "agent_inference",
-        sourceRunId: input.runId ?? null,
-        assessmentRunId: null,
-        outcome: null,
-        autonomy: null,
-        proposedEstimate: input.estimate,
-        contraryTarget: null,
-        rationale: input.rationale,
-        observation: { kind: "inference", estimate: input.estimate },
-        expectedRevision: input.expectedRevision,
-        opKey: input.idempotencyKey,
-      }),
+    (tx) => applyInferred(tx, principal.id, input),
   );
   return finalizeMutation(result);
+}
+
+/**
+ * P2.0-D3: transaction-aware variant for publication inside the worker's
+ * fenced success transaction. The input must already be parsed; its
+ * `idempotencyKey` is the server-derived operation identity (never a
+ * model-generated key). Runs the full mutation protocol (account lock,
+ * owner advisory lock, claim-or-replay, settle) inside the caller's
+ * transaction.
+ */
+export async function recordInferredEstimateTx(
+  tx: DbExecutor,
+  principal: Principal,
+  input: z.output<typeof masteryInferredInputSchema>,
+): Promise<Record<string, unknown>> {
+  return runMutationTx(
+    tx,
+    principal,
+    "mastery.inference",
+    input,
+    input.idempotencyKey,
+    (tx2) => applyInferred(tx2, principal.id, input),
+  );
 }
 
 /**
@@ -473,6 +504,34 @@ export async function recordLearnerDeclaration(
  * learner correction. The stable idempotency key is mandatory
  * (P2.0-A §11.8).
  */
+/** The apply body of one demonstrated-observation admission, shared by both paths. */
+async function applyDemonstrated(
+  tx: DbExecutor,
+  ownerId: string,
+  input: z.output<typeof masteryDemonstratedInputSchema>,
+): Promise<Record<string, unknown>> {
+  return applyObservation(tx, ownerId, {
+    skillId: input.skillId,
+    provenance: "demonstrated",
+    sourceKind: "tutor_question",
+    sourceRunId: input.source.runId,
+    assessmentRunId: input.assessmentRunId ?? null,
+    outcome: input.outcome,
+    autonomy: input.autonomy,
+    proposedEstimate: null,
+    contraryTarget: input.contrary?.targetState ?? null,
+    rationale: input.rationale,
+    observation: {
+      kind: "demonstration",
+      outcome: input.outcome,
+      autonomy: input.autonomy,
+      contraryTarget: input.contrary?.targetState ?? null,
+    },
+    expectedRevision: input.expectedRevision,
+    opKey: input.idempotencyKey,
+  });
+}
+
 export async function recordDemonstratedObservation(
   repo: MasteryRepo,
   principal: Principal,
@@ -485,29 +544,32 @@ export async function recordDemonstratedObservation(
     "mastery.demonstration",
     input,
     input.idempotencyKey,
-    (tx) =>
-      applyObservation(tx, principal.id, {
-        skillId: input.skillId,
-        provenance: "demonstrated",
-        sourceKind: "tutor_question",
-        sourceRunId: input.source.runId,
-        assessmentRunId: input.assessmentRunId ?? null,
-        outcome: input.outcome,
-        autonomy: input.autonomy,
-        proposedEstimate: null,
-        contraryTarget: input.contrary?.targetState ?? null,
-        rationale: input.rationale,
-        observation: {
-          kind: "demonstration",
-          outcome: input.outcome,
-          autonomy: input.autonomy,
-          contraryTarget: input.contrary?.targetState ?? null,
-        },
-        expectedRevision: input.expectedRevision,
-        opKey: input.idempotencyKey,
-      }),
+    (tx) => applyDemonstrated(tx, principal.id, input),
   );
   return finalizeMutation(result);
+}
+
+/**
+ * P2.0-D3: transaction-aware variant for publication inside the worker's
+ * fenced success transaction. The input must already be parsed; its
+ * `idempotencyKey` is the server-derived operation identity. The source run
+ * must already have reached its successful terminal state inside this
+ * transaction — for a current-run source that is exactly the fenced success
+ * write that precedes publication in the same transaction.
+ */
+export async function recordDemonstratedObservationTx(
+  tx: DbExecutor,
+  principal: Principal,
+  input: z.output<typeof masteryDemonstratedInputSchema>,
+): Promise<Record<string, unknown>> {
+  return runMutationTx(
+    tx,
+    principal,
+    "mastery.demonstration",
+    input,
+    input.idempotencyKey,
+    (tx2) => applyDemonstrated(tx2, principal.id, input),
+  );
 }
 
 /**

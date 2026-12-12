@@ -33,6 +33,11 @@ import {
   type WorkspaceReadExtensionInput,
 } from "../agent-read/workspace-read.js";
 import {
+  createWorkspaceMutationExtension,
+  workspaceMutationCapabilitySha256,
+  type WorkspaceMutationControl,
+} from "../agent-read/workspace-mutation.js";
+import {
   generatedDocumentSchema,
   type DocumentAst,
   type GeneratedDocument,
@@ -66,6 +71,9 @@ export interface PersonalContextInput {
   /** Present only on new capability-binding-v3 personalized runs. */
   workspaceReadSha256?: string;
   workspaceRead?: WorkspaceReadExtensionInput;
+  /** Present only on mutation-binding-v4 runs (P2.0-D3). */
+  workspaceMutationSha256?: string;
+  workspaceMutation?: { control: WorkspaceMutationControl };
 }
 
 /**
@@ -80,6 +88,8 @@ interface InstructionContractCheck {
   current: string;
   acceptedWorkspaceRead?: string;
   currentWorkspaceRead?: string;
+  acceptedWorkspaceMutation?: string;
+  currentWorkspaceMutation?: string;
 }
 
 /**
@@ -127,6 +137,15 @@ async function reconcileInstructions(
       "The admitted workspace-read capability contract is no longer available.",
     );
   }
+  if (
+    contract?.acceptedWorkspaceMutation !== undefined &&
+    contract.acceptedWorkspaceMutation !== contract.currentWorkspaceMutation
+  ) {
+    throw new ProviderCallError(
+      "CAPABILITY_CONTRACT_MISMATCH",
+      "The admitted workspace-mutation capability contract is no longer available.",
+    );
+  }
   const agent = await conversation.agent(context);
   const currentExtensions = agent.extensions.map(({ name }) => name);
   const desiredExtensions = extensions.map(({ name }) => name);
@@ -146,10 +165,15 @@ function workspaceAgentConfiguration(
   personal: PersonalContextInput | undefined,
 ): {
   extension: Extension | undefined;
+  mutationExtension: Extension | undefined;
   maxTurns: number | undefined;
 } {
   if (personal?.workspaceReadSha256 === undefined) {
-    return { extension: undefined, maxTurns: undefined };
+    return {
+      extension: undefined,
+      mutationExtension: undefined,
+      maxTurns: undefined,
+    };
   }
   if (personal.workspaceRead === undefined) {
     throw new ProviderCallError(
@@ -157,8 +181,17 @@ function workspaceAgentConfiguration(
       "The admitted workspace-read capability contract is no longer available.",
     );
   }
+  // P2.0-D3: only a v4 binding carries the mutation fingerprint; the worker
+  // only sets workspaceMutation when the admitted fingerprint matched, so a
+  // read-only (v3) run never receives the proposal tool.
+  const mutationExtension =
+    personal.workspaceMutationSha256 === undefined ||
+    personal.workspaceMutation === undefined
+      ? undefined
+      : createWorkspaceMutationExtension(personal.workspaceMutation);
   return {
     extension: createWorkspaceReadExtension(personal.workspaceRead),
+    mutationExtension,
     maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
   };
 }
@@ -448,14 +481,26 @@ export async function runDurableConversationTurn(
     contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
     contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
   }
+  if (
+    personal?.workspaceMutationSha256 !== undefined &&
+    contract !== undefined
+  ) {
+    contract.acceptedWorkspaceMutation = personal.workspaceMutationSha256;
+    contract.currentWorkspaceMutation = workspaceMutationCapabilitySha256;
+  }
   const taskExtensions = [
     marginTutor,
     ...(workspace.extension === undefined ? [] : [workspace.extension]),
+    ...(workspace.mutationExtension === undefined
+      ? []
+      : [workspace.mutationExtension]),
   ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
+  if (workspace.mutationExtension)
+    registry.install(workspace.mutationExtension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   // The storage handle is kept for native submission/entry lookups by exact
   // request id and answer entry id (single-writer: no concurrent harness).
@@ -719,14 +764,26 @@ export async function runDurableDocument(
     contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
     contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
   }
+  if (
+    personal?.workspaceMutationSha256 !== undefined &&
+    contract !== undefined
+  ) {
+    contract.acceptedWorkspaceMutation = personal.workspaceMutationSha256;
+    contract.currentWorkspaceMutation = workspaceMutationCapabilitySha256;
+  }
   const taskExtensions = [
     documentAuthor,
     ...(workspace.extension === undefined ? [] : [workspace.extension]),
+    ...(workspace.mutationExtension === undefined
+      ? []
+      : [workspace.mutationExtension]),
   ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(documentAuthor);
   if (workspace.extension) registry.install(workspace.extension);
+  if (workspace.mutationExtension)
+    registry.install(workspace.mutationExtension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
@@ -847,14 +904,26 @@ export async function runDurableAsk(
     contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
     contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
   }
+  if (
+    personal?.workspaceMutationSha256 !== undefined &&
+    contract !== undefined
+  ) {
+    contract.acceptedWorkspaceMutation = personal.workspaceMutationSha256;
+    contract.currentWorkspaceMutation = workspaceMutationCapabilitySha256;
+  }
   const taskExtensions = [
     marginTutor,
     ...(workspace.extension === undefined ? [] : [workspace.extension]),
+    ...(workspace.mutationExtension === undefined
+      ? []
+      : [workspace.mutationExtension]),
   ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
+  if (workspace.mutationExtension)
+    registry.install(workspace.mutationExtension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
