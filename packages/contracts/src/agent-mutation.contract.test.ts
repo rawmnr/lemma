@@ -135,7 +135,13 @@ describe("agentMutationPlanSchema (P2.0-D3)", () => {
     const withRevision: AgentMutationPlan = {
       observations: [
         {
-          ...((plan.observations as unknown[])[0] as object),
+          kind: "demonstrated",
+          skillId: SKILL_ID,
+          source: { kind: "tutor_question", runId: RUN_ID },
+          outcome: "incorrect",
+          autonomy: "independent",
+          contrary: { targetState: "not_acquired" },
+          rationale: "Contradicts the current estimate.",
           expectedRevision: 3,
         },
       ],
