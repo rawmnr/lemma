@@ -6,16 +6,10 @@ export interface Principal {
   role: "admin" | "learner";
 }
 
-/**
- * A narrowly scoped stronger isolation for one explicitly named
- * transaction, never a global setting: the database default (READ
- * COMMITTED) is unchanged everywhere else. The single use today is the
- * mastery projection audit, which must read the observation ledger and the
- * materialized projection from one consistent snapshot so a concurrently
- * committed mutation can never be reported as projection drift.
- */
-export interface SnapshotIsolation {
-  isolationLevel: "repeatable read";
+/** Transaction-local isolation and access mode for one `withPrincipal` call. */
+export interface TransactionConfig {
+  isolationLevel?: "repeatable read";
+  accessMode?: "read only";
 }
 
 /**
@@ -27,26 +21,34 @@ export interface SnapshotIsolation {
  * GUCs pre-registered in server config (`-c app.principal_id=`,
  * `-c app.principal_role=`) so pooled sessions can SET them.
  *
- * With `config` the transaction opens at the named isolation level instead
- * of the connection default (drizzle issues `BEGIN ISOLATION LEVEL ...`
- * before any statement, principal GUCs included). RLS and owner isolation
- * are unaffected: the policy still sees the transaction-local principal.
+ * Transaction configuration is local to this call. Drizzle starts a
+ * repeatable-read transaction before any statement when requested; read-only
+ * mode is set before binding the principal or executing domain queries. RLS
+ * and owner isolation are unchanged.
  */
 export async function withPrincipal<T>(
   db: AppDb,
   principal: Principal,
   fn: (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => Promise<T>,
-  config?: SnapshotIsolation,
+  config?: TransactionConfig,
 ): Promise<T> {
-  return db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT set_config('app.principal_id', ${principal.id}, true)`,
-    );
-    await tx.execute(
-      sql`SELECT set_config('app.principal_role', ${principal.role}, true)`,
-    );
-    return fn(tx);
-  }, config);
+  return db.transaction(
+    async (tx) => {
+      if (config?.accessMode === "read only") {
+        await tx.execute(sql`SET TRANSACTION READ ONLY`);
+      }
+      await tx.execute(
+        sql`SELECT set_config('app.principal_id', ${principal.id}, true)`,
+      );
+      await tx.execute(
+        sql`SELECT set_config('app.principal_role', ${principal.role}, true)`,
+      );
+      return fn(tx);
+    },
+    config?.isolationLevel
+      ? { isolationLevel: config.isolationLevel }
+      : undefined,
+  );
 }
 
 /** Principal for the trusted worker process reading instance configuration. */

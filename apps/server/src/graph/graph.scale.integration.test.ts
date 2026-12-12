@@ -7,12 +7,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import { createDb, createPool } from "../db/pool.js";
+import { createAgentReadHandlers } from "../agent-read/agent-read.js";
 import {
   addRelation,
   getConcept,
+  getGraphNeighborPage,
   getSkill,
   searchGraph,
 } from "./graph-service.js";
+import { MAX_AGENT_READ_RESULT_BYTES } from "@lemma/contracts";
 import type { GraphRepo } from "./store.js";
 
 const MIGRATIONS_DIR = join(
@@ -193,6 +196,22 @@ describe.skipIf(!superUrl)(
       );
       await superDb.query(
         `
+        INSERT INTO app.graph_concept_skills (owner_id, concept_id, skill_id)
+        SELECT $1, c.id, s.id
+        FROM app.graph_concepts c
+        CROSS JOIN LATERAL (
+          SELECT id
+          FROM app.graph_skills
+          WHERE owner_id = $1
+          ORDER BY id
+          LIMIT 1_000
+        ) s
+        WHERE c.owner_id = $1 AND c.name_norm = 'principle cluster 77'
+        ON CONFLICT DO NOTHING`,
+        [ownerId],
+      );
+      await superDb.query(
+        `
         INSERT INTO app.graph_domain_concepts (owner_id, domain_id, concept_id)
         SELECT $1,
                (SELECT id FROM app.graph_domains WHERE owner_id = $1 AND name_norm = 'discipline ' || (1 + c % 4)),
@@ -345,11 +364,83 @@ describe.skipIf(!superUrl)(
         [ownerId],
       );
       const conceptId = String(conceptRow.rows[0]!["id"]);
-      const concept = await measure("getConcept detail (12 skills)", () =>
-        getConcept(repo, principal, conceptId),
+      const concept = await measure(
+        "getConcept detail (high-degree concept)",
+        () => getConcept(repo, principal, conceptId),
       );
-      expect(concept.skills.length).toBeGreaterThanOrEqual(1);
-      expect(concept.skills.length).toBeLessThanOrEqual(200);
+      expect(concept.skills.length).toBe(200);
+      expect(concept.skillsTruncated).toBe(true);
+      console.log(
+        `[scale] high-degree concept serialized bytes: ${Buffer.byteLength(JSON.stringify(concept), "utf8")}`,
+      );
+
+      const neighborPage = await measure(
+        "getGraphNeighborPage concept skills (limit 10)",
+        () =>
+          getGraphNeighborPage(repo, principal, {
+            kind: "concept_skills",
+            id: conceptId,
+            limit: 10,
+          }),
+      );
+      expect(neighborPage.kind).toBe("concept_skills");
+      if (neighborPage.kind !== "concept_skills")
+        throw new Error("unreachable");
+      expect(neighborPage.items.length).toBeLessThanOrEqual(10);
+      expect(neighborPage.nextAfter).not.toBeNull();
+      console.log(
+        `[scale] high-degree neighbor page serialized bytes: ${Buffer.byteLength(JSON.stringify(neighborPage), "utf8")}`,
+      );
+
+      const handlers = createAgentReadHandlers({
+        principal,
+        db: repo.db,
+        graph: repo,
+        mastery: repo,
+        memory: repo,
+        documents: repo,
+        ask: repo,
+      });
+      const agentEntity = await measure(
+        "agent get_graph_entity high-degree concept",
+        () => handlers.getGraphEntity({ kind: "concept", id: conceptId }),
+      );
+      expect(agentEntity.ok).toBe(true);
+      const agentEntityBytes = Buffer.byteLength(
+        JSON.stringify(agentEntity),
+        "utf8",
+      );
+      expect(agentEntityBytes).toBeLessThanOrEqual(MAX_AGENT_READ_RESULT_BYTES);
+      console.log(`[scale] bounded agent entity bytes: ${agentEntityBytes}`);
+      if (!agentEntity.ok || agentEntity.data.kind !== "concept")
+        throw new Error("agent graph entity read failed");
+      expect(agentEntity.data.detail.skills).toHaveLength(2);
+      expect(agentEntity.data.detail.skillsTruncated).toBe(true);
+
+      const agentNeighbors = await measure(
+        "agent get_graph_neighbors high-degree concept (limit 50)",
+        () =>
+          handlers.getGraphNeighbors({
+            kind: "concept_skills",
+            id: conceptId,
+            limit: 8,
+          }),
+      );
+      expect(agentNeighbors.ok).toBe(true);
+      const agentNeighborBytes = Buffer.byteLength(
+        JSON.stringify(agentNeighbors),
+        "utf8",
+      );
+      expect(agentNeighborBytes).toBeLessThanOrEqual(
+        MAX_AGENT_READ_RESULT_BYTES,
+      );
+      console.log(
+        `[scale] bounded agent neighbor page bytes: ${agentNeighborBytes}`,
+      );
+      if (!agentNeighbors.ok || agentNeighbors.data.kind !== "concept_skills")
+        throw new Error("agent graph neighbor read failed");
+      expect(agentNeighbors.data.items).toHaveLength(8);
+      expect(agentNeighbors.data.nextAfter).not.toBeNull();
 
       const midChain = await superDb.query(
         `SELECT id FROM app.graph_skills WHERE owner_id = $1 AND capability_norm = 'explain principle 9500 of the discipline'`,

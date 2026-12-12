@@ -1,13 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
+  agentConversationDescriptorSchema,
+  agentListConversationsResultSchema,
+  agentReadConversationResultSchema,
   askInteractionSchema,
   contextualAskRequestSchema,
   documentAstSchema,
+  MAX_AGENT_READ_RESULT_BYTES,
   startConversationRequestSchema,
   tutorConversationDetailSchema,
   tutorConversationListSchema,
   tutorConversationSchema,
+  type AgentConversationDescriptor,
+  type AgentListConversationsInput,
+  type AgentListConversationsResult,
+  type AgentReadConversationInput,
+  type AgentReadConversationResult,
+  type AgentTutorMessage,
   type AskInteraction,
   type ContextualAskRequest,
   type DocumentAst,
@@ -32,6 +42,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { serializedAgentReadResultBytes } from "../agent-read/serialized-result.js";
 import { createRun, type RunRepo, type RunRow } from "../runs/runs-service.js";
 
 export interface AskRepo {
@@ -626,4 +637,364 @@ export async function listBlockInteractions(
       }),
     );
   });
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * `<timestamp>|<id>` where timestamp is exactly the PG-rendered value of the
+ * keyset column (to_char ... US, 6 fractional digits); the keyset predicate
+ * re-parses it with `::timestamptz`, so the position round-trips without
+ * precision loss. The cursor carries only a position; every query independently
+ * derives owner scope from the trusted principal and reapplies its current filter.
+ */
+const CONVERSATION_CURSOR_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+const AT_TEXT = (column: string) =>
+  sql.raw(
+    `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+  );
+
+function parseConversationCursor(cursor: string): { at: string; id: string } {
+  const match = CONVERSATION_CURSOR_RE.exec(cursor);
+  if (!match) {
+    throw new ApiError(400, "INVALID_CURSOR", "Malformed agent read cursor.");
+  }
+  const y = Number(match[1]);
+  const mo = Number(match[2]);
+  const d = Number(match[3]);
+  const h = Number(match[4]);
+  const mi = Number(match[5]);
+  const s = Number(match[6]);
+  const id = match[8]!;
+  if (!UUID_RE.test(id)) {
+    throw new ApiError(400, "INVALID_CURSOR", "Malformed agent read cursor.");
+  }
+  const date = new Date(
+    Date.UTC(y, mo - 1, d, h, mi, s, Math.floor(Number(match[7]) / 1000)),
+  );
+  const valid =
+    date.getUTCFullYear() === y &&
+    date.getUTCMonth() === mo - 1 &&
+    date.getUTCDate() === d &&
+    date.getUTCHours() === h &&
+    date.getUTCMinutes() === mi &&
+    date.getUTCSeconds() === s;
+  if (!valid) {
+    throw new ApiError(400, "INVALID_CURSOR", "Malformed agent read cursor.");
+  }
+  const at = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}.${match[7]}Z`;
+  return { at, id };
+}
+
+function toConversationDescriptor(
+  row: Record<string, unknown>,
+): AgentConversationDescriptor {
+  return agentConversationDescriptorSchema.parse({
+    id: String(row["id"]),
+    documentId: String(row["document_id"]),
+    revisionId: String(row["revision_id"]),
+    blockId: String(row["block_id"]),
+    state: row["inconsistent"] ? "inconsistent" : "active",
+    documentTitle:
+      row["document_title"] == null ? null : String(row["document_title"]),
+    createdAt: toIso(row["created_at"]),
+    updatedAt: toIso(row["updated_at"]),
+  });
+}
+
+/**
+ * Owner-wide discovery of the principal's committed tutor conversations,
+ * newest first. The owner scope comes from FORCE RLS (principal bound by
+ * withPrincipal); an optional documentId narrows the page. The published
+ * revision visibility join (document+revision+owner) adds the immutable
+ * title, and a conversation whose revision row is absent stays visible with
+ * a null title. Keyset continuation on (created_at, id) with the exact PG
+ * timestamp never gaps or duplicates on an unchanged dataset. Page sizing
+ * measures the complete success envelope and returned continuation.
+ */
+export async function listOwnedTutorConversations(
+  repo: AskRepo,
+  principal: Principal,
+  parsedInput: AgentListConversationsInput,
+): Promise<AgentListConversationsResult> {
+  const cursor =
+    parsedInput.after === undefined
+      ? null
+      : parseConversationCursor(parsedInput.after);
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const result = await tx.execute(sql`
+      SELECT app.tutor_conversations.id,
+             app.tutor_conversations.document_id,
+             app.tutor_conversations.revision_id,
+             app.tutor_conversations.block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             app.tutor_conversations.created_at,
+             app.tutor_conversations.updated_at,
+             r.ast->>'title' AS document_title,
+             ${AT_TEXT("app.tutor_conversations.created_at")} AS created_at_text
+      FROM app.tutor_conversations
+      LEFT JOIN app.document_revisions r
+        ON r.document_id = app.tutor_conversations.document_id
+        AND r.id = app.tutor_conversations.revision_id
+        AND r.owner_id = app.tutor_conversations.owner_id
+      WHERE (${parsedInput.documentId === undefined ? sql.raw("true") : sql`app.tutor_conversations.document_id = ${parsedInput.documentId}`})
+        AND (${cursor === null ? sql.raw("true") : sql`(app.tutor_conversations.created_at, app.tutor_conversations.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`})
+      ORDER BY app.tutor_conversations.created_at DESC,
+               app.tutor_conversations.id DESC
+      LIMIT ${parsedInput.limit + 1}
+    `);
+      const rows = result.rows;
+      const conversations: AgentConversationDescriptor[] = [];
+      let next: string | null = null;
+      for (let index = 0; index < rows.length; index++) {
+        if (conversations.length >= parsedInput.limit) break;
+        const row = rows[index]!;
+        const descriptor = toConversationDescriptor(row);
+        const itemCursor =
+          index < rows.length - 1
+            ? `${String(row["created_at_text"])}|${String(row["id"])}`
+            : null;
+        const candidate = {
+          conversations: [...conversations, descriptor],
+          next: itemCursor,
+        };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          if (conversations.length === 0) {
+            throw new ApiError(
+              413,
+              "RESULT_TOO_LARGE",
+              "Conversation descriptor exceeds the serialized output limit.",
+            );
+          }
+          break;
+        }
+        conversations.push(descriptor);
+        next = itemCursor;
+      }
+      return agentListConversationsResultSchema.parse({ conversations, next });
+    },
+    { accessMode: "read only" },
+  );
+}
+
+/**
+ * Chronological read of one conversation's committed messages: the existing
+ * turn order (q.created_at, q.id) with each answer directly after its
+ * question — serialized admission (at most one active run per conversation)
+ * makes answer commits and later question admissions strictly ordered, so
+ * the flattened order is exactly chronological. A message's stable id is its
+ * tutor_messages row id; each message carries the durable run id and the run
+ * status. The answer is exposed only when it is the same owner, conversation
+ * and run as its question AND the run succeeded; failed, cancelled, stale or
+ * foreign turns never publish one.
+ *
+ * Bounded read: SQL LIMIT caps the page and oversized text never crosses the
+ * wire. A message that fits alone moves to the next page when the current
+ * page is full. A message that cannot fit in an otherwise empty response is
+ * represented by an explicit "too_large" descriptor. Returns null when no
+ * conversation is visible to the principal.
+ */
+export async function readCommittedTutorMessages(
+  repo: AskRepo,
+  principal: Principal,
+  parsedInput: AgentReadConversationInput,
+): Promise<AgentReadConversationResult | null> {
+  const cursor =
+    parsedInput.after === undefined
+      ? null
+      : parseConversationCursor(parsedInput.after);
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const conv = await tx.execute(sql`
+      SELECT app.tutor_conversations.id,
+             app.tutor_conversations.document_id,
+             app.tutor_conversations.revision_id,
+             app.tutor_conversations.block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             app.tutor_conversations.created_at,
+             app.tutor_conversations.updated_at,
+             r.ast->>'title' AS document_title
+      FROM app.tutor_conversations
+      LEFT JOIN app.document_revisions r
+        ON r.document_id = app.tutor_conversations.document_id
+        AND r.id = app.tutor_conversations.revision_id
+        AND r.owner_id = app.tutor_conversations.owner_id
+      WHERE app.tutor_conversations.id = ${parsedInput.conversationId}
+      LIMIT 1
+    `);
+      if (conv.rows.length === 0) return null;
+      const descriptor = toConversationDescriptor(conv.rows[0]!);
+      const turns = await tx.execute(sql`
+      SELECT q.id AS question_id, q.created_at AS question_at,
+             ${AT_TEXT("q.created_at")} AS question_at_text,
+             q.run_id, r.status, r.error_code,
+             CASE WHEN octet_length(q.text) > ${MAX_AGENT_READ_RESULT_BYTES}
+                  THEN NULL ELSE q.text END AS question,
+             octet_length(q.text) > ${MAX_AGENT_READ_RESULT_BYTES} AS question_oversized,
+             CASE WHEN r.status = 'succeeded' THEN a.id ELSE NULL END AS answer_id,
+             CASE WHEN r.status = 'succeeded' THEN a.created_at ELSE NULL END AS answer_at,
+             CASE WHEN r.status = 'succeeded' THEN ${AT_TEXT("a.created_at")} ELSE NULL END AS answer_at_text,
+             CASE WHEN r.status = 'succeeded'
+                        AND octet_length(a.text) > ${MAX_AGENT_READ_RESULT_BYTES}
+                  THEN NULL
+                  WHEN r.status = 'succeeded' THEN a.text
+                  ELSE NULL END AS answer,
+             r.status = 'succeeded'
+               AND octet_length(a.text) > ${MAX_AGENT_READ_RESULT_BYTES} AS answer_oversized
+      FROM app.tutor_messages q
+      JOIN app.agent_runs r
+        ON r.id = q.run_id AND r.owner_id = q.owner_id
+      LEFT JOIN app.tutor_messages a
+        ON a.run_id = q.run_id AND a.role = 'answer'
+        AND a.owner_id = q.owner_id AND a.conversation_id = q.conversation_id
+      WHERE q.role = 'question'
+        AND q.conversation_id = ${parsedInput.conversationId}
+        AND (${parsedInput.runId === undefined ? sql.raw("true") : sql`q.run_id = ${parsedInput.runId}`})
+        AND (${
+          cursor === null
+            ? sql.raw("true")
+            : sql`(
+              (q.created_at, q.id) > (${cursor.at}::timestamptz, ${cursor.id}::uuid)
+              OR (a.created_at, a.id) > (${cursor.at}::timestamptz, ${cursor.id}::uuid)
+            )`
+        })
+      ORDER BY q.created_at, q.id
+      LIMIT ${parsedInput.limit + 1}
+    `);
+      type Entry = AgentTutorMessage;
+      const entries: Array<{ entry: Entry; key: string }> = [];
+      for (const row of turns.rows) {
+        const runId = String(row["run_id"]);
+        const status = String(row["status"]) as AgentTutorMessage["status"];
+        const errorCode =
+          row["error_code"] == null ? null : String(row["error_code"]);
+        const answerShown = row["answer_id"] != null && status === "succeeded";
+        const parts: Array<{ entry: Entry; key: string }> = [
+          {
+            entry: {
+              id: String(row["question_id"]),
+              runId,
+              role: "question" as const,
+              status,
+              errorCode,
+              createdAt: toIso(row["question_at"]),
+              text: row["question_oversized"]
+                ? null
+                : String(row["question"] ?? ""),
+              omitted: row["question_oversized"]
+                ? ("too_large" as const)
+                : null,
+            },
+            key: String(row["question_at_text"]),
+          },
+          ...(answerShown
+            ? [
+                {
+                  entry: {
+                    id: String(row["answer_id"]),
+                    runId,
+                    role: "answer" as const,
+                    status: "succeeded" as const,
+                    errorCode: null,
+                    createdAt: toIso(row["answer_at"]),
+                    text: row["answer_oversized"]
+                      ? null
+                      : String(row["answer"] ?? ""),
+                    omitted: row["answer_oversized"]
+                      ? ("too_large" as const)
+                      : null,
+                  },
+                  key: String(row["answer_at_text"]),
+                },
+              ]
+            : []),
+        ];
+        for (const part of parts) {
+          if (
+            cursor === null ||
+            part.key > cursor.at ||
+            (part.key === cursor.at && part.entry.id > cursor.id)
+          ) {
+            entries.push(part);
+          }
+        }
+      }
+
+      const delivered: Entry[] = [];
+      let next: string | null = null;
+      let lastKey: string | null = null;
+      for (let index = 0; index < entries.length; index++) {
+        if (delivered.length >= parsedInput.limit) break;
+        const { entry, key } = entries[index]!;
+        const itemCursor =
+          index < entries.length - 1 ? `${key}|${entry.id}` : null;
+        const candidate = {
+          conversation: descriptor,
+          messages: [...delivered, entry],
+          next: itemCursor,
+        };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          const fitsEmptyPage =
+            serializedAgentReadResultBytes({
+              conversation: descriptor,
+              messages: [entry],
+              next: itemCursor,
+            }) <= MAX_AGENT_READ_RESULT_BYTES;
+          if (delivered.length > 0 && fitsEmptyPage) {
+            next = lastKey;
+            break;
+          }
+
+          const omitted =
+            entry.omitted === "too_large"
+              ? entry
+              : { ...entry, text: null, omitted: "too_large" as const };
+          const omittedPage = {
+            conversation: descriptor,
+            messages: [...delivered, omitted],
+            next: itemCursor,
+          };
+          if (
+            serializedAgentReadResultBytes(omittedPage) >
+            MAX_AGENT_READ_RESULT_BYTES
+          ) {
+            if (delivered.length === 0) {
+              throw new ApiError(
+                413,
+                "RESULT_TOO_LARGE",
+                "Conversation message descriptor exceeds the serialized output limit.",
+              );
+            }
+            next = lastKey;
+            break;
+          }
+          delivered.push(omitted);
+        } else {
+          delivered.push(entry);
+        }
+        lastKey = `${key}|${entry.id}`;
+        next = itemCursor;
+      }
+      return agentReadConversationResultSchema.parse({
+        conversation: descriptor,
+        messages: delivered,
+        next,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }

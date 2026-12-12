@@ -4,6 +4,7 @@ import type { z } from "zod";
 import {
   canonicalConceptPair,
   canonicalJson,
+  DEFAULT_AGENT_READ_PAGE_SIZE,
   graphAdditionInputSchema,
   graphAdditionResultSchema,
   graphConceptCreatedSchema,
@@ -19,7 +20,9 @@ import {
   graphSkillCreatedSchema,
   graphSkillCreateInputSchema,
   graphSkillDetailSchema,
+  graphSkillNeighborSchema,
   isValidGraphText,
+  MAX_AGENT_READ_PAGE_SIZE,
   MAX_GRAPH_CAPABILITY_LENGTH,
   MAX_GRAPH_NAME_LENGTH,
   MAX_GRAPH_PAGE_SIZE,
@@ -40,6 +43,7 @@ import {
   type GraphSkill,
   type GraphSkillCreated,
   type GraphSkillDetail,
+  type GraphSkillNeighbor,
 } from "@lemma/contracts";
 import {
   withPrincipal,
@@ -74,6 +78,7 @@ import {
   insertPrerequisite,
   insertSkill,
   listDomainPage,
+  listNeighborPage,
   mapConcept,
   mapDomain,
   mapSkill,
@@ -84,7 +89,9 @@ import {
   settleGraphOperation,
   skillsOfConcept,
   type CursorExpectation,
+  type DomainRow,
   type GraphCursor,
+  type GraphNeighborRelation,
   type GraphRepo,
 } from "./store.js";
 
@@ -982,17 +989,22 @@ export async function listDomains(
     maxNorm: MAX_GRAPH_NAME_LENGTH,
   });
   const limit = parseLimit(query.limit, MAX_GRAPH_PAGE_SIZE);
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const page = await listDomainPage(tx, principal.id, {
-      parentId,
-      after,
-      limit,
-    });
-    return graphDomainPageSchema.parse({
-      domains: page.domains,
-      nextAfter: page.nextAfter,
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const page = await listDomainPage(tx, principal.id, {
+        parentId,
+        after,
+        limit,
+      });
+      return graphDomainPageSchema.parse({
+        domains: page.domains,
+        nextAfter: page.nextAfter,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 const MATCH_LABELS: Record<GraphSearchKind, readonly string[]> = {
@@ -1043,28 +1055,33 @@ export async function searchGraph(
         : MAX_GRAPH_NAME_LENGTH,
   });
   const limit = parseLimit(query.limit, DEFAULT_SEARCH_LIMIT);
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const page =
-      query.kind === "domain"
-        ? await searchDomains(tx, principal.id, { q, after, limit })
-        : query.kind === "concept"
-          ? await searchConcepts(tx, principal.id, { q, after, limit })
-          : await searchSkills(tx, principal.id, { q, after, limit });
-    const candidates = page.rows.map((row) => {
-      const match = labels[Number(row["rank"])]!;
-      if (query.kind === "domain") {
-        return { kind: "domain" as const, domain: mapDomain(row), match };
-      }
-      if (query.kind === "concept") {
-        return { kind: "concept" as const, concept: mapConcept(row), match };
-      }
-      return { kind: "skill" as const, skill: mapSkill(row), match };
-    });
-    return graphSearchPageSchema.parse({
-      candidates,
-      nextAfter: page.nextAfter,
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const page =
+        query.kind === "domain"
+          ? await searchDomains(tx, principal.id, { q, after, limit })
+          : query.kind === "concept"
+            ? await searchConcepts(tx, principal.id, { q, after, limit })
+            : await searchSkills(tx, principal.id, { q, after, limit });
+      const candidates = page.rows.map((row) => {
+        const match = labels[Number(row["rank"])]!;
+        if (query.kind === "domain") {
+          return { kind: "domain" as const, domain: mapDomain(row), match };
+        }
+        if (query.kind === "concept") {
+          return { kind: "concept" as const, concept: mapConcept(row), match };
+        }
+        return { kind: "skill" as const, skill: mapSkill(row), match };
+      });
+      return graphSearchPageSchema.parse({
+        candidates,
+        nextAfter: page.nextAfter,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 export async function getDomain(
@@ -1073,24 +1090,29 @@ export async function getDomain(
   id: string,
 ): Promise<GraphDomainDetail> {
   requireUuid(id, "Domain id");
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const domain = await findDomain(tx, principal.id, id);
-    if (!domain) throw new ApiError(404, "NOT_FOUND", "Domain not found.");
-    const parent =
-      domain.parentId === null
-        ? null
-        : await findDomain(tx, principal.id, domain.parentId);
-    const children = await childDomainsOf(tx, principal.id, domain.id);
-    const concepts = await conceptsOfDomain(tx, principal.id, domain.id);
-    return graphDomainDetailSchema.parse({
-      domain,
-      parent,
-      children: children.items,
-      childrenTruncated: children.truncated,
-      concepts: concepts.items,
-      conceptsTruncated: concepts.truncated,
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const domain = await findDomain(tx, principal.id, id);
+      if (!domain) throw new ApiError(404, "NOT_FOUND", "Domain not found.");
+      const parent =
+        domain.parentId === null
+          ? null
+          : await findDomain(tx, principal.id, domain.parentId);
+      const children = await childDomainsOf(tx, principal.id, domain.id);
+      const concepts = await conceptsOfDomain(tx, principal.id, domain.id);
+      return graphDomainDetailSchema.parse({
+        domain,
+        parent,
+        children: children.items,
+        childrenTruncated: children.truncated,
+        concepts: concepts.items,
+        conceptsTruncated: concepts.truncated,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 export async function getConcept(
@@ -1099,26 +1121,31 @@ export async function getConcept(
   id: string,
 ): Promise<GraphConceptDetail> {
   requireUuid(id, "Concept id");
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const concept = await findConcept(tx, principal.id, id);
-    if (!concept) throw new ApiError(404, "NOT_FOUND", "Concept not found.");
-    const domains = await domainsOfConcept(tx, principal.id, concept.id);
-    const skills = await skillsOfConcept(tx, principal.id, concept.id);
-    const associations = await associationsOfConcept(
-      tx,
-      principal.id,
-      concept.id,
-    );
-    return graphConceptDetailSchema.parse({
-      concept,
-      domains: domains.items,
-      domainsTruncated: domains.truncated,
-      skills: skills.items,
-      skillsTruncated: skills.truncated,
-      associations: associations.items,
-      associationsTruncated: associations.truncated,
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const concept = await findConcept(tx, principal.id, id);
+      if (!concept) throw new ApiError(404, "NOT_FOUND", "Concept not found.");
+      const domains = await domainsOfConcept(tx, principal.id, concept.id);
+      const skills = await skillsOfConcept(tx, principal.id, concept.id);
+      const associations = await associationsOfConcept(
+        tx,
+        principal.id,
+        concept.id,
+      );
+      return graphConceptDetailSchema.parse({
+        concept,
+        domains: domains.items,
+        domainsTruncated: domains.truncated,
+        skills: skills.items,
+        skillsTruncated: skills.truncated,
+        associations: associations.items,
+        associationsTruncated: associations.truncated,
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 export async function getSkill(
@@ -1127,32 +1154,236 @@ export async function getSkill(
   id: string,
 ): Promise<GraphSkillDetail> {
   requireUuid(id, "Skill id");
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const skill = await findSkill(tx, principal.id, id);
-    if (!skill) throw new ApiError(404, "NOT_FOUND", "Skill not found.");
-    const concepts = await conceptsOfSkill(tx, principal.id, skill.id);
-    const prerequisites = await prerequisiteSkillsOf(
-      tx,
-      principal.id,
-      skill.id,
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const skill = await findSkill(tx, principal.id, id);
+      if (!skill) throw new ApiError(404, "NOT_FOUND", "Skill not found.");
+      const concepts = await conceptsOfSkill(tx, principal.id, skill.id);
+      const prerequisites = await prerequisiteSkillsOf(
+        tx,
+        principal.id,
+        skill.id,
+      );
+      const dependents = await dependentSkillsOf(tx, principal.id, skill.id);
+      return graphSkillDetailSchema.parse({
+        skill,
+        concepts: concepts.items,
+        conceptsTruncated: concepts.truncated,
+        prerequisites: prerequisites.items.map((row) => ({
+          skillId: String(row["id"]),
+          capability: String(row["capability"]),
+          depth: String(row["depth"]),
+        })),
+        prerequisitesTruncated: prerequisites.truncated,
+        dependents: dependents.items.map((row) => ({
+          skillId: String(row["id"]),
+          capability: String(row["capability"]),
+          depth: String(row["depth"]),
+        })),
+        dependentsTruncated: dependents.truncated,
+      });
+    },
+    { accessMode: "read only" },
+  );
+}
+
+export type GraphNeighborKind = GraphNeighborRelation;
+
+export type GraphConceptAssociation = { conceptId: string; name: string };
+
+export type GraphNeighborPage =
+  | { kind: "domain_children"; items: GraphDomain[]; nextAfter: string | null }
+  | { kind: "domain_concepts"; items: GraphConcept[]; nextAfter: string | null }
+  | { kind: "concept_domains"; items: GraphDomain[]; nextAfter: string | null }
+  | { kind: "concept_skills"; items: GraphSkill[]; nextAfter: string | null }
+  | {
+      kind: "concept_associations";
+      items: GraphConceptAssociation[];
+      nextAfter: string | null;
+    }
+  | { kind: "skill_concepts"; items: GraphConcept[]; nextAfter: string | null }
+  | {
+      kind: "skill_prerequisites";
+      items: GraphSkillNeighbor[];
+      nextAfter: string | null;
+    }
+  | {
+      kind: "skill_dependents";
+      items: GraphSkillNeighbor[];
+      nextAfter: string | null;
+    };
+
+function neighborCursorNormMax(kind: GraphNeighborKind): number {
+  switch (kind) {
+    case "domain_children":
+    case "domain_concepts":
+    case "concept_domains":
+    case "concept_associations":
+    case "skill_concepts":
+      return MAX_GRAPH_NAME_LENGTH;
+    case "concept_skills":
+    case "skill_prerequisites":
+    case "skill_dependents":
+      return MAX_GRAPH_CAPABILITY_LENGTH;
+  }
+}
+
+function neighborSourceLabel(kind: GraphNeighborKind): string {
+  switch (kind) {
+    case "domain_children":
+    case "domain_concepts":
+      return "Domain id";
+    case "concept_domains":
+    case "concept_skills":
+    case "concept_associations":
+      return "Concept id";
+    case "skill_concepts":
+    case "skill_prerequisites":
+    case "skill_dependents":
+      return "Skill id";
+  }
+}
+
+async function requireNeighborSource(
+  tx: DbExecutor,
+  ownerId: string,
+  kind: GraphNeighborKind,
+  id: string,
+): Promise<void> {
+  switch (kind) {
+    case "domain_children":
+    case "domain_concepts": {
+      if (!(await findDomain(tx, ownerId, id))) {
+        throw new ApiError(404, "NOT_FOUND", "Domain not found.");
+      }
+      return;
+    }
+    case "concept_domains":
+    case "concept_skills":
+    case "concept_associations": {
+      if (!(await findConcept(tx, ownerId, id))) {
+        throw new ApiError(404, "NOT_FOUND", "Concept not found.");
+      }
+      return;
+    }
+    case "skill_concepts":
+    case "skill_prerequisites":
+    case "skill_dependents": {
+      if (!(await findSkill(tx, ownerId, id))) {
+        throw new ApiError(404, "NOT_FOUND", "Skill not found.");
+      }
+      return;
+    }
+  }
+}
+
+function parseNeighborLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_AGENT_READ_PAGE_SIZE;
+  if (
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_AGENT_READ_PAGE_SIZE
+  ) {
+    throw new ApiError(
+      400,
+      "INVALID_REQUEST",
+      `Limit must be an integer between 1 and ${MAX_AGENT_READ_PAGE_SIZE}.`,
     );
-    const dependents = await dependentSkillsOf(tx, principal.id, skill.id);
-    return graphSkillDetailSchema.parse({
-      skill,
-      concepts: concepts.items,
-      conceptsTruncated: concepts.truncated,
-      prerequisites: prerequisites.items.map((row) => ({
-        skillId: String(row["id"]),
-        capability: String(row["capability"]),
-        depth: String(row["depth"]),
-      })),
-      prerequisitesTruncated: prerequisites.truncated,
-      dependents: dependents.items.map((row) => ({
-        skillId: String(row["id"]),
-        capability: String(row["capability"]),
-        depth: String(row["depth"]),
-      })),
-      dependentsTruncated: dependents.truncated,
-    });
+  }
+  return limit;
+}
+
+function neighborPageResult(
+  kind: GraphNeighborKind,
+  rows: DomainRow[],
+  nextAfter: string | null,
+): GraphNeighborPage {
+  switch (kind) {
+    case "domain_children":
+      return { kind, items: rows.map(mapDomain), nextAfter };
+    case "domain_concepts":
+      return { kind, items: rows.map(mapConcept), nextAfter };
+    case "concept_domains":
+      return { kind, items: rows.map(mapDomain), nextAfter };
+    case "concept_skills":
+      return { kind, items: rows.map(mapSkill), nextAfter };
+    case "concept_associations":
+      return {
+        kind,
+        items: rows.map((row) => ({
+          conceptId: String(row["id"]),
+          name: String(row["name"]),
+        })),
+        nextAfter,
+      };
+    case "skill_concepts":
+      return { kind, items: rows.map(mapConcept), nextAfter };
+    case "skill_prerequisites":
+      return {
+        kind: "skill_prerequisites",
+        items: rows.map((row) =>
+          graphSkillNeighborSchema.parse({
+            skillId: String(row["id"]),
+            capability: String(row["capability"]),
+            depth: String(row["depth"]),
+          }),
+        ),
+        nextAfter,
+      };
+    case "skill_dependents":
+      return {
+        kind: "skill_dependents",
+        items: rows.map((row) =>
+          graphSkillNeighborSchema.parse({
+            skillId: String(row["id"]),
+            capability: String(row["capability"]),
+            depth: String(row["depth"]),
+          }),
+        ),
+        nextAfter,
+      };
+  }
+}
+
+/**
+ * One bounded, deterministic page of one-hop neighbors of one owned node
+ * (D2-A graph exploration). The kind selects the canonical relation and its
+ * direction; pages sort by (name_norm | capability_norm, id) with a stable
+ * keyset cursor and never read more than limit + 1 rows of one source's
+ * adjacency. Cursor, limit and source id are validated before any SQL
+ * reaches the database.
+ */
+export async function getGraphNeighborPage(
+  repo: GraphRepo,
+  principal: Principal,
+  query: {
+    kind: GraphNeighborKind;
+    id: string;
+    after?: string | null;
+    limit?: number;
+  },
+): Promise<GraphNeighborPage> {
+  const sourceId = requireUuid(query.id, neighborSourceLabel(query.kind));
+  const after = parseCursor(query.after, {
+    mode: "listing",
+    maxNorm: neighborCursorNormMax(query.kind),
   });
+  const limit = parseNeighborLimit(query.limit);
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      await requireNeighborSource(tx, principal.id, query.kind, sourceId);
+      const page = await listNeighborPage(tx, principal.id, {
+        kind: query.kind,
+        sourceId,
+        after,
+        limit,
+      });
+      return neighborPageResult(query.kind, page.rows, page.nextAfter);
+    },
+    { accessMode: "read only" },
+  );
 }

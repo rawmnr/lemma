@@ -15,7 +15,8 @@ import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
 import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
-import { searchGraph } from "./graph-service.js";
+import { getGraphNeighborPage, searchGraph } from "./graph-service.js";
+import { createAgentReadHandlers } from "../agent-read/agent-read.js";
 import type { GraphRepo } from "./store.js";
 
 const MIGRATIONS_DIR = join(
@@ -844,6 +845,193 @@ describe.skipIf(!superUrl)("knowledge graph (real PostgreSQL)", () => {
       [ownerId],
     );
     expect(leaked.rows[0]!["n"]).toBe(0);
+  });
+
+  it("pages one-hop relations by canonical kind with owner-scoped sources", async () => {
+    const { concept, skill } = await createMappedConcept("Fourier analysis");
+    const mathematics = await createDomain("Mathematics");
+    const optics = await createDomain("Optics");
+    const child = await createDomain("Applied optics", String(optics["id"]));
+    for (const domain of [mathematics, optics]) {
+      expect(
+        (
+          await relate({
+            kind: "domain_concept",
+            domainId: domain["id"],
+            conceptId: concept["id"],
+          })
+        ).status,
+      ).toBe(200);
+    }
+    const related = await createConcept("Diffraction", "Wave spreading.");
+    await relate({
+      kind: "association",
+      conceptAId: concept["id"],
+      conceptBId: related["id"],
+    });
+    const prerequisite = await createSkill(
+      "Explain Fourier optics",
+      "foundational",
+    );
+    const dependent = await createSkill(
+      "Predict Fraunhofer diffraction",
+      "intermediate",
+    );
+    await relate({
+      kind: "prerequisite",
+      prerequisiteSkillId: prerequisite["id"],
+      dependentSkillId: dependent["id"],
+    });
+
+    const repo: GraphRepo = { db: createDb(appPool) };
+    const principal = { id: ownerId, role: "learner" as const };
+    const page1 = await getGraphNeighborPage(repo, principal, {
+      kind: "concept_domains",
+      id: String(concept["id"]),
+      limit: 1,
+    });
+    expect(page1.kind).toBe("concept_domains");
+    if (page1.kind !== "concept_domains") throw new Error("unreachable");
+    expect(page1.items.map((row) => row.name)).toEqual(["Mathematics"]);
+    expect(page1.nextAfter).not.toBeNull();
+    const page2 = await getGraphNeighborPage(repo, principal, {
+      kind: "concept_domains",
+      id: String(concept["id"]),
+      limit: 1,
+      after: page1.nextAfter,
+    });
+    expect(page2.kind).toBe("concept_domains");
+    if (page2.kind !== "concept_domains") throw new Error("unreachable");
+    expect(page2.items.map((row) => row.name)).toEqual(["Optics"]);
+    expect(page2.nextAfter).toBeNull();
+
+    const cases = [
+      {
+        kind: "domain_children",
+        id: optics["id"],
+        target: String(child["id"]),
+      },
+      {
+        kind: "domain_concepts",
+        id: mathematics["id"],
+        target: String(concept["id"]),
+      },
+      {
+        kind: "concept_skills",
+        id: concept["id"],
+        target: String(skill["id"]),
+      },
+      {
+        kind: "concept_associations",
+        id: concept["id"],
+        target: String(related["id"]),
+      },
+      {
+        kind: "skill_concepts",
+        id: skill["id"],
+        target: String(concept["id"]),
+      },
+      {
+        kind: "skill_prerequisites",
+        id: dependent["id"],
+        target: String(prerequisite["id"]),
+      },
+      {
+        kind: "skill_dependents",
+        id: prerequisite["id"],
+        target: String(dependent["id"]),
+      },
+    ] as const;
+    for (const item of cases) {
+      const page = await getGraphNeighborPage(repo, principal, {
+        kind: item.kind,
+        id: String(item.id),
+        limit: 5,
+      });
+      expect(
+        page.items.map((row) =>
+          "id" in row
+            ? row.id
+            : "conceptId" in row
+              ? row.conceptId
+              : row.skillId,
+        ),
+      ).toContain(item.target);
+    }
+    await expect(
+      getGraphNeighborPage(
+        repo,
+        { id: otherOwnerId, role: "learner" },
+        { kind: "concept_domains", id: String(concept["id"]) },
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+    const db = createDb(appPool);
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: { db },
+      memory: { db },
+      documents: { db },
+      ask: { db },
+    });
+    const before = await superDb.query(
+      `SELECT
+         (SELECT count(*) FROM app.graph_domains WHERE owner_id = $1) AS domains,
+         (SELECT count(*) FROM app.graph_concepts WHERE owner_id = $1) AS concepts,
+         (SELECT count(*) FROM app.graph_skills WHERE owner_id = $1) AS skills,
+         (SELECT count(*) FROM app.graph_operations WHERE owner_id = $1) AS operations`,
+      [ownerId],
+    );
+    expect(
+      (await handlers.searchGraph({ kind: "concept", q: "Fourier" })).ok,
+    ).toBe(true);
+    expect(
+      (await handlers.searchGraph({ kind: "concept", q: "Fourier" })).ok,
+    ).toBe(true);
+    const after = await superDb.query(
+      `SELECT
+         (SELECT count(*) FROM app.graph_domains WHERE owner_id = $1) AS domains,
+         (SELECT count(*) FROM app.graph_concepts WHERE owner_id = $1) AS concepts,
+         (SELECT count(*) FROM app.graph_skills WHERE owner_id = $1) AS skills,
+         (SELECT count(*) FROM app.graph_operations WHERE owner_id = $1) AS operations`,
+      [ownerId],
+    );
+    expect(after.rows).toEqual(before.rows);
+
+    const blocked = await superDb.query(
+      `UPDATE public."user" SET banned = true WHERE id = $1`,
+      [ownerId],
+    );
+    expect(blocked.rowCount).toBe(1);
+    try {
+      expect(
+        await handlers.searchGraph({ kind: "concept", q: "Fourier" }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "UNAUTHORIZED_PRINCIPAL" },
+      });
+    } finally {
+      await superDb.query(
+        `UPDATE public."user" SET banned = false WHERE id = $1`,
+        [ownerId],
+      );
+    }
+    const adminHandlers = createAgentReadHandlers({
+      principal: { id: adminId, role: "admin" },
+      db,
+      graph: repo,
+      mastery: { db },
+      memory: { db },
+      documents: { db },
+      ask: { db },
+    });
+    expect(
+      await adminHandlers.searchGraph({ kind: "concept", q: "Fourier" }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "UNAUTHORIZED_PRINCIPAL" },
+    });
   });
 
   it("searches deterministically with normalization, aliases, ranks and stable pagination", async () => {

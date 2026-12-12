@@ -172,10 +172,15 @@ export async function getPersonalMemoryDocument(
   kindRaw: string,
 ): Promise<MemoryDocument> {
   const kind = parseKind(kindRaw);
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const row = await findLatestRevision(tx, principal.id, kind);
-    return memoryDocumentSchema.parse(documentOf(row, kind));
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const row = await findLatestRevision(tx, principal.id, kind);
+      return memoryDocumentSchema.parse(documentOf(row, kind));
+    },
+    { accessMode: "read only" },
+  );
 }
 
 /**
@@ -187,13 +192,18 @@ export async function getPersonalMemorySnapshot(
   repo: MemoryRepo,
   principal: Principal,
 ): Promise<MemorySnapshot> {
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const latest = await findLatestRevisions(tx, principal.id);
-    return memorySnapshotSchema.parse({
-      user: documentOf(latest.user, "user"),
-      soul: documentOf(latest.soul, "soul"),
-    });
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const latest = await findLatestRevisions(tx, principal.id);
+      return memorySnapshotSchema.parse({
+        user: documentOf(latest.user, "user"),
+        soul: documentOf(latest.soul, "soul"),
+      });
+    },
+    { accessMode: "read only" },
+  );
 }
 
 /**
@@ -228,13 +238,18 @@ export async function listPersonalMemoryRevisions(
       );
     }
   }
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const page = await listRevisionPage(tx, principal.id, kind, {
-      before: cursor,
-      limit,
-    });
-    return memoryRevisionPageSchema.parse(page);
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const page = await listRevisionPage(tx, principal.id, kind, {
+        before: cursor,
+        limit,
+      });
+      return memoryRevisionPageSchema.parse(page);
+    },
+    { accessMode: "read only" },
+  );
 }
 
 /** One explicit historical revision with its full Markdown body. */
@@ -246,13 +261,18 @@ export async function getPersonalMemoryRevision(
 ): Promise<MemoryRevision> {
   const kind = parseKind(kindRaw);
   const revision = parseRevisionParam(revisionRaw);
-  return withPrincipal(repo.db, principal, async (tx) => {
-    const row = await findRevision(tx, principal.id, kind, revision);
-    if (!row) {
-      throw new ApiError(404, "NOT_FOUND", "Revision not found.");
-    }
-    return memoryRevisionSchema.parse(row);
-  });
+  return withPrincipal(
+    repo.db,
+    principal,
+    async (tx) => {
+      const row = await findRevision(tx, principal.id, kind, revision);
+      if (!row) {
+        throw new ApiError(404, "NOT_FOUND", "Revision not found.");
+      }
+      return memoryRevisionSchema.parse(row);
+    },
+    { accessMode: "read only" },
+  );
 }
 
 // ---------------------------------------------------------------------------

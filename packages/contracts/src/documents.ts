@@ -52,21 +52,32 @@ export const generatedDocumentSchema = z.strictObject({
 });
 
 const identity = { id: z.uuid() };
+export const documentBlockTypeSchema = z.enum([
+  "heading",
+  "paragraph",
+  "equation",
+  "code",
+  "example",
+  "exercise",
+]);
+export const headingBlockSchema = heading.extend(identity);
+export const paragraphBlockSchema = paragraph.extend(identity);
+export const equationBlockSchema = equation.extend(identity);
+export const codeBlockSchema = code.extend(identity);
+export const exampleBlockSchema = example.extend(identity);
+export const exerciseBlockSchema = exercise.extend(identity);
+/** Canonical immutable block: one of the six block types plus its id. */
+export const documentBlockSchema = z.discriminatedUnion("type", [
+  headingBlockSchema,
+  paragraphBlockSchema,
+  equationBlockSchema,
+  codeBlockSchema,
+  exampleBlockSchema,
+  exerciseBlockSchema,
+]);
 export const documentAstSchema = generatedDocumentSchema
   .extend({
-    blocks: z
-      .array(
-        z.discriminatedUnion("type", [
-          heading.extend(identity),
-          paragraph.extend(identity),
-          equation.extend(identity),
-          code.extend(identity),
-          example.extend(identity),
-          exercise.extend(identity),
-        ]),
-      )
-      .min(1)
-      .max(40),
+    blocks: z.array(documentBlockSchema).min(1).max(40),
   })
   .refine(
     (ast) =>
@@ -100,6 +111,8 @@ export const documentDraftSchema = z.discriminatedUnion("status", [
 ]);
 
 export type DocumentAst = z.infer<typeof documentAstSchema>;
+export type DocumentBlock = z.infer<typeof documentBlockSchema>;
+export type DocumentBlockType = z.infer<typeof documentBlockTypeSchema>;
 export type DocumentSummary = z.infer<typeof documentSummarySchema>;
 export type PublishedDocument = z.infer<typeof publishedDocumentSchema>;
 export type DocumentDraft = z.infer<typeof documentDraftSchema>;

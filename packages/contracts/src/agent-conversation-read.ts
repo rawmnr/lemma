@@ -1,0 +1,155 @@
+import { z } from "zod";
+import {
+  DEFAULT_AGENT_READ_PAGE_SIZE,
+  MAX_AGENT_READ_PAGE_SIZE,
+} from "./agent-read.js";
+
+const uuid = z.uuid();
+
+/**
+ * D2-A agent reads: owner-wide discovery of tutor conversations and bounded
+ * reads of their committed messages.
+ *
+ * Both input schemas are strict and define everything the agent can ask for;
+ * the server functions are transport-free (the parent wires validation,
+ * authorization and HTTP).
+ *
+ * Keyset cursors are opaque strings `"<timestamp>|<uuid>"` rendered by the
+ * server with PostgreSQL microsecond precision (to_char ... US) and the row
+ * id of the last returned message; the keyset predicate re-parses the
+ * timestamp with `::timestamptz`, so the position round-trips exactly. A
+ * cursor carries only position values — never the owner or a filter — and
+ * never grants access; the server re-derives owner scope from the principal
+ * and reapplies the current query on every page.
+ */
+
+export const MAX_AGENT_CONVERSATION_CURSOR_LENGTH = 128;
+
+/**
+ * Hard ceiling on one committed message's characters (mirrors the run output
+ * cap; a committed question is at most 4000). The byte ceiling of a whole
+ * read page is the framework-wide MAX_AGENT_READ_RESULT_BYTES (32768).
+ */
+export const MAX_AGENT_CONVERSATION_MESSAGE_TEXT = 12_000;
+
+const discoveryLimit = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_AGENT_READ_PAGE_SIZE)
+  .default(DEFAULT_AGENT_READ_PAGE_SIZE);
+const messageLimit = z
+  .number()
+  .int()
+  .min(1)
+  .max(20)
+  .default(DEFAULT_AGENT_READ_PAGE_SIZE);
+
+const after = z.string().min(1).max(MAX_AGENT_CONVERSATION_CURSOR_LENGTH);
+
+const runStatus = z.enum([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancellation_requested",
+  "cancelled",
+]);
+
+/**
+ * Bounded descriptor of one owned conversation: the existing identity and
+ * state, plus the immutable published revision's title when the revision row
+ * is visible to the owner (the LEFT JOIN yields null when it is absent — a
+ * missing revision never hides the conversation from discovery).
+ */
+export const agentConversationDescriptorSchema = z.strictObject({
+  id: uuid,
+  documentId: uuid,
+  revisionId: uuid,
+  blockId: uuid,
+  state: z.enum(["active", "inconsistent"]),
+  documentTitle: z.string().max(200).nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+
+export const agentListConversationsInputSchema = z.strictObject({
+  /** Narrow discovery to one document; absent lists the whole owner scope. */
+  documentId: uuid.optional(),
+  /** Opaque keyset cursor (the `next` of the previous page). */
+  after: after.optional(),
+  limit: discoveryLimit,
+});
+
+export const agentListConversationsResultSchema = z.strictObject({
+  conversations: z
+    .array(agentConversationDescriptorSchema)
+    .max(MAX_AGENT_READ_PAGE_SIZE),
+  /** Continuation cursor, or null when this is the last page. */
+  next: z.string().max(MAX_AGENT_CONVERSATION_CURSOR_LENGTH).nullable(),
+});
+
+/**
+ * One committed tutor message: `question` always, `answer` only for the
+ * turn's own succeeded run (an answer row of a failed, cancelled, stale or
+ * foreign run never appears). `text` is null exactly when `omitted` explains
+ * why the content is absent: a message that cannot fit into an otherwise
+ * empty page is omitted explicitly ("too_large"), never truncated or
+ * dropped. A complete message that fits alone but not in the remaining page
+ * is returned on the next page. The omitted content remains durably stored,
+ * but D2-A has no direct content-continuation operation.
+ */
+export const agentTutorMessageSchema = z
+  .strictObject({
+    /** Stable tutor_messages row id. */
+    id: uuid,
+    /** Durable agent run id that produced this message. */
+    runId: uuid,
+    role: z.enum(["question", "answer"]),
+    status: runStatus,
+    errorCode: z.string().max(80).nullable(),
+    createdAt: z.iso.datetime(),
+    text: z.string().max(MAX_AGENT_CONVERSATION_MESSAGE_TEXT).nullable(),
+    omitted: z.literal("too_large").nullable(),
+  })
+  .superRefine((message, ctx) => {
+    if ((message.omitted === null) !== (message.text !== null)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "text is present exactly when the message is not omitted.",
+      });
+    }
+  });
+
+export const agentReadConversationInputSchema = z.strictObject({
+  conversationId: uuid,
+  /** Direct-evidence follow-up: isolate the turn of one durable run id. */
+  runId: uuid.optional(),
+  /** Opaque keyset cursor (the `next` of the previous page). */
+  after: after.optional(),
+  limit: messageLimit,
+});
+
+export const agentReadConversationResultSchema = z.strictObject({
+  conversation: agentConversationDescriptorSchema,
+  messages: z.array(agentTutorMessageSchema).max(20),
+  /** Continuation cursor, or null when this is the last page. */
+  next: z.string().max(MAX_AGENT_CONVERSATION_CURSOR_LENGTH).nullable(),
+});
+
+export type AgentConversationDescriptor = z.infer<
+  typeof agentConversationDescriptorSchema
+>;
+export type AgentListConversationsInput = z.infer<
+  typeof agentListConversationsInputSchema
+>;
+export type AgentListConversationsResult = z.infer<
+  typeof agentListConversationsResultSchema
+>;
+export type AgentTutorMessage = z.infer<typeof agentTutorMessageSchema>;
+export type AgentReadConversationInput = z.infer<
+  typeof agentReadConversationInputSchema
+>;
+export type AgentReadConversationResult = z.infer<
+  typeof agentReadConversationResultSchema
+>;

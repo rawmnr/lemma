@@ -2,15 +2,35 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
-import { DEFAULT_SOUL_CONTENT } from "@lemma/contracts";
+import { drizzle } from "drizzle-orm/node-postgres";
+import {
+  DEFAULT_SOUL_CONTENT,
+  MAX_AGENT_READ_RESULT_BYTES,
+} from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
+import { ApiError } from "../http/errors.js";
+import * as authSchema from "../db/auth-schema.js";
+import * as domainSchema from "../db/domain-schema.js";
 import { createDb, createPool } from "../db/pool.js";
+import type { AppDb } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
+import { createAgentReadHandlers } from "../agent-read/agent-read.js";
+import {
+  addConcept,
+  addRelation,
+  addSkill,
+  createDomain,
+} from "../graph/graph-service.js";
+import {
+  recordDemonstratedObservation,
+  recordInferredEstimate,
+} from "../mastery/mastery-service.js";
 import type { Principal } from "../db/principal.js";
 import {
   getPersonalMemoryDocument,
@@ -1202,6 +1222,777 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     } finally {
       currentSession = { id: ownerId, role: "learner" };
     }
+  });
+
+  it("pins and reconstructs full Unicode memory revisions across intervening edits", async () => {
+    const principal = principalOf(ownerId);
+    const db = memoryRepo.db;
+    const repo = { db };
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const read = async (input: unknown) => {
+      const result = await handlers.getPersonalMemory(input);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      return result.data;
+    };
+    for (const [kind, pages] of [
+      ["user", ["a".repeat(4_000), "漢".repeat(4_000), "𝛑🧪".repeat(2_000)]],
+      ["soul", ["a漢𝛑🧪".repeat(1_000)]],
+    ] as const) {
+      const content = pages.join("");
+      const current = await getPersonalMemoryDocument(repo, principal, kind);
+      const { revision } = await updatePersonalMemoryDocument(
+        repo,
+        principal,
+        kind,
+        learnerUpdate(content, current.revision),
+      );
+      const first = await read({ mode: "current", kind });
+      expect(first).toMatchObject({
+        content: pages[0],
+        revision,
+        offset: 0,
+        contentLength: pages.length * 4_000,
+        nextOffset: pages.length === 1 ? null : 4_000,
+      });
+      const minimum = await read({
+        mode: "revision",
+        kind,
+        revision,
+        limit: 1,
+      });
+      expect(minimum).toMatchObject({
+        content: "a",
+        offset: 0,
+        nextOffset: 1,
+        revision,
+      });
+      await expect(
+        handlers.getPersonalMemory({
+          mode: "revision",
+          kind,
+          revision,
+          limit: 4_001,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
+      await updatePersonalMemoryDocument(
+        repo,
+        principal,
+        kind,
+        learnerUpdate("Intervening edit.", revision),
+      );
+      let page = first;
+      let reconstructed = first.content;
+      for (let index = 1; index < pages.length; index++) {
+        page = await read({
+          mode: "revision",
+          kind,
+          revision,
+          offset: page.nextOffset,
+          limit: 4_000,
+        });
+        expect(page).toMatchObject({
+          content: pages[index],
+          offset: index * 4_000,
+          revision,
+        });
+        reconstructed += page.content;
+      }
+      expect(page.nextOffset).toBeNull();
+      expect(reconstructed).toBe(content);
+    }
+  });
+
+  it("returns bounded input errors before any database query", async () => {
+    let statements = 0;
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+      logger: {
+        logQuery: () => {
+          statements++;
+        },
+      },
+    }) as AppDb;
+    const rejectedDb = {
+      transaction: async () => {
+        throw new ApiError(
+          400,
+          "INVALID_INPUT",
+          `SELECT private_internal_value ${"secret ".repeat(1_000)}`,
+        );
+      },
+    } as unknown as AppDb;
+    const rejectedRepo = { db: rejectedDb };
+    const rejectedHandlers = createAgentReadHandlers({
+      principal: principalOf(ownerId),
+      db: rejectedDb,
+      graph: rejectedRepo,
+      mastery: rejectedRepo,
+      memory: rejectedRepo,
+      documents: rejectedRepo,
+      ask: rejectedRepo,
+    });
+    const mapped = await rejectedHandlers.listDomains({});
+    expect(mapped).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_INPUT", message: "Invalid input." },
+    });
+    if (mapped.ok) throw new Error("expected bounded error");
+    expect(Buffer.byteLength(mapped.error.message, "utf8")).toBeLessThanOrEqual(
+      240,
+    );
+    expect(mapped.error.message).not.toMatch(/SELECT|secret|stack trace/i);
+    const repo = { db };
+    const handlers = createAgentReadHandlers({
+      principal: principalOf(ownerId),
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const longKey = `unexpected_${"nested.".repeat(2_000)}`;
+    const inputs = [
+      { mode: "current", kind: "user", [longKey]: true },
+      {
+        mode: "current",
+        kind: "user",
+        ...Object.fromEntries(
+          Array.from({ length: 1_000 }, (_, i) => [`unexpected_${i}`, i]),
+        ),
+      },
+      {
+        mode: "current",
+        kind: "user",
+        ["nested_".repeat(2_000)]: { deeper: true },
+      },
+      { mode: "invalid-variant", kind: "user" },
+      null,
+      false,
+      12,
+      "invalid",
+      [],
+    ];
+    const operations = [
+      ...inputs.map((input) => () => handlers.getPersonalMemory(input)),
+      () =>
+        handlers.getGraphNeighbors({
+          kind: "domain_children",
+          id: "malformed",
+        }),
+      () => handlers.listDomains({ after: "x".repeat(10_000) }),
+    ];
+    for (const operation of operations) {
+      const result = await operation();
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_INPUT" },
+      });
+      if (result.ok) throw new Error("invalid input was accepted");
+      expect(
+        Buffer.byteLength(result.error.message, "utf8"),
+      ).toBeLessThanOrEqual(240);
+      expect(result.error.message).not.toMatch(
+        /SELECT|private_data|unexpected_|sensitive|stack trace/i,
+      );
+    }
+    expect(statements).toBe(0);
+    const malformedCursor = await handlers.listDomains({ after: "x" });
+    expect(malformedCursor).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_CURSOR", message: "Cursor is invalid." },
+    });
+  });
+
+  it("applies agent graph page bounds before querying the canonical service", async () => {
+    const db = memoryRepo.db;
+    const repo = { db };
+    const principal = principalOf(otherOwnerId);
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const parent = (
+      await createDomain(repo, principal, {
+        name: "Bounds parent",
+        idempotencyKey: randomUUID(),
+      })
+    ).domain;
+    for (let index = 0; index < 52; index++) {
+      await createDomain(repo, principal, {
+        name: `Bounds child ${String(index).padStart(2, "0")}`,
+        parentId: parent.id,
+        idempotencyKey: randomUUID(),
+      });
+    }
+    const pages = [
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.listDomains({ parentId: parent.id, ...query }),
+        items: "domains" as const,
+        size: 20,
+        max: 50,
+      },
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.searchGraph({ kind: "domain", q: "Bounds child", ...query }),
+        items: "candidates" as const,
+        size: 20,
+        max: 50,
+      },
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.getGraphNeighbors({
+            kind: "domain_children",
+            id: parent.id,
+            ...query,
+          }),
+        items: "items" as const,
+        size: 8,
+        max: 8,
+      },
+    ];
+    for (const { read, items, size, max } of pages) {
+      const page = async (query: { limit?: number; after?: string }) => {
+        const result = await read(query);
+        if (!result.ok) throw new Error(JSON.stringify(result));
+        return result.data as typeof result.data &
+          Record<typeof items, unknown[]>;
+      };
+      expect((await page({}))[items]).toHaveLength(size);
+      const minimum = await page({ limit: 1 });
+      expect(minimum[items]).toHaveLength(1);
+      expect((await page({ limit: max }))[items]).toHaveLength(max);
+      expect(minimum.nextAfter).not.toBeNull();
+      const next = await page({ limit: 1, after: minimum.nextAfter! });
+      expect(next[items]).toHaveLength(1);
+      expect(next[items]).not.toEqual(minimum[items]);
+      await expect(read({ limit: max + 1 })).resolves.toMatchObject({
+        ok: false,
+        error: { code: "INVALID_INPUT" },
+      });
+    }
+  });
+
+  it("reads current and historical memory in bounded Unicode code-point pages without mutation", async () => {
+    const current = await getPersonalMemoryDocument(
+      memoryRepo,
+      principalOf(ownerId),
+      "user",
+    );
+    const content = "漢🧪".repeat(3_000);
+    const mutation = await updatePersonalMemoryDocument(
+      memoryRepo,
+      principalOf(ownerId),
+      "user",
+      learnerUpdate(content, current.revision),
+    );
+    const db = createDb(appPool);
+    const handlers = createAgentReadHandlers({
+      principal: principalOf(ownerId),
+      db,
+      graph: { db },
+      mastery: { db },
+      memory: memoryRepo,
+      documents: { db },
+      ask: { db },
+    });
+    const revisionsBefore = await revisionCount(ownerId, "user");
+    const operationsBefore = await operationCount(ownerId);
+    const first = await handlers.getPersonalMemory({
+      mode: "current",
+      kind: "user",
+      limit: 4_000,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("unreachable");
+    expect(first.data.content).toBe(
+      Array.from(content).slice(0, 4_000).join(""),
+    );
+    expect(first.data.contentLength).toBe(6_000);
+    expect(first.data.nextOffset).toBe(4_000);
+    expect(
+      Buffer.byteLength(JSON.stringify(first.data), "utf8"),
+    ).toBeLessThanOrEqual(MAX_AGENT_READ_RESULT_BYTES);
+
+    const second = await handlers.getPersonalMemory({
+      mode: "current",
+      kind: "user",
+      offset: first.data.nextOffset!,
+      limit: 4_000,
+    });
+    expect(second.ok).toBe(true);
+    if (!second.ok) throw new Error("unreachable");
+    expect(first.data.content + second.data.content).toBe(content);
+    expect(second.data.nextOffset).toBeNull();
+
+    const historical = await handlers.getPersonalMemory({
+      mode: "revision",
+      kind: "user",
+      revision: mutation.revision,
+      offset: 4_000,
+      limit: 4_000,
+    });
+    expect(historical.ok).toBe(true);
+    if (!historical.ok) throw new Error("unreachable");
+    expect(historical.data.mode).toBe("revision");
+    expect(historical.data.content).toBe(second.data.content);
+    expect(historical.data.revision).toBe(mutation.revision);
+
+    expect(await revisionCount(ownerId, "user")).toBe(revisionsBefore);
+    expect(await operationCount(ownerId)).toBe(operationsBefore);
+  });
+
+  it("executes a realistic Fourier learning discovery through the full read catalogue", async () => {
+    const principal = principalOf(ownerId);
+    let sqlStatements = 0;
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+      logger: { logQuery: () => (sqlStatements += 1) },
+    }) as AppDb;
+    const graph = { db };
+    const mastery = { db };
+    const mathematics = (
+      await createDomain(graph, principal, {
+        name: "Mathematics",
+        idempotencyKey: randomUUID(),
+      })
+    ).domain;
+    const optics = (
+      await createDomain(graph, principal, {
+        name: "Optics",
+        idempotencyKey: randomUUID(),
+      })
+    ).domain;
+    const concept = (
+      await addConcept(graph, principal, {
+        name: "Fourier analysis",
+        definition:
+          "Methods for representing functions as frequency components.",
+        aliases: ["Fourier transform"],
+        idempotencyKey: randomUUID(),
+      })
+    ).concept;
+    const transform = (
+      await addSkill(graph, principal, {
+        capability: "Explain the Fourier transform",
+        criterion:
+          "Connect a function's frequency representation to its structure.",
+        depth: "foundational",
+        idempotencyKey: randomUUID(),
+      })
+    ).skill;
+    const diffraction = (
+      await addSkill(graph, principal, {
+        capability: "Predict Fraunhofer diffraction",
+        criterion:
+          "Relate a far-field diffraction pattern to a Fourier transform.",
+        depth: "intermediate",
+        idempotencyKey: randomUUID(),
+      })
+    ).skill;
+    await addRelation(graph, principal, {
+      kind: "concept_skill",
+      conceptId: concept.id,
+      skillId: transform.id,
+      idempotencyKey: randomUUID(),
+    });
+    await addRelation(graph, principal, {
+      kind: "concept_skill",
+      conceptId: concept.id,
+      skillId: diffraction.id,
+      idempotencyKey: randomUUID(),
+    });
+    await addRelation(graph, principal, {
+      kind: "prerequisite",
+      prerequisiteSkillId: transform.id,
+      dependentSkillId: diffraction.id,
+      idempotencyKey: randomUUID(),
+    });
+    for (const domain of [mathematics, optics]) {
+      await addRelation(graph, principal, {
+        kind: "domain_concept",
+        domainId: domain.id,
+        conceptId: concept.id,
+        idempotencyKey: randomUUID(),
+      });
+    }
+
+    await recordInferredEstimate(mastery, principal, {
+      skillId: transform.id,
+      estimate: "partial",
+      rationale: "Prior learner work suggests partial command.",
+      idempotencyKey: randomUUID(),
+    });
+    await recordInferredEstimate(mastery, principal, {
+      skillId: diffraction.id,
+      estimate: "partial",
+      rationale: "Prior learner work suggests partial command.",
+      idempotencyKey: randomUUID(),
+    });
+
+    const documentId = randomUUID();
+    const revisionId = randomUUID();
+    const blockId = randomUUID();
+    const conversationId = randomUUID();
+    const runId = randomUUID();
+    const createdAt = new Date().toISOString();
+    const ast = {
+      version: 1,
+      title: "Fourier optics and diffraction",
+      summary: "A scientific introduction to Fourier optics.",
+      blocks: [
+        {
+          type: "paragraph",
+          id: blockId,
+          text: "Fraunhofer diffraction is described by a Fourier transform.",
+        },
+      ],
+    };
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, output,
+          created_at, finished_at)
+       VALUES ($1, $2, 'document_generation', 'succeeded', $3, $4::jsonb,
+               $5::jsonb, $6::timestamptz, $6::timestamptz)`,
+      [
+        documentId,
+        ownerId,
+        randomUUID(),
+        { runType: "document_generation", prompt: "Fourier optics" },
+        { text: "Fourier optics and diffraction" },
+        createdAt,
+      ],
+    );
+    await superDb.query(
+      `INSERT INTO app.documents (id, owner_id, draft_ast, created_at)
+       VALUES ($1, $2, NULL, $3::timestamptz)`,
+      [documentId, ownerId, createdAt],
+    );
+    await superDb.query(
+      `INSERT INTO app.document_revisions (id, document_id, owner_id, ast, published_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5::timestamptz)`,
+      [revisionId, documentId, ownerId, ast, createdAt],
+    );
+    await superDb.query(
+      `INSERT INTO app.tutor_conversations
+         (id, owner_id, document_id, revision_id, block_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz)`,
+      [conversationId, ownerId, documentId, revisionId, blockId, createdAt],
+    );
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, output,
+          created_at, finished_at)
+       VALUES ($1, $2, 'contextual_ask', 'succeeded', $3, $4::jsonb,
+               $5::jsonb, $6::timestamptz, $6::timestamptz)`,
+      [
+        runId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "contextual_ask",
+          documentId,
+          revisionId,
+          blockId,
+          conversationId,
+          question: "Why does the far-field pattern use a Fourier transform?",
+        },
+        {
+          text: "Because the far-field wave amplitude is the Fourier transform of the aperture field.",
+        },
+        createdAt,
+      ],
+    );
+    await superDb.query(
+      `INSERT INTO app.tutor_messages (conversation_id, owner_id, run_id, role, text, created_at)
+       VALUES ($1, $2, $3, 'question', $4, $5::timestamptz),
+              ($1, $2, $3, 'answer', $6, ($5::timestamptz + interval '1 second'))`,
+      [
+        conversationId,
+        ownerId,
+        runId,
+        "Why does the far-field pattern use a Fourier transform?",
+        createdAt,
+        "Because the far-field wave amplitude is the Fourier transform of the aperture field.",
+      ],
+    );
+    await recordDemonstratedObservation(mastery, principal, {
+      skillId: transform.id,
+      source: { kind: "tutor_question", runId },
+      outcome: "correct",
+      autonomy: "independent",
+      rationale:
+        "The learner independently connected the aperture field to its far-field transform.",
+      idempotencyKey: randomUUID(),
+    });
+
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph,
+      mastery,
+      memory: { db },
+      documents: { db },
+      ask: { db },
+    });
+    const state = async () => {
+      const result = await superDb.query(
+        `SELECT
+           (SELECT count(*) FROM app.graph_domains WHERE owner_id = $1) AS domains,
+           (SELECT count(*) FROM app.graph_concepts WHERE owner_id = $1) AS concepts,
+           (SELECT count(*) FROM app.graph_skills WHERE owner_id = $1) AS skills,
+           (SELECT
+              (SELECT count(*) FROM app.graph_domain_concepts WHERE owner_id = $1) +
+              (SELECT count(*) FROM app.graph_concept_skills WHERE owner_id = $1) +
+              (SELECT count(*) FROM app.graph_skill_prerequisites WHERE owner_id = $1) +
+              (SELECT count(*) FROM app.graph_concept_associations WHERE owner_id = $1)
+            ) AS relations,
+           (SELECT count(*) FROM app.graph_operations WHERE owner_id = $1) AS graph_operations,
+           (SELECT count(*) FROM app.skill_observations WHERE owner_id = $1) AS observations,
+           (SELECT count(*) FROM app.skill_mastery WHERE owner_id = $1) AS mastery,
+           (SELECT count(*) FROM app.personal_memory_revisions WHERE owner_id = $1) AS memory,
+           (SELECT count(*) FROM app.document_revisions WHERE owner_id = $1) AS documents,
+           (SELECT count(*) FROM app.agent_runs WHERE owner_id = $1) AS runs,
+           (SELECT count(*) FROM app.tutor_conversations WHERE owner_id = $1) AS conversations,
+           (SELECT count(*) FROM app.tutor_messages WHERE owner_id = $1) AS messages`,
+        [ownerId],
+      );
+      return result.rows[0];
+    };
+    const before = await state();
+    const measurements: Array<{
+      operation: string;
+      statements: number;
+      bytes: number;
+      milliseconds: number;
+    }> = [];
+    const measureRead = async <T>(
+      operation: string,
+      action: () => Promise<T>,
+      collect: boolean,
+    ): Promise<T> => {
+      const statementsBefore = sqlStatements;
+      const started = performance.now();
+      const result = await action();
+      if (collect) {
+        measurements.push({
+          operation,
+          statements: sqlStatements - statementsBefore,
+          bytes: Buffer.byteLength(JSON.stringify(result), "utf8"),
+          milliseconds: Number((performance.now() - started).toFixed(2)),
+        });
+      }
+      return result;
+    };
+
+    const discover = async (collect: boolean) => {
+      const domains = await measureRead(
+        "list_domains",
+        () => handlers.listDomains({ limit: 20 }),
+        collect,
+      );
+      expect(domains.ok).toBe(true);
+      if (!domains.ok) throw new Error("unreachable");
+      expect(domains.data.domains.map((row) => row.name).sort()).toEqual([
+        "Mathematics",
+        "Optics",
+      ]);
+
+      const search = await measureRead(
+        "search_graph",
+        () =>
+          handlers.searchGraph({
+            kind: "concept",
+            q: "Fourier transform",
+          }),
+        collect,
+      );
+      expect(search.ok).toBe(true);
+      if (!search.ok) throw new Error("unreachable");
+      expect(search.data.candidates[0]).toMatchObject({
+        kind: "concept",
+        concept: { id: concept.id },
+      });
+      const conceptRead = await measureRead(
+        "get_graph_entity_concept",
+        () =>
+          handlers.getGraphEntity({
+            kind: "concept",
+            id: concept.id,
+          }),
+        collect,
+      );
+      if (!conceptRead.ok || conceptRead.data.kind !== "concept") {
+        throw new Error("concept read failed");
+      }
+      expect(conceptRead.data.detail.skills.map((row) => row.id)).toContain(
+        transform.id,
+      );
+      const skillRead = await measureRead(
+        "get_graph_entity_skill",
+        () =>
+          handlers.getGraphEntity({
+            kind: "skill",
+            id: transform.id,
+          }),
+        collect,
+      );
+      if (!skillRead.ok || skillRead.data.kind !== "skill") {
+        throw new Error("skill read failed");
+      }
+      expect(
+        skillRead.data.detail.dependents.map((row) => row.skillId),
+      ).toContain(diffraction.id);
+      const neighbors = await measureRead(
+        "get_graph_neighbors",
+        () =>
+          handlers.getGraphNeighbors({
+            kind: "concept_domains",
+            id: concept.id,
+            limit: 8,
+          }),
+        collect,
+      );
+      if (!neighbors.ok || neighbors.data.kind !== "concept_domains") {
+        throw new Error("concept-domain read failed");
+      }
+      expect(neighbors.data.items.map((row) => row.name).sort()).toEqual([
+        "Mathematics",
+        "Optics",
+      ]);
+
+      const estimates = await measureRead(
+        "get_mastery",
+        () =>
+          handlers.getMastery({
+            skillIds: [transform.id, diffraction.id],
+          }),
+        collect,
+      );
+      expect(estimates.ok).toBe(true);
+      if (!estimates.ok) throw new Error("unreachable");
+      expect(
+        Object.fromEntries(
+          estimates.data.entries.map(({ mastery: estimate }) => [
+            estimate.skillId,
+            [estimate.state, estimate.provenance],
+          ]),
+        ),
+      ).toEqual({
+        [transform.id]: ["acquired", "demonstrated"],
+        [diffraction.id]: ["partial", "inferred"],
+      });
+      const evidence = await measureRead(
+        "list_evidence",
+        () =>
+          handlers.listEvidence({
+            skillId: transform.id,
+            limit: 25,
+          }),
+        collect,
+      );
+      expect(evidence.ok).toBe(true);
+      if (!evidence.ok) throw new Error("unreachable");
+      expect(evidence.data.observations).toHaveLength(2);
+
+      const userMemory = await measureRead(
+        "get_personal_memory",
+        () =>
+          handlers.getPersonalMemory({
+            mode: "current",
+            kind: "user",
+          }),
+        collect,
+      );
+      const soulMemory = await measureRead(
+        "get_personal_memory",
+        () =>
+          handlers.getPersonalMemory({
+            mode: "current",
+            kind: "soul",
+          }),
+        collect,
+      );
+      expect(userMemory.ok).toBe(true);
+      expect(soulMemory.ok).toBe(true);
+      const memoryHistory = await measureRead(
+        "list_memory_revisions",
+        () => handlers.listMemoryRevisions({ kind: "user" }),
+        collect,
+      );
+      expect(memoryHistory.ok).toBe(true);
+
+      const library = await measureRead(
+        "search_library",
+        () => handlers.searchLibrary({ q: "Fourier optics" }),
+        collect,
+      );
+      expect(library.ok).toBe(true);
+      if (!library.ok) throw new Error("unreachable");
+      expect(library.data.items[0]?.id).toBe(documentId);
+      const document = await measureRead(
+        "read_document",
+        () =>
+          handlers.readDocument({
+            mode: "block",
+            documentId,
+            revisionId,
+            blockId,
+          }),
+        collect,
+      );
+      expect(document.ok).toBe(true);
+      if (!document.ok) throw new Error("unreachable");
+      expect(document.data.kind).toBe("block");
+
+      const conversations = await measureRead(
+        "list_conversations",
+        () => handlers.listConversations({ limit: 20 }),
+        collect,
+      );
+      expect(conversations.ok).toBe(true);
+      if (!conversations.ok) throw new Error("unreachable");
+      expect(conversations.data.conversations.map((row) => row.id)).toContain(
+        conversationId,
+      );
+      const conversation = await measureRead(
+        "read_conversation",
+        () => handlers.readConversation({ conversationId, limit: 20 }),
+        collect,
+      );
+      expect(conversation.ok).toBe(true);
+      if (!conversation.ok) throw new Error("unreachable");
+      expect(conversation.data.messages.map((row) => row.role)).toEqual([
+        "question",
+        "answer",
+      ]);
+    };
+
+    await discover(true);
+    await discover(false);
+    expect(await state()).toEqual(before);
+    expect(measurements).toHaveLength(14);
+    for (const measurement of measurements) {
+      expect(measurement.statements).toBeLessThanOrEqual(15);
+      expect(measurement.bytes).toBeLessThanOrEqual(
+        MAX_AGENT_READ_RESULT_BYTES,
+      );
+    }
+    console.log("[agent-read-qualification]", JSON.stringify(measurements));
   });
 
   it("resolves a coherent bounded snapshot of both documents", async () => {
