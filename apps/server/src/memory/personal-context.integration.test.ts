@@ -28,6 +28,7 @@ import {
   personalContextOfRequest,
   PERSONAL_CONTEXT_BINDING_VERSION,
   PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+  PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
   type PersonalContextBinding,
 } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
@@ -74,6 +75,7 @@ import {
 } from "../llm/instructions.js";
 import { SYSTEM_ADMIN } from "../db/principal.js";
 import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
+import { workspaceMutationCapabilitySha256 } from "../agent-read/workspace-mutation.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -370,6 +372,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     "0014_evidence_mastery.sql",
     "0015_personal_memory.sql",
     "0016_workspace_read_budget.sql",
+    "0017_workspace_mutation.sql",
   ];
 
   let superClient: Client;
@@ -1043,7 +1046,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
   const workspaceReadShaOf = (
     binding: PersonalContextBinding | null,
   ): string | undefined =>
-    binding?.version === 3 ? binding.workspaceReadSha256 : undefined;
+    binding !== null && (binding.version === 3 || binding.version === 4)
+      ? binding.workspaceReadSha256
+      : undefined;
 
   const seedConversationTurn = async (owner: string, question: string) => {
     const document = await generateAndPublish(owner);
@@ -1299,8 +1304,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     // instruction-contract fingerprint of the ask skill.
     expect(binding).toEqual({
       ...defaultBinding(askContractSha),
-      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
       workspaceReadSha256: workspaceReadCapabilitySha256,
+      workspaceMutationSha256: workspaceMutationCapabilitySha256,
     });
     await handleOwn(run.id);
     const stored = await readRun(run.id, owner);
@@ -1331,9 +1337,10 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const { run } = await askTurn(owner, document, block.id, "Question one");
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
       instructionsSha256: askContractSha,
       workspaceReadSha256: workspaceReadCapabilitySha256,
+      workspaceMutationSha256: workspaceMutationCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 1 },
     });
@@ -1579,9 +1586,10 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       bindingOf(b.run.id, owner),
     ]);
     expect(ba).toEqual({
-      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
       instructionsSha256: askContractSha,
       workspaceReadSha256: workspaceReadCapabilitySha256,
+      workspaceMutationSha256: workspaceMutationCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });

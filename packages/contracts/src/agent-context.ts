@@ -33,11 +33,15 @@ import { z } from "zod";
  * Version 2 adds `instructionsSha256`: the deterministic fingerprint of the
  * exact application-instruction contract. Version 3 additionally binds the
  * accepted workspace-read capability fingerprint; only v3 runs receive tools.
+ * Version 4 additionally binds the accepted workspace-mutation capability
+ * fingerprint (P2.0-D3); only v4 runs receive the mutation proposal tool, so
+ * historical v3 read-only runs never silently acquire mutation capabilities.
  * A binding of an unknown version is present-but-invalid: it fails closed,
  * never treated as legacy.
  */
 export const PERSONAL_CONTEXT_BINDING_VERSION = 2;
 export const PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION = 3;
+export const PERSONAL_CONTEXT_MUTATION_BINDING_VERSION = 4;
 
 /** SHA-256 hex digest format used for revision-0 default identities. */
 export const contextContentSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -85,6 +89,12 @@ export const personalContextBindingSchema = z.discriminatedUnion("version", [
     ...personalContextBindingFields,
     version: z.literal(PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION),
     workspaceReadSha256: contextContentSha256Schema,
+  }),
+  z.strictObject({
+    ...personalContextBindingFields,
+    version: z.literal(PERSONAL_CONTEXT_MUTATION_BINDING_VERSION),
+    workspaceReadSha256: contextContentSha256Schema,
+    workspaceMutationSha256: contextContentSha256Schema,
   }),
 ]);
 export type PersonalContextBinding = z.infer<

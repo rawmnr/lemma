@@ -282,6 +282,7 @@ export * from "./graph.js";
 export * from "./mastery.js";
 export * from "./personal-memory.js";
 export * from "./agent-read.js";
+export * from "./agent-mutation.js";
 export * from "./agent-document-read.js";
 export * from "./agent-conversation-read.js";
 export * from "./agent-context.js";

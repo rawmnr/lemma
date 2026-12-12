@@ -487,7 +487,7 @@ export const graphRelationCreatedSchema = z.discriminatedUnion("kind", [
 ]);
 export type GraphRelationCreated = z.infer<typeof graphRelationCreatedSchema>;
 
-const graphRef = z
+export const graphRef = z
   .string()
   .min(1)
   .max(64)

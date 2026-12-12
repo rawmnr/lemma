@@ -161,50 +161,70 @@ export async function runMutation(
   opKey: string | undefined,
   apply: (tx: DbExecutor) => Promise<Record<string, unknown>>,
 ): Promise<MutationOutcome> {
-  return withPrincipal(repo.db, principal, async (tx) => {
-    if (await lockUserBanned(tx, principal.id)) {
-      throw new ApiError(
-        403,
-        "OWNER_DISABLED",
-        "Account is disabled; the knowledge graph cannot be modified.",
-      );
-    }
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:graph-mutation:' || ${principal.id}, 0))`,
+  return withPrincipal(repo.db, principal, async (tx) =>
+    runMutationTx(tx, principal, kind, input, opKey, apply),
+  );
+}
+
+/**
+ * P2.0-D3: the same mutation protocol inside an already-open caller
+ * transaction, so a staged proposal can be applied atomically with the run's
+ * fenced success publication (no nested independent transaction can commit
+ * a mutation before run finalization). The caller owns the transaction —
+ * and therefore the account/job/run/owner-mutation lock ordering — exactly
+ * as the standalone path does: account row first, owner-wide advisory lock,
+ * idempotency claim, apply, settle.
+ */
+export async function runMutationTx(
+  tx: DbExecutor,
+  principal: Principal,
+  kind: string,
+  input: unknown,
+  opKey: string | undefined,
+  apply: (tx: DbExecutor) => Promise<Record<string, unknown>>,
+): Promise<MutationOutcome> {
+  if (await lockUserBanned(tx, principal.id)) {
+    throw new ApiError(
+      403,
+      "OWNER_DISABLED",
+      "Account is disabled; the knowledge graph cannot be modified.",
     );
-    if (opKey === undefined) {
-      const result = await apply(tx);
-      return { ...result, replayed: false };
-    }
-    const claim = await claimGraphOperation(
-      tx,
-      principal.id,
-      opKey,
-      kind,
-      graphFingerprint(kind, input),
+  }
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:graph-mutation:' || ${principal.id}, 0))`,
+  );
+  if (opKey === undefined) {
+    const result = await apply(tx);
+    return { ...result, replayed: false };
+  }
+  const claim = await claimGraphOperation(
+    tx,
+    principal.id,
+    opKey,
+    kind,
+    graphFingerprint(kind, input),
+  );
+  if (claim.status === "conflict") {
+    throw new ApiError(
+      409,
+      "OPERATION_CONFLICT",
+      "Operation key was reused with different content.",
     );
-    if (claim.status === "conflict") {
+  }
+  if (claim.status === "replay") {
+    const recorded = claim.result;
+    if (typeof recorded !== "object" || recorded === null) {
       throw new ApiError(
         409,
         "OPERATION_CONFLICT",
-        "Operation key was reused with different content.",
+        "Recorded operation result is unreadable.",
       );
     }
-    if (claim.status === "replay") {
-      const recorded = claim.result;
-      if (typeof recorded !== "object" || recorded === null) {
-        throw new ApiError(
-          409,
-          "OPERATION_CONFLICT",
-          "Recorded operation result is unreadable.",
-        );
-      }
-      return { ...(recorded as Record<string, unknown>), replayed: true };
-    }
-    const result = await apply(tx);
-    await settleGraphOperation(tx, principal.id, opKey, result);
-    return { ...result, replayed: false };
-  });
+    return { ...(recorded as Record<string, unknown>), replayed: true };
+  }
+  const result = await apply(tx);
+  await settleGraphOperation(tx, principal.id, opKey, result);
+  return { ...result, replayed: false };
 }
 
 function requireUuid(id: string, what: string): string {
@@ -566,6 +586,24 @@ export async function applyGraphAddition(
   return graphAdditionResultSchema.parse(result);
 }
 
+/**
+ * P2.0-D3: transaction-aware variant of `applyGraphAddition` for publication
+ * inside the worker's fenced success transaction. The input must already be
+ * parsed (the agent plan schema is a strict subset without the client-side
+ * idempotency key); `opKey` is a server-derived operation identity, never a
+ * model-generated key.
+ */
+export async function applyGraphAdditionTx(
+  tx: DbExecutor,
+  principal: Principal,
+  input: Omit<AdditionInput, "idempotencyKey">,
+  opKey: string,
+): Promise<MutationOutcome> {
+  return runMutationTx(tx, principal, "graph.addition", input, opKey, (tx2) =>
+    applyAddition(tx2, principal.id, input),
+  );
+}
+
 type AdditionInput = ReturnType<typeof graphAdditionInputSchema.parse>;
 
 /**
@@ -578,7 +616,7 @@ type AdditionInput = ReturnType<typeof graphAdditionInputSchema.parse>;
 async function applyAddition(
   tx: DbExecutor,
   ownerId: string,
-  input: AdditionInput,
+  input: Omit<AdditionInput, "idempotencyKey">,
 ): Promise<Record<string, unknown>> {
   const domainByRef = new Map<string, string>();
   const conceptByRef = new Map<string, string>();

@@ -23,6 +23,7 @@ import {
 import { ApiError } from "../http/errors.js";
 import { DIAGNOSTIC_QUEUE, diagnosticSendOptions } from "../worker/queue.js";
 import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
+import { workspaceMutationCapabilitySha256 } from "../agent-read/workspace-mutation.js";
 
 export interface RunRepo {
   db: AppDb;
@@ -334,6 +335,10 @@ export async function createRun(
     // caller discipline: diagnostic runs never carry one and stay
     // non-personalized. Only the insert path binds — an idempotent replay
     // returns the original run with its original binding.
+    // P2.0-D3: contextual ask turns are admitted with binding version 4,
+    // which additionally pins the workspace-mutation capability fingerprint
+    // (the native propose_workspace_update tool). Document generation stays
+    // read-only (v3) with respect to the intellectual workspace.
     const personalContext =
       normalizedRequest.runType === "diagnostic"
         ? undefined
@@ -342,6 +347,9 @@ export async function createRun(
             principal.id,
             await readTaskSkill(normalizedRequest.runType),
             workspaceReadCapabilitySha256,
+            normalizedRequest.runType === "contextual_ask"
+              ? workspaceMutationCapabilitySha256
+              : undefined,
           );
     const inserted = await tx
       .insert(agentRuns)

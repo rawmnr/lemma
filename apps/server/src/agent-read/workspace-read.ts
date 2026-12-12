@@ -28,6 +28,7 @@ import {
   MAX_AGENT_READ_RESULT_BYTES,
   agentReadOperationNames,
   type AgentReadOperationName,
+  type WorkspaceLedgerOperation,
 } from "@lemma/contracts";
 import {
   defineExtension,
@@ -146,11 +147,11 @@ export interface WorkspaceReadControl {
   authorize(): Promise<boolean>;
   reserveCall(
     taskId: string,
-    operation: AgentReadOperationName,
+    operation: WorkspaceLedgerOperation,
   ): Promise<boolean>;
   recordResult(
     taskId: string,
-    operation: AgentReadOperationName,
+    operation: WorkspaceLedgerOperation,
     bytes: number,
   ): Promise<boolean>;
 }
@@ -174,7 +175,7 @@ const budgetExhausted =
 const unauthorized =
   '{"ok":false,"error":{"code":"UNAUTHORIZED_PRINCIPAL","message":"Learner authorization is required."}}';
 
-const withinToolResponseRounds = async (
+export const withinToolResponseRounds = async (
   api: Pick<HookApi, "conversationId" | "snapshot">,
   context: Context,
 ): Promise<boolean> => {
@@ -184,6 +185,82 @@ const withinToolResponseRounds = async (
     live.run.turns <= WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds
   );
 };
+
+/**
+ * Shared post-tool budget hook for workspace extensions: invalid-argument
+ * and failed calls still consume their reservation, and every recognized
+ * operation name is fensed by authorize + the tool-response-round bound.
+ * Used by the read extension (all twelve read operations) and by the P2.0-D3
+ * mutation extension (`propose_workspace_update`).
+ */
+export function createBudgetAfterToolHook(
+  control: WorkspaceReadControl,
+  operationNames: readonly WorkspaceLedgerOperation[],
+) {
+  return hook(ToolTask, {
+    async afterTool(call, result, api, context) {
+      const operation = operationNames.find((name) => name === call.name);
+      if (!operation) return result;
+      if (!(await control.authorize())) {
+        return {
+          isError: true,
+          output: [{ type: "text", text: unauthorized }],
+          diagnostics: [],
+        } satisfies ToolExecutionResult;
+      }
+      if (!(await withinToolResponseRounds(api, context))) {
+        return result;
+      }
+      if (
+        result.diagnostics?.some(({ code }) => code === "invalid_arguments")
+      ) {
+        const identity = String(api.taskId);
+        if (!(await control.reserveCall(identity, operation))) {
+          return {
+            isError: true,
+            output: [{ type: "text", text: budgetExhausted }],
+            diagnostics: [],
+          } satisfies ToolExecutionResult;
+        }
+        const text = JSON.stringify({
+          ok: false,
+          error: agentReadErrorSchema.parse({
+            code: "INVALID_INPUT",
+            message: "Invalid input.",
+          }),
+        });
+        if (
+          !(await control.recordResult(
+            identity,
+            operation,
+            Buffer.byteLength(text, "utf8"),
+          ))
+        ) {
+          return {
+            isError: true,
+            output: [{ type: "text", text: budgetExhausted }],
+            diagnostics: [],
+          } satisfies ToolExecutionResult;
+        }
+        return {
+          isError: true,
+          output: [{ type: "text", text }],
+          diagnostics: [],
+        } satisfies ToolExecutionResult;
+      }
+      if (result.isError) {
+        if (!(await control.reserveCall(String(api.taskId), operation))) {
+          return {
+            isError: true,
+            output: [{ type: "text", text: budgetExhausted }],
+            diagnostics: [],
+          } satisfies ToolExecutionResult;
+        }
+      }
+      return result;
+    },
+  });
+}
 
 export function createWorkspaceReadExtension({
   handlers,
@@ -297,72 +374,6 @@ export function createWorkspaceReadExtension({
   return defineExtension({
     name: "lemma_workspace_read",
     tools,
-    hooks: [
-      hook(ToolTask, {
-        async afterTool(call, result, api, context) {
-          const operation = agentReadOperationNames.find(
-            (name) => name === call.name,
-          );
-          if (!operation) return result;
-          if (!(await control.authorize())) {
-            return {
-              isError: true,
-              output: [{ type: "text", text: unauthorized }],
-              diagnostics: [],
-            } satisfies ToolExecutionResult;
-          }
-          if (!(await withinToolResponseRounds(api, context))) {
-            return result;
-          }
-          if (
-            result.diagnostics?.some(({ code }) => code === "invalid_arguments")
-          ) {
-            const identity = String(api.taskId);
-            if (!(await control.reserveCall(identity, operation))) {
-              return {
-                isError: true,
-                output: [{ type: "text", text: budgetExhausted }],
-                diagnostics: [],
-              } satisfies ToolExecutionResult;
-            }
-            const text = JSON.stringify({
-              ok: false,
-              error: agentReadErrorSchema.parse({
-                code: "INVALID_INPUT",
-                message: "Invalid input.",
-              }),
-            });
-            if (
-              !(await control.recordResult(
-                identity,
-                operation,
-                Buffer.byteLength(text, "utf8"),
-              ))
-            ) {
-              return {
-                isError: true,
-                output: [{ type: "text", text: budgetExhausted }],
-                diagnostics: [],
-              } satisfies ToolExecutionResult;
-            }
-            return {
-              isError: true,
-              output: [{ type: "text", text }],
-              diagnostics: [],
-            } satisfies ToolExecutionResult;
-          }
-          if (result.isError) {
-            if (!(await control.reserveCall(String(api.taskId), operation))) {
-              return {
-                isError: true,
-                output: [{ type: "text", text: budgetExhausted }],
-                diagnostics: [],
-              } satisfies ToolExecutionResult;
-            }
-          }
-          return result;
-        },
-      }),
-    ],
+    hooks: [createBudgetAfterToolHook(control, agentReadOperationNames)],
   });
 }

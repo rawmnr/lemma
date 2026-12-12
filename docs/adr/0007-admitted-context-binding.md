@@ -1,6 +1,6 @@
 # ADR 0007: Immutable admitted context binding and native configure() reconciliation
 
-- **Status:** Accepted for P2.0-D1; capability-binding extension accepted for P2.0-D2-B
+- **Status:** Accepted for P2.0-D1; capability-binding extension accepted for P2.0-D2-B; mutation-binding extension (v4) accepted for P2.0-D3
 - **Date:** 2026-12-12
 
 ## Context
@@ -51,7 +51,11 @@ New personalized admissions use binding version 3 and add `workspaceReadSha256`,
 
 The worker validates both admitted fingerprints before opening Pi Durable for a not-yet-completed submission. A capability or instruction mismatch fails closed before native recovery can invoke tools. A natively completed answer can still be recovered without reconfiguration; an in-flight submission is never silently given a replacement capability. The registered extension receives the owner principal, existing PostgreSQL repositories, and a run/job/attempt-fenced control object only from the worker. PostgreSQL persists content-free call and result-byte accounting across restarts. The matched PostgreSQL/Pi SQLite backup unit remains mandatory.
 
-A rollback to a version that understands D1 binding v2 but not v3 must not resume D2-B runs or conversations. Stop admission, drain or cancel active D2-B runs, and preserve matched stores before rollback. Do not interpret v3 as v2 or allow old binaries to ignore its tools. This amendment does not authorize D3 mutations.
+A rollback to a version that understands D1 binding v2 but not v3 must not resume D2-B runs or conversations. Stop admission, drain or cancel active D2-B runs, and preserve matched stores before rollback. Do not interpret v3 as v2 or allow old binaries to ignore its tools.
+
+### P2.0-D3 admitted mutation capability extension (binding v4)
+
+Contextual Ask admissions (standalone and conversation turns) now use binding version 4, which adds `workspaceMutationSha256` alongside `workspaceReadSha256`: a SHA-256 over the mutation tool's name, description, strict input/result schemas, replay policy, receipt semantics, plan bounds, and the shared execution budget. Document generation stays on v3 (read-only), diagnostic runs stay unbound, and v2/v3 runs keep their exact admitted contracts — a historical read-only run never silently acquires mutation capabilities, and a v4 field is never interpreted as v3. The worker validates both fingerprints before a not-yet-submitted run opens Pi Durable and registers the mutation extension only for v4; the read budget control accepts v3 and v4, the mutation staging control requires v4. Proposal attempts are accounted in the same D2-B ledger (16 logical calls). See the [D3 report](../p2-0-d3-validated-mutation-tools.md).
 
 ## Verification
 
