@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import type { Job } from "pg-boss";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { eq, sql } from "drizzle-orm";
 import {
   diagnosticResultSchema,
@@ -61,6 +66,16 @@ import {
   type LifecycleContext,
 } from "./lifecycle.js";
 import { providerSecretContext } from "../providers/secrets.js";
+import {
+  createAgentReadHandlers,
+  type AgentReadContext,
+} from "../agent-read/agent-read.js";
+import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
+import {
+  instructionContractSha256,
+  readTaskSkill,
+} from "../llm/instructions.js";
 
 export interface WorkerContext extends LifecycleContext {
   db: AppDb;
@@ -94,7 +109,8 @@ async function finalizePostClaim(
 ): Promise<void> {
   await withPrincipal(ctx.db, owner, async (tx) => {
     const banned = await lockUserBanned(tx, owner.id);
-    if (banned) {
+    const run = await readRun(tx, runId);
+    if (banned || run?.status === "cancellation_requested") {
       await finalizeRun(ctx, tx, runId, "cancelled", null, {
         jobId: job.id,
         jobRetryCount: job.retryCount,
@@ -190,6 +206,9 @@ export async function handleDiagnosticJob(
         user: resolved.user,
         soul: resolved.soul,
         instructionsSha256: resolved.binding.instructionsSha256,
+        ...(resolved.binding.version === 3
+          ? { workspaceReadSha256: resolved.binding.workspaceReadSha256 }
+          : {}),
       };
     } catch (err) {
       if (err instanceof ApiError && err.code === "CONTEXT_UNRESOLVABLE") {
@@ -208,7 +227,7 @@ export async function handleDiagnosticJob(
     documentTitle: string;
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
-    committedAnswers: number;
+    committedAnswers: { runId: string; text: string }[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
@@ -225,20 +244,20 @@ export async function handleDiagnosticJob(
         askRequest.blockId,
       );
       if (block.kind !== "ok") return block;
-      // A conversation turn resumes the per-conversation Pi Durable session.
-      // committedAnswers is the authoritative lineage the durable session is
-      // verified against before continuation — an admitted question row alone
-      // does not prove the session was initialized.
-      let committedAnswers = 0;
+      let committedAnswers: { runId: string; text: string }[] = [];
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
-        const answers = await tx.execute(sql`
-          SELECT count(*)::int AS n
+        const answers = await tx.execute<{ run_id: string; text: string }>(sql`
+          SELECT run_id, text
           FROM app.tutor_messages
           WHERE conversation_id = ${conversationId}
             AND role = 'answer'
+          ORDER BY created_at, id
         `);
-        committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
+        committedAnswers = answers.rows.map(({ run_id, text }) => ({
+          runId: run_id,
+          text,
+        }));
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
       // (revalidated here: the run must still be owner-authorized). The loaded
@@ -406,6 +425,89 @@ export async function handleDiagnosticJob(
     apiKey = ctx.envelope.open(secret.payload, SECRET_CONTEXT(provider.id));
   }
 
+  const controller = new AbortController();
+  if (personal !== null) {
+    const databasePath = join(
+      ctx.piDurableDir,
+      `${askContext?.conversationId ?? runId}.sqlite`,
+    );
+    const completedSubmission = await access(databasePath)
+      .then(async () => {
+        const storage = await openNodeSqliteStorage(databasePath);
+        try {
+          const submission = await storage.submissionByRequest(
+            ROOT_CONVERSATION_ID,
+            runId,
+            BACKGROUND_CONTEXT,
+          );
+          return submission?.type === "input" && submission.status === "done";
+        } finally {
+          await storage.close(BACKGROUND_CONTEXT);
+        }
+      })
+      .catch(() => false);
+    const skill = await readTaskSkill(
+      documentRun ? "document_generation" : "contextual_ask",
+    );
+    if (
+      !completedSubmission &&
+      personal.instructionsSha256 !== instructionContractSha256(skill)
+    ) {
+      await finalizePostClaim(
+        ctx,
+        job,
+        owner,
+        runId,
+        "INSTRUCTION_CONTRACT_MISMATCH",
+      );
+      return;
+    }
+    if (
+      !completedSubmission &&
+      personal.workspaceReadSha256 !== undefined &&
+      personal.workspaceReadSha256 !== workspaceReadCapabilitySha256
+    ) {
+      await finalizePostClaim(
+        ctx,
+        job,
+        owner,
+        runId,
+        "CAPABILITY_CONTRACT_MISMATCH",
+      );
+      return;
+    }
+    if (
+      !completedSubmission &&
+      personal.workspaceReadSha256 !== undefined &&
+      capabilities.tools !== true
+    ) {
+      await finalizePostClaim(ctx, job, owner, runId, "TOOLS_NOT_SUPPORTED");
+      return;
+    }
+    if (personal.workspaceReadSha256 !== undefined) {
+      const readContext: AgentReadContext = {
+        principal: owner,
+        db: ctx.db,
+        graph: { db: ctx.db },
+        mastery: { db: ctx.db },
+        memory: { db: ctx.db },
+        documents: { db: ctx.db },
+        ask: { db: ctx.db },
+      };
+      personal.workspaceRead = {
+        handlers: createAgentReadHandlers(readContext),
+        control: createWorkspaceReadControl({
+          db: ctx.db,
+          principal: owner,
+          runId,
+          jobId: job.id,
+          attempt: job.retryCount,
+          onInvalidated: () => controller.abort(),
+        }),
+      };
+    }
+  }
+  const readControl = personal?.workspaceRead?.control;
   const ref: DiagnosticModelRef = {
     protocol: provider.protocol as "pi_native" | "openai_compatible",
     providerName: provider.name,
@@ -419,11 +521,19 @@ export async function handleDiagnosticJob(
         ? model.outputLimit
         : ctx.diagnosticMaxOutputTokens,
     vision: visionCapable,
+    ...(readControl === undefined
+      ? {}
+      : {
+          beforeProviderSend: async () => {
+            if (!(await readControl.authorize())) controller.abort();
+            controller.signal.throwIfAborted();
+          },
+        }),
   };
 
-  const controller = new AbortController();
   const onShutdown = () => controller.abort();
   shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+  if (shutdownSignal.aborted) onShutdown();
   const cancelPoll = setInterval(() => {
     isCancellationRequested(ctx, ownerId, runId)
       .then((requested) => {
@@ -520,8 +630,17 @@ export async function handleDiagnosticJob(
         });
         return;
       }
-      if (run.attempt !== job.retryCount) {
-        await settleDiagnosticJob(ctx, tx, job.id, job.retryCount, "complete");
+      if (run.jobId !== job.id || run.attempt !== job.retryCount) return;
+      if (
+        readControl !== undefined &&
+        run.deadlineAt &&
+        run.deadlineAt <= new Date()
+      ) {
+        await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
+          jobId: job.id,
+          jobRetryCount: job.retryCount,
+          requireClaim: true,
+        });
         return;
       }
       const validated = documentAst
@@ -609,20 +728,28 @@ export async function handleDiagnosticJob(
         })
         .onConflictDoNothing();
     });
-    cleanup();
   } catch (err) {
-    const code =
+    let code =
       err instanceof ProviderCallError
         ? err.code
         : err instanceof Error && err.message === "INVALID_OUTPUT"
           ? "INVALID_OUTPUT"
           : "PROVIDER_FAILED";
-    if (shutdownSignal.aborted && code === "REQUEST_ABORTED") {
-      cleanup();
-      throw err;
+    if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;
+    if (!shutdownSignal.aborted && controller.signal.aborted) {
+      const expired = await withPrincipal(ctx.db, owner, async (tx) => {
+        const run = await readRun(tx, runId);
+        const deadlineAt =
+          run?.deadlineAt ??
+          (run?.createdAt
+            ? new Date(run.createdAt.getTime() + ctx.maxRunSeconds * 1_000)
+            : null);
+        return deadlineAt !== null && deadlineAt.getTime() <= Date.now();
+      });
+      if (expired) code = "RUN_TIMEOUT";
     }
-    const cancelled = await isCancellationRequested(ctx, ownerId, runId);
-    await finalizePostClaim(ctx, job, owner, runId, cancelled ? null : code);
+    await finalizePostClaim(ctx, job, owner, runId, code);
+  } finally {
     cleanup();
   }
 }

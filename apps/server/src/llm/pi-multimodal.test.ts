@@ -235,7 +235,7 @@ describe("P1.2-D2 Pi Durable multimodal qualification probe", () => {
         block,
         ink: inkSnapshot,
         image: { dataBase64, mimeType: "image/png" },
-        committedAnswers: 0,
+        committedAnswers: [],
       },
       signal(),
     );
@@ -257,7 +257,7 @@ describe("P1.2-D2 Pi Durable multimodal qualification probe", () => {
         question: "And why is it constant?",
         documentTitle: "Energy conservation",
         block,
-        committedAnswers: 1,
+        committedAnswers: [{ runId: run1, text: first.text }],
       },
       signal(),
     );
@@ -296,7 +296,7 @@ describe("P1.2-D2 Pi Durable multimodal qualification probe", () => {
       documentTitle: "Energy conservation",
       block,
       image: { dataBase64, mimeType: "image/png" },
-      committedAnswers: 0,
+      committedAnswers: [],
     };
     await runDurableConversationTurn(
       visionRef(fake.baseUrl, true),
@@ -312,7 +312,7 @@ describe("P1.2-D2 Pi Durable multimodal qualification probe", () => {
       visionRef(fake.baseUrl, true),
       runId,
       db,
-      { ...input, committedAnswers: 0 },
+      input,
       signal(),
     );
     expect(recovered.text).toBe("Margin answer.");

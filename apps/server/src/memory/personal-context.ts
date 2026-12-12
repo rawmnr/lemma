@@ -3,6 +3,7 @@ import {
   MAX_SOUL_DOCUMENT_LENGTH,
   MAX_USER_DOCUMENT_LENGTH,
   PERSONAL_CONTEXT_BINDING_VERSION,
+  PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
   graphCharLength,
   personalContextBindingSchema,
   type MemoryDocumentKind,
@@ -104,6 +105,7 @@ export async function bindPersonalContextTx(
   tx: DbExecutor,
   ownerId: string,
   skill: string,
+  workspaceReadSha256?: string,
 ): Promise<PersonalContextBinding> {
   const latest = await findLatestRevisions(tx, ownerId);
   const refOf = (
@@ -114,10 +116,14 @@ export async function bindPersonalContextTx(
       ? { revision: 0, defaultSha256: sha256Hex(defaultContentOf(kind)) }
       : { revision };
   return personalContextBindingSchema.parse({
-    version: PERSONAL_CONTEXT_BINDING_VERSION,
+    version:
+      workspaceReadSha256 === undefined
+        ? PERSONAL_CONTEXT_BINDING_VERSION
+        : PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
     instructionsSha256: instructionContractSha256(skill),
     user: refOf("user", latest.user?.revision ?? null),
     soul: refOf("soul", latest.soul?.revision ?? null),
+    ...(workspaceReadSha256 === undefined ? {} : { workspaceReadSha256 }),
   });
 }
 

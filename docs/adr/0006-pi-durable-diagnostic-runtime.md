@@ -5,7 +5,7 @@
 
 ## Decision
 
-Use `@earendil-works/pi-durable@1.8.0` and its native Node SQLite storage for diagnostic conversations, model checkpoints, tool calls, and tool results. The existing diagnostic worker keeps provider routing, credential decryption, the pinned fetch policy, cancellation polling, output validation, and PostgreSQL finalization. A fixed replay-safe tool returns a deterministic acknowledgement. It performs no external side effect.
+Use `@earendil-works/pi-durable@1.8.0` and its native Node SQLite storage for conversations, model checkpoints, tool calls, and tool results. The worker keeps provider routing, credential decryption, the pinned fetch policy, cancellation polling, output validation, and PostgreSQL finalization. Diagnostics retain their fixed acknowledgement tool. P2.0-D2-B adds the separately admitted, run-scoped, read-only workspace extension; its D2-A PostgreSQL handlers remain authoritative for business data and ownership.
 Pi Durable 1.8.0 declares Node `>=22.19.0`; qualification used LEMMA's pinned Node 24.23.0 and the pinned Pi AI 1.8.0.
 
 Each PostgreSQL run ID names one SQLite database file in `LEMMA_PI_DURABLE_DIR`. Redelivery uses the same run ID and the same submission request ID. PostgreSQL remains authoritative for learner ownership, admission, deadline, cancellation, terminal status, and usage. Pi state is execution state only. It never grants access to learner records or credentials.
@@ -14,13 +14,25 @@ pg-boss admits and dispatches jobs, heartbeats active workers, and retries a job
 
 ## Storage contract
 
-Mount `LEMMA_PI_DURABLE_DIR` on persistent storage. Run one `lemma-worker` process against that directory; do not run overlapping writers for one SQLite file. SQLite uses WAL with `synchronous=NORMAL`. Back up the entire directory, including SQLite WAL files, while the worker is stopped. Restore the directory together with the matching PostgreSQL backup. PostgreSQL remains authoritative if the stores disagree. SQLite state is not a substitute for a PostgreSQL backup.
+Mount `LEMMA_PI_DURABLE_DIR` on persistent storage. Run one `lemma-worker` process against that directory; do not run overlapping writers for one SQLite file. SQLite uses WAL with `synchronous=NORMAL`. Back up the entire directory, including SQLite WAL files, while the worker is stopped. Restore the directory together with the matching PostgreSQL backup. PostgreSQL remains authoritative if the stores disagree. SQLite state is not a substitute for a PostgreSQL backup. D2-B tool arguments and durable tool results may contain learner-owned graph, evidence, memory, document, and committed-conversation content; these are authorized provider inputs and sensitive SQLite history, not operational metadata.
 
-SQLite commits survive process termination. The newest commit can be lost on host or power failure. Backups and restores must preserve the SQLite directory as one unit. No automatic retention or deletion is defined; operators must preserve files for active or retryable runs and may remove a file only after its PostgreSQL run is terminal and the retention policy permits it.
+SQLite commits survive process termination. The newest commit can be lost on host or power failure. Backups and restores must preserve the SQLite directory as one unit. No automatic retention or deletion is defined; operators must preserve files for active or retryable runs and may remove a file only after its PostgreSQL run is terminal and the retention policy permits it. The D2-B PostgreSQL budget ledger contains only owner/run/task identifiers, operation names, and byte counts; it does not duplicate arguments or results. Future account deletion/export and retention must cover both the matched PostgreSQL data and native SQLite tool history.
 
 ## Replaced and retained responsibilities
 
 Pi Durable replaces application-owned transcript, model-attempt checkpoint, and tool-result orchestration for this diagnostic. pg-boss retains admission, worker dispatch, heartbeat-based crash recovery, bounded redelivery, and queue state. PostgreSQL retains domain state and the final fenced commit. This does not introduce a custom PostgreSQL storage adapter or a second queue.
+
+## P2.0-D2-B qualification semantics
+
+D2-B keeps the run ID as the stable native submission ID and Pi Durable task IDs as the stable tool-call identities. Process-kill qualification shows that a tool result already committed to SQLite is reused without another handler call. If execution stops before that native result commit, the read can execute again and observe newer committed workspace data. A PostgreSQL budget reservation or result-byte count does not contain the read result and cannot make an unrecorded tool result replayable.
+
+Pi Durable commits the terminal assistant answer and submission completion together. PostgreSQL publication can still be absent after that native commit; redelivery recovers the same answer and the PostgreSQL terminal fence prevents duplicate publication. PostgreSQL and SQLite do not commit atomically, so restore both stores from a matching backup. Do not claim exactly-once inference or read execution.
+
+When an authorization check observes a disabled owner, persist `cancellation_requested` and `cancel_requested_at` on the exact active run/job/attempt before aborting the native run. This reuses the existing run lifecycle state; a later account restoration cannot make a redelivered run eligible. Deadline invalidation still terminalizes as `RUN_TIMEOUT`.
+
+D2 per-run token and duration accounting sums assistant entries between the current submission's exact input and terminal-answer entry, excluding prior turns and replays. Pi's conversation-wide `Harness.usage()` also includes prior turns and internal compaction; compaction usage has no per-submission entry, so it remains outside exact per-run accounting.
+
+See the [D2-B qualification report](../p2-0-d2-b-native-read-tools.md) for the process-kill boundaries, budget persistence and recovery evidence.
 
 ## Limitations and P1.1 gate
 

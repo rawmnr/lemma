@@ -1,16 +1,17 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import type { ChildProcess } from "node:child_process";
+import { copyFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
@@ -26,6 +27,7 @@ import {
   hasPersonalContextField,
   personalContextOfRequest,
   PERSONAL_CONTEXT_BINDING_VERSION,
+  PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
   type PersonalContextBinding,
 } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
@@ -71,6 +73,7 @@ import {
   sha256Hex,
 } from "../llm/instructions.js";
 import { SYSTEM_ADMIN } from "../db/principal.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -94,6 +97,16 @@ function connString(
   return u.toString();
 }
 
+interface FakeScriptRound {
+  hang?: boolean;
+  toolCalls?: {
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  }[];
+  text?: string;
+}
+
 /**
  * Fake OpenAI-compatible provider capturing every request body, so assertions
  * cover the actual model-facing system prompt. Margin-tutor requests get a
@@ -105,10 +118,12 @@ function startFakeProvider(): Promise<{
   close: () => Promise<void>;
   /** When true, new requests hang (never answered) until released — fault injection. */
   setHang: (v: boolean) => void;
+  setScript: (rounds: FakeScriptRound[]) => void;
   releaseHung: () => void;
 }> {
   const bodies: Record<string, unknown>[] = [];
   let hang = false;
+  let script: FakeScriptRound[] = [];
   const hungReleases: (() => void)[] = [];
   let resolveClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
@@ -124,6 +139,71 @@ function startFakeProvider(): Promise<{
         // Fault injection: hold the response until the test releases it (or
         // the client goes away — then writes below fail and are ignored).
         await new Promise<void>((resolve) => hungReleases.push(resolve));
+      }
+      if (script.length > 0) {
+        const round = script.shift()!;
+        if (round.hang) {
+          await new Promise<void>((resolve) => hungReleases.push(resolve));
+        }
+        try {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const chunk = (
+            delta: Record<string, unknown>,
+            finish: string | null,
+            usage: Record<string, number> | null = null,
+          ) => ({
+            id: "chatcmpl-fake",
+            object: "chat.completion.chunk",
+            model: "probe-model",
+            choices: [{ index: 0, delta, finish_reason: finish }],
+            usage,
+          });
+          if (round.toolCalls !== undefined) {
+            for (const [index, tool] of round.toolCalls.entries()) {
+              res.write(
+                `data: ${JSON.stringify(
+                  chunk(
+                    {
+                      tool_calls: [
+                        {
+                          id: tool.id,
+                          index,
+                          type: "function",
+                          function: {
+                            name: tool.name,
+                            arguments: JSON.stringify(tool.arguments ?? {}),
+                          },
+                        },
+                      ],
+                    },
+                    null,
+                  ),
+                )}\n\n`,
+              );
+            }
+            res.write(`data: ${JSON.stringify(chunk({}, "tool_calls"))}\n\n`);
+          } else if (round.text !== undefined) {
+            res.write(
+              `data: ${JSON.stringify(chunk({ content: "" }, null))}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify(chunk({ content: round.text }, null))}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify(
+                chunk({}, "stop", {
+                  prompt_tokens: 12,
+                  completion_tokens: 9,
+                  total_tokens: 21,
+                }),
+              )}\n\n`,
+            );
+          }
+          res.end("data: [DONE]\n\n");
+        } catch {
+          res.destroy();
+        }
+        return;
       }
       const messages = payload["messages"] as
         { role: string; content?: unknown }[] | undefined;
@@ -210,6 +290,9 @@ function startFakeProvider(): Promise<{
         setHang: (v: boolean) => {
           hang = v;
         },
+        setScript: (rounds: FakeScriptRound[]) => {
+          script = rounds;
+        },
         releaseHung: () => {
           const releases = hungReleases.splice(0);
           for (const release of releases) release();
@@ -286,9 +369,11 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     "0013_learning_graph.sql",
     "0014_evidence_mastery.sql",
     "0015_personal_memory.sql",
+    "0016_workspace_read_budget.sql",
   ];
 
   let superClient: Client;
+  let databaseSuperClient: Client | undefined;
   let appClient: Client;
   let appPool: Pool;
   let bossRuntime: BossRuntime;
@@ -300,6 +385,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     bodies: () => Record<string, unknown>[];
     close: () => Promise<void>;
     setHang: (v: boolean) => void;
+    setScript: (rounds: FakeScriptRound[]) => void;
     releaseHung: () => void;
   };
 
@@ -532,6 +618,13 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
         `SELECT count(*) AS n FROM entries WHERE json_extract(record, '$.kind') = 'pi.system'`,
       )[0]?.n ?? 0,
     );
+  const agentConfigCount = (dbPath: string) =>
+    Number(
+      sqliteQuery<{ n: number }>(
+        dbPath,
+        `SELECT count(*) AS n FROM documents WHERE kind = 'pi.agent'`,
+      )[0]?.n ?? 0,
+    );
   const entryCountOfKind = (dbPath: string, kind: string) =>
     Number(
       sqliteQuery<{ n: number }>(
@@ -627,6 +720,10 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     child: ReturnType<typeof spawn>,
   ): Promise<{ code: number | null; signal: NodeJS.Signals | null }> =>
     new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve({ code: child.exitCode, signal: child.signalCode });
+        return;
+      }
       child.once("exit", (code, signal) => resolve({ code, signal }));
     });
 
@@ -665,11 +762,322 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     };
   };
 
+  const appUrlFor = () =>
+    connString(new URL(superUrl!), dbName, roles.app, passwords.app);
+
+  const heldClient = async (): Promise<Client> => {
+    const client = new Client({ connectionString: appUrlFor() });
+    await client.connect();
+    return client;
+  };
+
+  const migratorUrlFor = () =>
+    connString(new URL(superUrl!), dbName, roles.migrator, passwords.migrator);
+  const heldMigratorClient = async (): Promise<Client> => {
+    const client = new Client({ connectionString: migratorUrlFor() });
+    await client.connect();
+    return client;
+  };
+
+  const releaseHeld = async (client: Client | undefined): Promise<void> => {
+    if (!client) return;
+    await client.query("ROLLBACK").catch(() => undefined);
+    await client.end().catch(() => undefined);
+  };
+
+  const heldLockClients = new Set<Client>();
+  const heldSqliteWriters = new Set<DatabaseSync>();
+  const spawnedChildren = new Set<ChildProcess>();
+  const trackedHeldClient = async (migrator = false): Promise<Client> => {
+    const client = migrator ? await heldMigratorClient() : await heldClient();
+    heldLockClients.add(client);
+    return client;
+  };
+  const trackChild = (child: ChildProcess) => {
+    spawnedChildren.add(child);
+    return child;
+  };
+
+  const holdRunAdvisoryLock = (client: Client, runId: string) =>
+    client.query(
+      `SELECT pg_advisory_xact_lock(hashtextextended('lemma:workspace-read-budget:' || $1::text, 0))`,
+      [runId],
+    );
+
+  const holdMemoryTableLock = (client: Client) =>
+    client.query(
+      `LOCK TABLE app.personal_memory_revisions IN ACCESS EXCLUSIVE MODE`,
+    );
+
+  const holdJobRowLock = (client: Client, jobId: string) =>
+    client.query(
+      `SELECT id FROM pgboss.job WHERE id = $1 AND name = 'diagnostic' FOR UPDATE`,
+      [jobId],
+    );
+
+  const childLockWaitCount = async () =>
+    Number(
+      (
+        await asApp(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND application_name = 'lemma-p2d1-child'
+             AND wait_event_type = 'Lock'`,
+        )
+      )[0]!["n"],
+    );
+
+  const budgetRowsOf = async (runId: string, owner: string) =>
+    (await asApp(
+      `SELECT task_id, operation, result_bytes, owner_id
+       FROM app.workspace_read_tool_calls
+       WHERE run_id = '${runId}'
+       ORDER BY task_id`,
+      { "app.principal_id": owner },
+    )) as {
+      task_id: string;
+      operation: string;
+      result_bytes: number;
+      owner_id: string;
+    }[];
+
+  const docDraftRows = async (owner: string) =>
+    asApp(
+      `SELECT count(*)::int AS n FROM app.documents
+       WHERE owner_id = '${owner}' AND draft_ast IS NOT NULL`,
+      { "app.principal_id": owner },
+    );
+
+  const toolsOf = (body: Record<string, unknown>): string[] =>
+    ((body["tools"] as { function?: { name?: unknown } }[] | undefined) ?? [])
+      .map((tool) => String(tool.function?.name ?? ""))
+      .filter((name) => name.length > 0);
+
+  const toolResultRecordsOf = (dbPath: string) =>
+    sqliteQuery<{ record: string }>(
+      dbPath,
+      `SELECT record FROM entries
+       WHERE json_extract(record, '$.kind') = 'pi.tool-result'
+       ORDER BY id`,
+    );
+  const toolResultTextOf = (dbPath: string) =>
+    toolResultRecordsOf(dbPath)
+      .map((row) => JSON.stringify(row.record))
+      .join("\n");
+
+  const killChild = async (child: ChildProcess): Promise<void> => {
+    const exit = childExit(child);
+    expect(child.kill()).toBe(true);
+    expect((await exit).signal).toBe("SIGTERM");
+  };
+
+  const spawnWorkerChild = (args: {
+    runId: string;
+    jobId: string;
+    retryCount: number;
+  }) => {
+    const script = `
+      import { createDb, createPool } from "./src/db/pool.ts";
+      import { createEnvelope } from "./src/crypto/envelope.ts";
+      import { createRuntimeBoss } from "./src/worker/boss.ts";
+      import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
+      import { DIAGNOSTIC_QUEUE } from "./src/worker/queue.ts";
+
+      const pool = createPool(process.env.LEMMA_APP_URL, "lemma-p2d1-child");
+      const bossRuntime = await createRuntimeBoss(pool);
+      try {
+        const ctx = {
+          db: createDb(pool),
+          boss: bossRuntime.boss,
+          envelope: createEnvelope(Buffer.alloc(32).fill(7), "test-key"),
+          maxRunSeconds: 60,
+          maxActiveRunsPerOwner: 20,
+          diagnosticMaxOutputTokens: 128,
+          log: () => undefined,
+          piDurableDir: process.env.LEMMA_DURABLE_DIR,
+        };
+        const job = {
+          id: process.env.LEMMA_JOB_ID,
+          name: DIAGNOSTIC_QUEUE,
+          retryCount: Number(process.env.LEMMA_JOB_RETRY),
+          data: { runId: process.env.LEMMA_RUN_ID },
+          expireInSeconds: 60,
+          heartbeatSeconds: null,
+          signal: new AbortController().signal,
+        };
+        await handleDiagnosticJob(ctx, job, new AbortController().signal);
+      } finally {
+        await bossRuntime.stop();
+        await pool.end();
+      }
+    `;
+    return trackChild(
+      spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", script],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrlFor(),
+            LEMMA_DURABLE_DIR: workerCtx.piDurableDir,
+            LEMMA_RUN_ID: args.runId,
+            LEMMA_JOB_ID: args.jobId,
+            LEMMA_JOB_RETRY: String(args.retryCount),
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      ),
+    );
+  };
+
+  const spawnConfigChild = (args: {
+    runId: string;
+    jobId: string;
+    retryCount: number;
+    owner: string;
+    dbPath: string;
+    personal: unknown;
+    marker: string;
+  }) => {
+    const script = `
+      import { mkdirSync, writeFileSync } from "node:fs";
+      import { dirname } from "node:path";
+      import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+      import { Harness, createRegistry, defineExtension } from "@earendil-works/pi-durable";
+      import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+      import { diagnosticModel } from "./src/llm/pi.ts";
+      import { composePersonalizedInstructions, readTaskSkill } from "./src/llm/instructions.ts";
+      import { WORKSPACE_READ_EXECUTION_BUDGET, createWorkspaceReadExtension } from "./src/agent-read/workspace-read.ts";
+      import { createAgentReadHandlers } from "./src/agent-read/agent-read.ts";
+      import { createWorkspaceReadControl } from "./src/agent-read/workspace-read-budget.ts";
+      import { createDb, createPool } from "./src/db/pool.ts";
+
+      const dbPath = process.env.LEMMA_DB;
+      const owner = { id: process.env.LEMMA_OWNER, role: "learner" };
+      const pool = createPool(process.env.LEMMA_APP_URL, "lemma-p2d1-config");
+      const db = createDb(pool);
+      const extension = createWorkspaceReadExtension({
+        handlers: createAgentReadHandlers({
+          principal: owner,
+          db,
+          graph: { db },
+          mastery: { db },
+          memory: { db },
+          documents: { db },
+          ask: { db },
+        }),
+        control: createWorkspaceReadControl({
+          db,
+          principal: owner,
+          runId: process.env.LEMMA_RUN_ID,
+          jobId: process.env.LEMMA_JOB_ID,
+          attempt: Number(process.env.LEMMA_JOB_RETRY),
+        }),
+      });
+      const marginTutor = defineExtension({ name: "lemma_margin_tutor", tools: [] });
+      const skill = await readTaskSkill("contextual_ask");
+      const personal = JSON.parse(process.env.LEMMA_PERSONAL);
+      const instructions = composePersonalizedInstructions({
+        skill,
+        user: personal.user,
+        soul: personal.soul,
+      });
+      mkdirSync(dirname(dbPath), { recursive: true });
+      const ref = JSON.parse(process.env.LEMMA_DURABLE_REF);
+      const { models, model } = diagnosticModel(ref);
+      const registry = createRegistry();
+      registry.install(marginTutor);
+      registry.install(extension);
+      const storage = await openNodeSqliteStorage(dbPath);
+      const harness = await Harness.open(
+        storage,
+        {
+          models,
+          registry,
+          settings: {
+            afterFailedRun: "withdraw",
+            retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 },
+            restartLimit: 2,
+            stream: { maxRetries: 0, timeoutMs: ref.timeoutMs, transport: "sse" },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: { provider: model.provider, modelId: model.id },
+          extensions: [marginTutor, extension],
+          instructions,
+          maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+        },
+      });
+      await harness.close(BACKGROUND_CONTEXT);
+      writeFileSync(process.env.LEMMA_MARKER, "committed");
+      setInterval(() => {}, 1000);
+    `;
+    return trackChild(
+      spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", script],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrlFor(),
+            LEMMA_DB: args.dbPath,
+            LEMMA_DURABLE_REF: JSON.stringify(childRef()),
+            LEMMA_OWNER: args.owner,
+            LEMMA_RUN_ID: args.runId,
+            LEMMA_JOB_ID: args.jobId,
+            LEMMA_JOB_RETRY: String(args.retryCount),
+            LEMMA_PERSONAL: JSON.stringify(args.personal),
+            LEMMA_MARKER: args.marker,
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      ),
+    );
+  };
+
+  const workspaceReadShaOf = (
+    binding: PersonalContextBinding | null,
+  ): string | undefined =>
+    binding?.version === 3 ? binding.workspaceReadSha256 : undefined;
+
+  const seedConversationTurn = async (owner: string, question: string) => {
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const conversation = await startConversation(repo, principalOf(owner), {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: block.id,
+    });
+    const turn = await askTurn(
+      owner,
+      document,
+      block.id,
+      question,
+      conversation.id,
+    );
+    return {
+      document,
+      block,
+      conversation,
+      runId: turn.run.id,
+      dbPath: join(workerCtx.piDurableDir, `${conversation.id}.sqlite`),
+    };
+  };
+
   beforeAll(async () => {
     superClient = new Client({ connectionString: superUrl });
     await superClient.connect();
     const parsed = new URL(superUrl!);
     await superClient.query(`CREATE DATABASE ${dbName}`);
+    databaseSuperClient = new Client({
+      connectionString: connString(parsed, dbName),
+    });
+    await databaseSuperClient.connect();
     const migratorUrl = connString(
       parsed,
       dbName,
@@ -812,6 +1220,26 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     };
   }, 120_000);
 
+  afterEach(async () => {
+    const children = [...spawnedChildren];
+    const exits = children.map(childExit);
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+    await Promise.all(exits);
+    spawnedChildren.clear();
+    await Promise.all([...heldLockClients].map(releaseHeld));
+    heldLockClients.clear();
+    for (const writer of heldSqliteWriters) {
+      writer.exec("ROLLBACK");
+      writer.close();
+    }
+    heldSqliteWriters.clear();
+    fake?.releaseHung();
+    fake?.setHang(false);
+    fake?.setScript([]);
+  });
+
   afterAll(async () => {
     try {
       await bossRuntime?.stop();
@@ -836,6 +1264,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     } catch {
       /* best effort */
     }
+    await databaseSuperClient?.end().catch(() => undefined);
     try {
       await superClient.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);
       for (const role of Object.values(roles)) {
@@ -868,7 +1297,11 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const binding = await bindingOf(run.id, owner);
     // Sparse defaults bound at admission: revision 0 + content hash + the
     // instruction-contract fingerprint of the ask skill.
-    expect(binding).toEqual(defaultBinding(askContractSha));
+    expect(binding).toEqual({
+      ...defaultBinding(askContractSha),
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
+    });
     await handleOwn(run.id);
     const stored = await readRun(run.id, owner);
     expect(stored.status).toBe("succeeded");
@@ -898,8 +1331,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const { run } = await askTurn(owner, document, block.id, "Question one");
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: askContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 1 },
     });
@@ -1145,8 +1579,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       bindingOf(b.run.id, owner),
     ]);
     expect(ba).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: askContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
@@ -1425,7 +1860,30 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(fake.bodies().length).toBe(bodiesBefore); // no provider call
     // No native submission was placed for the run id.
     const dbPath = join(workerCtx.piDurableDir, `${stale}.sqlite`);
-    expect(submissionsOfRun(dbPath, stale)).toHaveLength(0);
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("C7b: an incompatible admitted capability fails closed before SQLite opens", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const stale = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        ...defaultBinding(askContractSha),
+        version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+        workspaceReadSha256: "d".repeat(64),
+      },
+    });
+    const bodiesBefore = fake.bodies().length;
+    await handleCrafted(stale);
+    const stored = await readRun(stale, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("CAPABILITY_CONTRACT_MISMATCH");
+    expect(fake.bodies()).toHaveLength(bodiesBefore);
+    expect(existsSync(join(workerCtx.piDurableDir, `${stale}.sqlite`))).toBe(
+      false,
+    );
   });
 
   it("C8: a durably recorded native submission is recovered unreconfigured even when the instruction contract has since changed", async () => {
@@ -1567,7 +2025,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       documentTitle: "R2 lesson",
       block,
       conversationId: conversation.id,
-      committedAnswers: 0,
+      committedAnswers: [],
       ink: null,
       image: null,
       contextBlocks: [],
@@ -1953,8 +2411,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: docContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 1 },
     });
@@ -2030,11 +2489,1214 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(Number(draftRows[0]!["n"])).toBe(1);
   }, 60_000);
 
-  // ------------------------------------------------------------------
-  // D. Cross-account isolation
-  // ------------------------------------------------------------------
+  it("RB1: D2 configuration durably committed with NO submission — worker killed after the config commit; the restarted worker fingerprints the admitted capability, submits fresh, and keeps the config (no growth)", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB1A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB1B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { conversation, runId, dbPath } = await seedConversationTurn(
+      owner,
+      "RB1 question",
+    );
+    const binding = (await bindingOf(runId, owner))!;
+    expect(workspaceReadShaOf(binding)).toBe(workspaceReadCapabilitySha256);
+    expect(binding.instructionsSha256).toBe(askContractSha);
+    const personal = await personalInputOf(owner, binding);
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    const marker = join(
+      tmpdir(),
+      `lemma-p2d1-${suffix}-${randomUUID().slice(0, 8)}.cfg`,
+    );
+    const child = spawnConfigChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+      owner,
+      dbPath,
+      personal,
+      marker,
+    });
+    await waitFor(() => existsSync(marker), 30_000);
+    expect(submissionsOfRun(dbPath, runId)).toHaveLength(0);
+    expect(agentConfigCount(dbPath)).toBe(1);
+    await killChild(child);
+    await rm(marker, { force: true });
 
-  it("D1: two accounts each receive only their own personal context", async () => {
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb1-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB1 answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB1 answer.");
+    expect(stored.job_id).toBe(job!.id);
+    expect(stored.attempt).toBe(0);
+    expect(agentConfigCount(dbPath)).toBe(1);
+    await expect(bindingOf(runId, owner)).resolves.toEqual(binding);
+    const request = fake.bodies()[bodiesBefore]!;
+    expect(systemOf(request)).toContain(vA);
+    expect(systemOf(request)).not.toContain(vB);
+    expect(toolsOf(request)).toContain("get_personal_memory");
+    expect(toolsOf(request)).toContain("list_domains");
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+    expect(subs[0]!.request_id).toBe(runId);
+    const rows = await budgetRowsOf(runId, owner);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.operation).toBe("get_personal_memory");
+    expect(rows[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const detail = await getConversationDetail(
+      repo,
+      principalOf(owner),
+      conversation.id,
+    );
+    expect(detail?.turns).toHaveLength(1);
+  }, 120_000);
+
+  it("RB2: submission placed and the worker terminated before the first tool — the restarted worker reacquires the SAME submission, executes the read once, and the admitted context never leaks the newer memory", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB2A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB2B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath, document, block, conversation } =
+      await seedConversationTurn(owner, "RB2 question");
+
+    const binding = (await bindingOf(runId, owner))!;
+    expect(workspaceReadShaOf(binding)).toBe(workspaceReadCapabilitySha256);
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      { hang: true },
+      {
+        toolCalls: [
+          {
+            id: "rb2-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { hang: true },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+
+    const subs = submissionsOfRun(dbPath, runId);
+
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("placed");
+    expect(await budgetRowsOf(runId, owner)).toHaveLength(0);
+
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(0);
+
+    await killChild(child);
+
+    fake.releaseHung();
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+
+    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      id: job!.id,
+      retryCount: job!.retryCount,
+    });
+
+    let retryJob: FetchedJob | null = null;
+    await waitFor(async () => {
+      retryJob = await fetchOwnJob(runId);
+      return retryJob !== null;
+    }, 30_000);
+    expect(retryJob).not.toBeNull();
+    const retryChild = spawnWorkerChild({
+      runId,
+      jobId: retryJob!.id,
+      retryCount: retryJob!.retryCount,
+    });
+    await waitFor(
+      async () =>
+        fake.bodies().length >= bodiesBefore + 3 &&
+        toolResultRecordsOf(dbPath).length === 1,
+      30_000,
+    );
+    const retryRows = await budgetRowsOf(runId, owner);
+    expect(retryRows).toHaveLength(1);
+    expect(retryRows[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    expect((await readRun(runId, owner)).attempt).toBe(1);
+
+    const staleAttempt = spawnWorkerChild({
+      runId,
+      jobId: retryJob!.id,
+      retryCount: job!.retryCount,
+    });
+    const wrongJob = spawnWorkerChild({
+      runId,
+      jobId: randomUUID(),
+      retryCount: retryJob!.retryCount,
+    });
+    expect((await childExit(staleAttempt)).code).toBe(0);
+    expect((await childExit(wrongJob)).code).toBe(0);
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 3);
+    expect(submissionsOfRun(dbPath, runId)).toHaveLength(1);
+
+    await killChild(retryChild);
+
+    fake.releaseHung();
+
+    const unfinishedTurn = await createRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+      100,
+      10,
+      {
+        runType: "contextual_ask",
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+        question: "Start another turn before the prior submission is done.",
+        conversationId: conversation.id,
+      },
+    );
+    const unfinishedJob = await fetchOwnJob(unfinishedTurn.run.id);
+    expect(unfinishedJob).not.toBeNull();
+    const unfinishedChild = spawnWorkerChild({
+      runId: unfinishedTurn.run.id,
+      jobId: unfinishedJob!.id,
+      retryCount: unfinishedJob!.retryCount,
+    });
+    await waitFor(
+      () =>
+        unfinishedChild.exitCode !== null ||
+        unfinishedChild.signalCode !== null,
+      15_000,
+    );
+    expect(unfinishedChild.exitCode).toBe(0);
+
+    const unfinished = await readRun(unfinishedTurn.run.id, owner);
+    expect(unfinished.status).toBe("failed");
+    expect(unfinished.error_code).toBe("SESSION_INCONSISTENT");
+    expect(unfinished.output).toBeNull();
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 3);
+    expect(submissionsOfRun(dbPath, unfinishedTurn.run.id)).toHaveLength(0);
+    expect(submissionsOfRun(dbPath, runId)[0]!.status).toBe("placed");
+
+    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      id: retryJob!.id,
+      retryCount: retryJob!.retryCount,
+    });
+    let finalJob: FetchedJob | null = null;
+    await waitFor(async () => {
+      finalJob = await fetchOwnJob(runId);
+      return finalJob !== null;
+    }, 30_000);
+    expect(finalJob).not.toBeNull();
+    fake.setScript([{ text: "RB2 answer." }]);
+    const finalChild = spawnWorkerChild({
+      runId,
+      jobId: finalJob!.id,
+      retryCount: finalJob!.retryCount,
+    });
+    expect((await childExit(finalChild)).code).toBe(0);
+
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB2 answer.");
+    const subsAfter = submissionsOfRun(dbPath, runId);
+    expect(subsAfter).toHaveLength(1);
+    expect(subsAfter[0]!.id).toBe(subs[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 4);
+    for (const body of fake.bodies().slice(bodiesBefore)) {
+      expect(systemOf(body)).toContain(vA);
+      expect(systemOf(body)).not.toContain(vB);
+    }
+    const rows = await budgetRowsOf(runId, owner);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.task_id).toBe(retryRows[0]!.task_id);
+    expect(rows[0]!.operation).toBe("get_personal_memory");
+    expect(rows[0]!.owner_id).toBe(owner);
+    expect(rows[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const mid = await readRun(runId, owner);
+    expect(mid.job_id).toBe(job!.id);
+    expect(mid.attempt).toBe(2);
+  }, 120_000);
+
+  it("RB3a: read interrupted AFTER the PG reservation, BEFORE any result — the reservation row (result_bytes 0) survives the kill and the restarted run re-executes the same task identity exactly once", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB3AA-${randomUUID().slice(0, 8)}`;
+    const vB = `RB3AB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(
+      owner,
+      "RB3a question",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb3a-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB3a answer." },
+    ]);
+    const advisory = await trackedHeldClient();
+    await advisory.query("BEGIN");
+    await holdRunAdvisoryLock(advisory, runId);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(async () => (await childLockWaitCount()) > 0, 30_000);
+    const memory = await trackedHeldClient(true);
+    await memory.query("BEGIN");
+    await holdMemoryTableLock(memory);
+    await advisory.query("ROLLBACK");
+    await releaseHeld(advisory);
+    await waitFor(
+      async () => (await budgetRowsOf(runId, owner)).length === 1,
+      20_000,
+    );
+    const reserved = (await budgetRowsOf(runId, owner))[0]!;
+    expect(reserved.result_bytes).toBe(0);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(0);
+    await killChild(child);
+    await releaseHeld(memory);
+    const afterKill = await budgetRowsOf(runId, owner);
+    expect(afterKill).toHaveLength(1);
+    expect(afterKill[0]!.task_id).toBe(reserved.task_id);
+    expect(afterKill[0]!.result_bytes).toBe(0);
+    expect((await readRun(runId, owner)).status).toBe("running");
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB3a answer.");
+    const final = await budgetRowsOf(runId, owner);
+    expect(final).toHaveLength(1);
+    expect(final[0]!.task_id).toBe(reserved.task_id);
+    expect(final[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    const system = systemOf(fake.bodies()[bodiesBefore]!);
+    expect(system).toContain(vA);
+    expect(system).not.toContain(vB);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+  }, 120_000);
+
+  it("RB3b: read finished and counted in PG but its SQLite result was not yet durable when the worker died — the size survives, the restarted run records the same task identity once and commits the tool result", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB3BA-${randomUUID().slice(0, 8)}`;
+    const vB = `RB3BB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(
+      owner,
+      "RB3b question",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb3b-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB3b answer." },
+    ]);
+    const advisory = await trackedHeldClient();
+    await advisory.query("BEGIN");
+    await holdRunAdvisoryLock(advisory, runId);
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(async () => (await childLockWaitCount()) > 0, 30_000);
+    const memory = await trackedHeldClient(true);
+    await memory.query("BEGIN");
+    await holdMemoryTableLock(memory);
+    await advisory.query("ROLLBACK");
+    await releaseHeld(advisory);
+    await waitFor(
+      async () => (await budgetRowsOf(runId, owner)).length === 1,
+      20_000,
+    );
+    const reserved = (await budgetRowsOf(runId, owner))[0]!;
+    expect(reserved.result_bytes).toBe(0);
+    const sqliteWriter = new DatabaseSync(dbPath, { timeout: 5_000 });
+    try {
+      sqliteWriter.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      sqliteWriter.close();
+      throw error;
+    }
+    heldSqliteWriters.add(sqliteWriter);
+    await memory.query("ROLLBACK");
+    await releaseHeld(memory);
+    await waitFor(
+      async () =>
+        ((await budgetRowsOf(runId, owner))[0]?.result_bytes ?? 0) > 0,
+      20_000,
+    );
+    const sized = (await budgetRowsOf(runId, owner))[0]!;
+    expect(sized.result_bytes).toBeGreaterThan(0);
+    await killChild(child);
+    sqliteWriter.exec("ROLLBACK");
+    sqliteWriter.close();
+    heldSqliteWriters.delete(sqliteWriter);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(0);
+    expect((await budgetRowsOf(runId, owner))[0]!.task_id).toBe(sized.task_id);
+    expect((await readRun(runId, owner)).status).toBe("running");
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB3b answer.");
+    const final = await budgetRowsOf(runId, owner);
+    expect(final).toHaveLength(1);
+    expect(final[0]!.task_id).toBe(sized.task_id);
+    expect(final[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(1);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+  }, 120_000);
+
+  it("RB4: two durable tool results, next inference interrupted — the restarted worker reuses BOTH recorded results (same task identities, no re-execution) and only the next inference is re-sent", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB4A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB4B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(owner, "RB4 question");
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb4-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+          {
+            id: "rb4-graph",
+            name: "search_graph",
+            arguments: { kind: "concept", q: "Fourier" },
+          },
+        ],
+      },
+      { hang: true },
+      { text: "RB4 answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 2);
+    const durable = await budgetRowsOf(runId, owner);
+    expect(durable).toHaveLength(2);
+    for (const row of durable) expect(row.result_bytes).toBeGreaterThan(0);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(2);
+    const taskIds = durable.map((row) => row.task_id).sort();
+    await killChild(child);
+    fake.releaseHung();
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB4 answer.");
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(2);
+    expect(toolResultTextOf(dbPath)).toContain(vA);
+    expect(toolResultTextOf(dbPath)).not.toContain(vB);
+    const final = await budgetRowsOf(runId, owner);
+    expect(final).toHaveLength(2);
+    expect(final.map((row) => row.task_id).sort()).toEqual(taskIds);
+    expect(fake.bodies().length).toBe(bodiesBefore + 3);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+  }, 120_000);
+
+  it("keeps the eight native tool-response round limit after process restart", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB4L-A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB4L-B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(
+      owner,
+      "RB4-limit question",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    const readTool = (id: string) => ({
+      id,
+      name: "get_personal_memory",
+      arguments: { mode: "current", kind: "user" },
+    });
+    fake.setScript([
+      ...Array.from({ length: 8 }, (_, index) => ({
+        toolCalls: [readTool(`rb4-limit-${index}`)],
+      })),
+      { hang: true, toolCalls: [readTool("rb4-limit-ninth")] },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 9);
+    const rowsBefore = await budgetRowsOf(runId, owner);
+    expect(rowsBefore).toHaveLength(8);
+    expect(rowsBefore.every((row) => row.result_bytes > 0)).toBe(true);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(8);
+    expect(submissionsOfRun(dbPath, runId)[0]!.status).toBe("placed");
+    await killChild(child);
+    fake.releaseHung();
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    fake.setScript([{ toolCalls: [readTool("rb4-limit-recovered-ninth")] }]);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("PROVIDER_ERROR");
+    expect(stored.output).toBeNull();
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 10);
+    const recoveredRequest = fake.bodies()[bodiesBefore + 9]!;
+    expect(systemOf(recoveredRequest)).toContain(vA);
+    expect(systemOf(recoveredRequest)).not.toContain(vB);
+    expect(
+      (recoveredRequest["messages"] as { role: string }[]).filter(
+        ({ role }) => role === "tool",
+      ),
+    ).toHaveLength(8);
+    expect(toolResultTextOf(dbPath)).toContain(vA);
+    expect(toolResultTextOf(dbPath)).not.toContain(vB);
+    expect(await budgetRowsOf(runId, owner)).toEqual(rowsBefore);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(9);
+    expect(toolResultTextOf(dbPath)).toContain("EXECUTION_BUDGET_EXHAUSTED");
+    expect(await answerCount(runId, owner)).toBe(0);
+  }, 120_000);
+
+  it("cancels a tool-enabled worker when its owner is disabled during a native read", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setMemory(owner, "user", "Profile active before the read.", 0);
+    const { runId, dbPath } = await seedConversationTurn(
+      owner,
+      "Disable me during the read.",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "disabled-owner-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "This answer must not be published." },
+    ]);
+
+    const advisory = await trackedHeldClient();
+    await advisory.query("BEGIN");
+    await holdRunAdvisoryLock(advisory, runId);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(async () => (await childLockWaitCount()) > 0);
+    const memory = await trackedHeldClient(true);
+    await memory.query("BEGIN");
+    await holdMemoryTableLock(memory);
+    await advisory.query("ROLLBACK");
+    await releaseHeld(advisory);
+    await waitFor(async () => (await budgetRowsOf(runId, owner)).length === 1);
+    expect((await budgetRowsOf(runId, owner))[0]!.result_bytes).toBe(0);
+
+    const settle = await trackedHeldClient();
+    await settle.query("BEGIN");
+    await holdJobRowLock(settle, job!.id);
+    await databaseSuperClient!.query(
+      `UPDATE public."user" SET banned = true WHERE id = $1`,
+      [owner],
+    );
+    await memory.query("ROLLBACK");
+    await releaseHeld(memory);
+    await waitFor(
+      async () =>
+        (await readRun(runId, owner)).status === "cancellation_requested",
+    );
+    await waitFor(async () => (await childLockWaitCount()) > 0);
+    await killChild(child);
+    await releaseHeld(settle);
+
+    await databaseSuperClient!.query(
+      `UPDATE public."user" SET banned = false WHERE id = $1`,
+      [owner],
+    );
+    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      id: job!.id,
+      retryCount: job!.retryCount,
+    });
+    let retryJob: FetchedJob | null = null;
+    await waitFor(async () => {
+      retryJob = await fetchOwnJob(runId);
+      return retryJob !== null;
+    });
+    expect(retryJob).not.toBeNull();
+    const retryChild = spawnWorkerChild({
+      runId,
+      jobId: retryJob!.id,
+      retryCount: retryJob!.retryCount,
+    });
+    expect((await childExit(retryChild)).code).toBe(0);
+
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("cancelled");
+    expect(stored.output).toBeNull();
+    expect(stored.error_code).toBeNull();
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 1);
+    expect((await budgetRowsOf(runId, owner))[0]!.result_bytes).toBe(0);
+    expect(await answerCount(runId, owner)).toBe(0);
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 1);
+    const usage = await asApp(
+      `SELECT count(*)::int AS n FROM app.usage_events WHERE run_id = '${runId}'`,
+      { "app.principal_id": owner },
+    );
+    expect(Number(usage[0]!["n"])).toBe(0);
+    expect(submissionsOfRun(dbPath, runId)[0]!.status).not.toBe("done");
+  }, 120_000);
+
+  it("preserves RUN_TIMEOUT when the deadline expires during a native read", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    await setMemory(owner, "user", "Profile active before the read.", 0);
+    const { runId, dbPath } = await seedConversationTurn(
+      owner,
+      "The run deadline expires during this read.",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "expired-owner-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "This answer must not be published." },
+    ]);
+
+    fake.setHang(true);
+    const bodiesBefore = fake.bodies().length;
+    const handling = handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 1);
+    const memory = await trackedHeldClient(true);
+    await memory.query("BEGIN");
+    await holdMemoryTableLock(memory);
+    fake.setHang(false);
+    fake.releaseHung();
+    await waitFor(async () => (await budgetRowsOf(runId, owner)).length === 1);
+    await asApp(
+      `UPDATE app.agent_runs
+       SET deadline_at = now() - interval '1 second'
+       WHERE id = $1`,
+      { "app.principal_id": owner },
+      [runId],
+    );
+    await memory.query("ROLLBACK");
+    await releaseHeld(memory);
+    await handling;
+
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("RUN_TIMEOUT");
+    expect(stored.output).toBeNull();
+    expect(fake.bodies()).toHaveLength(bodiesBefore + 1);
+    expect((await budgetRowsOf(runId, owner))[0]!.result_bytes).toBe(0);
+    expect(await answerCount(runId, owner)).toBe(0);
+    expect(submissionsOfRun(dbPath, runId)[0]!.status).not.toBe("done");
+  }, 120_000);
+
+  it("RB5: final native answer durable but PostgreSQL publication absent — the restarted worker replays the recorded answer with ZERO new provider calls and publishes once", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB5A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB5B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(owner, "RB5 question");
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb5-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { hang: true, text: "RB5 answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 2);
+    const settle = await trackedHeldClient();
+    await settle.query("BEGIN");
+    await holdJobRowLock(settle, job!.id);
+    fake.releaseHung();
+    await waitFor(async () => (await childLockWaitCount()) > 0, 30_000);
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+    await killChild(child);
+    await releaseHeld(settle);
+    const mid = await readRun(runId, owner);
+    expect(mid.status).toBe("running");
+    expect(mid.output).toBeNull();
+    expect(mid.job_id).toBe(job!.id);
+    expect(mid.attempt).toBe(0);
+    expect(await answerCount(runId, owner)).toBe(0);
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB5 answer.");
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    expect(await answerCount(runId, owner)).toBe(1);
+    expect(await budgetRowsOf(runId, owner)).toHaveLength(1);
+    const usage = (
+      await asApp(
+        `SELECT count(*)::int AS n FROM app.usage_events WHERE run_id = '${runId}'`,
+        { "app.principal_id": owner },
+      )
+    )[0]!["n"];
+    expect(Number(usage)).toBe(1);
+  }, 120_000);
+
+  it("RB5-doc: document generation — final native draft durable but the PG draft row absent; the restarted worker publishes exactly one draft with no new provider call", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB5DA-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { run } = await createRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+      100,
+      10,
+      { runType: "document_generation", prompt: "Explain energy conservation" },
+    );
+    const binding = await bindingOf(run.id, owner);
+    expect(workspaceReadShaOf(binding)).toBe(workspaceReadCapabilitySha256);
+    const dbPath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb5d-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      {
+        hang: true,
+        text: JSON.stringify({
+          version: 1,
+          title: "Energy conservation",
+          summary: "Energy is conserved as it changes form.",
+          blocks: [
+            { type: "heading", level: 2, text: "The principle" },
+            {
+              type: "paragraph",
+              text: "Total energy remains constant in a closed system.",
+            },
+            { type: "equation", latex: "E_{total}=constant" },
+          ],
+        }),
+      },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId: run.id,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 2);
+    const settle = await trackedHeldClient();
+    await settle.query("BEGIN");
+    await holdJobRowLock(settle, job!.id);
+    fake.releaseHung();
+    await waitFor(async () => (await childLockWaitCount()) > 0, 30_000);
+    const subs = submissionsOfRun(dbPath, run.id);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+    await killChild(child);
+    await releaseHeld(settle);
+    expect((await readRun(run.id, owner)).status).toBe("running");
+    expect(Number((await docDraftRows(owner))[0]!["n"])).toBe(0);
+
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect((await readRun(run.id, owner)).status).toBe("succeeded");
+    expect(Number((await docDraftRows(owner))[0]!["n"])).toBe(1);
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    expect(await budgetRowsOf(run.id, owner)).toHaveLength(1);
+  }, 120_000);
+
+  it("RB2-ask: standalone Ask — submission placed and the worker killed before the first tool; the restarted worker resumes through the already-placed submission, executes the read once and commits one answer", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB2AA-${randomUUID().slice(0, 8)}`;
+    const vB = `RB2AB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const { run } = await askTurn(
+      owner,
+      document,
+      block.id,
+      "RB2-ask question",
+    );
+    const binding = (await bindingOf(run.id, owner))!;
+    expect(workspaceReadShaOf(binding)).toBe(workspaceReadCapabilitySha256);
+    const dbPath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      { hang: true },
+      {
+        toolCalls: [
+          {
+            id: "rb2a-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB2-ask answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId: run.id,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    const subs = submissionsOfRun(dbPath, run.id);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("placed");
+    await killChild(child);
+    fake.releaseHung();
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(run.id, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB2-ask answer.");
+    const subsAfter = submissionsOfRun(dbPath, run.id);
+    expect(subsAfter).toHaveLength(1);
+    expect(subsAfter[0]!.id).toBe(subs[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+    expect(systemOf(fake.bodies()[bodiesBefore]!)).toContain(vA);
+    expect(systemOf(fake.bodies()[bodiesBefore]!)).not.toContain(vB);
+    expect(systemOf(fake.bodies()[bodiesBefore + 1]!)).toContain(vA);
+    expect(systemOf(fake.bodies()[bodiesBefore + 1]!)).not.toContain(vB);
+    const rows = await budgetRowsOf(run.id, owner);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+  }, 120_000);
+
+  it("RB2-doc: document generation — submission placed and the worker killed before the first tool; the restarted worker resumes the SAME submission, executes the read once and publishes exactly one draft", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB2DA-${randomUUID().slice(0, 8)}`;
+    const vB = `RB2DB-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { run } = await createRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      5,
+      100,
+      10,
+      { runType: "document_generation", prompt: "Explain energy conservation" },
+    );
+    const binding = await bindingOf(run.id, owner);
+    expect(workspaceReadShaOf(binding)).toBe(workspaceReadCapabilitySha256);
+    const dbPath = join(workerCtx.piDurableDir, `${run.id}.sqlite`);
+    const job = await fetchOwnJob(run.id);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      { hang: true },
+      {
+        toolCalls: [
+          {
+            id: "rb2d-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      {
+        text: JSON.stringify({
+          version: 1,
+          title: "Energy conservation",
+          summary: "Energy is conserved as it changes form.",
+          blocks: [
+            { type: "heading", level: 2, text: "The principle" },
+            {
+              type: "paragraph",
+              text: "Total energy remains constant in a closed system.",
+            },
+            { type: "equation", latex: "E_{total}=constant" },
+          ],
+        }),
+      },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId: run.id,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length > bodiesBefore);
+    const subs = submissionsOfRun(dbPath, run.id);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("placed");
+    expect(await budgetRowsOf(run.id, owner)).toHaveLength(0);
+    expect(Number((await docDraftRows(owner))[0]!["n"])).toBe(0);
+    await killChild(child);
+    fake.releaseHung();
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    expect((await readRun(run.id, owner)).status).toBe("succeeded");
+    const subsAfter = submissionsOfRun(dbPath, run.id);
+    expect(subsAfter).toHaveLength(1);
+    expect(subsAfter[0]!.id).toBe(subs[0]!.id);
+    expect(subsAfter[0]!.status).toBe("done");
+    expect(systemOf(fake.bodies()[bodiesBefore]!)).toContain(vA);
+    expect(systemOf(fake.bodies()[bodiesBefore]!)).not.toContain(vB);
+    expect(systemOf(fake.bodies()[bodiesBefore + 1]!)).toContain(vA);
+    expect(systemOf(fake.bodies()[bodiesBefore + 1]!)).not.toContain(vB);
+    const rows = await budgetRowsOf(run.id, owner);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.result_bytes).toBeGreaterThan(0);
+    expect(toolResultTextOf(dbPath)).toContain(vB);
+    expect(Number((await docDraftRows(owner))[0]!["n"])).toBe(1);
+  }, 120_000);
+
+  it("RB6: terminal publication followed by restart/redelivery — no second publication, no re-execution, and the conversation still accepts a follow-up turn with fresh context", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB6A-${randomUUID().slice(0, 8)}`;
+    const vB = `RB6B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { conversation, document, block, runId } = await seedConversationTurn(
+      owner,
+      "RB6 question",
+    );
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb6-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB6 answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    const exit = childExit(child);
+    const outcome = await exit;
+    expect(outcome.code).toBe(0);
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB6 answer.");
+    expect(await answerCount(runId, owner)).toBe(1);
+    expect(await budgetRowsOf(runId, owner)).toHaveLength(1);
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+
+    for (const retryCount of [job!.retryCount, job!.retryCount + 1]) {
+      const replay = spawnWorkerChild({
+        runId,
+        jobId: job!.id,
+        retryCount,
+      });
+      expect((await childExit(replay)).code).toBe(0);
+    }
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    expect((await readRun(runId, owner)).output?.text).toBe(
+      stored.output?.text,
+    );
+    expect(await answerCount(runId, owner)).toBe(1);
+    expect(await budgetRowsOf(runId, owner)).toHaveLength(1);
+
+    await setMemory(owner, "user", `Marker ${vB}`, 1);
+    const followUp = await askTurn(
+      owner,
+      document,
+      block.id,
+      "RB6 follow-up question",
+      conversation.id,
+    );
+    const binding2 = await bindingOf(followUp.run.id, owner);
+    expect(binding2!.user).toEqual({ revision: 2 });
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb6f-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { text: "RB6 follow-up answer." },
+    ]);
+    const followBodies = fake.bodies().length;
+    await handleOwn(followUp.run.id);
+    expect((await readRun(followUp.run.id, owner)).status).toBe("succeeded");
+    const followSystem = systemOf(fake.bodies()[followBodies]!);
+    expect(followSystem).toContain(vB);
+    expect(followSystem).not.toContain(vA);
+    const request = fake.bodies()[followBodies]!;
+    expect(userMessagesOf(request)).toHaveLength(2);
+    const detail = await getConversationDetail(
+      repo,
+      principalOf(owner),
+      conversation.id,
+    );
+    expect(detail?.turns).toHaveLength(2);
+    expect(await answerCount(runId, owner)).toBe(1);
+    expect(await answerCount(followUp.run.id, owner)).toBe(1);
+  }, 120_000);
+
+  it("RB7: matched PostgreSQL + Pi SQLite backup/restore — the workscape-read counters and the native store are backed up together, both are lost, both are restored from the artifacts, and the SAME run/task/result resumes with one publication", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `RB7A-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const { runId, dbPath } = await seedConversationTurn(owner, "RB7 question");
+    const job = await fetchOwnJob(runId);
+    expect(job).not.toBeNull();
+    fake.setScript([
+      {
+        toolCalls: [
+          {
+            id: "rb7-memory",
+            name: "get_personal_memory",
+            arguments: { mode: "current", kind: "user" },
+          },
+        ],
+      },
+      { hang: true, text: "RB7 answer." },
+    ]);
+    const bodiesBefore = fake.bodies().length;
+    const child = spawnWorkerChild({
+      runId,
+      jobId: job!.id,
+      retryCount: job!.retryCount,
+    });
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 2);
+    const settle = await trackedHeldClient();
+    await settle.query("BEGIN");
+    await holdJobRowLock(settle, job!.id);
+    fake.releaseHung();
+    await waitFor(async () => (await childLockWaitCount()) > 0, 30_000);
+    expect((await submissionsOfRun(dbPath, runId))[0]!.status).toBe("done");
+    await killChild(child);
+    await releaseHeld(settle);
+    expect((await readRun(runId, owner)).status).toBe("running");
+    const snapshot = await budgetRowsOf(runId, owner);
+    expect(snapshot).toHaveLength(1);
+    expect(snapshot[0]!.result_bytes).toBeGreaterThan(0);
+    expect(await answerCount(runId, owner)).toBe(0);
+
+    const checkpoint = new DatabaseSync(dbPath, { timeout: 5_000 });
+    checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    checkpoint.close();
+    const backupPath = `${dbPath}.rb7bak`;
+    await copyFile(dbPath, backupPath);
+    const admin = await trackedHeldClient(true);
+    await admin.query(
+      `SELECT set_config('app.principal_id', '${owner}', false)`,
+    );
+    await admin.query(
+      `SELECT set_config('app.principal_role', 'learner', false)`,
+    );
+    await admin.query(
+      `DROP TABLE IF EXISTS app.workspace_read_tool_calls_rb7bak`,
+    );
+    await admin.query(
+      `CREATE TABLE app.workspace_read_tool_calls_rb7bak AS
+       SELECT owner_id, run_id, task_id, operation, result_bytes, created_at
+       FROM app.workspace_read_tool_calls WHERE run_id = '${runId}'`,
+    );
+
+    await admin.query(
+      `DELETE FROM app.workspace_read_tool_calls WHERE run_id = '${runId}'`,
+    );
+    await rm(dbPath, { force: true });
+    await rm(`${dbPath}-wal`, { force: true });
+    await rm(`${dbPath}-shm`, { force: true });
+    expect(await budgetRowsOf(runId, owner)).toHaveLength(0);
+    expect(existsSync(dbPath)).toBe(false);
+
+    await admin.query(
+      `INSERT INTO app.workspace_read_tool_calls
+         (owner_id, run_id, task_id, operation, result_bytes, created_at)
+       SELECT owner_id, run_id, task_id, operation, result_bytes, created_at
+       FROM app.workspace_read_tool_calls_rb7bak`,
+    );
+    await copyFile(backupPath, dbPath);
+    await rm(backupPath, { force: true });
+    expect(await budgetRowsOf(runId, owner)).toEqual(snapshot);
+
+    await handleDiagnosticJob(
+      workerCtx,
+      pseudoJob(job!),
+      new AbortController().signal,
+    );
+    const stored = await readRun(runId, owner);
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("RB7 answer.");
+    expect(await budgetRowsOf(runId, owner)).toEqual(snapshot);
+    expect(toolResultRecordsOf(dbPath)).toHaveLength(1);
+    expect(toolResultTextOf(dbPath)).toContain(vA);
+    const subs = submissionsOfRun(dbPath, runId);
+    expect(subs).toHaveLength(1);
+    expect(subs[0]!.status).toBe("done");
+    expect(fake.bodies().length).toBe(bodiesBefore + 2);
+    expect(await answerCount(runId, owner)).toBe(1);
+    const usage = (
+      await asApp(
+        `SELECT count(*)::int AS n FROM app.usage_events WHERE run_id = '${runId}'`,
+        { "app.principal_id": owner },
+      )
+    )[0]!["n"];
+    expect(Number(usage)).toBe(1);
+  }, 120_000);
+
+  it("runs concurrent native read-tool calls for different owners without cross-disclosure", async () => {
     const ownerA = ownerId();
     const ownerB = ownerId();
     await createUser(ownerA);
@@ -2049,18 +3711,127 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const blockB = docB.ast.blocks.find((b) => b.type === "paragraph")!;
 
     const bodiesBefore = fake.bodies().length;
-    const runA = await askTurn(ownerA, docA, blockA.id, "A question");
-    const runB = await askTurn(ownerB, docB, blockB.id, "B question");
-    await handleOwn(runA.run.id);
-    await handleOwn(runB.run.id);
+    const runA = await askTurn(
+      ownerA,
+      docA,
+      blockA.id,
+      "A concurrent question",
+    );
+    const runB = await askTurn(
+      ownerB,
+      docB,
+      blockB.id,
+      "B concurrent question",
+    );
+    const bindingA = await bindingOf(runA.run.id, ownerA);
+    const bindingB = await bindingOf(runB.run.id, ownerB);
+    expect(workspaceReadShaOf(bindingA)).toBe(workspaceReadCapabilitySha256);
+    expect(workspaceReadShaOf(bindingB)).toBe(workspaceReadCapabilitySha256);
+
+    const readTool = (id: string, args: Record<string, unknown>) => ({
+      id,
+      name: "get_personal_memory",
+      arguments: args,
+    });
+    fake.setScript([
+      {
+        hang: true,
+        toolCalls: [
+          readTool("owner-a-memory", {
+            mode: "current",
+            kind: "user",
+            ownerId: ownerB,
+          }),
+        ],
+      },
+      {
+        hang: true,
+        toolCalls: [
+          readTool("owner-b-missing-memory", {
+            mode: "revision",
+            kind: "user",
+            revision: 999_999,
+          }),
+        ],
+      },
+      { text: "A concurrent answer." },
+      { text: "B concurrent answer." },
+    ]);
+    const first = handleOwn(runA.run.id);
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 1);
+    const second = handleOwn(runB.run.id);
+    await waitFor(() => fake.bodies().length >= bodiesBefore + 2);
+    fake.releaseHung();
+    await Promise.all([first, second]);
+
     expect((await readRun(runA.run.id, ownerA)).status).toBe("succeeded");
     expect((await readRun(runB.run.id, ownerB)).status).toBe("succeeded");
-    const systemA = systemOf(fake.bodies()[bodiesBefore]!);
-    const systemB = systemOf(fake.bodies()[bodiesBefore + 1]!);
-    expect(systemA).toContain(markerA);
-    expect(systemA).not.toContain(markerB);
-    expect(systemB).toContain(markerB);
-    expect(systemB).not.toContain(markerA);
+    const requests = fake.bodies().slice(bodiesBefore);
+    expect(requests).toHaveLength(4);
+    for (const { question, ownMarker, foreignMarker, errorCode } of [
+      {
+        question: "A concurrent question",
+        ownMarker: markerA,
+        foreignMarker: markerB,
+        errorCode: "INVALID_INPUT",
+      },
+      {
+        question: "B concurrent question",
+        ownMarker: markerB,
+        foreignMarker: markerA,
+        errorCode: "NOT_FOUND",
+      },
+    ]) {
+      const initialRequest = requests.find(
+        (body) =>
+          userMessagesOf(body).some((message) => message.includes(question)) &&
+          !(body["messages"] as { role: string }[]).some(
+            (message) => message.role === "tool",
+          ),
+      );
+      expect(initialRequest).toBeDefined();
+      expect(systemOf(initialRequest!)).toContain(ownMarker);
+      expect(systemOf(initialRequest!)).not.toContain(foreignMarker);
+      const toolRequest = requests.find(
+        (body) =>
+          userMessagesOf(body).some((message) => message.includes(question)) &&
+          (body["messages"] as { role: string }[]).some(
+            (message) => message.role === "tool",
+          ),
+      );
+      expect(toolRequest).toBeDefined();
+      const messages = toolRequest!["messages"] as {
+        role: string;
+        content?: unknown;
+      }[];
+      const toolResults = JSON.stringify(
+        messages.filter((message) => message.role === "tool"),
+      );
+      expect(toolResults).not.toContain(foreignMarker);
+      expect(toolResults).toContain(errorCode);
+    }
+    const modelInputs = requests.map((body) =>
+      JSON.stringify(body["messages"]),
+    );
+    expect(modelInputs.some((input) => input.includes(markerA))).toBe(true);
+    expect(modelInputs.some((input) => input.includes(markerB))).toBe(true);
+    expect(
+      modelInputs.every(
+        (input) => !input.includes(markerA) || !input.includes(markerB),
+      ),
+    ).toBe(true);
+    const rowsA = await budgetRowsOf(runA.run.id, ownerA);
+    const rowsB = await budgetRowsOf(runB.run.id, ownerB);
+    expect(rowsA).toHaveLength(1);
+    expect(rowsA[0]!.result_bytes).toBeGreaterThan(0);
+    expect(rowsB).toHaveLength(1);
+    expect(rowsB[0]!.result_bytes).toBeGreaterThan(0);
+    expect((await readRun(runA.run.id, ownerA)).output?.text).toBe(
+      "A concurrent answer.",
+    );
+    expect((await readRun(runB.run.id, ownerB)).output?.text).toBe(
+      "B concurrent answer.",
+    );
   });
 
   it("D2/D3: a foreign owner's revision is unresolvable, and admin principals cannot resolve learner memory", async () => {

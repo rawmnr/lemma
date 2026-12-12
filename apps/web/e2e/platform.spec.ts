@@ -120,6 +120,7 @@ test.describe("platform end-to-end", () => {
         .selectOption({ label: providerName });
       await modelForm.getByPlaceholder("Display name").fill(modelName);
       await modelForm.getByPlaceholder("Model ID").fill("lemma-fake-model");
+      await modelForm.getByLabel("tools").check();
       await modelForm.getByRole("button", { name: "Register model" }).click();
       await expect(page.getByText(modelName)).toBeVisible();
       await page.getByRole("button", { name: "Providers" }).click();
