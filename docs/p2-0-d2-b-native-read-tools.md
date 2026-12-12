@@ -62,8 +62,12 @@ The serialized full server regression completed **483/484 tests**. One unrelated
 
 These are mandatory qualification gaps. In particular, the D2-specific interrupted tool-execution and recorded-result recovery semantics have not been established by killing a real worker process at those points. No terminal-redelivery or tool-free D1 test is presented as proof of those boundaries.
 
+## Independent review
+
+The independent standards review found a full-history Pi submission scan on every tutoring turn. The worker now looks up the submission by stable root conversation ID and admitted run ID. The comment review found duplicate reconciliation narration; both copies were removed. The D2 process-termination gaps remain open and are not represented as code fixes.
+
 ## Remaining gates and D3 handoff
 
-The full local suite is not green: one existing server lifecycle timeout and five Playwright failures are recorded above. The 10k graph/mastery scale and backup/restore tests passed in the serialized server run. Final review remediation and CI on the exact pushed HEAD remain pending. Real-provider qualification remains pending; no device validation was performed or is claimed. Provider usage metadata currently has the undercount described above. Cancellation, disabled-account, stale-attempt, malicious-argument, and two-owner protections have focused/source and D1/D2-A evidence, but are not yet all exercised end-to-end through a process-killed D2 worker.
+The full local suite is not green: one existing server lifecycle timeout and five Playwright failures are recorded above. The 10k graph/mastery scale and backup/restore tests passed in the serialized server run. Review findings are remediated. CI on the final pushed HEAD remains pending. Real-provider qualification remains pending; no device validation was performed or is claimed. Provider usage metadata currently has the undercount described above. Cancellation, disabled-account, stale-attempt, malicious-argument, and two-owner protections have focused/source and D1/D2-A evidence, but are not yet all exercised end-to-end through a process-killed D2 worker.
 
 **D3 is not started and is not authorized by this increment.** Do not add mutations, mastery/evidence writes, memory enrichment, reflection, onboarding, embeddings/RAG, MCP, subagents, or orchestration as part of D2-B.
