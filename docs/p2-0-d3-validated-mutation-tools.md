@@ -1,6 +1,6 @@
 # P2.0-D3 — Validated mutation tools
 
-Status: `P2_0_D3_SOFTWARE_QUALIFICATION_PENDING` (branch `p2/validated-mutation-tools`, PR #35 open, not merged; maintainer review remediation in progress — see §6 for the recovery matrix and integrity regressions).
+Status: `P2_0_D3_SOFTWARE_READY` (branch `p2/validated-mutation-tools`, PR #35 open, not merged; maintainer review remediation applied and re-qualified — final HEAD `76552ba`, CI run 49029624818 green on both jobs; see §6 for the recovery matrix and integrity regressions).
 
 ## 1. Goal and scope
 
@@ -75,7 +75,7 @@ Real PostgreSQL 18 (migrations 0001–0017), actual Pi Durable SQLite, the produ
   - **M6** interruption inside the fenced PostgreSQL business publication before commit (child aborts via `onPublicationFence`): the whole transaction rolls back — run not terminal, proposal still `staged`, zero graph/evidence/mastery/memory mutations and no `graph_operations` rows — and recovery redelivery then publishes exactly once.
   - **M7** successful PostgreSQL commit followed by worker redelivery: no duplicate publication, observations, revisions, relations, idempotency records or ledger rows.
 - **Staging atomicity unit checks**: a budget-refused staging settles `rejected` in one transaction and replays deterministically (same rejected receipt, never `staged`); an oversized (schema-valid, >16 KiB canonical) rejected plan persists only the `{redacted:true}` marker plus identity/hash/receipt.
-- **Regression**: full repository suite against real PostgreSQL on the exact final PR HEAD `c6a00d6` in [CI run 49029170229](https://github.com/rawmnr/lemma/actions/runs/49029170229) — `checks` job green (EOL, prettier, eslint, typecheck; server/contracts/web suites with real PostgreSQL) and `deployment-and-browser` job green (Playwright + clean-database dump/restore). D1 context binding, all twelve D2-A reads, D2-B recovery (RB1–RB7), native lineage, multimodal and usage accounting suites pass unchanged; D3 now totals 28 server tests (27 real-PostgreSQL integration — including the M1–M7 child-process boundaries and the tamper/atomicity checks — plus 1 native Pi test).
+- **Regression**: full repository suite against real PostgreSQL on the exact final PR HEAD `76552ba` in [CI run 49029624818](https://github.com/rawmnr/lemma/actions/runs/49029624818) — `checks` job green (EOL, prettier, eslint, typecheck; server/contracts/web suites with real PostgreSQL) and `deployment-and-browser` job green (Playwright + clean-database dump/restore). D1 context binding, all twelve D2-A reads, D2-B recovery (RB1–RB7), native lineage, multimodal and usage accounting suites pass unchanged; D3 now totals 28 server tests (27 real-PostgreSQL integration — including the M1–M7 child-process boundaries and the tamper/atomicity checks — plus 1 native Pi test).
 
 ## 7. Remaining limitations and D4 handoff
 
