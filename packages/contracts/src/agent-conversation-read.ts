@@ -93,13 +93,11 @@ export const agentListConversationsResultSchema = z.strictObject({
  * One committed tutor message: `question` always, `answer` only for the
  * turn's own succeeded run (an answer row of a failed, cancelled, stale or
  * foreign run never appears). `text` is null exactly when `omitted` explains
- * why the content is absent: a message whose text alone would overflow the
- * page budget is omitted explicitly ("too_large"), never truncated or
- * dropped; when the whole page's serialized JSON would exceed
- * MAX_AGENT_READ_RESULT_BYTES, content may be replaced by an explicit
- * "budget" omission when that marker fits; otherwise the page stops before
- * the message and `next` continues from the last delivered message.
- * Pagination never silently discards a message.
+ * why the content is absent: a message that cannot fit into an otherwise
+ * empty page is omitted explicitly ("too_large"), never truncated or
+ * dropped. A complete message that fits alone but not in the remaining page
+ * is returned on the next page. The omitted content remains durably stored,
+ * but D2-A has no direct content-continuation operation.
  */
 export const agentTutorMessageSchema = z
   .strictObject({
@@ -112,7 +110,7 @@ export const agentTutorMessageSchema = z
     errorCode: z.string().max(80).nullable(),
     createdAt: z.iso.datetime(),
     text: z.string().max(MAX_AGENT_CONVERSATION_MESSAGE_TEXT).nullable(),
-    omitted: z.enum(["too_large", "budget"]).nullable(),
+    omitted: z.literal("too_large").nullable(),
   })
   .superRefine((message, ctx) => {
     if ((message.omitted === null) !== (message.text !== null)) {

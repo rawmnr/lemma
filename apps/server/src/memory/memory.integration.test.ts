@@ -14,6 +14,7 @@ import {
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
+import { ApiError } from "../http/errors.js";
 import * as authSchema from "../db/auth-schema.js";
 import * as domainSchema from "../db/domain-schema.js";
 import { createDb, createPool } from "../db/pool.js";
@@ -1220,6 +1221,269 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       expect(unauthenticated.headers.get("cache-control")).toBe("no-store");
     } finally {
       currentSession = { id: ownerId, role: "learner" };
+    }
+  });
+
+  it("pins and reconstructs full Unicode memory revisions across intervening edits", async () => {
+    const principal = principalOf(ownerId);
+    const db = memoryRepo.db;
+    const repo = { db };
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const read = async (input: unknown) => {
+      const result = await handlers.getPersonalMemory(input);
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      return result.data;
+    };
+    for (const [kind, pages] of [
+      ["user", ["a".repeat(4_000), "漢".repeat(4_000), "𝛑🧪".repeat(2_000)]],
+      ["soul", ["a漢𝛑🧪".repeat(1_000)]],
+    ] as const) {
+      const content = pages.join("");
+      const current = await getPersonalMemoryDocument(repo, principal, kind);
+      const { revision } = await updatePersonalMemoryDocument(
+        repo,
+        principal,
+        kind,
+        learnerUpdate(content, current.revision),
+      );
+      const first = await read({ mode: "current", kind });
+      expect(first).toMatchObject({
+        content: pages[0],
+        revision,
+        offset: 0,
+        contentLength: pages.length * 4_000,
+        nextOffset: pages.length === 1 ? null : 4_000,
+      });
+      const minimum = await read({
+        mode: "revision",
+        kind,
+        revision,
+        limit: 1,
+      });
+      expect(minimum).toMatchObject({
+        content: "a",
+        offset: 0,
+        nextOffset: 1,
+        revision,
+      });
+      await expect(
+        handlers.getPersonalMemory({
+          mode: "revision",
+          kind,
+          revision,
+          limit: 4_001,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
+      await updatePersonalMemoryDocument(
+        repo,
+        principal,
+        kind,
+        learnerUpdate("Intervening edit.", revision),
+      );
+      let page = first;
+      let reconstructed = first.content;
+      for (let index = 1; index < pages.length; index++) {
+        page = await read({
+          mode: "revision",
+          kind,
+          revision,
+          offset: page.nextOffset,
+          limit: 4_000,
+        });
+        expect(page).toMatchObject({
+          content: pages[index],
+          offset: index * 4_000,
+          revision,
+        });
+        reconstructed += page.content;
+      }
+      expect(page.nextOffset).toBeNull();
+      expect(reconstructed).toBe(content);
+    }
+  });
+
+  it("returns bounded input errors before any database query", async () => {
+    let statements = 0;
+    const db = drizzle(appPool, {
+      schema: { ...domainSchema, ...authSchema },
+      logger: {
+        logQuery: () => {
+          statements++;
+        },
+      },
+    }) as AppDb;
+    const rejectedDb = {
+      transaction: async () => {
+        throw new ApiError(
+          400,
+          "INVALID_INPUT",
+          `SELECT private_internal_value ${"secret ".repeat(1_000)}`,
+        );
+      },
+    } as unknown as AppDb;
+    const rejectedRepo = { db: rejectedDb };
+    const rejectedHandlers = createAgentReadHandlers({
+      principal: principalOf(ownerId),
+      db: rejectedDb,
+      graph: rejectedRepo,
+      mastery: rejectedRepo,
+      memory: rejectedRepo,
+      documents: rejectedRepo,
+      ask: rejectedRepo,
+    });
+    const mapped = await rejectedHandlers.listDomains({});
+    expect(mapped).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_INPUT", message: "Invalid input." },
+    });
+    if (mapped.ok) throw new Error("expected bounded error");
+    expect(Buffer.byteLength(mapped.error.message, "utf8")).toBeLessThanOrEqual(
+      240,
+    );
+    expect(mapped.error.message).not.toMatch(/SELECT|secret|stack trace/i);
+    const repo = { db };
+    const handlers = createAgentReadHandlers({
+      principal: principalOf(ownerId),
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const longKey = `unexpected_${"nested.".repeat(2_000)}`;
+    const inputs = [
+      { mode: "current", kind: "user", [longKey]: true },
+      {
+        mode: "current",
+        kind: "user",
+        ...Object.fromEntries(
+          Array.from({ length: 1_000 }, (_, i) => [`unexpected_${i}`, i]),
+        ),
+      },
+      {
+        mode: "current",
+        kind: "user",
+        ["nested_".repeat(2_000)]: { deeper: true },
+      },
+      { mode: "invalid-variant", kind: "user" },
+      null,
+      false,
+      12,
+      "invalid",
+      [],
+    ];
+    const operations = [
+      ...inputs.map((input) => () => handlers.getPersonalMemory(input)),
+      () =>
+        handlers.getGraphNeighbors({
+          kind: "domain_children",
+          id: "malformed",
+        }),
+      () => handlers.listDomains({ after: "x".repeat(10_000) }),
+    ];
+    for (const operation of operations) {
+      const result = await operation();
+      expect(result).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_INPUT" },
+      });
+      if (result.ok) throw new Error("invalid input was accepted");
+      expect(
+        Buffer.byteLength(result.error.message, "utf8"),
+      ).toBeLessThanOrEqual(240);
+      expect(result.error.message).not.toMatch(
+        /SELECT|private_data|unexpected_|sensitive|stack trace/i,
+      );
+    }
+    expect(statements).toBe(0);
+    const malformedCursor = await handlers.listDomains({ after: "x" });
+    expect(malformedCursor).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_CURSOR", message: "Cursor is invalid." },
+    });
+  });
+
+  it("applies agent graph page bounds before querying the canonical service", async () => {
+    const db = memoryRepo.db;
+    const repo = { db };
+    const principal = principalOf(otherOwnerId);
+    const handlers = createAgentReadHandlers({
+      principal,
+      db,
+      graph: repo,
+      mastery: repo,
+      memory: repo,
+      documents: repo,
+      ask: repo,
+    });
+    const parent = (
+      await createDomain(repo, principal, {
+        name: "Bounds parent",
+        idempotencyKey: randomUUID(),
+      })
+    ).domain;
+    for (let index = 0; index < 52; index++) {
+      await createDomain(repo, principal, {
+        name: `Bounds child ${String(index).padStart(2, "0")}`,
+        parentId: parent.id,
+        idempotencyKey: randomUUID(),
+      });
+    }
+    const pages = [
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.listDomains({ parentId: parent.id, ...query }),
+        items: "domains" as const,
+        size: 20,
+        max: 50,
+      },
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.searchGraph({ kind: "domain", q: "Bounds child", ...query }),
+        items: "candidates" as const,
+        size: 20,
+        max: 50,
+      },
+      {
+        read: (query: { limit?: number; after?: string }) =>
+          handlers.getGraphNeighbors({
+            kind: "domain_children",
+            id: parent.id,
+            ...query,
+          }),
+        items: "items" as const,
+        size: 8,
+        max: 8,
+      },
+    ];
+    for (const { read, items, size, max } of pages) {
+      const page = async (query: { limit?: number; after?: string }) => {
+        const result = await read(query);
+        if (!result.ok) throw new Error(JSON.stringify(result));
+        return result.data as typeof result.data &
+          Record<typeof items, unknown[]>;
+      };
+      expect((await page({}))[items]).toHaveLength(size);
+      const minimum = await page({ limit: 1 });
+      expect(minimum[items]).toHaveLength(1);
+      expect((await page({ limit: max }))[items]).toHaveLength(max);
+      expect(minimum.nextAfter).not.toBeNull();
+      const next = await page({ limit: 1, after: minimum.nextAfter! });
+      expect(next[items]).toHaveLength(1);
+      expect(next[items]).not.toEqual(minimum[items]);
+      await expect(read({ limit: max + 1 })).resolves.toMatchObject({
+        ok: false,
+        error: { code: "INVALID_INPUT" },
+      });
     }
   });
 

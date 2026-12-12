@@ -767,6 +767,84 @@ describe.skipIf(!superUrl)(
         );
       });
 
+      it("returns an exact-fit terminal message without reserving a nonexistent cursor", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const title = "\u0002".repeat(198) + "漢x";
+        const doc = await seedDocument(owner, title);
+        const conv = await seedConversation(owner, doc, T0);
+        const question = "question";
+        const runId = randomUUID();
+        await seedTurn(owner, conv, doc, {
+          runId,
+          question,
+          status: "succeeded",
+        });
+        const first = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          {
+            conversationId: conv,
+            limit: 1,
+          },
+        );
+        const answerId = randomUUID();
+        const entry = {
+          id: answerId,
+          runId,
+          role: "answer",
+          status: "succeeded",
+          errorCode: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          text: "漢🧪",
+          omitted: null,
+        };
+        const emptySize = Buffer.byteLength(
+          JSON.stringify({
+            ok: true,
+            data: {
+              conversation: first!.conversation,
+              messages: [entry],
+              next: null,
+            },
+          }),
+          "utf8",
+        );
+        const remaining = MAX_AGENT_READ_RESULT_BYTES - emptySize;
+        const text =
+          entry.text +
+          "\u0001".repeat(Math.floor(remaining / 6)) +
+          "x".repeat(remaining % 6);
+        await superDb.query(
+          `INSERT INTO app.tutor_messages (id, conversation_id, owner_id, run_id, role, text, created_at)
+           VALUES ($1, $2, $3, $4, 'answer', $5, '2026-01-01T00:00:00.000001Z')`,
+          [answerId, conv, owner, runId, text],
+        );
+        const beforeAnswer = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          {
+            conversationId: conv,
+            limit: 1,
+          },
+        );
+        expect(beforeAnswer!.next).not.toBeNull();
+        const after = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          {
+            conversationId: conv,
+            after: beforeAnswer!.next!,
+            limit: 20,
+          },
+        );
+        expect(after!.next).toBeNull();
+        expect(after!.messages).toEqual([{ ...entry, text }]);
+        expect(
+          Buffer.byteLength(JSON.stringify({ ok: true, data: after }), "utf8"),
+        ).toBe(MAX_AGENT_READ_RESULT_BYTES);
+      });
+
       it("paginates reads by keyset without gaps or duplicates", async () => {
         const owner = ownerId();
         await seedUser(owner);

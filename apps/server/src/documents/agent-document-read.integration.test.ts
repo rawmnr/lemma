@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import type { Pool } from "pg";
 import {
   agentReadDocumentInputSchema,
   agentSearchLibraryInputSchema,
+  MAX_AGENT_READ_RESULT_BYTES,
 } from "@lemma/contracts";
 import type { AgentReadDocumentResult } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
@@ -106,9 +107,10 @@ describe.skipIf(!superUrl)("agent document reads (real PostgreSQL)", () => {
     owner: string,
     run: () => { title: string; summary: string; blocks: { id: string }[] },
     publishedAt?: string,
+    identity?: { documentId: string; revisionId: string },
   ): Promise<SeededDoc> => {
-    const documentId = randomUUID();
-    const revisionId = randomUUID();
+    const documentId = identity?.documentId ?? randomUUID();
+    const revisionId = identity?.revisionId ?? randomUUID();
     const ast = run();
     const insert = async (as: typeof asOwner) => {
       await as(
@@ -532,6 +534,66 @@ describe.skipIf(!superUrl)("agent document reads (real PostgreSQL)", () => {
       ).rejects.toThrow(ApiError);
     });
 
+    it("fills a continuation page to the exact serialized response limit", async () => {
+      const q = `Boundary-${randomUUID()}`;
+      const publishedAt = "'2026-01-01 00:00:00+00'::timestamptz";
+      const identities = Array.from({ length: 6 }, () => ({
+        documentId: randomUUID(),
+        revisionId: randomUUID(),
+      }));
+      const ordered = [...identities].sort((a, b) =>
+        b.documentId.localeCompare(a.documentId),
+      );
+      const timestamp = "2026-01-01T00:00:00.000000Z";
+      const cursor = `${timestamp}|${ordered[4]!.documentId}|${createHash("sha256").update(otherOwnerId).update("\0").update(q).digest("hex")}`;
+      const empty = {
+        ok: true,
+        data: {
+          items: ordered.slice(0, 5).map((identity) => ({
+            id: identity.documentId,
+            revisionId: identity.revisionId,
+            publishedAt: timestamp,
+            title: `${q} ${"\u0001".repeat(200 - q.length - 1)}`,
+            summary: "",
+          })),
+          next: cursor,
+        },
+      };
+      const remaining = MAX_AGENT_READ_RESULT_BYTES - serializedBytes(empty);
+      const controlCount = Math.floor(remaining / (5 * 6));
+      const padding = remaining % (5 * 6);
+      expect(controlCount).toBeGreaterThan(0);
+      expect(controlCount + padding).toBeLessThanOrEqual(1_000);
+      const summary = "\u0001".repeat(controlCount);
+      for (const identity of identities) {
+        await seedPublished(
+          otherOwnerId,
+          () => ({
+            title: `${q} ${"\u0001".repeat(200 - q.length - 1)}`,
+            summary:
+              summary +
+              (identity.documentId === ordered[0]!.documentId
+                ? "x".repeat(padding)
+                : ""),
+            blocks: [],
+          }),
+          publishedAt,
+          identity,
+        );
+      }
+      const page = await searchPublishedLibrary(repo, otherPrincipal, {
+        q,
+        limit: 5,
+      });
+      expect(page.items.map((item) => item.id)).toEqual(
+        ordered.slice(0, 5).map((doc) => doc.documentId),
+      );
+      expect(page.next).not.toBeNull();
+      expect(serializedBytes({ ok: true, data: page })).toBe(
+        MAX_AGENT_READ_RESULT_BYTES,
+      );
+    });
+
     it("caps the serialized page at 32768 bytes without splitting items", async () => {
       const page = await searchPublishedLibrary(repo, ownerPrincipal, {
         q: "",
@@ -773,6 +835,63 @@ describe.skipIf(!superUrl)("agent document reads (real PostgreSQL)", () => {
           text: content.slice(0, 4_000),
         });
       }
+    });
+
+    it("delivers individually fitting escaped blocks across page boundaries", async () => {
+      const document = await seedPublished(ownerId, () => ({
+        title: "Escaped blocks",
+        summary: "Two blocks each fit in an otherwise empty page.",
+        blocks: [
+          { type: "paragraph", id: randomUUID(), text: "\u0001".repeat(4_000) },
+          { type: "paragraph", id: randomUUID(), text: "漢🧪".repeat(2_000) },
+        ],
+      }));
+      const first = await readPublishedRevision(repo, ownerPrincipal, {
+        mode: "blocks",
+        documentId: document.documentId,
+        limit: 10,
+      });
+      expect(first).not.toBeNull();
+      if (first === null || first.kind !== "blocks")
+        throw new Error("unreachable");
+      expect(first.blocks).toHaveLength(1);
+      expect(first.blocks[0]).toMatchObject({
+        ordinal: 0,
+        oversized: false,
+        text: "\u0001".repeat(4_000),
+      });
+      expect(first.next).toBe(0);
+      const second = await readPublishedRevision(repo, ownerPrincipal, {
+        mode: "blocks",
+        documentId: document.documentId,
+        after: first.next!,
+        limit: 10,
+      });
+      expect(second).not.toBeNull();
+      if (second === null || second.kind !== "blocks")
+        throw new Error("unreachable");
+      expect(second.blocks).toHaveLength(1);
+      expect(second.blocks[0]).toMatchObject({
+        ordinal: 1,
+        oversized: false,
+        text: "漢🧪".repeat(2_000),
+      });
+      expect(second.next).toBeNull();
+      expect(serializedBytes({ ok: true, data: first })).toBeLessThanOrEqual(
+        32768,
+      );
+      expect(serializedBytes({ ok: true, data: second })).toBeLessThanOrEqual(
+        32768,
+      );
+      const direct = await readPublishedRevision(repo, ownerPrincipal, {
+        mode: "block",
+        documentId: document.documentId,
+        ordinal: 1,
+      });
+      expect(direct).not.toBeNull();
+      expect(serializedBytes({ ok: true, data: direct })).toBeLessThanOrEqual(
+        32768,
+      );
     });
 
     it("preserves a canonical maximum-size block intact in a bounded page", async () => {

@@ -18,6 +18,7 @@ import {
   type AgentListConversationsResult,
   type AgentReadConversationInput,
   type AgentReadConversationResult,
+  type AgentTutorMessage,
   type AskInteraction,
   type ContextualAskRequest,
   type DocumentAst,
@@ -42,6 +43,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { serializedAgentReadResultBytes } from "../agent-read/serialized-result.js";
 import { createRun, type RunRepo, type RunRow } from "../runs/runs-service.js";
 
 export interface AskRepo {
@@ -650,9 +652,6 @@ const UUID_RE =
  */
 const CONVERSATION_CURSOR_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z\|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const MAX_CONVERSATION_CURSOR_PLACEHOLDER = "x".repeat(
-  MAX_AGENT_CONVERSATION_CURSOR_LENGTH,
-);
 
 const AT_TEXT = (column: string) =>
   sql.raw(
@@ -714,9 +713,8 @@ function toConversationDescriptor(
  * revision visibility join (document+revision+owner) adds the immutable
  * title, and a conversation whose revision row is absent stays visible with
  * a null title. Keyset continuation on (created_at, id) with the exact PG
- * timestamp never gaps or duplicates on an unchanged dataset; the page's
- * serialized JSON stays within MAX_AGENT_READ_RESULT_BYTES (envelope first,
- * then descriptors), continuing via `next` when the byte budget cuts first.
+ * timestamp never gaps or duplicates on an unchanged dataset. Page sizing
+ * measures the complete success envelope and returned continuation.
  */
 export async function listOwnedTutorConversations(
   repo: AskRepo,
@@ -753,40 +751,37 @@ export async function listOwnedTutorConversations(
       LIMIT ${parsedInput.limit + 1}
     `);
       const rows = result.rows;
-      const envelopeBytes = Buffer.byteLength(
-        JSON.stringify({
-          conversations: [],
-          next: MAX_CONVERSATION_CURSOR_PLACEHOLDER,
-        }),
-        "utf8",
-      );
-      const itemBudget = MAX_AGENT_READ_RESULT_BYTES - envelopeBytes;
-      const conversations = [];
-      let bytes = 0;
-      let hasMore = rows.length > parsedInput.limit;
-      let last: Record<string, unknown> | null = null;
-      for (let i = 0; i < rows.length; i++) {
+      const conversations: AgentConversationDescriptor[] = [];
+      let next: string | null = null;
+      for (let index = 0; index < rows.length; index++) {
         if (conversations.length >= parsedInput.limit) break;
-        const row = rows[i]!;
+        const row = rows[index]!;
         const descriptor = toConversationDescriptor(row);
-        const withComma =
-          Buffer.byteLength(JSON.stringify(descriptor), "utf8") +
-          (conversations.length > 0 ? 1 : 0);
-        if (bytes + withComma > itemBudget) {
-          hasMore = true;
+        const itemCursor =
+          index < rows.length - 1
+            ? `${String(row["created_at_text"])}|${String(row["id"])}`
+            : null;
+        const candidate = {
+          conversations: [...conversations, descriptor],
+          next: itemCursor,
+        };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          if (conversations.length === 0) {
+            throw new ApiError(
+              413,
+              "RESULT_TOO_LARGE",
+              "Conversation descriptor exceeds the serialized output limit.",
+            );
+          }
           break;
         }
-        bytes += withComma;
         conversations.push(descriptor);
-        last = row;
+        next = itemCursor;
       }
-      return agentListConversationsResultSchema.parse({
-        conversations,
-        next:
-          hasMore && last !== null
-            ? `${String(last["created_at_text"])}|${String(last["id"])}`
-            : null,
-      });
+      return agentListConversationsResultSchema.parse({ conversations, next });
     },
     { accessMode: "read only" },
   );
@@ -803,11 +798,10 @@ export async function listOwnedTutorConversations(
  * and run as its question AND the run succeeded; failed, cancelled, stale or
  * foreign turns never publish one.
  *
- * Bounded read: SQL LIMIT caps the page, oversized text never crosses the
- * wire (octet_length CASE marks it "too_large"), and the page's serialized
- * JSON stays within MAX_AGENT_READ_RESULT_BYTES (envelope reserved first)
- * with the non-fitting tail delivered as explicit "budget" omissions; `next`
- * continues the keyset so no message is ever dropped. Returns null when no
+ * Bounded read: SQL LIMIT caps the page and oversized text never crosses the
+ * wire. A message that fits alone moves to the next page when the current
+ * page is full. A message that cannot fit in an otherwise empty response is
+ * represented by an explicit "too_large" descriptor. Returns null when no
  * conversation is visible to the principal.
  */
 export async function readCommittedTutorMessages(
@@ -842,15 +836,6 @@ export async function readCommittedTutorMessages(
     `);
       if (conv.rows.length === 0) return null;
       const descriptor = toConversationDescriptor(conv.rows[0]!);
-      const envelopeBytes = Buffer.byteLength(
-        JSON.stringify({
-          conversation: descriptor,
-          messages: [],
-          next: MAX_CONVERSATION_CURSOR_PLACEHOLDER,
-        }),
-        "utf8",
-      );
-      const messageBudget = MAX_AGENT_READ_RESULT_BYTES - envelopeBytes;
       const turns = await tx.execute(sql`
       SELECT q.id AS question_id, q.created_at AS question_at,
              ${AT_TEXT("q.created_at")} AS question_at_text,
@@ -888,51 +873,29 @@ export async function readCommittedTutorMessages(
       ORDER BY q.created_at, q.id
       LIMIT ${parsedInput.limit + 1}
     `);
-      const rows = turns.rows;
-      const delivered: Array<{
-        id: string;
-        runId: string;
-        role: "question" | "answer";
-        status: string;
-        errorCode: string | null;
-        createdAt: string;
-        text: string | null;
-        omitted: string | null;
-      }> = [];
-      let bytes = 0;
-      let lastKey: { at: string; id: string } | null = null;
-      let heldBack = false;
-      for (const row of rows) {
+      type Entry = AgentTutorMessage;
+      const entries: Array<{ entry: Entry; key: string }> = [];
+      for (const row of turns.rows) {
         const runId = String(row["run_id"]);
-        const status = String(row["status"]);
+        const status = String(row["status"]) as AgentTutorMessage["status"];
         const errorCode =
           row["error_code"] == null ? null : String(row["error_code"]);
         const answerShown = row["answer_id"] != null && status === "succeeded";
-        const parts: Array<{
-          entry: {
-            id: string;
-            runId: string;
-            role: "question" | "answer";
-            status: string;
-            errorCode: string | null;
-            createdAt: string;
-            text: string | null;
-            omitted: string | null;
-          };
-          key: string;
-        }> = [
+        const parts: Array<{ entry: Entry; key: string }> = [
           {
             entry: {
               id: String(row["question_id"]),
               runId,
-              role: "question",
+              role: "question" as const,
               status,
               errorCode,
               createdAt: toIso(row["question_at"]),
               text: row["question_oversized"]
                 ? null
                 : String(row["question"] ?? ""),
-              omitted: row["question_oversized"] ? "too_large" : null,
+              omitted: row["question_oversized"]
+                ? ("too_large" as const)
+                : null,
             },
             key: String(row["question_at_text"]),
           },
@@ -943,56 +906,90 @@ export async function readCommittedTutorMessages(
                     id: String(row["answer_id"]),
                     runId,
                     role: "answer" as const,
-                    status: "succeeded",
+                    status: "succeeded" as const,
                     errorCode: null,
                     createdAt: toIso(row["answer_at"]),
                     text: row["answer_oversized"]
                       ? null
                       : String(row["answer"] ?? ""),
-                    omitted: row["answer_oversized"] ? "too_large" : null,
+                    omitted: row["answer_oversized"]
+                      ? ("too_large" as const)
+                      : null,
                   },
                   key: String(row["answer_at_text"]),
                 },
               ]
             : []),
         ];
-        for (const { entry, key } of parts) {
-          if (delivered.length >= parsedInput.limit) {
-            heldBack = true;
-            break;
-          }
+        for (const part of parts) {
           if (
-            cursor !== null &&
-            !(key > cursor.at || (key === cursor.at && entry.id > cursor.id))
+            cursor === null ||
+            part.key > cursor.at ||
+            (part.key === cursor.at && part.entry.id > cursor.id)
           ) {
-            continue;
+            entries.push(part);
           }
-          const size = Buffer.byteLength(JSON.stringify(entry), "utf8");
-          const withComma = size + (delivered.length > 0 ? 1 : 0);
-          if (entry.omitted === null && bytes + withComma > messageBudget) {
-            entry.text = null;
-            entry.omitted = "budget";
-          }
-          const boundedSize =
-            Buffer.byteLength(JSON.stringify(entry), "utf8") +
-            (delivered.length > 0 ? 1 : 0);
-          if (bytes + boundedSize > messageBudget) {
-            heldBack = true;
+        }
+      }
+
+      const delivered: Entry[] = [];
+      let next: string | null = null;
+      let lastKey: string | null = null;
+      for (let index = 0; index < entries.length; index++) {
+        if (delivered.length >= parsedInput.limit) break;
+        const { entry, key } = entries[index]!;
+        const itemCursor =
+          index < entries.length - 1 ? `${key}|${entry.id}` : null;
+        const candidate = {
+          conversation: descriptor,
+          messages: [...delivered, entry],
+          next: itemCursor,
+        };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          const fitsEmptyPage =
+            serializedAgentReadResultBytes({
+              conversation: descriptor,
+              messages: [entry],
+              next: itemCursor,
+            }) <= MAX_AGENT_READ_RESULT_BYTES;
+          if (delivered.length > 0 && fitsEmptyPage) {
+            next = lastKey;
             break;
           }
-          bytes += boundedSize;
+
+          const omitted =
+            entry.omitted === "too_large"
+              ? entry
+              : { ...entry, text: null, omitted: "too_large" as const };
+          const omittedPage = {
+            conversation: descriptor,
+            messages: [...delivered, omitted],
+            next: itemCursor,
+          };
+          if (
+            serializedAgentReadResultBytes(omittedPage) >
+            MAX_AGENT_READ_RESULT_BYTES
+          ) {
+            if (delivered.length === 0) {
+              throw new ApiError(
+                413,
+                "RESULT_TOO_LARGE",
+                "Conversation message descriptor exceeds the serialized output limit.",
+              );
+            }
+            next = lastKey;
+            break;
+          }
+          delivered.push(omitted);
+        } else {
           delivered.push(entry);
-          lastKey = { at: key, id: entry.id };
         }
-        if (heldBack) break;
+        lastKey = `${key}|${entry.id}`;
+        next = itemCursor;
       }
-      const holdsMoreRows = rows.length > parsedInput.limit;
-      const next =
-        heldBack || holdsMoreRows
-          ? lastKey === null
-            ? null
-            : `${lastKey.at}|${lastKey.id}`
-          : null;
       return agentReadConversationResultSchema.parse({
         conversation: descriptor,
         messages: delivered,

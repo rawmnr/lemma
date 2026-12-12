@@ -44,7 +44,8 @@ import {
 import type { DocumentRepo } from "../documents/documents.js";
 import { withPrincipal } from "../db/principal.js";
 import type { AppDb } from "../db/pool.js";
-import { ApiError, firstZodIssueMessage } from "../http/errors.js";
+import { ApiError } from "../http/errors.js";
+import { serializedAgentReadResultBytes } from "./serialized-result.js";
 import {
   getConcept,
   getDomain,
@@ -114,6 +115,16 @@ const descriptions = {
 } as const;
 
 export const agentReadOperationDescriptions = descriptions;
+
+const errorMessages: Record<AgentReadErrorCode, string> = {
+  INVALID_INPUT: "Invalid input.",
+  NOT_FOUND: "Requested resource was not found.",
+  INVALID_CURSOR: "Cursor is invalid.",
+  UNAUTHORIZED_PRINCIPAL: "Learner authorization is required.",
+  RESULT_TOO_LARGE: "Read result exceeds the serialized output limit.",
+  EXECUTION_TIMEOUT: "Read operation timed out.",
+  INTERNAL_ERROR: "Read operation failed.",
+};
 
 function errorCode(error: unknown): AgentReadErrorCode {
   if (error instanceof ApiError) {
@@ -197,7 +208,7 @@ async function invoke<TInput extends z.ZodType, TOutput extends z.ZodType>(
       ok: false,
       error: agentReadErrorSchema.parse({
         code: "INVALID_INPUT",
-        message: firstZodIssueMessage(parsed.error.issues, "input"),
+        message: "Invalid input.",
       }),
     };
   }
@@ -205,8 +216,7 @@ async function invoke<TInput extends z.ZodType, TOutput extends z.ZodType>(
     await authorize(context);
     const data = outputSchema.parse(await operation(parsed.data));
     const response = { ok: true as const, data };
-    const bytes = Buffer.byteLength(JSON.stringify(response), "utf8");
-    if (bytes > MAX_AGENT_READ_RESULT_BYTES) {
+    if (serializedAgentReadResultBytes(data) > MAX_AGENT_READ_RESULT_BYTES) {
       return {
         ok: false,
         error: agentReadErrorSchema.parse({
@@ -217,15 +227,10 @@ async function invoke<TInput extends z.ZodType, TOutput extends z.ZodType>(
     }
     return response;
   } catch (error) {
+    const code = errorCode(error);
     return {
       ok: false,
-      error: agentReadErrorSchema.parse({
-        code: errorCode(error),
-        message:
-          error instanceof ApiError && error.status < 500
-            ? error.message
-            : "Read operation failed.",
-      }),
+      error: agentReadErrorSchema.parse({ code, message: errorMessages[code] }),
     };
   }
 }

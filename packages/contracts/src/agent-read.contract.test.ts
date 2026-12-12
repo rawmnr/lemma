@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { agentSearchLibraryInputSchema } from "./agent-document-read.js";
+import {
+  agentReadDocumentInputSchema,
+  agentSearchLibraryInputSchema,
+} from "./agent-document-read.js";
 import {
   agentListConversationsInputSchema,
   agentReadConversationInputSchema,
@@ -10,7 +13,9 @@ import {
   agentGetMasteryInputSchema,
   agentListDomainsInputSchema,
   agentListEvidenceInputSchema,
+  agentListMemoryRevisionsInputSchema,
   agentGetPersonalMemoryInputSchema,
+  agentGetPersonalMemoryResultSchema,
   agentReadOperationNames,
   agentSearchGraphInputSchema,
   MAX_AGENT_READ_RESULT_BYTES,
@@ -93,6 +98,140 @@ describe("agent read contracts", () => {
       }).success,
     ).toBe(false);
   });
+
+  it.each([
+    "a".repeat(4_000),
+    "漢".repeat(4_000),
+    "𝛑".repeat(4_000),
+    "🧪".repeat(4_000),
+    "a漢𝛑🧪".repeat(1_000),
+  ])("round-trips an exact 4,000-code-point memory page %#", (content) => {
+    const page = {
+      mode: "revision",
+      kind: "user",
+      name: "USER.md",
+      revision: 3,
+      isDefault: false,
+      content,
+      offset: 4_000,
+      contentLength: 12_000,
+      nextOffset: 8_000,
+      origin: "learner",
+      rationale: null,
+      sourceRunId: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    expect(agentGetPersonalMemoryResultSchema.parse(page)).toEqual(page);
+    for (const invalid of ["\0", "\ud800", "\udfff", `${content}x`]) {
+      expect(
+        agentGetPersonalMemoryResultSchema.safeParse({
+          ...page,
+          content: invalid,
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      agentGetPersonalMemoryResultSchema.safeParse({
+        ...page,
+        kind: "soul",
+        name: "SOUL.md",
+        contentLength: 4_001,
+      }).success,
+    ).toBe(false);
+    expect(
+      agentGetPersonalMemoryResultSchema.safeParse({
+        ...page,
+        name: "SOUL.md",
+      }).success,
+    ).toBe(false);
+    expect(
+      agentGetPersonalMemoryResultSchema.safeParse({
+        ...page,
+        rationale: "r".repeat(1_001),
+      }).success,
+    ).toBe(false);
+    expect(
+      agentGetPersonalMemoryResultSchema.safeParse({
+        ...page,
+        nextOffset: 8_001,
+      }).success,
+    ).toBe(false);
+  });
+
+  it.each([
+    {
+      schema: agentListDomainsInputSchema,
+      input: {},
+      defaultLimit: 20,
+      max: 50,
+    },
+    {
+      schema: agentSearchGraphInputSchema,
+      input: { kind: "domain", q: "test" },
+      defaultLimit: 20,
+      max: 50,
+    },
+    {
+      schema: agentGetGraphNeighborsInputSchema,
+      input: { kind: "domain_children", id },
+      defaultLimit: 8,
+      max: 8,
+    },
+    {
+      schema: agentListEvidenceInputSchema,
+      input: { skillId: id },
+      defaultLimit: 20,
+      max: 25,
+    },
+    {
+      schema: agentGetPersonalMemoryInputSchema,
+      input: { mode: "current", kind: "user" },
+      defaultLimit: 4_000,
+      max: 4_000,
+    },
+    {
+      schema: agentListMemoryRevisionsInputSchema,
+      input: { kind: "user" },
+      defaultLimit: 20,
+      max: 50,
+    },
+    {
+      schema: agentSearchLibraryInputSchema,
+      input: {},
+      defaultLimit: 20,
+      max: 50,
+    },
+    {
+      schema: agentReadDocumentInputSchema,
+      input: { mode: "blocks", documentId: id },
+      defaultLimit: 4,
+      max: 10,
+    },
+    {
+      schema: agentListConversationsInputSchema,
+      input: {},
+      defaultLimit: 20,
+      max: 50,
+    },
+    {
+      schema: agentReadConversationInputSchema,
+      input: { conversationId: id },
+      defaultLimit: 20,
+      max: 20,
+    },
+  ])(
+    "resolves a bounded default of $defaultLimit for page %#",
+    ({ schema, input, defaultLimit, max }) => {
+      expect(schema.parse(input)).toMatchObject({ limit: defaultLimit });
+      expect(schema.parse({ ...input, limit: 1 })).toMatchObject({ limit: 1 });
+      expect(schema.parse({ ...input, limit: max })).toMatchObject({
+        limit: max,
+      });
+      expect(schema.safeParse({ ...input, limit: max + 1 }).success).toBe(
+        false,
+      );
+    },
+  );
 
   it("accepts SQL-like search as ordinary bounded text", () => {
     expect(

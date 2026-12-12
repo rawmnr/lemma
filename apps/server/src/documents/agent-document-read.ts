@@ -3,7 +3,6 @@ import { sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentDocumentBlockResultSchema,
-  MAX_AGENT_LIBRARY_CURSOR_LENGTH,
   MAX_AGENT_READ_RESULT_BYTES,
   agentReadDocumentInputSchema,
   agentReadDocumentResultSchema,
@@ -19,6 +18,7 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
+import { serializedAgentReadResultBytes } from "../agent-read/serialized-result.js";
 import type { DocumentRepo } from "./documents.js";
 
 /**
@@ -35,10 +35,6 @@ import type { DocumentRepo } from "./documents.js";
  * never split). Sizes are measured on the exact serialized JSON, not
  * estimated.
  */
-
-const MAX_LIBRARY_CURSOR_PLACEHOLDER = "x".repeat(
-  MAX_AGENT_LIBRARY_CURSOR_LENGTH,
-);
 
 const PUBLISHED_AT_SQL = `to_char(r.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
@@ -163,23 +159,11 @@ export async function searchPublishedLibrary(
         ORDER BY r.published_at DESC, d.id DESC
         LIMIT ${input.limit + 1}
       `);
-      const budget =
-        MAX_AGENT_READ_RESULT_BYTES -
-        Buffer.byteLength(
-          JSON.stringify({
-            items: [],
-            next: MAX_LIBRARY_CURSOR_PLACEHOLDER,
-          }),
-          "utf8",
-        );
       const items = [];
-      let used = 0;
-      let hasMore = false;
-      for (const row of result.rows) {
-        if (items.length >= input.limit) {
-          hasMore = true;
-          break;
-        }
+      let next: string | null = null;
+      for (let index = 0; index < result.rows.length; index++) {
+        if (items.length >= input.limit) break;
+        const row = result.rows[index]!;
         const item = agentSearchLibraryItemSchema.parse({
           id: String(row["id"]),
           revisionId: String(row["revision_id"]),
@@ -187,21 +171,27 @@ export async function searchPublishedLibrary(
           title: String(row["title"]),
           summary: String(row["summary"]),
         });
-        const size =
-          Buffer.byteLength(JSON.stringify(item), "utf8") +
-          (items.length > 0 ? 1 : 0);
-        if (used + size > budget) {
-          hasMore = true;
+        const continues = index < result.rows.length - 1;
+        const itemCursor = continues
+          ? `${item.publishedAt}|${item.id}|${searchScopeHash(principal.id, input.q)}`
+          : null;
+        const candidate = { items: [...items, item], next: itemCursor };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          if (items.length === 0) {
+            throw new ApiError(
+              413,
+              "RESULT_TOO_LARGE",
+              "Library item exceeds the serialized output limit.",
+            );
+          }
           break;
         }
-        used += size;
         items.push(item);
+        next = itemCursor;
       }
-      const last = items[items.length - 1];
-      const next =
-        hasMore && last !== undefined
-          ? `${last.publishedAt}|${last.id}|${searchScopeHash(principal.id, input.q)}`
-          : null;
       return agentSearchLibraryResultSchema.parse({ items, next });
     },
     { accessMode: "read only" },
@@ -317,11 +307,10 @@ export async function readPublishedRevision(
           block,
         });
         if (
-          Buffer.byteLength(JSON.stringify(full), "utf8") >
-          MAX_AGENT_READ_RESULT_BYTES
+          serializedAgentReadResultBytes(full) > MAX_AGENT_READ_RESULT_BYTES
         ) {
           const value = row["block"] as { type: string; id: string };
-          return agentReadDocumentResultSchema.parse({
+          const omitted = agentReadDocumentResultSchema.parse({
             kind: "block",
             ...meta,
             block: agentDocumentBlockResultSchema.parse({
@@ -331,6 +320,17 @@ export async function readPublishedRevision(
               ordinal: Number(row["ordinal"]),
             }),
           });
+          if (
+            serializedAgentReadResultBytes(omitted) >
+            MAX_AGENT_READ_RESULT_BYTES
+          ) {
+            throw new ApiError(
+              413,
+              "RESULT_TOO_LARGE",
+              "Document metadata exceeds the serialized output limit.",
+            );
+          }
+          return omitted;
         }
         return full;
       }
@@ -344,57 +344,62 @@ export async function readPublishedRevision(
         ORDER BY b.ordinality
         LIMIT ${input.limit + 1}
       `);
-      const budget =
-        MAX_AGENT_READ_RESULT_BYTES -
-        Buffer.byteLength(
-          JSON.stringify({
-            ok: true,
-            data: { kind: "blocks", ...meta, blocks: [], next: null },
-          }),
-          "utf8",
-        );
-      const blocks = [];
-      let used = 0;
-      let hasMore = false;
-      for (const row of rows.rows) {
-        if (blocks.length >= input.limit) {
-          hasMore = true;
-          break;
-        }
+      const blocks: z.infer<typeof agentDocumentBlockResultSchema>[] = [];
+      let next: number | null = null;
+      for (let index = 0; index < rows.rows.length; index++) {
+        if (blocks.length >= input.limit) break;
+        const row = rows.rows[index]!;
+        const ordinal = Number(row["ordinal"]);
         const complete = agentDocumentBlockResultSchema.parse({
           ...(row["block"] as object),
-          ordinal: Number(row["ordinal"]),
+          ordinal,
           oversized: false,
         });
-        const size =
-          Buffer.byteLength(JSON.stringify(complete), "utf8") +
-          (blocks.length > 0 ? 1 : 0);
-        if (used + size > budget) {
-          if (size > budget) {
-            const value = row["block"] as { type: string; id: string };
-            const desc = agentDocumentBlockResultSchema.parse({
-              oversized: true,
-              type: value.type,
-              id: value.id,
-              ordinal: Number(row["ordinal"]),
-            });
-            const descSize = Buffer.byteLength(JSON.stringify(desc), "utf8");
-            if (used + descSize > budget) {
-              hasMore = true;
-              break;
-            }
-            used += descSize;
-            blocks.push(desc);
-            continue;
+        const itemCursor = index < rows.rows.length - 1 ? ordinal : null;
+        const candidate = {
+          kind: "blocks" as const,
+          ...meta,
+          blocks: [...blocks, complete],
+          next: itemCursor,
+        };
+        if (
+          serializedAgentReadResultBytes(candidate) >
+          MAX_AGENT_READ_RESULT_BYTES
+        ) {
+          if (blocks.length > 0) {
+            next = blocks[blocks.length - 1]!.ordinal;
+            break;
           }
-          hasMore = true;
-          break;
+          const value = row["block"] as { type: string; id: string };
+          const omitted = agentDocumentBlockResultSchema.parse({
+            oversized: true,
+            type: value.type,
+            id: value.id,
+            ordinal,
+          });
+          const omittedPage = {
+            kind: "blocks" as const,
+            ...meta,
+            blocks: [omitted],
+            next: itemCursor,
+          };
+          if (
+            serializedAgentReadResultBytes(omittedPage) >
+            MAX_AGENT_READ_RESULT_BYTES
+          ) {
+            throw new ApiError(
+              413,
+              "RESULT_TOO_LARGE",
+              "Document block exceeds the serialized output limit.",
+            );
+          }
+          blocks.push(omitted);
+          next = itemCursor;
+          continue;
         }
-        used += size;
         blocks.push(complete);
+        next = itemCursor;
       }
-      const last = blocks[blocks.length - 1];
-      const next = hasMore && last !== undefined ? last.ordinal : null;
       return agentReadDocumentResultSchema.parse({
         kind: "blocks",
         ...meta,

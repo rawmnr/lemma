@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  graphCharLength,
   graphConceptSchema,
   graphDomainPageSchema,
   graphDomainSchema,
@@ -20,7 +21,11 @@ import {
 } from "./mastery.js";
 import {
   MAX_MEMORY_CURSOR_LENGTH,
+  MAX_MEMORY_RATIONALE_LENGTH,
+  memoryDocumentContentMax,
+  memoryDocumentContentSchema,
   memoryDocumentKindSchema,
+  MEMORY_DOCUMENT_NAMES,
   memoryRevisionPageSchema,
 } from "./personal-memory.js";
 
@@ -40,7 +45,7 @@ export const MAX_AGENT_MASTERY_BATCH_SIZE = Math.min(
 export const agentListDomainsInputSchema = z.strictObject({
   parentId: uuid.nullable().optional(),
   after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-  limit: limit.optional(),
+  limit: limit.default(DEFAULT_AGENT_READ_PAGE_SIZE),
 });
 export const agentListDomainsResultSchema = graphDomainPageSchema;
 
@@ -52,7 +57,7 @@ export const agentSearchGraphInputSchema = z.strictObject({
     .max(200)
     .refine(isValidGraphText, "Invalid Unicode text."),
   after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-  limit: limit.optional(),
+  limit: limit.default(DEFAULT_AGENT_READ_PAGE_SIZE),
 });
 export const agentSearchGraphResultSchema = graphSearchPageSchema;
 
@@ -133,49 +138,49 @@ export const agentGetGraphNeighborsInputSchema = z.discriminatedUnion("kind", [
     kind: z.literal("domain_children"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("domain_concepts"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("concept_domains"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("concept_skills"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("concept_associations"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("skill_concepts"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("skill_prerequisites"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
   z.strictObject({
     kind: z.literal("skill_dependents"),
     id: uuid,
     after: cursor(MAX_GRAPH_CURSOR_LENGTH).nullable().optional(),
-    limit: neighborLimit.optional(),
+    limit: neighborLimit.default(MAX_AGENT_GRAPH_NEIGHBOR_PAGE_SIZE),
   }),
 ]);
 export const agentGetGraphNeighborsResultSchema = z.discriminatedUnion("kind", [
@@ -247,7 +252,7 @@ export const agentGetMasteryProjectionSchema = masteryProjectionSchema;
 export const agentListEvidenceInputSchema = z.strictObject({
   skillId: uuid,
   after: cursor(MAX_MASTERY_CURSOR_LENGTH).nullable().optional(),
-  limit: z.number().int().min(1).max(25).optional(),
+  limit: z.number().int().min(1).max(25).default(DEFAULT_AGENT_READ_PAGE_SIZE),
 });
 export const agentListEvidenceResultSchema = masteryObservationPageSchema;
 
@@ -255,6 +260,26 @@ const memoryContentPage = {
   offset: z.number().int().min(0).max(12_000).default(0),
   limit: z.number().int().min(1).max(4_000).default(4_000),
 };
+const memoryTextField = (max: number, label: string) =>
+  z
+    .string()
+    .max(max * 2)
+    .superRefine((value, ctx) => {
+      if (value.length === 0) return;
+      if (!isValidGraphText(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${label} must not contain NUL or unpaired surrogates.`,
+        });
+        return;
+      }
+      if (graphCharLength(value) > max) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${label} exceeds the ${max}-character limit.`,
+        });
+      }
+    });
 export const agentGetPersonalMemoryInputSchema = z.discriminatedUnion("mode", [
   z.strictObject({
     mode: z.literal("current"),
@@ -268,26 +293,68 @@ export const agentGetPersonalMemoryInputSchema = z.discriminatedUnion("mode", [
     ...memoryContentPage,
   }),
 ]);
-export const agentGetPersonalMemoryResultSchema = z.strictObject({
-  mode: z.enum(["current", "revision"]),
-  kind: memoryDocumentKindSchema,
-  name: z.enum(["USER.md", "SOUL.md"]),
-  revision: z.number().int().nonnegative(),
-  isDefault: z.boolean(),
-  content: z.string().max(4_000),
-  offset: z.number().int().nonnegative(),
-  contentLength: z.number().int().nonnegative().max(12_000),
-  nextOffset: z.number().int().nonnegative().nullable(),
-  origin: z.enum(["learner", "agent"]).nullable(),
-  rationale: z.string().nullable(),
-  sourceRunId: uuid.nullable(),
-  createdAt: z.iso.datetime().nullable(),
-});
+export const agentGetPersonalMemoryResultSchema = z
+  .strictObject({
+    mode: z.enum(["current", "revision"]),
+    kind: memoryDocumentKindSchema,
+    name: z.enum(["USER.md", "SOUL.md"]),
+    revision: z.number().int().nonnegative().max(2_147_483_647),
+    isDefault: z.boolean(),
+    content: memoryTextField(4_000, "Content"),
+    offset: z.number().int().nonnegative().max(12_000),
+    contentLength: z.number().int().nonnegative().max(12_000),
+    nextOffset: z.number().int().nonnegative().max(12_000).nullable(),
+    origin: z.enum(["learner", "agent"]).nullable(),
+    rationale: memoryTextField(
+      MAX_MEMORY_RATIONALE_LENGTH,
+      "Rationale",
+    ).nullable(),
+    sourceRunId: uuid.nullable(),
+    createdAt: z.iso.datetime().nullable(),
+  })
+  .superRefine((page, ctx) => {
+    if (
+      page.name !== MEMORY_DOCUMENT_NAMES[page.kind] ||
+      page.contentLength > memoryDocumentContentMax(page.kind) ||
+      (page.mode === "revision" && page.revision === 0) ||
+      page.isDefault !== (page.mode === "current" && page.revision === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["contentLength"],
+        message: "Memory page metadata does not match its document kind.",
+      });
+    }
+    if (
+      !memoryDocumentContentSchema(page.kind).safeParse(page.content).success
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["content"],
+        message: "Invalid memory content.",
+      });
+    }
+    const pageEnd = page.offset + graphCharLength(page.content);
+    if (
+      (page.nextOffset !== null &&
+        (page.nextOffset !== pageEnd ||
+          page.nextOffset >= page.contentLength)) ||
+      (page.nextOffset === null &&
+        page.offset < page.contentLength &&
+        pageEnd < page.contentLength)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["nextOffset"],
+        message: "Invalid memory page continuation.",
+      });
+    }
+  });
 
 export const agentListMemoryRevisionsInputSchema = z.strictObject({
   kind: memoryDocumentKindSchema,
   after: cursor(MAX_MEMORY_CURSOR_LENGTH).nullable().optional(),
-  limit: z.number().int().min(1).max(50).optional(),
+  limit: z.number().int().min(1).max(50).default(DEFAULT_AGENT_READ_PAGE_SIZE),
 });
 export const agentListMemoryRevisionsResultSchema = memoryRevisionPageSchema;
 
