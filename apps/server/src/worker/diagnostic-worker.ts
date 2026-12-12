@@ -110,6 +110,13 @@ export interface WorkerContext extends LifecycleContext {
     receipt: AgentMutationReceipt;
   }) => void;
   onPublicationFence?: () => void;
+  /**
+   * Test-only seam fired inside `publishStagedProposalTx` after each actual
+   * business mutation step (graph addition, each observation, memory update)
+   * but before the transaction commits — used to terminate a real worker
+   * child process mid-publication with business writes already executed.
+   */
+  onPublicationMutation?: (step: string) => void;
 }
 
 const UUID_RE =
@@ -844,7 +851,11 @@ export async function handleDiagnosticJob(
         ctx.onPublicationFence?.();
         // The exact reloaded, hash-reverified row is the content the business
         // mutation services receive.
-        await publishStagedProposalTx(tx, owner, runId, current);
+        await publishStagedProposalTx(tx, owner, runId, current, {
+          ...(ctx.onPublicationMutation !== undefined
+            ? { onMutation: ctx.onPublicationMutation }
+            : {}),
+        });
       }
       await tx
         .insert(usageEvents)
@@ -864,11 +875,13 @@ export async function handleDiagnosticJob(
     let code =
       err instanceof ProviderCallError
         ? err.code
-        : err instanceof Error &&
-            (err.message === "INVALID_OUTPUT" ||
-              err.message === "MUTATION_LINEAGE_INVALID")
-          ? err.message
-          : "PROVIDER_FAILED";
+        : err instanceof ApiError
+          ? err.code
+          : err instanceof Error &&
+              (err.message === "INVALID_OUTPUT" ||
+                err.message === "MUTATION_LINEAGE_INVALID")
+            ? err.message
+            : "PROVIDER_FAILED";
     if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;
     if (!shutdownSignal.aborted && controller.signal.aborted) {
       const expired = await withPrincipal(ctx.db, owner, async (tx) => {

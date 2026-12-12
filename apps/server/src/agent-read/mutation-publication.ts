@@ -264,6 +264,51 @@ export interface PublicationOutcome {
 }
 
 /**
+ * The explicit classification of CONTROLLED publication rejections: domain
+ * conflicts the plan can legitimately lose to (stale revisions, duplicate or
+ * cyclic relations, policy rejections, foreign/missing references, disabled
+ * owner, source-run state). These are 4xx `ApiError`s from the shared business
+ * services: the plan rolls back, a `rejected` receipt with the reason is
+ * recorded, and the run answer still commits. EVERYTHING else — any 5xx
+ * `ApiError` (e.g. `PROJECTION_DRIFT`, `UNSUPPORTED_POLICY_VERSION`) and any
+ * non-ApiError failure — is an internal error: it propagates and fails the
+ * entire fenced publication transaction closed. Invariant violations are
+ * never silently downgraded into ordinary proposal rejections.
+ */
+export const CONTROLLED_PUBLICATION_REJECTION_CODES = new Set([
+  "INVALID_REQUEST",
+  "VALIDATION_ERROR",
+  "NOT_FOUND",
+  "STALE_REVISION",
+  "GRAPH_CYCLE",
+  "DUPLICATE_RELATION",
+  "SELF_EDGE",
+  "CONCEPT_NEEDS_SKILL",
+  "DUPLICATE_OBSERVATION",
+  "OPERATION_CONFLICT",
+  "OWNER_DISABLED",
+  "SOURCE_RUN_NOT_SUCCEEDED",
+  "SOURCE_NOT_COMMITTED",
+  "POLICY_REJECTED",
+  "FOREIGN_REFERENCE",
+]);
+
+export function isControlledPublicationRejection(
+  error: unknown,
+): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    error.status < 500 &&
+    CONTROLLED_PUBLICATION_REJECTION_CODES.has(error.code)
+  );
+}
+
+/** Test-only seam fired after each applied business mutation step, pre-commit. */
+export interface PublicationHooks {
+  onMutation?: (step: string) => void;
+}
+
+/**
  * Applies the staged plan inside the caller's (already fenced successful)
  * transaction as one all-or-nothing savepoint. Controlled domain rejections
  * (stale revisions, duplicate relations, cycles, foreign references, policy
@@ -277,6 +322,7 @@ export async function publishStagedProposalTx(
   principal: Principal,
   runId: string,
   row: StagedProposalRow,
+  hooks?: PublicationHooks,
 ): Promise<PublicationOutcome> {
   // Defense in depth: the exact content handed to the business mutation
   // services must be the lineage-verified content. A plan that no longer
@@ -301,6 +347,7 @@ export async function publishStagedProposalTx(
     ) {
       const opKey = deterministicOperationKey(runId, "graph.addition");
       const result = await applyGraphAdditionTx(tx, principal, addition, opKey);
+      hooks?.onMutation?.("graph.addition");
       const createdSkills =
         (result["skills"] as { id: string }[] | undefined) ?? [];
       addition.skills.forEach((skill, index) => {
@@ -341,6 +388,7 @@ export async function publishStagedProposalTx(
           idempotencyKey: opKey,
           expectedRevision: observation.expectedRevision,
         });
+        hooks?.onMutation?.(`observation:${index}`);
         identities[`observation:${index}`] = {
           kind: "inferred",
           observationId:
@@ -367,6 +415,7 @@ export async function publishStagedProposalTx(
             ? {}
             : { expectedRevision: observation.expectedRevision }),
         });
+        hooks?.onMutation?.(`observation:${index}`);
         identities[`observation:${index}`] = {
           kind: "demonstrated",
           observationId:
@@ -385,6 +434,7 @@ export async function publishStagedProposalTx(
         rationale: plan.memoryUpdate.rationale,
         runId,
       });
+      hooks?.onMutation?.("memory.update");
       identities["memoryUpdate"] = {
         revision: result["revision"],
         unchanged: result["unchanged"] === true,
@@ -405,8 +455,13 @@ export async function publishStagedProposalTx(
     `);
     return outcome;
   } catch (error) {
+    // Savepoint lifecycle on failure: always roll back to the savepoint so
+    // the enclosing transaction stays usable, then classify. Only CONTROLLED
+    // domain rejections record a `rejected` receipt and let the run answer
+    // commit; internal errors (any 5xx ApiError, any non-ApiError) rethrow
+    // and fail the entire fenced transaction closed.
     await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${savepoint}`));
-    if (error instanceof ApiError) {
+    if (isControlledPublicationRejection(error)) {
       const outcome: PublicationOutcome = {
         published: false,
         reason: error.code,

@@ -365,6 +365,13 @@ export function createWorkspaceMutationControl(
   ): Promise<ProposalAdmission | null> => {
     const proposalId = `${identity.runId}:${taskId}`;
     const contentSha256 = mutationPlanSha256(plan);
+    // Payload redaction is independent of the rejection reason: ANY plan
+    // over the canonical size ceiling stores only the redaction marker —
+    // including oversized plans refused with PLAN_ALREADY_STAGED. Identity,
+    // content hash and receipt are always preserved.
+    const oversized =
+      Buffer.byteLength(canonicalJson(plan), "utf8") >
+      MAX_AGENT_MUTATION_PLAN_BYTES;
     const admission = await scope.withAuthorizedRun(async (tx) => {
       // 1. Existing task/proposal identity lookup.
       const existing = await tx.execute(sql`
@@ -455,13 +462,9 @@ export function createWorkspaceMutationControl(
         rowStatus = receipt.status === "rejected" ? "rejected" : "staged";
         // Every attempt (staged or rejected) is recorded under its task
         // identity, so a re-executed interrupted call replays the same
-        // decision. A rejected oversized plan does not persist its payload.
-        const storedPlan =
-          rejection !== null &&
-          rejection.status === "rejected" &&
-          rejection.reason === "PLAN_TOO_LARGE"
-            ? REDACTED_PLAN
-            : plan;
+        // decision. An oversized plan never persists its payload, whatever
+        // the rejection reason.
+        const storedPlan = oversized ? REDACTED_PLAN : plan;
         await tx.execute(sql`
           INSERT INTO app.workspace_mutation_proposals
             (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
@@ -477,12 +480,28 @@ export function createWorkspaceMutationControl(
           )
         `);
       }
-      // 4. Exact result-byte budget admission in the SAME transaction.
+      // 4. Exact result-byte budget admission in the SAME transaction. For a
+      //    fresh staging acceptance, admit the MAXIMUM serialized size of the
+      //    original receipt and its deterministic replay (`already_staged`
+      //    is 8 bytes larger), so a re-executed proposal after worker
+      //    recovery can never flip an accepted staging into a rejection
+      //    solely because the replay receipt is larger.
       const text = JSON.stringify({
         ok: true,
         data: agentMutationReceiptSchema.parse(receipt),
       });
-      const bytes = Buffer.byteLength(text, "utf8");
+      let bytes = Buffer.byteLength(text, "utf8");
+      if (!row && rowStatus === "staged") {
+        const replayText = JSON.stringify({
+          ok: true,
+          data: {
+            status: "already_staged",
+            proposalId,
+            contentSha256,
+          } satisfies AgentMutationReceipt,
+        });
+        bytes = Math.max(bytes, Buffer.byteLength(replayText, "utf8"));
+      }
       let recorded = false;
       if (bytes <= MAX_AGENT_READ_RESULT_BYTES) {
         if (priorBytes === bytes) {
