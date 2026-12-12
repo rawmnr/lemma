@@ -267,13 +267,16 @@ export interface PublicationOutcome {
  * The explicit classification of CONTROLLED publication rejections: domain
  * conflicts the plan can legitimately lose to (stale revisions, duplicate or
  * cyclic relations, policy rejections, foreign/missing references, disabled
- * owner, source-run state). These are 4xx `ApiError`s from the shared business
- * services: the plan rolls back, a `rejected` receipt with the reason is
+ * owner, source-run state, attachment-only tutor sources). These are 4xx
+ * `ApiError`s from the shared business services — the complete reachable set is
+ * audited from graph-service/mastery-service/memory-service (all 4xx codes;
+ * `PROJECTION_DRIFT` and `UNSUPPORTED_POLICY_VERSION` are 5xx and stay
+ * internal): the plan rolls back, a `rejected` receipt with the reason is
  * recorded, and the run answer still commits. EVERYTHING else — any 5xx
- * `ApiError` (e.g. `PROJECTION_DRIFT`, `UNSUPPORTED_POLICY_VERSION`) and any
- * non-ApiError failure — is an internal error: it propagates and fails the
- * entire fenced publication transaction closed. Invariant violations are
- * never silently downgraded into ordinary proposal rejections.
+ * `ApiError` and any non-ApiError failure — is an internal error: it
+ * propagates and fails the entire fenced publication transaction closed.
+ * Invariant violations are never silently downgraded into ordinary proposal
+ * rejections.
  */
 export const CONTROLLED_PUBLICATION_REJECTION_CODES = new Set([
   "INVALID_REQUEST",
@@ -289,6 +292,8 @@ export const CONTROLLED_PUBLICATION_REJECTION_CODES = new Set([
   "OWNER_DISABLED",
   "SOURCE_RUN_NOT_SUCCEEDED",
   "SOURCE_NOT_COMMITTED",
+  "SOURCE_NOT_TEXTUAL",
+  "ASSESSMENT_RUN_NOT_SUCCEEDED",
   "POLICY_REJECTED",
   "FOREIGN_REFERENCE",
 ]);

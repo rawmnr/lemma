@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -3262,7 +3262,16 @@ describe.skipIf(!superUrl)(
           `INSERT INTO app.workspace_read_tool_calls (owner_id, run_id, task_id, operation, result_bytes)
            VALUES ('${owner}', '${turn.run.id}', 'seed-0', 'search_graph', 32768),
                   ('${owner}', '${turn.run.id}', 'seed-1', 'search_graph', 32768),
-                  ('${owner}', '${turn.run.id}', 'seed-2', 'search_graph', 32568)`,
+                  ('${owner}', '${turn.run.id}', 'seed-2', 'search_graph', 32768),
+                  ('${owner}', '${turn.run.id}', 'seed-3', 'search_graph', 32568)`,
+        );
+        // Assert exactly 200 remaining bytes before launching the child.
+        const seededTotal = await asOwner(
+          owner,
+          `SELECT COALESCE(sum(result_bytes), 0)::int AS total FROM app.workspace_read_tool_calls WHERE run_id = '${turn.run.id}'`,
+        );
+        expect(Number((seededTotal[0] as { total: number }).total)).toBe(
+          128 * 1024 - 200,
         );
         const { exit, stderr } = spawnWorkerChild(turn.run.id, {
           LEMMA_D3_ABORT_AFTER_SETTLE: "1",
@@ -3329,6 +3338,16 @@ describe.skipIf(!superUrl)(
       expect(
         isControlledPublicationRejection(
           new ApiError(422, "POLICY_REJECTED", "policy"),
+        ),
+      ).toBe(true);
+      expect(
+        isControlledPublicationRejection(
+          new ApiError(422, "SOURCE_NOT_TEXTUAL", "attachment-only source"),
+        ),
+      ).toBe(true);
+      expect(
+        isControlledPublicationRejection(
+          new ApiError(422, "ASSESSMENT_RUN_NOT_SUCCEEDED", "assessment"),
         ),
       ).toBe(true);
       expect(
@@ -3421,6 +3440,144 @@ describe.skipIf(!superUrl)(
           mastery: 0,
           memory: 0,
           operations: 1, // seed only — the rolled-back claim did not survive
+        });
+      },
+    );
+
+    it(
+      "R5: attachment-only tutor turn as demonstrated source — controlled SOURCE_NOT_TEXTUAL rejection keeps the run and answer",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        // 1. A handwritten-only (attachment-only) tutor turn, run to success
+        //    through the production worker.
+        const snapshotBase = {
+          pageKey: {
+            documentId: document.id,
+            revisionId: document.revisionId,
+            layoutId: "boox-go103-v1",
+            pageId: "page-1",
+          },
+          blocks: [block.id],
+          strokes: [
+            {
+              id: "stroke-1",
+              tool: "pen" as const,
+              order: 0,
+              samples: [[0.1, 0.2, 0, 0.5]] as [
+                number,
+                number,
+                number | null,
+                number | null,
+              ][],
+            },
+          ],
+        };
+        const snapshot = {
+          ...snapshotBase,
+          signature: createHash("sha256")
+            .update(canonicalJson(snapshotBase))
+            .digest("hex"),
+        };
+        fake.script("", [{ text: "Ink-only answer." }]);
+        const inkConversation = await startConversation(
+          repo,
+          principalOf(owner),
+          {
+            documentId: document.id,
+            revisionId: document.revisionId,
+            blockId: block.id,
+          },
+        );
+        const inkTurn = await createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            idempotencyKey: randomUUID(),
+            documentId: document.id,
+            revisionId: document.revisionId,
+            blockId: block.id,
+            question: "",
+            conversationId: inkConversation.id,
+            attachments: [{ kind: "ink", snapshot }],
+          },
+          MAX_RUN_SECONDS,
+          5,
+        );
+        await handleOwn(inkTurn.run.id);
+        const inkRun = await readRun(inkTurn.run.id, owner);
+        expect(inkRun.status).toBe("succeeded");
+        // The committed learner-authored question for that turn is empty.
+        const questionRows = await asOwner(
+          owner,
+          `SELECT text FROM app.tutor_messages WHERE run_id = '${inkTurn.run.id}' AND role = 'question'`,
+        );
+        expect((questionRows[0] as { text: string }).text.trim().length).toBe(
+          0,
+        );
+        // 2. A later turn proposes demonstrated evidence sourced from that
+        //    attachment-only turn.
+        const question = `Q-r5-${randomUUID().slice(0, 8)}`;
+        const plan = {
+          observations: [
+            {
+              kind: "demonstrated",
+              skillId: graph.skillId,
+              source: { kind: "tutor_question", runId: inkTurn.run.id },
+              outcome: "correct",
+              autonomy: "independent",
+              rationale: "Sourced from the ink-only turn.",
+            },
+          ],
+        };
+        fake.script(question, [
+          { toolCalls: [proposeCall("c-propose", plan)] },
+          { text: "Cannot use that as evidence, but here is the answer." },
+        ]);
+        const conversation = await startConversation(repo, principalOf(owner), {
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+        });
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          question,
+          conversation.id,
+        );
+        await handleOwn(turn.run.id);
+        // The run succeeds and the answer commits.
+        const run = await readRun(turn.run.id, owner);
+        expect(run.status).toBe("succeeded");
+        expect(run.output?.text).toBe(
+          "Cannot use that as evidence, but here is the answer.",
+        );
+        const answers = await asOwner(
+          owner,
+          `SELECT count(*)::int AS n FROM app.tutor_messages WHERE conversation_id = '${conversation.id}' AND role = 'answer' AND run_id = '${turn.run.id}'`,
+        );
+        expect(Number((answers[0] as { n: number }).n)).toBe(1);
+        // The proposal is rejected with the controlled domain reason.
+        const proposals = await proposalsOf(owner, turn.run.id);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("rejected");
+        expect(proposals[0]!.outcome).toEqual({
+          published: false,
+          reason: "SOURCE_NOT_TEXTUAL",
+        });
+        // No business mutation survived.
+        expect(await mutationCounts(owner)).toEqual({
+          skills: 1,
+          relations: 2,
+          observations: 0,
+          mastery: 0,
+          memory: 0,
+          operations: 1, // seed only
         });
       },
     );
