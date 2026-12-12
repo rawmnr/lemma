@@ -1,0 +1,339 @@
+import { createHash } from "node:crypto";
+import {
+  agentGetGraphEntityInputSchema,
+  agentGetGraphEntityResultSchema,
+  agentGetGraphNeighborsInputSchema,
+  agentGetGraphNeighborsResultSchema,
+  agentGetMasteryInputSchema,
+  agentGetMasteryResultSchema,
+  agentGetPersonalMemoryInputSchema,
+  agentGetPersonalMemoryResultSchema,
+  agentListConversationsInputSchema,
+  agentListConversationsResultSchema,
+  agentListDomainsInputSchema,
+  agentListDomainsResultSchema,
+  agentListEvidenceInputSchema,
+  agentListEvidenceResultSchema,
+  agentListMemoryRevisionsInputSchema,
+  agentListMemoryRevisionsResultSchema,
+  agentReadConversationInputSchema,
+  agentReadConversationResultSchema,
+  agentReadDocumentInputSchema,
+  agentReadDocumentResultSchema,
+  agentSearchGraphInputSchema,
+  agentSearchGraphResultSchema,
+  agentSearchLibraryInputSchema,
+  agentSearchLibraryResultSchema,
+  agentReadErrorSchema,
+  MAX_AGENT_READ_RESULT_BYTES,
+  agentReadOperationNames,
+  type AgentReadOperationName,
+} from "@lemma/contracts";
+import {
+  defineExtension,
+  defineTool,
+  ToolTask,
+  hook,
+  type ToolExecutionResult,
+} from "@earendil-works/pi-durable";
+import type { createAgentReadHandlers } from "./agent-read.js";
+import { agentReadOperationDescriptions } from "./agent-read-descriptions.js";
+import { canonicalJson } from "../ink/fingerprint.js";
+
+export const WORKSPACE_READ_CAPABILITY_VERSION = 1;
+export const WORKSPACE_READ_EXECUTION_BUDGET = {
+  calls: 16,
+  resultBytes: 128 * 1024,
+  toolResponseRounds: 8,
+  replay: "safe" as const,
+};
+
+const operations = [
+  ["list_domains", agentListDomainsInputSchema, agentListDomainsResultSchema],
+  ["search_graph", agentSearchGraphInputSchema, agentSearchGraphResultSchema],
+  [
+    "get_graph_entity",
+    agentGetGraphEntityInputSchema,
+    agentGetGraphEntityResultSchema,
+  ],
+  [
+    "get_graph_neighbors",
+    agentGetGraphNeighborsInputSchema,
+    agentGetGraphNeighborsResultSchema,
+  ],
+  ["get_mastery", agentGetMasteryInputSchema, agentGetMasteryResultSchema],
+  [
+    "list_evidence",
+    agentListEvidenceInputSchema,
+    agentListEvidenceResultSchema,
+  ],
+  [
+    "get_personal_memory",
+    agentGetPersonalMemoryInputSchema,
+    agentGetPersonalMemoryResultSchema,
+  ],
+  [
+    "list_memory_revisions",
+    agentListMemoryRevisionsInputSchema,
+    agentListMemoryRevisionsResultSchema,
+  ],
+  [
+    "search_library",
+    agentSearchLibraryInputSchema,
+    agentSearchLibraryResultSchema,
+  ],
+  [
+    "read_document",
+    agentReadDocumentInputSchema,
+    agentReadDocumentResultSchema,
+  ],
+  [
+    "list_conversations",
+    agentListConversationsInputSchema,
+    agentListConversationsResultSchema,
+  ],
+  [
+    "read_conversation",
+    agentReadConversationInputSchema,
+    agentReadConversationResultSchema,
+  ],
+] as const;
+
+export const workspaceReadCapability = Object.freeze(
+  operations.map(([name, schema, schemaResult]) => ({
+    name,
+    description: agentReadOperationDescriptions[name],
+    parameters: schema.toJSONSchema({ io: "input" }),
+    result: schemaResult.toJSONSchema({
+      io: "output",
+      unrepresentable: "any",
+    }),
+    replay: WORKSPACE_READ_EXECUTION_BUDGET.replay,
+  })),
+);
+
+export const workspaceReadCapabilitySha256 = createHash("sha256")
+  .update(
+    canonicalJson({
+      version: WORKSPACE_READ_CAPABILITY_VERSION,
+      operations: workspaceReadCapability,
+      resultCompatibility: "agent-read-response-json-v1",
+      resultLimitBytes: MAX_AGENT_READ_RESULT_BYTES,
+      budget: WORKSPACE_READ_EXECUTION_BUDGET,
+    }),
+    "utf8",
+  )
+  .digest("hex");
+
+export interface WorkspaceReadControl {
+  authorize(): Promise<boolean>;
+  reserveCall(
+    taskId: string,
+    operation: AgentReadOperationName,
+  ): Promise<boolean>;
+  recordResult(
+    taskId: string,
+    operation: AgentReadOperationName,
+    bytes: number,
+  ): Promise<boolean>;
+}
+
+export interface WorkspaceReadExtensionInput {
+  handlers: ReturnType<typeof createAgentReadHandlers>;
+  control: WorkspaceReadControl;
+}
+
+const blocked = (code: "UNAUTHORIZED_PRINCIPAL" | "INTERNAL_ERROR") =>
+  JSON.stringify({
+    ok: false,
+    error: agentReadErrorSchema.parse({
+      code,
+      message:
+        code === "UNAUTHORIZED_PRINCIPAL"
+          ? "Learner authorization is required."
+          : "Read operation failed.",
+    }),
+  });
+
+const budgetExhausted =
+  '{"ok":false,"error":{"code":"EXECUTION_BUDGET_EXHAUSTED","message":"Workspace-read execution budget exhausted."}}';
+
+export function createWorkspaceReadExtension({
+  handlers,
+  control,
+}: WorkspaceReadExtensionInput) {
+  const tools = operations.map(([name, schema, resultSchema]) => {
+    const description = agentReadOperationDescriptions[name];
+    const parameters = schema.toJSONSchema({ io: "input" });
+    const handler = handlers[
+      (
+        {
+          list_domains: "listDomains",
+          search_graph: "searchGraph",
+          get_graph_entity: "getGraphEntity",
+          get_graph_neighbors: "getGraphNeighbors",
+          get_mastery: "getMastery",
+          list_evidence: "listEvidence",
+          get_personal_memory: "getPersonalMemory",
+          list_memory_revisions: "listMemoryRevisions",
+          search_library: "searchLibrary",
+          read_document: "readDocument",
+          list_conversations: "listConversations",
+          read_conversation: "readConversation",
+        } satisfies Record<
+          AgentReadOperationName,
+          keyof ReturnType<typeof createAgentReadHandlers>
+        >
+      )[name]
+    ] as (input: unknown) => Promise<unknown>;
+    return defineTool({
+      name,
+      description,
+      parameters,
+      replay: "safe",
+      outputLimits: { maxBytes: MAX_AGENT_READ_RESULT_BYTES },
+      prepareArguments(args: unknown) {
+        return schema.parse(args);
+      },
+      async execute(args, api) {
+        if (!(await control.authorize())) {
+          return {
+            output: [{ type: "text", text: blocked("UNAUTHORIZED_PRINCIPAL") }],
+            isError: true,
+          };
+        }
+        if (!(await control.reserveCall(String(api.taskId), name))) {
+          return {
+            output: [{ type: "text", text: budgetExhausted }],
+            isError: true,
+          };
+        }
+        let response: unknown;
+        try {
+          response = await handler(args);
+          if (
+            typeof response === "object" &&
+            response !== null &&
+            "ok" in response &&
+            response.ok === true &&
+            "data" in response
+          ) {
+            response = { ok: true, data: resultSchema.parse(response.data) };
+          } else if (
+            typeof response === "object" &&
+            response !== null &&
+            "ok" in response &&
+            response.ok === false &&
+            "error" in response
+          ) {
+            response = {
+              ok: false,
+              error: agentReadErrorSchema.parse(response.error),
+            };
+          } else {
+            response = {
+              ok: false,
+              error: agentReadErrorSchema.parse({
+                code: "INTERNAL_ERROR",
+                message: "Read operation failed.",
+              }),
+            };
+          }
+        } catch {
+          response = {
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "Read operation failed.",
+            },
+          };
+        }
+        let text: string;
+        try {
+          text = JSON.stringify(response) ?? blocked("INTERNAL_ERROR");
+        } catch {
+          text = blocked("INTERNAL_ERROR");
+        }
+        const bytes = Buffer.byteLength(text, "utf8");
+        if (
+          bytes > MAX_AGENT_READ_RESULT_BYTES ||
+          !(await control.recordResult(String(api.taskId), name, bytes))
+        ) {
+          text = budgetExhausted;
+        }
+        return { output: [{ type: "text", text }] };
+      },
+    });
+  });
+
+  return defineExtension({
+    name: "lemma_workspace_read",
+    tools,
+    hooks: [
+      hook(ToolTask, {
+        async afterTool(call, result, api) {
+          const operation = agentReadOperationNames.find(
+            (name) => name === call.name,
+          );
+          if (!operation) return result;
+          if (!(await control.authorize())) {
+            return {
+              isError: true,
+              output: [
+                { type: "text", text: blocked("UNAUTHORIZED_PRINCIPAL") },
+              ],
+              diagnostics: [],
+            } satisfies ToolExecutionResult;
+          }
+          if (
+            result.diagnostics?.some(({ code }) => code === "invalid_arguments")
+          ) {
+            const identity = String(api.taskId);
+            if (!(await control.reserveCall(identity, operation))) {
+              return {
+                isError: true,
+                output: [{ type: "text", text: budgetExhausted }],
+                diagnostics: [],
+              } satisfies ToolExecutionResult;
+            }
+            const text = JSON.stringify({
+              ok: false,
+              error: agentReadErrorSchema.parse({
+                code: "INVALID_INPUT",
+                message: "Invalid input.",
+              }),
+            });
+            if (
+              !(await control.recordResult(
+                identity,
+                operation,
+                Buffer.byteLength(text, "utf8"),
+              ))
+            ) {
+              return {
+                isError: true,
+                output: [{ type: "text", text: budgetExhausted }],
+                diagnostics: [],
+              } satisfies ToolExecutionResult;
+            }
+            return {
+              isError: true,
+              output: [{ type: "text", text }],
+              diagnostics: [],
+            } satisfies ToolExecutionResult;
+          }
+          if (result.isError) {
+            if (!(await control.reserveCall(String(api.taskId), operation))) {
+              return {
+                isError: true,
+                output: [{ type: "text", text: budgetExhausted }],
+                diagnostics: [],
+              } satisfies ToolExecutionResult;
+            }
+          }
+          return result;
+        },
+      }),
+    ],
+  });
+}

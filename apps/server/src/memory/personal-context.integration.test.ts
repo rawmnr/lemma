@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,7 @@ import {
   hasPersonalContextField,
   personalContextOfRequest,
   PERSONAL_CONTEXT_BINDING_VERSION,
+  PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
   type PersonalContextBinding,
 } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
@@ -71,6 +72,7 @@ import {
   sha256Hex,
 } from "../llm/instructions.js";
 import { SYSTEM_ADMIN } from "../db/principal.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -286,6 +288,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     "0013_learning_graph.sql",
     "0014_evidence_mastery.sql",
     "0015_personal_memory.sql",
+    "0016_workspace_read_budget.sql",
   ];
 
   let superClient: Client;
@@ -868,7 +871,11 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const binding = await bindingOf(run.id, owner);
     // Sparse defaults bound at admission: revision 0 + content hash + the
     // instruction-contract fingerprint of the ask skill.
-    expect(binding).toEqual(defaultBinding(askContractSha));
+    expect(binding).toEqual({
+      ...defaultBinding(askContractSha),
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
+    });
     await handleOwn(run.id);
     const stored = await readRun(run.id, owner);
     expect(stored.status).toBe("succeeded");
@@ -898,8 +905,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const { run } = await askTurn(owner, document, block.id, "Question one");
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: askContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 1 },
     });
@@ -1145,8 +1153,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       bindingOf(b.run.id, owner),
     ]);
     expect(ba).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: askContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
@@ -1425,7 +1434,30 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(fake.bodies().length).toBe(bodiesBefore); // no provider call
     // No native submission was placed for the run id.
     const dbPath = join(workerCtx.piDurableDir, `${stale}.sqlite`);
-    expect(submissionsOfRun(dbPath, stale)).toHaveLength(0);
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("C7b: an incompatible admitted capability fails closed before SQLite opens", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const stale = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        ...defaultBinding(askContractSha),
+        version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+        workspaceReadSha256: "d".repeat(64),
+      },
+    });
+    const bodiesBefore = fake.bodies().length;
+    await handleCrafted(stale);
+    const stored = await readRun(stale, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("CAPABILITY_CONTRACT_MISMATCH");
+    expect(fake.bodies()).toHaveLength(bodiesBefore);
+    expect(existsSync(join(workerCtx.piDurableDir, `${stale}.sqlite`))).toBe(
+      false,
+    );
   });
 
   it("C8: a durably recorded native submission is recovered unreconfigured even when the instruction contract has since changed", async () => {
@@ -1953,8 +1985,9 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
     const binding = await bindingOf(run.id, owner);
     expect(binding).toEqual({
-      version: PERSONAL_CONTEXT_BINDING_VERSION,
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
       instructionsSha256: docContractSha,
+      workspaceReadSha256: workspaceReadCapabilitySha256,
       user: { revision: 1 },
       soul: { revision: 1 },
     });

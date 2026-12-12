@@ -22,6 +22,7 @@ import {
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
 import { DIAGNOSTIC_QUEUE, diagnosticSendOptions } from "../worker/queue.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 
 export interface RunRepo {
   db: AppDb;
@@ -340,6 +341,7 @@ export async function createRun(
             tx,
             principal.id,
             await readTaskSkill(normalizedRequest.runType),
+            workspaceReadCapabilitySha256,
           );
     const inserted = await tx
       .insert(agentRuns)

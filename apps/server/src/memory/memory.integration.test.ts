@@ -1,5 +1,10 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
@@ -10,6 +15,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import {
   DEFAULT_SOUL_CONTENT,
   MAX_AGENT_READ_RESULT_BYTES,
+  agentReadOperationNames,
 } from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
@@ -20,7 +26,25 @@ import * as domainSchema from "../db/domain-schema.js";
 import { createDb, createPool } from "../db/pool.js";
 import type { AppDb } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { diagnosticModel } from "../llm/pi.js";
+import {
+  instructionContractSha256,
+  readTaskSkill,
+} from "../llm/instructions.js";
+import {
+  runDurableAsk,
+  runDurableConversationTurn,
+  runDurableDocument,
+} from "../llm/pi-durable.js";
 import { createAgentReadHandlers } from "../agent-read/agent-read.js";
+import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
+import {
+  createWorkspaceReadExtension,
+  workspaceReadCapabilitySha256,
+} from "../agent-read/workspace-read.js";
 import {
   addConcept,
   addRelation,
@@ -68,6 +92,7 @@ const ALL_MIGRATIONS = [
   "0013_learning_graph.sql",
   "0014_evidence_mastery.sql",
   "0015_personal_memory.sql",
+  "0016_workspace_read_budget.sql",
 ];
 
 function connString(
@@ -1310,6 +1335,103 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     }
   });
 
+  it("keeps parallel workspace-read calls and cumulative result bytes bounded across control recreation", async () => {
+    const runId = await createRun(ownerId, "running");
+    const jobId = randomUUID();
+    const binding = {
+      version: 3,
+      instructionsSha256: "a".repeat(64),
+      workspaceReadSha256: workspaceReadCapabilitySha256,
+      user: { revision: 0, defaultSha256: "b".repeat(64) },
+      soul: { revision: 0, defaultSha256: "c".repeat(64) },
+    };
+    const updated = await asOwner(
+      ownerId,
+      `UPDATE app.agent_runs
+       SET job_id = $1,
+           deadline_at = now() + interval '1 minute',
+           request = $2::jsonb
+       WHERE id = $3`,
+      [jobId, JSON.stringify({ personalContext: binding }), runId],
+    );
+    expect(updated.rows).toHaveLength(0);
+    const identity = {
+      db: memoryRepo.db,
+      principal: principalOf(ownerId),
+      runId,
+      jobId,
+      attempt: 0,
+    };
+    const control = createWorkspaceReadControl(identity);
+    const accepted = await Promise.all(
+      Array.from({ length: 20 }, (_, index) =>
+        control.reserveCall(`parallel-${index}`, "list_domains"),
+      ),
+    );
+    expect(accepted.filter(Boolean)).toHaveLength(16);
+    const restartedControl = createWorkspaceReadControl(identity);
+    expect(
+      await restartedControl.reserveCall("parallel-0", "list_domains"),
+    ).toBe(true);
+    expect(
+      await restartedControl.reserveCall("over-budget", "list_domains"),
+    ).toBe(false);
+    for (let index = 0; index < 4; index += 1) {
+      expect(
+        await restartedControl.recordResult(
+          `parallel-${index}`,
+          "list_domains",
+          MAX_AGENT_READ_RESULT_BYTES,
+        ),
+      ).toBe(true);
+    }
+    expect(
+      await restartedControl.recordResult(
+        "parallel-4",
+        "list_domains",
+        MAX_AGENT_READ_RESULT_BYTES,
+      ),
+    ).toBe(false);
+    expect(
+      await restartedControl.recordResult(
+        "parallel-0",
+        "list_domains",
+        MAX_AGENT_READ_RESULT_BYTES,
+      ),
+    ).toBe(true);
+    const staleAttempt = createWorkspaceReadControl({
+      ...identity,
+      attempt: 1,
+    });
+    expect(await staleAttempt.authorize()).toBe(false);
+    await superDb.query(
+      `UPDATE public."user" SET banned = true WHERE id = $1`,
+      [ownerId],
+    );
+    expect(await restartedControl.authorize()).toBe(false);
+    await superDb.query(
+      `UPDATE public."user" SET banned = false WHERE id = $1`,
+      [ownerId],
+    );
+    await asOwner(
+      ownerId,
+      `UPDATE app.agent_runs SET deadline_at = now() - interval '1 second' WHERE id = $1`,
+      [runId],
+    );
+    expect(await restartedControl.authorize()).toBe(false);
+    await asOwner(
+      ownerId,
+      `UPDATE app.agent_runs SET deadline_at = now() + interval '1 minute' WHERE id = $1`,
+      [runId],
+    );
+    await asOwner(
+      ownerId,
+      `UPDATE app.agent_runs SET cancel_requested_at = now() WHERE id = $1`,
+      [runId],
+    );
+    expect(await restartedControl.authorize()).toBe(false);
+  });
+
   it("returns bounded input errors before any database query", async () => {
     let statements = 0;
     const db = drizzle(appPool, {
@@ -1773,6 +1895,72 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       );
       return result.rows[0];
     };
+    const nativeRunId = randomUUID();
+    const nativeJobId = randomUUID();
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, job_id,
+          attempt, deadline_at)
+       VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+               now() + interval '1 minute')`,
+      [
+        nativeRunId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "contextual_ask",
+          personalContext: {
+            version: 3,
+            instructionsSha256: "a".repeat(64),
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            user: { revision: 0, defaultSha256: "b".repeat(64) },
+            soul: { revision: 0, defaultSha256: "c".repeat(64) },
+          },
+        },
+        nativeJobId,
+      ],
+    );
+    const documentRunId = randomUUID();
+    const documentJobId = randomUUID();
+    const documentSkill = await readTaskSkill("document_generation");
+    const documentInstructionsSha256 = instructionContractSha256(documentSkill);
+    const memorySnapshot = await getPersonalMemorySnapshot({ db }, principal);
+    const memoryRef = (
+      document: { revision: number },
+      kind: "user" | "soul",
+    ) =>
+      document.revision > 0
+        ? { revision: document.revision }
+        : {
+            revision: 0 as const,
+            defaultSha256: createHash("sha256")
+              .update(kind === "user" ? "" : DEFAULT_SOUL_CONTENT, "utf8")
+              .digest("hex"),
+          };
+    await superDb.query(
+      `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, job_id,
+          attempt, deadline_at)
+       VALUES ($1, $2, 'document_generation', 'running', $3, $4::jsonb, $5, 0,
+               now() + interval '1 minute')`,
+      [
+        documentRunId,
+        ownerId,
+        randomUUID(),
+        {
+          runType: "document_generation",
+          prompt: "Draft one Fourier optics explanation.",
+          personalContext: {
+            version: 3,
+            instructionsSha256: documentInstructionsSha256,
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            user: memoryRef(memorySnapshot.user, "user"),
+            soul: memoryRef(memorySnapshot.soul, "soul"),
+          },
+        },
+        documentJobId,
+      ],
+    );
     const before = await state();
     const measurements: Array<{
       operation: string;
@@ -1984,7 +2172,705 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
 
     await discover(true);
     await discover(false);
-    expect(await state()).toEqual(before);
+
+    const nativeDirectory = await mkdtemp(join(tmpdir(), "lemma-d2b-pg-pi-"));
+    const nativeDatabase = join(nativeDirectory, "fourier.sqlite");
+    const toolArguments: Record<string, unknown> = {
+      list_domains: {},
+      search_graph: { kind: "concept", q: "Fourier transform" },
+      get_graph_entity: { kind: "concept", id: concept.id },
+      get_graph_neighbors: {
+        kind: "concept_domains",
+        id: concept.id,
+        limit: 8,
+      },
+      get_mastery: { skillIds: [transform.id, diffraction.id] },
+      list_evidence: { skillId: transform.id, limit: 25 },
+      get_personal_memory: { mode: "current", kind: "user" },
+      list_memory_revisions: { kind: "user" },
+      search_library: { q: "Fourier optics" },
+      read_document: {
+        mode: "block",
+        documentId,
+        revisionId,
+        blockId,
+      },
+      list_conversations: { limit: 20 },
+      read_conversation: { conversationId, limit: 20 },
+    };
+    const nativeRequests: {
+      tools?: { function: { name: string; parameters: object } }[];
+      messages: { role: string; content?: unknown }[];
+    }[] = [];
+    const nativeProvider = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      nativeRequests.push(JSON.parse(body) as (typeof nativeRequests)[number]);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null, usage?: object) => {
+        res.write(
+          `data: ${JSON.stringify({
+            id: "fourier-native",
+            object: "chat.completion.chunk",
+            model: "fourier-native-model",
+            choices: [{ index: 0, delta, finish_reason: finish }],
+            ...(usage === undefined ? {} : { usage }),
+          })}\n\n`,
+        );
+      };
+      if (nativeRequests.length === 1) {
+        chunk(
+          {
+            tool_calls: agentReadOperationNames.map((name, index) => ({
+              id: `fourier-${index}`,
+              index,
+              type: "function",
+              function: {
+                name,
+                arguments: JSON.stringify(toolArguments[name]) ?? "{}",
+              },
+            })),
+          },
+          null,
+        );
+        chunk({}, "tool_calls", {
+          prompt_tokens: 300,
+          completion_tokens: 40,
+          total_tokens: 340,
+        });
+      } else if (nativeRequests.length === 2) {
+        chunk(
+          { content: "Mathematics and Optics share this Fourier concept." },
+          null,
+        );
+        chunk({}, "stop", {
+          prompt_tokens: 900,
+          completion_tokens: 30,
+          total_tokens: 930,
+        });
+      } else if (nativeRequests.length === 3) {
+        chunk(
+          {
+            tool_calls: [
+              {
+                id: "document-list-domains",
+                index: 0,
+                type: "function",
+                function: {
+                  name: "list_domains",
+                  arguments: "{}",
+                },
+              },
+            ],
+          },
+          null,
+        );
+        chunk({}, "tool_calls", {
+          prompt_tokens: 200,
+          completion_tokens: 15,
+          total_tokens: 215,
+        });
+      } else if (nativeRequests.length === 5) {
+        chunk({ content: "Existing D1 conversation answer." }, null);
+        chunk({}, "stop", {
+          prompt_tokens: 400,
+          completion_tokens: 20,
+          total_tokens: 420,
+        });
+      } else if (
+        nativeRequests.length === 6 ||
+        nativeRequests.length === 8 ||
+        nativeRequests.length === 10
+      ) {
+        chunk(
+          {
+            tool_calls: [
+              {
+                id: `read-${nativeRequests.length}`,
+                index: 0,
+                type: "function",
+                function: {
+                  name: "list_domains",
+                  arguments: "{}",
+                },
+              },
+            ],
+          },
+          null,
+        );
+        chunk({}, "tool_calls", {
+          prompt_tokens: 300,
+          completion_tokens: 15,
+          total_tokens: 315,
+        });
+      } else if (
+        nativeRequests.length === 7 ||
+        nativeRequests.length === 9 ||
+        nativeRequests.length === 11
+      ) {
+        const content =
+          nativeRequests.length === 7
+            ? "First tool-informed tutor answer."
+            : nativeRequests.length === 9
+              ? "Multimodal Fourier follow-up answer."
+              : "Standalone Ask read the Fourier workspace.";
+        chunk({ content }, null);
+        chunk({}, "stop", {
+          prompt_tokens: 700,
+          completion_tokens: 25,
+          total_tokens: 725,
+        });
+      } else {
+        chunk(
+          {
+            content: JSON.stringify({
+              version: 1,
+              title: "Fourier optics draft",
+              summary: "A single draft about Fourier optics.",
+              blocks: [
+                {
+                  type: "paragraph",
+                  text: "The far-field diffraction amplitude is a Fourier transform.",
+                },
+              ],
+            }),
+          },
+          null,
+        );
+        chunk({}, "stop", {
+          prompt_tokens: 600,
+          completion_tokens: 45,
+          total_tokens: 645,
+        });
+      }
+      res.end("data: [DONE]" + String.fromCharCode(10, 10));
+    });
+    nativeProvider.listen(0, "127.0.0.1");
+    await once(nativeProvider, "listening");
+    const address = nativeProvider.address() as AddressInfo;
+    const { models, model } = diagnosticModel({
+      protocol: "openai_compatible",
+      providerName: "fake-fourier",
+      modelId: "fourier-native-model",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      allowPrivateNetwork: true,
+      apiKey: null,
+      timeoutMs: 5_000,
+      maxOutputTokens: 256,
+      vision: true,
+    });
+    const control = createWorkspaceReadControl({
+      db,
+      principal,
+      runId: nativeRunId,
+      jobId: nativeJobId,
+      attempt: 0,
+    });
+    const extension = createWorkspaceReadExtension({ handlers, control });
+    const registry = createRegistry();
+    registry.install(extension);
+    const storage = await openNodeSqliteStorage(nativeDatabase);
+    const harness = await Harness.open(
+      storage,
+      {
+        models,
+        registry,
+        settings: {
+          afterFailedRun: "withdraw",
+          toolExecution: "parallel",
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    let harnessClosed = false;
+    const nativeStarted = performance.now();
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT, {
+        agent: {
+          model: { provider: model.provider, modelId: model.id },
+          extensions: [extension],
+          maxTurns: 9,
+        },
+      });
+      const settled = await root
+        .submit(
+          {
+            type: "input",
+            requestId: nativeRunId,
+            content: "Explore my Fourier learning workspace.",
+          },
+          BACKGROUND_CONTEXT,
+        )
+        .then((submission) => submission.wait(BACKGROUND_CONTEXT));
+      expect(settled).toMatchObject({ status: "done", type: "input" });
+      expect(
+        nativeRequests[0]?.tools?.map(({ function: tool }) => tool.name),
+      ).toEqual(agentReadOperationNames);
+      const nativeResults = nativeRequests[1]?.messages.filter(
+        ({ role }) => role === "tool",
+      );
+      expect(nativeResults).toHaveLength(12);
+      const decoded = nativeResults?.map(
+        ({ content }) =>
+          JSON.parse(String(content)) as { ok: boolean; data?: unknown },
+      );
+      expect(decoded?.every((result) => result.ok)).toBe(true);
+      const nativeData = JSON.stringify(decoded);
+      expect(nativeData).toContain("Mathematics");
+      expect(nativeData).toContain("Optics");
+      expect(nativeData).toContain('"state":"acquired"');
+      expect(nativeData).toContain('"provenance":"demonstrated"');
+      expect(nativeData).toContain("Fourier optics and diffraction");
+      expect(nativeData).toContain(
+        "Because the far-field wave amplitude is the Fourier transform",
+      );
+      const usage = await harness.usage(BACKGROUND_CONTEXT);
+      const sqliteBytes = await Promise.all(
+        [nativeDatabase, `${nativeDatabase}-wal`, `${nativeDatabase}-shm`].map(
+          async (path) => (await stat(path).catch(() => null))?.size ?? 0,
+        ),
+      ).then((sizes) => sizes.reduce((sum, size) => sum + size, 0));
+      console.log(
+        "[d2-b-native-fourier]",
+        JSON.stringify({
+          elapsedMs: Number((performance.now() - nativeStarted).toFixed(2)),
+          schemaBytes: Buffer.byteLength(
+            JSON.stringify(nativeRequests[0]?.tools ?? []),
+            "utf8",
+          ),
+          requestContextBytes: Buffer.byteLength(
+            JSON.stringify(nativeRequests[1]?.messages ?? []),
+            "utf8",
+          ),
+          toolResultBytes: nativeResults?.reduce(
+            (sum, { content }) =>
+              sum + Buffer.byteLength(String(content), "utf8"),
+            0,
+          ),
+          sqliteBytes,
+          usage,
+        }),
+      );
+      const statementsBeforeReplay = sqlStatements;
+      await harness.close(BACKGROUND_CONTEXT);
+      harnessClosed = true;
+      const reopenedStorage = await openNodeSqliteStorage(nativeDatabase);
+      const reopenedHarness = await Harness.open(
+        reopenedStorage,
+        {
+          models,
+          registry,
+          settings: {
+            afterFailedRun: "withdraw",
+            toolExecution: "parallel",
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      try {
+        const reopenedRoot = await reopenedHarness.root(BACKGROUND_CONTEXT, {
+          agent: {
+            model: { provider: model.provider, modelId: model.id },
+            extensions: [extension],
+            maxTurns: 9,
+          },
+        });
+        expect(reopenedRoot.id).toBe(root.id);
+        const prior = await reopenedStorage.submissionByRequest(
+          reopenedRoot.id,
+          nativeRunId,
+          BACKGROUND_CONTEXT,
+        );
+        expect(prior).toMatchObject({ status: "done", type: "input" });
+        if (prior?.type !== "input" || prior.status !== "done") {
+          throw new Error("The native answer was not durable.");
+        }
+        const replay = await reopenedHarness.submission(
+          prior.id,
+          BACKGROUND_CONTEXT,
+        );
+        expect(await replay?.wait(BACKGROUND_CONTEXT)).toEqual(settled);
+        expect(nativeRequests).toHaveLength(2);
+        expect(sqlStatements).toBe(statementsBeforeReplay);
+      } finally {
+        await reopenedHarness.close(BACKGROUND_CONTEXT);
+      }
+
+      const documentDirectory = await mkdtemp(
+        join(tmpdir(), "lemma-d2b-document-pi-"),
+      );
+      try {
+        const documentControl = createWorkspaceReadControl({
+          db,
+          principal,
+          runId: documentRunId,
+          jobId: documentJobId,
+          attempt: 0,
+        });
+        const draft = await runDurableDocument(
+          {
+            protocol: "openai_compatible",
+            providerName: "fake-fourier",
+            modelId: "fourier-native-model",
+            baseUrl: `http://127.0.0.1:${address.port}/v1`,
+            allowPrivateNetwork: true,
+            apiKey: null,
+            timeoutMs: 5_000,
+            maxOutputTokens: 256,
+            vision: false,
+          },
+          documentRunId,
+          join(documentDirectory, "document.sqlite"),
+          "Draft one Fourier optics explanation.",
+          new AbortController().signal,
+          {
+            user: memorySnapshot.user.content,
+            soul: memorySnapshot.soul.content,
+            instructionsSha256: documentInstructionsSha256,
+            workspaceReadSha256: workspaceReadCapabilitySha256,
+            workspaceRead: { handlers, control: documentControl },
+          },
+        );
+        expect(draft.document).toMatchObject({
+          title: "Fourier optics draft",
+          blocks: [
+            {
+              type: "paragraph",
+              text: "The far-field diffraction amplitude is a Fourier transform.",
+            },
+          ],
+        });
+        expect(draft.document.blocks).toHaveLength(1);
+        expect(
+          nativeRequests[2]?.tools?.map(({ function: tool }) => tool.name),
+        ).toContain("list_domains");
+        expect(
+          nativeRequests[3]?.messages.filter(({ role }) => role === "tool"),
+        ).toHaveLength(1);
+        expect(await state()).toEqual(before);
+      } finally {
+        await rm(documentDirectory, { recursive: true, force: true });
+      }
+
+      const tutorConversationId = randomUUID();
+      const firstTutorRunId = randomUUID();
+      const firstTutorJobId = randomUUID();
+      const secondTutorRunId = randomUUID();
+      const secondTutorJobId = randomUUID();
+      const thirdTutorRunId = randomUUID();
+      const thirdTutorJobId = randomUUID();
+      const askSkill = await readTaskSkill("contextual_ask");
+      const askInstructionsSha256 = instructionContractSha256(askSkill);
+      await superDb.query(
+        `INSERT INTO app.tutor_conversations
+           (id, owner_id, document_id, revision_id, block_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now(), now())`,
+        [tutorConversationId, ownerId, documentId, revisionId, blockId],
+      );
+      for (const [runId, jobId, question, workspaceRead] of [
+        [
+          firstTutorRunId,
+          firstTutorJobId,
+          "Why is the transform useful?",
+          false,
+        ],
+        [
+          secondTutorRunId,
+          secondTutorJobId,
+          "What changes in the far field?",
+          true,
+        ],
+        [
+          thirdTutorRunId,
+          thirdTutorJobId,
+          "What does this diffraction image show?",
+          true,
+        ],
+      ] as const) {
+        await superDb.query(
+          `INSERT INTO app.agent_runs
+             (id, owner_id, run_type, status, idempotency_key, request, job_id,
+              attempt, deadline_at)
+           VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+                   now() + interval '1 minute')`,
+          [
+            runId,
+            ownerId,
+            randomUUID(),
+            {
+              runType: "contextual_ask",
+              conversationId: tutorConversationId,
+              documentId,
+              revisionId,
+              blockId,
+              question,
+              personalContext: {
+                version: workspaceRead ? 3 : 2,
+                instructionsSha256: askInstructionsSha256,
+                ...(workspaceRead
+                  ? { workspaceReadSha256: workspaceReadCapabilitySha256 }
+                  : {}),
+                user: memoryRef(memorySnapshot.user, "user"),
+                soul: memoryRef(memorySnapshot.soul, "soul"),
+              },
+            },
+            jobId,
+          ],
+        );
+      }
+      const conversationDatabase = join(
+        nativeDirectory,
+        `${tutorConversationId}.sqlite`,
+      );
+      const tutorD1Personal = {
+        user: memorySnapshot.user.content,
+        soul: memorySnapshot.soul.content,
+        instructionsSha256: askInstructionsSha256,
+      };
+      const tutorPersonal = {
+        ...tutorD1Personal,
+        workspaceReadSha256: workspaceReadCapabilitySha256,
+      };
+      const tutorRoute = {
+        protocol: "openai_compatible" as const,
+        providerName: "fake-fourier",
+        modelId: "fourier-native-model",
+        baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        allowPrivateNetwork: true,
+        apiKey: null,
+        timeoutMs: 5_000,
+        maxOutputTokens: 256,
+        vision: true,
+      };
+      const tutorBlock = {
+        type: "paragraph" as const,
+        id: blockId,
+        text: "Fraunhofer diffraction is described by a Fourier transform.",
+      };
+      const firstTutorOutcome = await runDurableConversationTurn(
+        tutorRoute,
+        firstTutorRunId,
+        conversationDatabase,
+        {
+          question: "Why is the transform useful?",
+          documentTitle: "Fourier optics and diffraction",
+          block: tutorBlock,
+          committedAnswers: 0,
+          committedRunIds: [],
+        },
+        new AbortController().signal,
+        tutorD1Personal,
+      );
+      expect(firstTutorOutcome.text).toBe("Existing D1 conversation answer.");
+      expect(nativeRequests[4]?.tools).toBeUndefined();
+      await superDb.query(
+        `UPDATE app.agent_runs SET status = 'succeeded' WHERE id = $1`,
+        [firstTutorRunId],
+      );
+      await superDb.query(
+        `INSERT INTO app.tutor_messages
+           (conversation_id, owner_id, run_id, role, text, created_at)
+         VALUES ($1, $2, $3, 'question', $4, now()),
+                ($1, $2, $3, 'answer', $5, now() + interval '1 second')`,
+        [
+          tutorConversationId,
+          ownerId,
+          firstTutorRunId,
+          "Why is the transform useful?",
+          firstTutorOutcome.text,
+        ],
+      );
+      const secondTutorControl = createWorkspaceReadControl({
+        db,
+        principal,
+        runId: secondTutorRunId,
+        jobId: secondTutorJobId,
+        attempt: 0,
+      });
+      const firstToolTutorOutcome = await runDurableConversationTurn(
+        tutorRoute,
+        secondTutorRunId,
+        conversationDatabase,
+        {
+          question: "What changes in the far field?",
+          documentTitle: "Fourier optics and diffraction",
+          block: tutorBlock,
+          committedAnswers: 1,
+          committedRunIds: [firstTutorRunId],
+        },
+        new AbortController().signal,
+        {
+          ...tutorPersonal,
+          workspaceRead: { handlers, control: secondTutorControl },
+        },
+      );
+      expect(firstToolTutorOutcome.text).toBe(
+        "First tool-informed tutor answer.",
+      );
+      expect(
+        nativeRequests[5]?.tools?.map(({ function: tool }) => tool.name),
+      ).toContain("list_domains");
+      expect(
+        nativeRequests[6]?.messages.filter(({ role }) => role === "tool"),
+      ).toHaveLength(1);
+      await superDb.query(
+        `UPDATE app.agent_runs SET status = 'succeeded' WHERE id = $1`,
+        [secondTutorRunId],
+      );
+      await superDb.query(
+        `INSERT INTO app.tutor_messages
+           (conversation_id, owner_id, run_id, role, text, created_at)
+         VALUES ($1, $2, $3, 'question', $4, now()),
+                ($1, $2, $3, 'answer', $5, now() + interval '1 second')`,
+        [
+          tutorConversationId,
+          ownerId,
+          secondTutorRunId,
+          "What changes in the far field?",
+          firstToolTutorOutcome.text,
+        ],
+      );
+      const firstToolTurnState = await state();
+      const thirdTutorControl = createWorkspaceReadControl({
+        db,
+        principal,
+        runId: thirdTutorRunId,
+        jobId: thirdTutorJobId,
+        attempt: 0,
+      });
+      const multimodalTutorOutcome = await runDurableConversationTurn(
+        tutorRoute,
+        thirdTutorRunId,
+        conversationDatabase,
+        {
+          question: "What does this diffraction image show?",
+          documentTitle: "Fourier optics and diffraction",
+          block: tutorBlock,
+          image: {
+            dataBase64:
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/GcQAAAAASUVORK5CYII=",
+            mimeType: "image/png",
+          },
+          committedAnswers: 2,
+          committedRunIds: [firstTutorRunId, secondTutorRunId],
+        },
+        new AbortController().signal,
+        {
+          ...tutorPersonal,
+          workspaceRead: { handlers, control: thirdTutorControl },
+        },
+      );
+      expect(multimodalTutorOutcome.text).toBe(
+        "Multimodal Fourier follow-up answer.",
+      );
+      expect(nativeRequests).toHaveLength(9);
+      expect(
+        nativeRequests[8]?.messages.filter(({ role }) => role === "tool"),
+      ).toHaveLength(2);
+      expect(JSON.stringify(nativeRequests[7]?.messages)).toContain(
+        "data:image/png;base64,",
+      );
+      expect(await state()).toEqual(firstToolTurnState);
+
+      const standaloneAskRunId = randomUUID();
+      const standaloneAskJobId = randomUUID();
+      await superDb.query(
+        `INSERT INTO app.agent_runs
+           (id, owner_id, run_type, status, idempotency_key, request, job_id,
+            attempt, deadline_at)
+         VALUES ($1, $2, 'contextual_ask', 'running', $3, $4::jsonb, $5, 0,
+                 now() + interval '1 minute')`,
+        [
+          standaloneAskRunId,
+          ownerId,
+          randomUUID(),
+          {
+            runType: "contextual_ask",
+            documentId,
+            revisionId,
+            blockId,
+            question: "What does Fourier optics predict?",
+            personalContext: {
+              version: 3,
+              instructionsSha256: askInstructionsSha256,
+              workspaceReadSha256: workspaceReadCapabilitySha256,
+              user: memoryRef(memorySnapshot.user, "user"),
+              soul: memoryRef(memorySnapshot.soul, "soul"),
+            },
+          },
+          standaloneAskJobId,
+        ],
+      );
+      const standaloneControl = createWorkspaceReadControl({
+        db,
+        principal,
+        runId: standaloneAskRunId,
+        jobId: standaloneAskJobId,
+        attempt: 0,
+      });
+      const standaloneOutcome = await runDurableAsk(
+        {
+          protocol: "openai_compatible",
+          providerName: "fake-fourier",
+          modelId: "fourier-native-model",
+          baseUrl: `http://127.0.0.1:${address.port}/v1`,
+          allowPrivateNetwork: true,
+          apiKey: null,
+          timeoutMs: 5_000,
+          maxOutputTokens: 256,
+          vision: true,
+        },
+        standaloneAskRunId,
+        join(nativeDirectory, `${standaloneAskRunId}.sqlite`),
+        {
+          question: "What does Fourier optics predict?",
+          documentTitle: "Fourier optics and diffraction",
+          block: tutorBlock,
+        },
+        new AbortController().signal,
+        {
+          ...tutorPersonal,
+          workspaceRead: { handlers, control: standaloneControl },
+        },
+      );
+      expect(standaloneOutcome.text).toBe(
+        "Standalone Ask read the Fourier workspace.",
+      );
+      expect(nativeRequests).toHaveLength(11);
+      expect(
+        nativeRequests[10]?.messages.filter(({ role }) => role === "tool"),
+      ).toHaveLength(1);
+      const stateAfterPersonalizedReads = await state();
+      expect({
+        domains: stateAfterPersonalizedReads?.["domains"],
+        concepts: stateAfterPersonalizedReads?.["concepts"],
+        skills: stateAfterPersonalizedReads?.["skills"],
+        relations: stateAfterPersonalizedReads?.["relations"],
+        graph_operations: stateAfterPersonalizedReads?.["graph_operations"],
+        observations: stateAfterPersonalizedReads?.["observations"],
+        mastery: stateAfterPersonalizedReads?.["mastery"],
+        memory: stateAfterPersonalizedReads?.["memory"],
+        documents: stateAfterPersonalizedReads?.["documents"],
+      }).toEqual({
+        domains: before?.["domains"],
+        concepts: before?.["concepts"],
+        skills: before?.["skills"],
+        relations: before?.["relations"],
+        graph_operations: before?.["graph_operations"],
+        observations: before?.["observations"],
+        mastery: before?.["mastery"],
+        memory: before?.["memory"],
+        documents: before?.["documents"],
+      });
+    } finally {
+      if (!harnessClosed) await harness.close(BACKGROUND_CONTEXT);
+      nativeProvider.closeAllConnections();
+      await new Promise<void>((resolve) =>
+        nativeProvider.close(() => resolve()),
+      );
+      await rm(nativeDirectory, { recursive: true, force: true });
+    }
+
     expect(measurements).toHaveLength(14);
     for (const measurement of measurements) {
       expect(measurement.statements).toBeLessThanOrEqual(15);

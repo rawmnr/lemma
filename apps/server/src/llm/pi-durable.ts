@@ -17,8 +17,14 @@ import {
   defineExtension,
   defineTool,
   type Conversation,
+  type Extension,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+  createWorkspaceReadExtension,
+  WORKSPACE_READ_EXECUTION_BUDGET,
+  type WorkspaceReadExtensionInput,
+} from "../agent-read/workspace-read.js";
 import {
   generatedDocumentSchema,
   type DocumentAst,
@@ -37,6 +43,7 @@ import {
   instructionContractSha256,
   readTaskSkill,
 } from "./instructions.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 
 /**
  * P2.0-D1: the exact personal-memory contents an admitted run was bound to
@@ -51,6 +58,9 @@ export interface PersonalContextInput {
   soul: string;
   /** The binding's accepted instruction-contract fingerprint. */
   instructionsSha256: string;
+  /** Present only on new capability-binding-v3 personalized runs. */
+  workspaceReadSha256?: string;
+  workspaceRead?: WorkspaceReadExtensionInput;
 }
 
 /**
@@ -63,6 +73,8 @@ export interface PersonalContextInput {
 interface InstructionContractCheck {
   accepted: string;
   current: string;
+  acceptedWorkspaceRead?: string;
+  currentWorkspaceRead?: string;
 }
 
 /**
@@ -85,6 +97,8 @@ async function reconcileInstructions(
   runId: string,
   instructions: string,
   contract: InstructionContractCheck | undefined,
+  extensions: readonly Extension[],
+  maxTurns: number | undefined,
   context: Context,
 ): Promise<void> {
   const prior = await storage.submissionByRequest(
@@ -92,23 +106,56 @@ async function reconcileInstructions(
     runId,
     context,
   );
-  if (prior !== undefined) return; // in-flight or done: never reconfigure
+  if (prior !== undefined) return;
   if (contract !== undefined && contract.accepted !== contract.current) {
-    // Fail closed BEFORE any submission: the queued run must not execute
-    // with different application-managed instructions than it was admitted
-    // with. No provider call happens.
     throw new ProviderCallError(
       "INSTRUCTION_CONTRACT_MISMATCH",
       "The admitted instruction contract no longer matches the current application instructions.",
     );
   }
-  const agent = await conversation.agent(context);
-  if (agent.instructions !== instructions) {
-    // configure() is its own durable commit; the next submission's
-    // generation writes the minimal pi.system patch, so the request sees
-    // exactly these instructions.
-    await conversation.configure({ instructions }, context);
+  if (
+    contract?.acceptedWorkspaceRead !== undefined &&
+    contract.acceptedWorkspaceRead !== contract.currentWorkspaceRead
+  ) {
+    throw new ProviderCallError(
+      "CAPABILITY_CONTRACT_MISMATCH",
+      "The admitted workspace-read capability contract is no longer available.",
+    );
   }
+  const agent = await conversation.agent(context);
+  const currentExtensions = agent.extensions.map(({ name }) => name);
+  const desiredExtensions = extensions.map(({ name }) => name);
+  if (
+    agent.instructions !== instructions ||
+    JSON.stringify(currentExtensions) !== JSON.stringify(desiredExtensions) ||
+    agent.maxTurns !== (maxTurns ?? undefined)
+  ) {
+    await conversation.configure(
+      { instructions, extensions, maxTurns: maxTurns ?? null },
+      context,
+    );
+  }
+}
+
+function workspaceAgentConfiguration(
+  personal: PersonalContextInput | undefined,
+): {
+  extension: Extension | undefined;
+  maxTurns: number | undefined;
+} {
+  if (personal?.workspaceReadSha256 === undefined) {
+    return { extension: undefined, maxTurns: undefined };
+  }
+  if (personal.workspaceRead === undefined) {
+    throw new ProviderCallError(
+      "CAPABILITY_CONTRACT_MISMATCH",
+      "The admitted workspace-read capability contract is no longer available.",
+    );
+  }
+  return {
+    extension: createWorkspaceReadExtension(personal.workspaceRead),
+    maxTurns: WORKSPACE_READ_EXECUTION_BUDGET.toolResponseRounds + 1,
+  };
 }
 
 const output = defineTool({
@@ -238,11 +285,93 @@ function followUpTextPart(input: AskRunInput): string {
  * conversation becomes read-only; a persisted agent model that no longer
  * matches the current route throws SESSION_MODEL_MISMATCH.
  */
+async function nativeLineageAssistantCount(
+  storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+  conversationId: Conversation["id"],
+  runIds: readonly string[],
+  context: Context,
+): Promise<number | null> {
+  const submissions = await Promise.all(
+    runIds.map((id) =>
+      storage.submissionByRequest(conversationId, id, context),
+    ),
+  );
+  if (
+    submissions.some(
+      (submission) =>
+        submission?.type !== "input" ||
+        (submission.status !== "done" && submission.status !== "placed") ||
+        submission.entry === undefined,
+    )
+  ) {
+    return null;
+  }
+
+  const entries: { id: string; assistant: number; user: number }[] = [];
+  let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+  do {
+    const page = await storage.scanEntries(
+      { conversationId, order: "ascending" },
+      1_000,
+      cursor,
+      context,
+    );
+    for (const record of page.items) {
+      entries.push({
+        id: String(record.id),
+        assistant:
+          record.model?.filter((message) => message.role === "assistant")
+            .length ?? 0,
+        user:
+          record.model?.filter((message) => message.role === "user").length ??
+          0,
+      });
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+
+  const expected = submissions.map((submission) => {
+    if (!submission || submission.type !== "input") return null;
+    const start = entries.findIndex(
+      (entry) => entry.id === String(submission.entry),
+    );
+    const end =
+      submission.status === "done"
+        ? entries.findIndex((entry) => entry.id === String(submission.answer))
+        : entries.length - 1;
+    return start >= 0 && end >= start ? { start, end } : null;
+  });
+  if (expected.some((range) => range === null)) return null;
+  const ranges = expected as { start: number; end: number }[];
+  ranges.sort((left, right) => left.start - right.start);
+  let assistant = 0;
+  let users = 0;
+  let previousEnd = -1;
+  for (const range of ranges) {
+    if (range.start <= previousEnd) return null;
+    for (let index = range.start; index <= range.end; index += 1) {
+      assistant += entries[index]?.assistant ?? 0;
+      users += entries[index]?.user ?? 0;
+    }
+    previousEnd = range.end;
+  }
+  if (
+    users !== runIds.length ||
+    assistant !== entries.reduce((sum, entry) => sum + entry.assistant, 0)
+  ) {
+    return null;
+  }
+  return assistant;
+}
+
 export async function runDurableConversationTurn(
   ref: DiagnosticModelRef,
   runId: string,
   databasePath: string,
-  input: AskRunInput & { committedAnswers: number },
+  input: AskRunInput & {
+    committedAnswers: number;
+    committedRunIds?: readonly string[];
+  },
   signal: AbortSignal,
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
@@ -261,15 +390,25 @@ export async function runDurableConversationTurn(
   // The instruction-contract check runs only before a NEW submission (see
   // reconcileInstructions); it is computed from the same skill source used
   // for composition.
-  const contract = personal
+  const contract: InstructionContractCheck | undefined = personal
     ? {
         accepted: personal.instructionsSha256,
         current: instructionContractSha256(skill),
       }
     : undefined;
+  const workspace = workspaceAgentConfiguration(personal);
+  if (personal?.workspaceReadSha256 !== undefined && contract !== undefined) {
+    contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
+    contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
+  }
+  const taskExtensions = [
+    marginTutor,
+    ...(workspace.extension === undefined ? [] : [workspace.extension]),
+  ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
+  if (workspace.extension) registry.install(workspace.extension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   // The storage handle is kept for native submission/entry lookups by exact
   // request id and answer entry id (single-writer: no concurrent harness).
@@ -295,8 +434,11 @@ export async function runDurableConversationTurn(
     const conversation = await harness.root(context, {
       agent: {
         model: { provider: model.provider, modelId: model.id },
-        extensions: [marginTutor],
+        extensions: taskExtensions,
         instructions,
+        ...(workspace.maxTurns === undefined
+          ? {}
+          : { maxTurns: workspace.maxTurns }),
       },
     });
     const inconsistent = (): ProviderCallError =>
@@ -332,11 +474,43 @@ export async function runDurableConversationTurn(
       runId,
       context,
     );
-    const fresh = userCount === committed && assistantCount === committed;
+    const committedAssistantCount = input.committedRunIds
+      ? await nativeLineageAssistantCount(
+          storage,
+          conversation.id,
+          input.committedRunIds,
+          context,
+        )
+      : committed;
+    const activeAssistantCount =
+      input.committedRunIds &&
+      prior?.type === "input" &&
+      (prior.status === "done" || prior.status === "placed")
+        ? await nativeLineageAssistantCount(
+            storage,
+            conversation.id,
+            [...input.committedRunIds, runId],
+            context,
+          )
+        : prior?.type === "input" && prior.status === "done"
+          ? committed + 1
+          : committed;
+    const fresh =
+      committedAssistantCount !== null &&
+      userCount === committed &&
+      assistantCount === committedAssistantCount;
     const placedShape =
-      userCount === committed + 1 && assistantCount === committed;
+      userCount === committed + 1 &&
+      (input.committedRunIds === undefined
+        ? assistantCount === committed
+        : activeAssistantCount !== null);
     const recoveredShape =
-      userCount === committed + 1 && assistantCount === committed + 1;
+      userCount === committed + 1 &&
+      (input.committedRunIds === undefined
+        ? assistantCount === committed + 1
+        : prior?.type === "input" &&
+          prior.status === "done" &&
+          activeAssistantCount !== null);
 
     // The first turn (no committed answers yet) always carries the authorized
     // anchor as its opening message: an empty session is (re)initialized from
@@ -417,6 +591,8 @@ export async function runDurableConversationTurn(
       runId,
       instructions,
       contract,
+      taskExtensions,
+      workspace.maxTurns,
       context,
     );
     const settled = await conversation
@@ -551,15 +727,25 @@ export async function runDurableDocument(
         soul: personal.soul,
       })
     : skill;
-  const contract = personal
+  const contract: InstructionContractCheck | undefined = personal
     ? {
         accepted: personal.instructionsSha256,
         current: instructionContractSha256(skill),
       }
     : undefined;
+  const workspace = workspaceAgentConfiguration(personal);
+  if (personal?.workspaceReadSha256 !== undefined && contract !== undefined) {
+    contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
+    contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
+  }
+  const taskExtensions = [
+    documentAuthor,
+    ...(workspace.extension === undefined ? [] : [workspace.extension]),
+  ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(documentAuthor);
+  if (workspace.extension) registry.install(workspace.extension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
@@ -580,20 +766,21 @@ export async function runDurableDocument(
     const root = await harness.root(context, {
       agent: {
         model: { provider: model.provider, modelId: model.id },
-        extensions: [documentAuthor],
+        extensions: taskExtensions,
         instructions,
+        ...(workspace.maxTurns === undefined
+          ? {}
+          : { maxTurns: workspace.maxTurns }),
       },
     });
-    // P2.0-D1: reconcile configuration with the admitted context only when no
-    // submission exists for this run id yet; a redelivered request reattaches
-    // to its recorded submission and is never reconfigured. The accepted
-    // instruction-contract fingerprint is validated before a new submission.
     await reconcileInstructions(
       root,
       storage,
       runId,
       instructions,
       contract,
+      taskExtensions,
+      workspace.maxTurns,
       context,
     );
     const settled = await root
@@ -668,15 +855,25 @@ export async function runDurableAsk(
         soul: personal.soul,
       })
     : skill;
-  const contract = personal
+  const contract: InstructionContractCheck | undefined = personal
     ? {
         accepted: personal.instructionsSha256,
         current: instructionContractSha256(skill),
       }
     : undefined;
+  const workspace = workspaceAgentConfiguration(personal);
+  if (personal?.workspaceReadSha256 !== undefined && contract !== undefined) {
+    contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
+    contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
+  }
+  const taskExtensions = [
+    marginTutor,
+    ...(workspace.extension === undefined ? [] : [workspace.extension]),
+  ];
   const { models, model } = diagnosticModel(ref);
   const registry = createRegistry();
   registry.install(marginTutor);
+  if (workspace.extension) registry.install(workspace.extension);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
   const storage = await openNodeSqliteStorage(databasePath);
   const harness = await Harness.open(
@@ -697,20 +894,21 @@ export async function runDurableAsk(
     const root = await harness.root(context, {
       agent: {
         model: { provider: model.provider, modelId: model.id },
-        extensions: [marginTutor],
+        extensions: taskExtensions,
         instructions,
+        ...(workspace.maxTurns === undefined
+          ? {}
+          : { maxTurns: workspace.maxTurns }),
       },
     });
-    // P2.0-D1: reconcile configuration with the admitted context only when no
-    // submission exists for this run id yet; a redelivered request reattaches
-    // to its recorded submission and is never reconfigured. The accepted
-    // instruction-contract fingerprint is validated before a new submission.
     await reconcileInstructions(
       root,
       storage,
       runId,
       instructions,
       contract,
+      taskExtensions,
+      workspace.maxTurns,
       context,
     );
     const settled = await root

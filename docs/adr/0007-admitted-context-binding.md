@@ -1,6 +1,6 @@
 # ADR 0007: Immutable admitted context binding and native configure() reconciliation
 
-- **Status:** Accepted for P2.0-D1 (amended by maintainer review of PR #29)
+- **Status:** Accepted for P2.0-D1; capability-binding extension accepted for P2.0-D2-B
 - **Date:** 2026-12-12
 
 ## Context
@@ -45,6 +45,14 @@ Draining runs does **not** remove personalized instructions already persisted in
 
 No downgrade framework, transcript rewrite or new migration is introduced for this; the caveat is documented, not engineered around.
 
+### P2.0-D2-B admitted read capability extension
+
+New personalized admissions use binding version 3 and add `workspaceReadSha256`, a SHA-256 fingerprint over the twelve D2-A operation names, descriptions, strict input and result schemas, result compatibility, replay policy, semantics version, and execution-budget policy. Version 2 remains the exact D1 tool-free binding; pre-D1 runs remain unbound and tool-free. The fingerprint carries no learner content. No run-request migration is needed.
+
+The worker validates both admitted fingerprints before opening Pi Durable for a not-yet-completed submission. A capability or instruction mismatch fails closed before native recovery can invoke tools. A natively completed answer can still be recovered without reconfiguration; an in-flight submission is never silently given a replacement capability. The registered extension receives the owner principal, existing PostgreSQL repositories, and a run/job/attempt-fenced control object only from the worker. PostgreSQL persists content-free call and result-byte accounting across restarts. The matched PostgreSQL/Pi SQLite backup unit remains mandatory.
+
+A rollback to a version that understands D1 binding v2 but not v3 must not resume D2-B runs or conversations. Stop admission, drain or cancel active D2-B runs, and preserve matched stores before rollback. Do not interpret v3 as v2 or allow old binaries to ignore its tools. This amendment does not authorize D3 mutations.
+
 ## Verification
 
-WP1 probes (`apps/server/src/llm/pi-context-probe.test.ts`, 6 tests) qualify the native semantics against real SQLite and a fake provider; `apps/server/src/memory/personal-context.integration.test.ts` (31 tests) qualifies admission binding, presence semantics, idempotency, the nonterminal recovery matrix (R1–R6 incl. real child-process termination mid-submission), isolation, adversarial memory, privacy, legacy compatibility and measured performance on real PostgreSQL; contract tests in `packages/contracts/src/agent-context.contract.test.ts`. See [P2.0-D1 report](../p2-0-d1-native-pi-context.md).
+WP1 probes (`apps/server/src/llm/pi-context-probe.test.ts`, 6 tests) qualify the native semantics against real SQLite and a fake provider; `apps/server/src/memory/personal-context.integration.test.ts` qualifies admission binding, presence semantics, idempotency, the D1 nonterminal recovery matrix (including real child-process termination mid-submission), isolation, adversarial memory, privacy, legacy compatibility, and performance on real PostgreSQL. P2.0-D2-B extends the contract with v3 and records its native/PostgreSQL evidence and unqualified recovery gates in [the D2-B report](../p2-0-d2-b-native-read-tools.md). D1 tool-free process-kill tests do not qualify interrupted D2 tool execution. See [P2.0-D1 report](../p2-0-d1-native-pi-context.md).

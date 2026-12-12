@@ -30,13 +30,14 @@ import { z } from "zod";
  */
 
 /**
- * Version of the binding schema. Version 2 adds `instructionsSha256`: the
- * deterministic fingerprint of the exact application-instruction contract
- * (invariant instruction text + task skill content + composition algorithm
- * version) the run was admitted with. A binding of an unknown version is
- * present-but-invalid: it fails closed, never treated as legacy.
+ * Version 2 adds `instructionsSha256`: the deterministic fingerprint of the
+ * exact application-instruction contract. Version 3 additionally binds the
+ * accepted workspace-read capability fingerprint; only v3 runs receive tools.
+ * A binding of an unknown version is present-but-invalid: it fails closed,
+ * never treated as legacy.
  */
 export const PERSONAL_CONTEXT_BINDING_VERSION = 2;
+export const PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION = 3;
 
 /** SHA-256 hex digest format used for revision-0 default identities. */
 export const contextContentSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -66,17 +67,26 @@ export type PersonalContextDocumentRef = z.infer<
  * version, and the SHA-256 fingerprint of the application-instruction
  * contract accepted at admission (invariant instructions + task skill
  * content + composition version — computed server-side from the same
- * authoritative sources used at execution). Content-free by construction:
- * no Markdown, no assembled prompt, no credentials.
+ * authoritative sources used at execution). Version 3 additionally carries
+ * the content-free workspace-read capability fingerprint. No Markdown,
+ * assembled prompt, arguments, or credentials are stored in the binding.
  */
-export const personalContextBindingSchema = z
-  .object({
+const personalContextBindingFields = {
+  instructionsSha256: contextContentSha256Schema,
+  user: personalContextDocumentRefSchema,
+  soul: personalContextDocumentRefSchema,
+};
+export const personalContextBindingSchema = z.discriminatedUnion("version", [
+  z.strictObject({
+    ...personalContextBindingFields,
     version: z.literal(PERSONAL_CONTEXT_BINDING_VERSION),
-    instructionsSha256: contextContentSha256Schema,
-    user: personalContextDocumentRefSchema,
-    soul: personalContextDocumentRefSchema,
-  })
-  .strict();
+  }),
+  z.strictObject({
+    ...personalContextBindingFields,
+    version: z.literal(PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION),
+    workspaceReadSha256: contextContentSha256Schema,
+  }),
+]);
 export type PersonalContextBinding = z.infer<
   typeof personalContextBindingSchema
 >;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   PERSONAL_CONTEXT_BINDING_VERSION,
+  PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
   hasPersonalContextField,
   personalContextBindingSchema,
   personalContextOfRequest,
@@ -31,6 +32,24 @@ describe("personalContextBindingSchema (P2.0-D1)", () => {
     expect(parsed.user).toEqual({ revision: 4 });
     expect(parsed.soul).toEqual({ revision: 0, defaultSha256: HASH });
     expect(parsed.instructionsSha256).toBe(HASH);
+  });
+  it("requires a content-free capability fingerprint only for v3 runs", () => {
+    const toolEnabled = {
+      ...validBinding(),
+      version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+      workspaceReadSha256: HASH,
+    };
+    expect(personalContextBindingSchema.parse(validBinding()).version).toBe(2);
+    expect(personalContextBindingSchema.parse(toolEnabled)).toMatchObject({
+      version: 3,
+      workspaceReadSha256: HASH,
+    });
+    expect(
+      personalContextBindingSchema.safeParse({
+        ...toolEnabled,
+        workspaceReadSha256: "invalid",
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects a binding without the instruction-contract fingerprint", () => {

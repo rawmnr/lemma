@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import type { Job } from "pg-boss";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { eq, sql } from "drizzle-orm";
 import {
   diagnosticResultSchema,
@@ -61,6 +66,16 @@ import {
   type LifecycleContext,
 } from "./lifecycle.js";
 import { providerSecretContext } from "../providers/secrets.js";
+import {
+  createAgentReadHandlers,
+  type AgentReadContext,
+} from "../agent-read/agent-read.js";
+import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
+import {
+  instructionContractSha256,
+  readTaskSkill,
+} from "../llm/instructions.js";
 
 export interface WorkerContext extends LifecycleContext {
   db: AppDb;
@@ -190,6 +205,9 @@ export async function handleDiagnosticJob(
         user: resolved.user,
         soul: resolved.soul,
         instructionsSha256: resolved.binding.instructionsSha256,
+        ...(resolved.binding.version === 3
+          ? { workspaceReadSha256: resolved.binding.workspaceReadSha256 }
+          : {}),
       };
     } catch (err) {
       if (err instanceof ApiError && err.code === "CONTEXT_UNRESOLVABLE") {
@@ -209,6 +227,7 @@ export async function handleDiagnosticJob(
     block: DocumentAst["blocks"][number];
     conversationId: string | null;
     committedAnswers: number;
+    committedRunIds: string[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
@@ -230,15 +249,18 @@ export async function handleDiagnosticJob(
       // verified against before continuation — an admitted question row alone
       // does not prove the session was initialized.
       let committedAnswers = 0;
+      let committedRunIds: string[] = [];
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
         const answers = await tx.execute(sql`
-          SELECT count(*)::int AS n
+          SELECT run_id
           FROM app.tutor_messages
           WHERE conversation_id = ${conversationId}
             AND role = 'answer'
+          ORDER BY created_at, id
         `);
-        committedAnswers = Number(answers.rows[0]?.["n"] ?? 0);
+        committedRunIds = answers.rows.map((row) => String(row["run_id"]));
+        committedAnswers = committedRunIds.length;
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
       // (revalidated here: the run must still be owner-authorized). The loaded
@@ -276,6 +298,7 @@ export async function handleDiagnosticJob(
         ...block,
         conversationId,
         committedAnswers,
+        committedRunIds,
         ink: ink?.payload ?? null,
         contextBlocks,
         image:
@@ -315,6 +338,7 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
+      committedRunIds: resolved.committedRunIds,
       ink: resolved.ink,
       image: resolved.image,
       contextBlocks: resolved.contextBlocks,
@@ -406,6 +430,86 @@ export async function handleDiagnosticJob(
     apiKey = ctx.envelope.open(secret.payload, SECRET_CONTEXT(provider.id));
   }
 
+  if (personal !== null) {
+    const databasePath = join(
+      ctx.piDurableDir,
+      `${askContext?.conversationId ?? runId}.sqlite`,
+    );
+    const completedSubmission = await access(databasePath)
+      .then(async () => {
+        const storage = await openNodeSqliteStorage(databasePath);
+        try {
+          const submission = await storage.submissionByRequest(
+            ROOT_CONVERSATION_ID,
+            runId,
+            BACKGROUND_CONTEXT,
+          );
+          return submission?.type === "input" && submission.status === "done";
+        } finally {
+          await storage.close(BACKGROUND_CONTEXT);
+        }
+      })
+      .catch(() => false);
+    const skill = await readTaskSkill(
+      documentRun ? "document_generation" : "contextual_ask",
+    );
+    if (
+      !completedSubmission &&
+      personal.instructionsSha256 !== instructionContractSha256(skill)
+    ) {
+      await finalizePostClaim(
+        ctx,
+        job,
+        owner,
+        runId,
+        "INSTRUCTION_CONTRACT_MISMATCH",
+      );
+      return;
+    }
+    if (
+      !completedSubmission &&
+      personal.workspaceReadSha256 !== undefined &&
+      personal.workspaceReadSha256 !== workspaceReadCapabilitySha256
+    ) {
+      await finalizePostClaim(
+        ctx,
+        job,
+        owner,
+        runId,
+        "CAPABILITY_CONTRACT_MISMATCH",
+      );
+      return;
+    }
+    if (
+      !completedSubmission &&
+      personal.workspaceReadSha256 !== undefined &&
+      capabilities.tools !== true
+    ) {
+      await finalizePostClaim(ctx, job, owner, runId, "TOOLS_NOT_SUPPORTED");
+      return;
+    }
+    if (personal.workspaceReadSha256 !== undefined) {
+      const readContext: AgentReadContext = {
+        principal: owner,
+        db: ctx.db,
+        graph: { db: ctx.db },
+        mastery: { db: ctx.db },
+        memory: { db: ctx.db },
+        documents: { db: ctx.db },
+        ask: { db: ctx.db },
+      };
+      personal.workspaceRead = {
+        handlers: createAgentReadHandlers(readContext),
+        control: createWorkspaceReadControl({
+          db: ctx.db,
+          principal: owner,
+          runId,
+          jobId: job.id,
+          attempt: job.retryCount,
+        }),
+      };
+    }
+  }
   const ref: DiagnosticModelRef = {
     protocol: provider.protocol as "pi_native" | "openai_compatible",
     providerName: provider.name,
