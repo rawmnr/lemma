@@ -10,7 +10,7 @@ import { ErrorBox } from "../ui";
 const loadDomains = () => graphApi.listDomains({ limit: 3 });
 
 function useHomeRead<T>(load: () => Promise<T>, enabled: boolean) {
-  const { isCurrentSession, sessionEpoch, revalidateLostSession } = useAuth();
+  const { isCurrentSession, sessionEpoch, verifySession } = useAuth();
   const [data, setData] = useState<T>();
   const [failed, setFailed] = useState(false);
   const [version, setVersion] = useState(0);
@@ -24,21 +24,15 @@ function useHomeRead<T>(load: () => Promise<T>, enabled: boolean) {
       })
       .catch((error: unknown) => {
         if (!live || !isCurrentSession(sessionEpoch)) return;
-        if (error instanceof ApiError && error.status === 401)
-          revalidateLostSession();
-        else setFailed(true);
+        // A rejected collection is not proof of a revoked workspace session.
+        // Leave other reads and the draft in place until /api/me confirms loss.
+        setFailed(true);
+        if (error instanceof ApiError && error.status === 401) verifySession();
       });
     return () => {
       live = false;
     };
-  }, [
-    enabled,
-    load,
-    version,
-    isCurrentSession,
-    sessionEpoch,
-    revalidateLostSession,
-  ]);
+  }, [enabled, load, version, isCurrentSession, sessionEpoch, verifySession]);
   return {
     data,
     setData,

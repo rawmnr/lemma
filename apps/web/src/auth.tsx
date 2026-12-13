@@ -71,6 +71,7 @@ interface AuthContextValue {
   /** In-memory identity of this authenticated visit, not the account ID. */
   sessionEpoch: number;
   isCurrentSession: (epoch: number) => boolean;
+  verifySession: () => void;
   revalidateLostSession: () => void;
   /** Sign in via Better Auth email provider, then load the profile. */
   signIn: (email: string, password: string) => Promise<void>;
@@ -209,34 +210,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [loadMe]);
 
+  const verifySession = useCallback(() => {
+    if (navigator.onLine) void loadMe();
+  }, [loadMe]);
+
   // Revalidate the session on reconnect and on resume: while offline the
   // restored identity is provisional; the next successful /api/me confirms
   // it, and an authenticated 401 revokes it and clears private cache.
   useEffect(() => {
-    const revalidate = () => {
-      if (typeof navigator === "undefined" || navigator.onLine) void loadMe();
-    };
     const onVisible = () => {
-      if (document.visibilityState === "visible") revalidate();
+      if (document.visibilityState === "visible") verifySession();
     };
     // Do not change the reader's session mode on a live network event: its
     // loaded lesson remains usable in memory with online actions disabled.
     const onOffline = () => setDisconnected(true);
     const onOnline = () => {
       setDisconnected(false);
-      revalidate();
+      verifySession();
     };
     window.addEventListener("offline", onOffline);
     window.addEventListener("online", onOnline);
-    window.addEventListener("pageshow", revalidate);
+    window.addEventListener("pageshow", verifySession);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.removeEventListener("offline", onOffline);
       window.removeEventListener("online", onOnline);
-      window.removeEventListener("pageshow", revalidate);
+      window.removeEventListener("pageshow", verifySession);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [loadMe]);
+  }, [verifySession]);
 
   const signIn = useCallback(
     async (email: string, password: string) => {
@@ -302,6 +304,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionError,
       sessionEpoch,
       isCurrentSession,
+      verifySession,
       revalidateLostSession,
       signIn,
       signOut,
@@ -314,6 +317,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionError,
       sessionEpoch,
       isCurrentSession,
+      verifySession,
       revalidateLostSession,
       signIn,
       signOut,

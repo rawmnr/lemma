@@ -86,7 +86,7 @@ async function installApi(context: BrowserContext) {
   let owner = "learner-a";
   const role = "learner";
   let onboarding = "skipped";
-  let domainError = false;
+  let domainError: 401 | false = false;
   let listError = false;
   let signedOut = false;
   let runStatus: RunStatus = "running";
@@ -175,7 +175,10 @@ async function installApi(context: BrowserContext) {
       return route.fulfill({ json: scientificLesson });
     if (path === "/api/graph/domains")
       return domainError
-        ? route.fulfill({ status: 503, json: { error: "UNAVAILABLE" } })
+        ? route.fulfill({
+            status: domainError,
+            json: { error: "UNAUTHENTICATED" },
+          })
         : route.fulfill({
             json: {
               domains:
@@ -211,7 +214,7 @@ async function installApi(context: BrowserContext) {
     onboarding(value: string) {
       onboarding = value;
     },
-    failDomains(value: boolean) {
+    failDomains(value: typeof domainError) {
       domainError = value;
     },
     failList(value: boolean) {
@@ -650,7 +653,9 @@ for (const profile of [
     await inViewport(page, page.getByTestId("home-onboarding"));
     await inViewport(page, homeSend(page));
     await capture(page, `home-empty-${profile.name}`);
-    api.failDomains(true);
+    // A single collection's 401 does not erase the still-confirmed session
+    // or the rest of Home. This also covers a proxy/API auth mismatch.
+    api.failDomains(401);
     await page
       .getByRole("button", { name: "Skip onboarding", exact: true })
       .click();
