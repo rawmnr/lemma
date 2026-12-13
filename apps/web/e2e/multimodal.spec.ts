@@ -76,6 +76,19 @@ function conversationsRoute(
   );
 }
 
+function sttStatusRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route("**/api/stt/status", (route) =>
+    route.fulfill({
+      json: {
+        implemented: true,
+        configured: false,
+        providerName: null,
+        modelName: null,
+      },
+    }),
+  );
+}
+
 function askSubmitRoute(
   context: import("@playwright/test").BrowserContext,
   calls: Record<string, unknown>[],
@@ -207,6 +220,7 @@ test("native ink selection attaches snapshot + crop and submits them explicitly"
   documentRoute(context);
   interactionsRoute(context);
   conversationsRoute(context);
+  sttStatusRoute(context);
   const calls: Record<string, unknown>[] = [];
   askSubmitRoute(context, calls);
   runDetailRoute(context);
@@ -280,6 +294,7 @@ test("handwritten-only submission works; removing the attachment disables it", a
   documentRoute(context);
   interactionsRoute(context);
   conversationsRoute(context);
+  sttStatusRoute(context);
   const calls: Record<string, unknown>[] = [];
   askSubmitRoute(context, calls);
   runDetailRoute(context);
@@ -350,6 +365,7 @@ test("a selection snapshot fenced to another revision is ignored", async ({
   documentRoute(context);
   interactionsRoute(context);
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(context, []);
   await installFakeInkPort(page);
 
@@ -410,6 +426,7 @@ test("a late selection from another page/layout of the same revision is ignored"
   documentRoute(context);
   interactionsRoute(context);
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(context, []);
   await installFakeInkPort(page);
 
@@ -459,6 +476,7 @@ test("a delayed snapshot-bearing selection from a stale page leaves the live sel
   documentRoute(context);
   interactionsRoute(context);
   conversationsRoute(context);
+  sttStatusRoute(context);
   const calls: Record<string, unknown>[] = [];
   askSubmitRoute(context, calls);
   runDetailRoute(context);

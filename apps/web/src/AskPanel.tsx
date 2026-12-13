@@ -376,6 +376,10 @@ export function AskPanel({
   // Speech-to-text availability for this panel (missing configuration is an
   // explicit, visible state rather than a first-use failure).
   useEffect(() => {
+    if (offline) {
+      setSttStatus(null);
+      return;
+    }
     let cancelled = false;
     sttApi
       .status()
@@ -395,7 +399,7 @@ export function AskPanel({
     return () => {
       cancelled = true;
     };
-  }, [anchorKey]);
+  }, [anchorKey, offline]);
 
   // Switching conversation or anchor (or unmounting) invalidates any
   // in-flight recording or transcription: a stale result must never land in
