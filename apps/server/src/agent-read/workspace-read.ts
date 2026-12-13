@@ -144,26 +144,19 @@ export const workspaceReadCapabilitySha256 = createHash("sha256")
   .digest("hex");
 
 /**
- * P2.0-E R1: the conversation read tools now cover global conversations too,
- * which changes the capability fingerprint. Runs already admitted under the
- * previous fingerprint keep their original contract — execution accepts both
- * fingerprints (never silently re-skilling an admitted run), while admission
- * always stamps the current one. The legacy value is the exact fingerprint of
- * the pre-P2.0-E capability (block-only conversation reads), pinned by
- * `workspace-read.test.ts`.
+ * P2.0-E R1/R1b: the conversation read tools now cover global conversations
+ * too, which changes the capability fingerprint. Only the current fingerprint
+ * is executable: this process can install exactly one version of the
+ * capability, so accepting a superseded fingerprint would silently execute a
+ * different contract than the run admitted. A run admitted under any other
+ * fingerprint therefore fails closed at the pre-submission capability gate
+ * (`CAPABILITY_CONTRACT_MISMATCH`) instead of running with a capability it did
+ * not admit. Recovery is unaffected: a run whose native submission is already
+ * durable is reacquired by request id without re-validation or re-execution
+ * (`personal-context.integration.test.ts`, C8b).
  */
-export const LEGACY_WORKSPACE_READ_CAPABILITY_SHA256 =
-  "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a";
-
-export const ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256: ReadonlySet<string> =
-  new Set([
-    workspaceReadCapabilitySha256,
-    LEGACY_WORKSPACE_READ_CAPABILITY_SHA256,
-  ]);
-
-/** Whether an admitted run's workspace-read fingerprint is still executable. */
-export function isAcceptedWorkspaceReadSha256(sha256: string): boolean {
-  return ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256.has(sha256);
+export function isCurrentWorkspaceReadSha256(sha256: string): boolean {
+  return sha256 === workspaceReadCapabilitySha256;
 }
 
 export interface WorkspaceReadControl {

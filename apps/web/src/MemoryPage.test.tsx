@@ -4,7 +4,9 @@
  * submission identities and async results are scoped to USER.md / SOUL.md;
  * stale responses never cross documents, edits during a save are never
  * silently discarded, and a retry after an ambiguous loss reuses the same
- * idempotency key.
+ * idempotency key. R4b adds the tab-switch round trips: a reload refreshes
+ * server state but never discards a draft or a submission identity, and a
+ * dirty draft is never bound to a revision the learner has not seen.
  */
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -148,6 +150,22 @@ afterEach(() => {
     origin: null,
     updatedAt: "2026-12-10T10:00:00.000Z",
   };
+  state.revisions.user = [
+    {
+      revision: 3,
+      origin: "learner",
+      rationale: "edit",
+      createdAt: "2026-12-10T10:00:00.000Z",
+    },
+  ];
+  state.revisions.soul = [
+    {
+      revision: 1,
+      origin: null,
+      rationale: null,
+      createdAt: "2026-12-10T09:00:00.000Z",
+    },
+  ];
 });
 
 async function renderPage() {
@@ -198,6 +216,33 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** Commits one learner write to the mocked server as the next revision. */
+function applyLearnerWrite(kind: Kind, content: string): number {
+  const next = state.docs[kind].revision + 1;
+  state.docs[kind] = {
+    ...state.docs[kind],
+    revision: next,
+    content,
+    isDefault: false,
+    origin: "learner",
+    updatedAt: "2026-12-10T11:00:00.000Z",
+  };
+  state.revisions[kind] = [
+    {
+      revision: next,
+      origin: "learner",
+      rationale: null,
+      createdAt: "2026-12-10T11:00:00.000Z",
+    },
+    ...state.revisions[kind],
+  ];
+  return next;
+}
+
+async function flush() {
+  await act(async () => {});
 }
 
 describe("P2.0-E R4 MemoryPage editor integrity", () => {
@@ -333,6 +378,189 @@ describe("P2.0-E R4 MemoryPage editor integrity", () => {
     await typeInEditor("conflicting edit v2");
     await clickSave();
     expect(state.updates[2]!.body["idempotencyKey"]).not.toBe(
+      state.updates[0]!.body["idempotencyKey"],
+    );
+  });
+
+  it("R4b: an unsaved USER.md draft survives USER.md -> SOUL.md -> USER.md and stays saveable", async () => {
+    await renderPage();
+    await typeInEditor("unsaved user draft");
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(false);
+
+    await clickTab("memory-tab-soul");
+    expect(editor().value).toBe("soul-content-v1");
+
+    await clickTab("memory-tab-user");
+    // The tab switch refreshed the document but never wiped the draft.
+    expect(editor().value).toBe("unsaved user draft");
+    expect(byTestId("memory-meta")?.textContent).toContain("revision 3");
+    expect(byTestId("memory-conflict")).toBeNull();
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(false);
+
+    // …and the draft is still saveable against the revision it is based on.
+    await clickSave();
+    expect(state.updates).toHaveLength(1);
+    expect(state.updates[0]!.body["content"]).toBe("unsaved user draft");
+    expect(state.updates[0]!.body["expectedRevision"]).toBe(3);
+  });
+
+  it("R4b: an unresolved submission keeps its idempotency key across a tab switch", async () => {
+    let calls = 0;
+    state.updateImpl = async (_kind, body) => {
+      calls += 1;
+      // The response of the first attempt is lost after the server accepted it.
+      if (calls === 1) throw new TypeError("fetch failed");
+      return { revision: applyLearnerWrite("user", body["content"] as string) };
+    };
+    await renderPage();
+    await typeInEditor("ambiguous submission");
+    await clickSave();
+    expect(state.updates).toHaveLength(1);
+    expect(editor().value).toBe("ambiguous submission");
+
+    await clickTab("memory-tab-soul");
+    expect(editor().value).toBe("soul-content-v1");
+    await clickTab("memory-tab-user");
+    // The unresolved submission identity and the draft both survive.
+    expect(editor().value).toBe("ambiguous submission");
+
+    await clickSave();
+    expect(state.updates).toHaveLength(2);
+    expect(state.updates[1]!.body["idempotencyKey"]).toBe(
+      state.updates[0]!.body["idempotencyKey"],
+    );
+    expect(state.updates[1]!.body["content"]).toBe("ambiguous submission");
+  });
+
+  it("R4b: a save result crossing a tab switch keeps the edits made after it was submitted", async () => {
+    const gate = deferred<unknown>();
+    state.updateImpl = async (_kind, body) => {
+      const revision = applyLearnerWrite("user", body["content"] as string);
+      await gate.promise;
+      return { revision };
+    };
+    await renderPage();
+    await typeInEditor("submitted content");
+    await clickSave(); // in flight
+    await typeInEditor("submitted content + later edits");
+
+    await clickTab("memory-tab-soul");
+    expect(editor().value).toBe("soul-content-v1");
+    await clickTab("memory-tab-user");
+    // Back on USER.md while the save is still unresolved: the newer edits are
+    // the draft, and the result has not landed yet.
+    expect(editor().value).toBe("submitted content + later edits");
+
+    await act(async () => {
+      gate.resolve(undefined);
+    });
+    await flush();
+
+    // The result lands on the learner's own revision without discarding the
+    // edits made after submission; they stay dirty on top of that revision.
+    expect(editor().value).toBe("submitted content + later edits");
+    expect(byTestId("memory-meta")?.textContent).toContain("revision 4");
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(false);
+    expect(byTestId("memory-conflict")).toBeNull();
+    expect(state.updates).toHaveLength(1);
+  });
+
+  it("R4b: an agent revision landing after the learner's save is reported, never adopted", async () => {
+    state.updateImpl = async (_kind, body) => {
+      const revision = applyLearnerWrite("user", body["content"] as string);
+      // The agent's own USER.md update commits between the learner's save and
+      // the follow-up revision read of the page.
+      state.docs.user = {
+        ...state.docs.user,
+        revision: revision + 1,
+        content: "agent rewrite the learner never saw",
+        origin: "agent",
+      };
+      state.revisions.user = [
+        {
+          revision: revision + 1,
+          origin: "agent",
+          rationale: "profile update",
+          createdAt: "2026-12-10T11:30:00.000Z",
+        },
+        ...state.revisions.user,
+      ];
+      return { revision };
+    };
+    await renderPage();
+    await typeInEditor("learner content");
+    await clickSave();
+    await flush();
+
+    // The learner's own content and their own save revision stay in the editor.
+    expect(editor().value).toBe("learner content");
+    expect(byTestId("memory-meta")?.textContent).toContain("revision 4");
+    expect(byTestId("memory-meta")?.textContent).not.toContain("revision 5");
+    expect(editor().value).not.toContain("agent rewrite");
+    // The unseen revision is surfaced as an explicit conflict naming it.
+    expect(byTestId("memory-conflict")?.textContent).toContain("revision 5");
+    // The draft equals the learner's own save, so it is clean, not sticky.
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("R4b: edits made and undone during an in-flight save end non-dirty on the saved content", async () => {
+    const gate = deferred<unknown>();
+    state.updateImpl = async (_kind, body) => {
+      const revision = applyLearnerWrite("user", body["content"] as string);
+      await gate.promise;
+      return { revision };
+    };
+    await renderPage();
+    await typeInEditor("saved content");
+    await clickSave(); // in flight
+    await typeInEditor("saved content + discarded edits");
+    // The learner reverts the editor to the content being saved.
+    await typeInEditor("saved content");
+
+    await act(async () => {
+      gate.resolve(undefined);
+    });
+    await flush();
+
+    expect(editor().value).toBe("saved content");
+    expect(byTestId("memory-meta")?.textContent).toContain("revision 4");
+    // dirty is derived from the baseline, so it is false here: not sticky from
+    // the interrupted edit, and the save button is disabled again.
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("R4b: reverting to the previous baseline during an in-flight save keeps that input unsaved, never discarded", async () => {
+    const gate = deferred<unknown>();
+    state.updateImpl = async (_kind, body) => {
+      const revision = applyLearnerWrite("user", body["content"] as string);
+      await gate.promise;
+      return { revision };
+    };
+    await renderPage();
+    await typeInEditor("learner edit");
+    await clickSave(); // in flight, committing "learner edit" as revision 4
+    // The learner reverts the editor to the OLD baseline content while the save
+    // is still unresolved.
+    await typeInEditor("user-content-v3");
+
+    await act(async () => {
+      gate.resolve(undefined);
+    });
+    await flush();
+
+    // The learner's own save is the baseline (revision 4), and the reverted
+    // text is NOT what the server now holds — so it stays an unsaved edit
+    // instead of being silently discarded or reported as clean.
+    expect(editor().value).toBe("user-content-v3");
+    expect(byTestId("memory-meta")?.textContent).toContain("revision 4");
+    expect((byTestId("memory-save") as HTMLButtonElement).disabled).toBe(false);
+
+    // Saving again targets the learner's own authoritative revision.
+    await clickSave();
+    expect(state.updates).toHaveLength(2);
+    expect(state.updates[1]!.body["content"]).toBe("user-content-v3");
+    expect(state.updates[1]!.body["expectedRevision"]).toBe(4);
+    expect(state.updates[1]!.body["idempotencyKey"]).not.toBe(
       state.updates[0]!.body["idempotencyKey"],
     );
   });

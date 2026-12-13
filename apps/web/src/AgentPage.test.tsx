@@ -525,4 +525,197 @@ describe("P2.0-E AgentPage", () => {
     expect(state.restartCalls).toBe(1);
     expect(window.location.hash).toBe("#/agent/conv-onboarding-2");
   });
+
+  // ---- R2b / R6b: submission identity and effect fencing across navigation ----
+
+  const turnOf = (body: Record<string, unknown>) => ({
+    id: `run-${String(body["conversationId"])}`,
+    conversationId: body["conversationId"],
+    intent: body["intent"],
+    question: body["question"],
+    attachments: [],
+    status: "queued",
+    answer: null,
+    errorCode: null,
+    createdAt: "2026-12-10T10:00:01.000Z",
+    completedAt: null,
+  });
+
+  /** An admission the test resolves by hand, in submission order. */
+  const admissionQueue = () => {
+    const queued: {
+      body: Record<string, unknown>;
+      d: ReturnType<typeof deferred<unknown>>;
+    }[] = [];
+    state.submitImpl = (body) => {
+      const d = deferred<unknown>();
+      queued.push({ body, d });
+      return d.promise as never;
+    };
+    return queued;
+  };
+
+  const textareaOf = () =>
+    container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+
+  const alertText = () =>
+    container.querySelector('p.error[role="alert"]')?.textContent ?? null;
+
+  const twoConversations = () => {
+    state.conversationList = [
+      conv("conv-a", "learning"),
+      conv("conv-b", "learning"),
+    ];
+    state.detailImpl = (id) => Promise.resolve(detailOf(id, `question-${id}`));
+  };
+
+  it("R2b: a lost response followed by A → B → A navigation still retries the SAME logical submission", async () => {
+    twoConversations();
+    let aSubmits = 0;
+    state.submitImpl = async (body) => {
+      if (body["conversationId"] === "conv-a") {
+        aSubmits += 1;
+        // Accepted by the server, response lost on the way back.
+        if (aSubmits === 1) throw new TypeError("fetch failed");
+      }
+      return turnOf(body);
+    };
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("one logical run");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    const keyA = state.submitted[0]!["idempotencyKey"];
+
+    // Leave the conversation and come back: the draft is restored AND the
+    // unresolved submission identity survives the round trip.
+    await goHash("#/agent/conv-b");
+    await typeMessage("draft in B");
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().value).toBe("one logical run");
+
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["conversationId"]).toBe("conv-a");
+    expect(state.submitted[1]!["question"]).toBe("one logical run");
+    expect(state.submitted[1]!["idempotencyKey"]).toBe(keyA);
+  });
+
+  it("R6b: a delayed admission success for A never touches B's draft, pending run, submission key or errors", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("slow A question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    const keyA = state.submitted[0]!["idempotencyKey"];
+
+    // Navigate to B while A's admission is still in flight. B is not blocked
+    // by A's admission and keeps its own draft.
+    await goHash("#/agent/conv-b");
+    await typeMessage("draft in B");
+    expect(textareaOf().disabled).toBe(false);
+
+    // A's admission succeeds now, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+
+    expect(textareaOf().value).toBe("draft in B"); // B's draft intact
+    expect(byTestId("turn-pending")).toBeNull(); // no A pending run leaking
+    expect(alertText()).toBeNull(); // no error injected
+    expect(textareaOf().disabled).toBe(false); // A's admission did not latch B
+
+    // B's own submission keeps its own identity.
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["conversationId"]).toBe("conv-b");
+    expect(state.submitted[1]!["question"]).toBe("draft in B");
+    expect(state.submitted[1]!["idempotencyKey"]).not.toBe(keyA);
+  });
+
+  it("R6b: a delayed admission failure for A never modifies B's errors or invalidates B's submission key", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A question");
+    await clickSubmit();
+
+    await goHash("#/agent/conv-b");
+    await typeMessage("B question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    const keyB = state.submitted[1]!["idempotencyKey"];
+    // B's response is lost after the server accepted it.
+    await act(async () => {
+      queued[1]!.d.reject(new TypeError("B response lost"));
+    });
+    expect(alertText()).toContain("B response lost");
+
+    // A's admission fails now, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.reject(new TypeError("A late failure"));
+    });
+    expect(alertText()).toContain("B response lost");
+    expect(alertText()).not.toContain("A late failure");
+
+    // B's retry still replays its own logical submission.
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(3);
+    expect(state.submitted[2]!["idempotencyKey"]).toBe(keyB);
+  });
+
+  it("R6b: a delayed admission that lands after A → B applies to A only, and A → B → A shows only A's own state", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A slow question");
+    await clickSubmit();
+
+    await goHash("#/agent/conv-b");
+    await typeMessage("B draft");
+    // A's own admission is still in flight; B is neither blocked nor touched.
+    expect(textareaOf().disabled).toBe(false);
+
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+    // A's success landing on B's screen changes nothing about B.
+    expect(textareaOf().value).toBe("B draft");
+    expect(byTestId("turn-pending")).toBeNull();
+    expect(alertText()).toBeNull();
+
+    // Returning to A shows A's own conversation and its consumed draft — the
+    // result never migrated to B.
+    await goHash("#/agent/conv-a");
+    expect(byTestId("conversation-turns")!.textContent).toContain(
+      "answer-for-conv-a",
+    );
+    expect(textareaOf().value).toBe("");
+
+    // And B still owns its draft and no pending run.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().value).toBe("B draft");
+    expect(byTestId("turn-pending")).toBeNull();
+    expect(byTestId("conversation-turns")!.textContent).not.toContain(
+      "answer-for-conv-a",
+    );
+  });
 });

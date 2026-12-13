@@ -210,4 +210,77 @@ describe("P2.0-E R3 AtlasPage skill correction identity fencing", () => {
     expect(state.corrections[0]!.body["expectedRevision"]).toBe(7);
     expect(state.corrections[0]!.body["estimate"]).toBe("partial");
   });
+
+  it("R6b: a correction completing after navigating away changes nothing on the skill now shown", async () => {
+    const correction = deferred<unknown>();
+    state.correctImpl = () => correction.promise as Promise<never>;
+    let skillBLoads = 0;
+    state.skillImpl = (id) => {
+      if (id === "skill-b") skillBLoads += 1;
+      return Promise.resolve(skillDetail(id)) as Promise<never>;
+    };
+
+    await renderPage();
+    await act(async () => {
+      (byTestId("correct-not_acquired") as HTMLButtonElement).click();
+    });
+    expect(state.corrections).toHaveLength(1);
+    expect(state.corrections[0]!.skillId).toBe("skill-a");
+
+    // Navigate to B while A's correction is still in flight.
+    await goHash("#/atlas/skills/skill-b");
+    expect(container.textContent).toContain("capability-skill-b");
+    const loadsOnB = skillBLoads;
+    const noteInput = () =>
+      container.querySelector(
+        'input[aria-label="Correction note"]',
+      ) as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(noteInput(), "note typed on B");
+      noteInput().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // A's correction completes now that B is on screen.
+    await act(async () => {
+      correction.resolve({ revision: 8 });
+    });
+
+    // Nothing about B changed: not its note, not its error, not its reload,
+    // not its disabled state.
+    expect(noteInput().value).toBe("note typed on B");
+    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(container.textContent).not.toContain(
+      "Failed to record the correction",
+    );
+    expect(skillBLoads).toBe(loadsOnB);
+  });
+
+  it("R6b: a correction failing after navigating away never shows its error on the skill now shown", async () => {
+    const correction = deferred<unknown>();
+    state.correctImpl = () => correction.promise as Promise<never>;
+
+    await renderPage();
+    await act(async () => {
+      (byTestId("correct-acquired") as HTMLButtonElement).click();
+    });
+    expect(state.corrections).toHaveLength(1);
+
+    await goHash("#/atlas/skills/skill-b");
+    expect(container.textContent).toContain("capability-skill-b");
+
+    await act(async () => {
+      correction.reject(new Error("correction lost"));
+    });
+
+    expect(container.textContent).not.toContain("correction lost");
+    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+  });
 });

@@ -236,6 +236,14 @@ function SkillView({ id }: { id: string }) {
   const [reloadKey, setReloadKey] = useState(0);
   // R3: the skill identity the currently loaded data belongs to.
   const loadedIdRef = useRef<string | null>(null);
+  // R6b: navigating to another skill invalidates in-flight correction effects.
+  // Each skill view gets a fresh sequence number; a correction completion may
+  // only touch the view that started it.
+  const viewSeqRef = useRef(0);
+
+  useEffect(() => {
+    viewSeqRef.current += 1;
+  }, [id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -282,6 +290,8 @@ function SkillView({ id }: { id: string }) {
     if (!correctionReady || loadedIdRef.current !== id) return;
     const targetId = id;
     const revision = mastery!.revision;
+    const viewSeq = viewSeqRef.current;
+    const stillCurrent = () => viewSeqRef.current === viewSeq;
     setCorrecting(true);
     setCorrectionError("");
     try {
@@ -291,14 +301,18 @@ function SkillView({ id }: { id: string }) {
         idempotencyKey: crypto.randomUUID(),
         expectedRevision: revision,
       });
+      // R6b: a completion that lands after navigating away changes nothing —
+      // not the other skill's note, not its reload, not its error state.
+      if (!stillCurrent()) return;
       setNote("");
       setReloadKey((k) => k + 1);
     } catch (err) {
+      if (!stillCurrent()) return;
       setCorrectionError(
         err instanceof Error ? err.message : "Failed to record the correction",
       );
     } finally {
-      setCorrecting(false);
+      if (stillCurrent()) setCorrecting(false);
     }
   }
 

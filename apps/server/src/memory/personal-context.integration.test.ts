@@ -1897,6 +1897,52 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
   });
 
+  /**
+   * P2.0-E R1b: the exact fingerprint the previous release admitted
+   * (block-only conversation reads). This process can only install the current
+   * read capability, so a run admitted under this value must fail closed
+   * instead of executing a contract it never admitted.
+   */
+  const PRE_P2_0_E_FINGERPRINT =
+    "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a";
+
+  const readToolCalls = async (
+    runId: string,
+    owner: string,
+  ): Promise<number> => {
+    const rows = await asApp(
+      `SELECT count(*)::int AS count FROM app.workspace_read_tool_calls WHERE run_id = '${runId}'`,
+      { "app.principal_id": owner },
+    );
+    return Number(rows[0]?.["count"] ?? 0);
+  };
+
+  it("C7c: P2.0-E R1b — a run admitted under the pre-P2.0-E read fingerprint fails closed instead of executing the current capability", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    const legacy = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        ...defaultBinding(askContractSha),
+        version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+        workspaceReadSha256: PRE_P2_0_E_FINGERPRINT,
+      },
+    });
+    const bodiesBefore = fake.bodies().length;
+    await handleCrafted(legacy);
+    const stored = await readRun(legacy, owner);
+    expect(stored.status).toBe("failed");
+    expect(stored.error_code).toBe("CAPABILITY_CONTRACT_MISMATCH");
+    // Nothing executed at all: no provider call, no native session, and — the
+    // point of the finding — no read tool under the current capability.
+    expect(fake.bodies()).toHaveLength(bodiesBefore);
+    expect(existsSync(join(workerCtx.piDurableDir, `${legacy}.sqlite`))).toBe(
+      false,
+    );
+    expect(await readToolCalls(legacy, owner)).toBe(0);
+  });
+
   it("C8: a durably recorded native submission is recovered unreconfigured even when the instruction contract has since changed", async () => {
     const owner = ownerId();
     await createUser(owner);
@@ -1950,6 +1996,64 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(stored.output?.text).toContain("crafted");
     expect(fake.bodies().length).toBe(bodiesAfterNative);
     expect(systemOf(fake.bodies()[bodiesAfterNative - 1]!)).toContain(vA);
+  });
+
+  it("C8b: P2.0-E R1b — a durable native submission admitted under the pre-P2.0-E read fingerprint is still recovered by request id, with no re-execution and no capability upgrade", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const vA = `C8B-${randomUUID().slice(0, 8)}`;
+    await setMemory(owner, "user", `Marker ${vA}`, 0);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+    // A run admitted by the previous release: the historical read fingerprint
+    // with the memory revision it was admitted against. The submission below
+    // is recorded natively with that admitted context, exactly as the previous
+    // release would have left it after the worker died mid-run.
+    const runId = await craftAskRun(owner, document, block.id, {
+      personalContext: {
+        ...defaultBinding("c".repeat(64)),
+        version: PERSONAL_CONTEXT_CAPABILITY_BINDING_VERSION,
+        workspaceReadSha256: PRE_P2_0_E_FINGERPRINT,
+        user: { revision: 1 },
+      },
+    });
+    const binding = (await bindingOf(runId, owner))!;
+    const dbPath = join(workerCtx.piDurableDir, `${runId}.sqlite`);
+    const native = await openNative(
+      dbPath,
+      await composedFor(owner, binding, "contextual_ask"),
+    );
+    const settled = await native.conversation
+      .submit(
+        {
+          type: "input",
+          content: JSON.stringify({
+            question: "crafted",
+            documentTitle: "t",
+            block,
+          }),
+          requestId: runId,
+        },
+        BACKGROUND_CONTEXT,
+      )
+      .then((s) => s.wait(BACKGROUND_CONTEXT));
+    expect(settled.status).toBe("done");
+    await native.conversation.commit(
+      (tx) => tx.entry(AssistantEntry, (settled as { answer: never }).answer),
+      BACKGROUND_CONTEXT,
+    );
+    await native.harness.close(BACKGROUND_CONTEXT);
+    const bodiesAfterNative = fake.bodies().length;
+
+    await handleCrafted(runId);
+    const stored = await readRun(runId, owner);
+    // The durable answer is reacquired by request id: the run is NOT failed on
+    // the superseded fingerprint, nothing is re-executed, and no read tool runs
+    // under the current capability.
+    expect(stored.status).toBe("succeeded");
+    expect(stored.output?.text).toContain("crafted");
+    expect(fake.bodies().length).toBe(bodiesAfterNative);
+    expect(await readToolCalls(runId, owner)).toBe(0);
   });
 
   // ------------------------------------------------------------------

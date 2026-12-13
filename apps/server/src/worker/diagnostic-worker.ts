@@ -81,7 +81,7 @@ import {
   type AgentReadContext,
 } from "../agent-read/agent-read.js";
 import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
-import { isAcceptedWorkspaceReadSha256 } from "../agent-read/workspace-read.js";
+import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 import {
   createWorkspaceMutationControl,
   workspaceMutationCapabilitySha256,
@@ -784,10 +784,14 @@ export async function handleDiagnosticJob(
       );
       return;
     }
+    // P2.0-E R1b: only the admitted-and-current read capability is executable.
+    // Any other fingerprint would run a contract this process cannot honor, so
+    // it fails closed — unless a durable native submission already exists
+    // (`completedSubmission`), which is recovered without re-execution.
     if (
       !completedSubmission &&
       personal.workspaceReadSha256 !== undefined &&
-      !isAcceptedWorkspaceReadSha256(personal.workspaceReadSha256)
+      personal.workspaceReadSha256 !== workspaceReadCapabilitySha256
     ) {
       await finalizePostClaim(
         ctx,

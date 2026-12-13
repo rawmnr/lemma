@@ -18,6 +18,17 @@ const INTENT_LABELS: Record<string, string> = {
 };
 
 /**
+ * R2b/R6b: the unresolved logical submission of one conversation — the message,
+ * its stable idempotency key, and the operation identity of its newest attempt.
+ */
+interface UnresolvedSubmission {
+  question: string;
+  key: string;
+  /** Monotonic operation identity: only the newest attempt may apply results. */
+  op: number;
+}
+
+/**
  * P2.0-E Agent surface: the conversational onboarding (start / resume / skip /
  * complete) and global learning conversations. Onboarding is optional and
  * interruptible; its state is explicit and never inferred from USER.md.
@@ -45,15 +56,20 @@ export function AgentPage({
   routeIdRef.current = conversationId;
   // R6: drafts are scoped per conversation identity.
   const draftsRef = useRef<Map<string, string>>(new Map());
-  // R2: one stable logical submission identity per (conversation, message),
-  // reused across retries of an ambiguous failure.
-  const submissionRef = useRef<{
-    conversationId: string;
-    question: string;
-    key: string;
-  } | null>(null);
+  // R2b: one unresolved submission per conversation, kept across navigation so
+  // an accepted-but-lost response replays as the same run instead of creating a
+  // second one. Consumed on acceptance or when the learner edits the message.
+  const submissionsRef = useRef<Map<string, UnresolvedSubmission>>(new Map());
+  // R6b: monotonic operation identity for submission effects.
+  const submissionOpRef = useRef(0);
+  // R6b: the conversation whose turn is currently being admitted. Scoped per
+  // conversation so a slow admission never blocks or unblocks another one.
+  const [admitterId, setAdmitterId] = useState<string | null>(null);
 
   const activeConversation = conversations.find((c) => c.id === conversationId);
+  // R6b: this conversation's own turn is being admitted. Another
+  // conversation's admission never blocks this one.
+  const admitting = conversationId !== null && admitterId === conversationId;
 
   const refreshConversations = useCallback(async () => {
     const list = await askApi.globalConversations();
@@ -67,14 +83,15 @@ export function AgentPage({
     setDetail(value);
   }, []);
 
-  // R6: switching the route conversation resets all conversation-scoped state
-  // and restores that conversation's own draft.
+  // R6: switching the route conversation resets all route-scoped state and
+  // restores that conversation's own draft. R2b: the unresolved submission of
+  // the conversation being left is deliberately kept, so returning and
+  // retrying reuses its idempotency key.
   useEffect(() => {
     setDetail(null);
     setPendingRunId(null);
     setError("");
     setPollFailures(0);
-    submissionRef.current = null;
     setQuestion(
       conversationId ? (draftsRef.current.get(conversationId) ?? "") : "",
     );
@@ -251,55 +268,74 @@ export function AgentPage({
   }
 
   function changeQuestion(value: string) {
-    if (conversationId) draftsRef.current.set(conversationId, value);
-    setQuestion(value);
-    // R2: editing the text starts a new logical submission.
-    if (
-      submissionRef.current !== null &&
-      submissionRef.current.question !== value
-    ) {
-      submissionRef.current = null;
+    if (conversationId) {
+      draftsRef.current.set(conversationId, value);
+      // R2b: editing the message starts a new logical submission.
+      const unresolved = submissionsRef.current.get(conversationId);
+      if (unresolved !== undefined && unresolved.question !== value)
+        submissionsRef.current.delete(conversationId);
     }
+    setQuestion(value);
   }
 
   async function submitTurn() {
     const trimmed = question.trim();
-    if (!conversationId || !activeConversation || trimmed.length === 0 || busy)
+    const conversation = conversationId;
+    if (
+      conversation === null ||
+      !activeConversation ||
+      trimmed.length === 0 ||
+      busy ||
+      admitting
+    )
       return;
     const intent = activeConversation.intent;
     if (intent !== "onboarding" && intent !== "learning") return;
-    // R2: retain one stable logical submission identity across retries. The key
-    // is reused only while the same message is retried in the same
-    // conversation; a new message (or conversation) gets a fresh key, so an
-    // accepted-but-lost response replays as the original run instead of
-    // creating another turn.
-    const existing = submissionRef.current;
+    // R2b: retain one stable logical submission identity per conversation and
+    // message across retries. The key is reused only while the same message is
+    // retried in the same conversation — including after navigating away and
+    // back — so an accepted-but-lost response replays as the original run
+    // instead of creating another turn. A new message gets a fresh key.
+    const unresolved = submissionsRef.current.get(conversation);
     const key =
-      existing !== null &&
-      existing.conversationId === conversationId &&
-      existing.question === trimmed
-        ? existing.key
+      unresolved !== undefined && unresolved.question === trimmed
+        ? unresolved.key
         : crypto.randomUUID();
-    submissionRef.current = { conversationId, question: trimmed, key };
-    setBusy(true);
+    // R6b: this attempt owns an operation identity. Only while it is still the
+    // newest attempt for this conversation may it touch the conversation's
+    // submission identity at all.
+    const op = (submissionOpRef.current += 1);
+    submissionsRef.current.set(conversation, { question: trimmed, key, op });
+    // R6b: the attempt supersedes any earlier one as soon as another attempt
+    // or an edit of the message starts a new logical submission.
+    const ownsSubmission = () =>
+      submissionsRef.current.get(conversation)?.op === op;
+    // R6b: view state (draft on screen, pending run, errors, poll state)
+    // belongs to the conversation the route currently shows.
+    const isVisible = () => routeIdRef.current === conversation;
+    setAdmitterId(conversation);
     setError("");
     try {
       const turn = await askApi.submitGlobalTurn({
         idempotencyKey: key,
-        conversationId,
+        conversationId: conversation,
         intent,
         question: trimmed,
       });
-      // The submission was accepted: the identity is consumed.
-      submissionRef.current = null;
+      if (!ownsSubmission()) return;
+      // Accepted: the identity is consumed and the submitted draft is cleared
+      // for ITS OWN conversation, even if the learner has navigated away.
+      submissionsRef.current.delete(conversation);
+      draftsRef.current.set(conversation, "");
+      if (!isVisible()) return;
       setQuestion("");
-      draftsRef.current.set(conversationId, "");
       setPendingRunId(turn.id);
       setPollFailures(0);
-      await refreshDetail(conversationId);
+      await refreshDetail(conversation);
       await refreshConversations();
     } catch (err) {
-      // R2: on an ambiguous failure the message AND the key are kept, so
+      if (!ownsSubmission() || !isVisible()) return;
+      // R2b: on an ambiguous failure the message AND the key are kept, so
       // pressing Send again retries the same logical submission.
       setError(
         err instanceof Error
@@ -307,7 +343,8 @@ export function AgentPage({
           : "Failed to send. The message is kept — press Send to retry.",
       );
     } finally {
-      setBusy(false);
+      // R6b: only this conversation's own admission may release its busy state.
+      setAdmitterId((prev) => (prev === conversation ? null : prev));
     }
   }
 
@@ -500,11 +537,11 @@ export function AgentPage({
               value={question}
               onChange={(e) => changeQuestion(e.target.value)}
               rows={3}
-              disabled={busy}
+              disabled={busy || admitting}
             />
             <button
               onClick={() => void submitTurn()}
-              disabled={busy || question.trim().length === 0}
+              disabled={busy || admitting || question.trim().length === 0}
               data-testid="turn-submit"
             >
               Send

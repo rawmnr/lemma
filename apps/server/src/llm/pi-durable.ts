@@ -28,7 +28,6 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
   createWorkspaceReadExtension,
-  isAcceptedWorkspaceReadSha256,
   workspaceReadCapabilitySha256,
   WORKSPACE_READ_EXECUTION_BUDGET,
   type WorkspaceReadExtensionInput,
@@ -132,7 +131,7 @@ async function reconcileInstructions(
   }
   if (
     contract?.acceptedWorkspaceRead !== undefined &&
-    !isAcceptedWorkspaceReadSha256(contract.acceptedWorkspaceRead)
+    contract.acceptedWorkspaceRead !== contract.currentWorkspaceRead
   ) {
     throw new ProviderCallError(
       "CAPABILITY_CONTRACT_MISMATCH",

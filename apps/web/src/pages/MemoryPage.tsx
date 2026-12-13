@@ -9,17 +9,24 @@ import { formatDate } from "../format";
 import { Card, EmptyState, ErrorBox } from "../ui";
 
 interface DocSlice {
+  /** Baseline document: the revision the learner has seen and the draft is
+   * based on. Single source of truth for both `dirty` (derived as
+   * `draft !== doc.content`) and the `expectedRevision` of the next save. It
+   * never advances to a revision whose content the learner has not seen. */
   doc: MemoryDocument | null;
   revisions: MemoryRevisionMeta[];
   draft: string;
-  dirty: boolean;
   saving: boolean;
   error: string;
-  /** Monotonic per-document token: async results are applied only when the
-   * token still matches, so stale responses never overwrite newer state. */
+  /** Divergence between the learner's baseline and the server; set instead of
+   * silently adopting a revision with unseen content. */
+  conflict: string;
+  /** Monotonic per-document token: async load results are applied only when
+   * the token still matches, so stale responses never overwrite newer state. */
   token: number;
   /** Idempotency key of the in-flight (or last failed) save of the current
-   * draft content; a retry of the same content reuses it. */
+   * draft content; a retry of the same content reuses it, and it identifies
+   * which submission a landing save result belongs to. */
   saveKey: string | null;
   savedContent: string | null;
 }
@@ -28,13 +35,21 @@ const emptySlice = (): DocSlice => ({
   doc: null,
   revisions: [],
   draft: "",
-  dirty: false,
   saving: false,
   error: "",
+  conflict: "",
   token: 0,
   saveKey: null,
   savedContent: null,
 });
+
+/** Derived, never stored: the draft differs from the baseline content. */
+const isDirty = (slice: DocSlice) =>
+  slice.doc !== null && slice.draft !== slice.doc.content;
+
+/** A slice holds work that a reload must not throw away. */
+const hasUnsavedWork = (slice: DocSlice) =>
+  slice.saving || slice.saveKey !== null || isDirty(slice);
 
 /**
  * P2.0-E minimal personal-memory view: USER.md and SOUL.md are inspectable and
@@ -44,10 +59,10 @@ const emptySlice = (): DocSlice => ({
  * versioned document and show up here as agent-origin revisions.
  *
  * R4 integrity: every piece of state (loaded document, revisions, draft,
- * dirty flag, submission identity, async results) is scoped to its document
- * kind in its own slice. Tab switches and mid-save edits can never mix
- * documents, never overwrite a newer draft, and a save response that lands
- * after a reload is dropped in favor of the freshly loaded state.
+ * submission identity, async results) is scoped to its document kind in its
+ * own slice. Tab switches and mid-save edits can never mix documents, never
+ * overwrite a newer draft, and a reload never discards unsaved work or binds a
+ * dirty draft to a revision the learner has not seen.
  */
 export function MemoryPage() {
   const [kind, setKind] = useState<MemoryDocumentKind>("user");
@@ -74,22 +89,16 @@ export function MemoryPage() {
       return { ...prev, [k]: { ...current, ...next } };
     });
 
-  // Load one document kind; results are applied only if no newer load/save
-  // for that kind superseded them (token check).
+  // Load one document kind. The load refreshes server state but never wipes
+  // unsaved work: a slice holding a dirty draft, an in-flight save or an
+  // unresolved submission identity keeps its draft, baseline and key, and only
+  // its revision history is refreshed. A server revision other than the
+  // slice's baseline is reported as a conflict rather than adopted.
   useEffect(() => {
     const k = kind;
     const token = tokensRef.current[k] + 1;
     tokensRef.current[k] = token;
-    updateSlice(k, {
-      doc: null,
-      draft: "",
-      dirty: false,
-      saving: false,
-      error: "",
-      token,
-      saveKey: null,
-      savedContent: null,
-    });
+    updateSlice(k, { token });
     let cancelled = false;
     Promise.all([memoryApi.get(k), memoryApi.revisions(k)])
       .then(([d, page]) => {
@@ -97,13 +106,29 @@ export function MemoryPage() {
         setSlices((prev) => {
           const current = prev[k];
           if (current.token !== token) return prev; // stale load
+          if (!hasUnsavedWork(current)) {
+            return {
+              ...prev,
+              [k]: {
+                ...current,
+                doc: d,
+                draft: d.content,
+                revisions: page.revisions,
+                error: "",
+                conflict: "",
+              },
+            };
+          }
+          const baseline = current.doc;
           return {
             ...prev,
             [k]: {
               ...current,
-              doc: d,
-              draft: d.content,
               revisions: page.revisions,
+              conflict:
+                baseline && d.revision !== baseline.revision
+                  ? `${d.name} changed on the server (revision ${d.revision}) while your edits are based on revision ${baseline.revision}; your draft was kept.`
+                  : current.conflict,
             },
           };
         });
@@ -129,16 +154,14 @@ export function MemoryPage() {
   }, [kind]);
 
   function changeDraft(k: MemoryDocumentKind, value: string) {
-    updateSlice(k, (slice) => ({
-      draft: value,
-      dirty: value !== (slice.doc?.content ?? ""),
-    }));
+    updateSlice(k, { draft: value });
   }
 
   async function save() {
     const k = kindRef.current;
     const slice = slices[k];
-    if (!slice.doc || slice.saving || !slice.dirty) return;
+    const baseline = slice.doc;
+    if (!baseline || slice.saving || !isDirty(slice)) return;
     // R4: reuse the submission identity while the draft content is unchanged,
     // so a retry after an ambiguous failure replays instead of duplicating.
     const key =
@@ -146,8 +169,7 @@ export function MemoryPage() {
         ? slice.saveKey
         : crypto.randomUUID();
     const content = slice.draft;
-    const expectedRevision = slice.doc.revision;
-    const token = slice.token;
+    const expectedRevision = baseline.revision;
     updateSlice(k, {
       saving: true,
       error: "",
@@ -155,48 +177,62 @@ export function MemoryPage() {
       savedContent: content,
     });
     try {
-      await memoryApi.update(k, {
+      const result = await memoryApi.update(k, {
         content,
         expectedRevision,
         idempotencyKey: key,
       });
-      const [d, page] = await Promise.all([
-        memoryApi.get(k),
-        memoryApi.revisions(k),
-      ]);
+      const ownRevision = result.revision;
+      const page = await memoryApi.revisions(k);
       setSlices((prev) => {
         const current = prev[k];
-        // A reload (token change) superseded this save: the freshly loaded
-        // state wins and this response is dropped.
-        if (current.token !== token) return prev;
-        const editedDuringSave = current.draft !== content;
+        // Nothing reset this submission (a reload would have cleared the key),
+        // so the learner's own result is authoritative even after tab
+        // switches or a late response.
+        if (current.saveKey !== key) return prev;
+        const newest = page.revisions.reduce(
+          (max, revision) => Math.max(max, revision.revision),
+          ownRevision,
+        );
         return {
           ...prev,
           [k]: {
             ...current,
-            doc: d,
+            // The revision of the learner's own save is the only revision
+            // whose content the learner has seen; it becomes the baseline.
+            doc: {
+              ...(current.doc ?? baseline),
+              revision: ownRevision,
+              content,
+              isDefault: ownRevision === 0 ? baseline.isDefault : false,
+              origin: "learner",
+            },
             revisions: page.revisions,
-            // R4: never discard edits made during the save; the unsaved draft
-            // stays dirty on top of the new revision.
-            draft: editedDuringSave ? current.draft : d.content,
-            dirty: editedDuringSave ? current.dirty : false,
+            // The draft is kept as it stands: edits made during the save stay
+            // dirty on top of the learner's own revision.
             saving: false,
             saveKey: null,
             savedContent: null,
+            error: "",
+            conflict:
+              newest > ownRevision
+                ? `${baseline.name} changed on the server (revision ${newest}) after your save to revision ${ownRevision}; your content was kept.`
+                : "",
           },
         };
       });
     } catch (err) {
       setSlices((prev) => {
         const current = prev[k];
-        if (current.token !== token) return prev;
+        if (current.saveKey !== key) return prev;
         return {
           ...prev,
           [k]: {
             ...current,
             saving: false,
-            // The draft and dirty flag are preserved; the key is kept so a
-            // retry of the same content reuses the submission identity.
+            // The draft, its baseline and the submission identity are
+            // preserved (and `dirty` stays derived), so a retry of the same
+            // content reuses the key — and a 409 surfaces as-is.
             error:
               err instanceof Error
                 ? err.message
@@ -208,6 +244,7 @@ export function MemoryPage() {
   }
 
   const slice = slices[kind];
+  const dirty = isDirty(slice);
 
   return (
     <div className="stack">
@@ -236,6 +273,11 @@ export function MemoryPage() {
             : "…"}
         </p>
         <ErrorBox message={slice.error} />
+        {slice.conflict ? (
+          <p className="error" role="alert" data-testid="memory-conflict">
+            {slice.conflict}
+          </p>
+        ) : null}
         <textarea
           aria-label={`${kind === "user" ? "USER.md" : "SOUL.md"} content`}
           data-testid="memory-editor"
@@ -246,7 +288,7 @@ export function MemoryPage() {
         <div className="actions">
           <button
             onClick={() => void save()}
-            disabled={!slice.dirty || slice.saving || !slice.doc}
+            disabled={!dirty || slice.saving || !slice.doc}
             data-testid="memory-save"
           >
             {slice.saving ? "Saving…" : "Save"}
