@@ -50,6 +50,12 @@ export interface WorkspaceReadRunIdentity {
     proposalId: string;
     receipt: AgentMutationReceipt;
   }) => void;
+  /**
+   * P2.0-D4: the admitted source batch when this run is a reflection run.
+   * The mutation control enforces that demonstrated evidence cites only a
+   * committed textual learner source within this batch.
+   */
+  reflectionBatch?: readonly string[];
 }
 
 /**

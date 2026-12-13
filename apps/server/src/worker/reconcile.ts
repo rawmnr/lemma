@@ -2,6 +2,12 @@ import { sql } from "drizzle-orm";
 import type { AppDb } from "../db/pool.js";
 import { withPrincipal } from "../db/principal.js";
 import {
+  admitAutomaticReflection,
+  listReflectionCandidateOwners,
+  type ReflectionRunBudgets,
+} from "../reflection/reflection-service.js";
+import type { ReflectionPolicyConfig } from "../reflection/reflection-policy.js";
+import {
   finalizeRun,
   lockUserBanned,
   readRun,
@@ -30,12 +36,22 @@ const RECONCILE_BATCH = 25;
 
 export interface ReconcileContext extends LifecycleContext {
   db: AppDb;
+  /**
+   * P2.0-D4: reflection admission policy + run budgets. When present, each
+   * pass runs one extra bounded sweep (D) that admits deferred reflection
+   * runs for eligible learners.
+   */
+  reflection?: {
+    policy: ReflectionPolicyConfig;
+    budgets: ReflectionRunBudgets;
+  };
 }
 
 export interface ReconcileResult {
   disabled: number;
   expired: number;
   terminal: number;
+  reflection: number;
 }
 
 function learner(ownerId: string) {
@@ -201,6 +217,32 @@ async function reconcileTerminal(ctx: ReconcileContext): Promise<number> {
 }
 
 /**
+ * D. Deferred reflection admission (P2.0-D4). Candidate owners come from the
+ * non-RLS ownership directory bounded per pass; each admission is one atomic
+ * per-owner transaction (source reservation + run + job enqueue) that
+ * re-checks trigger, cooldown, daily cap and the max-one-active rule under
+ * the owner's admission lock, so overlapping passes dedupe. Reflection never
+ * touches tutoring runs; a skipped owner is an ordinary no-op.
+ */
+async function reconcileReflection(ctx: ReconcileContext): Promise<number> {
+  if (!ctx.reflection) return 0;
+  const owners = await listReflectionCandidateOwners(ctx.db, RECONCILE_BATCH);
+  let admitted = 0;
+  for (const ownerId of owners) {
+    const result = await admitAutomaticReflection(
+      { db: ctx.db, boss: ctx.boss },
+      learner(ownerId),
+      ctx.reflection.policy,
+      ctx.reflection.budgets,
+    ).catch(() => null);
+    if (result !== null && result.status === "admitted" && result.created) {
+      admitted++;
+    }
+  }
+  return admitted;
+}
+
+/**
  * One bounded reconciliation pass. Safe to run from more than one process;
  * every write is fenced and idempotent.
  */
@@ -210,7 +252,8 @@ export async function reconcileRuns(
   const disabled = await reconcileDisabled(ctx);
   const expired = await reconcileExpired(ctx);
   const terminal = await reconcileTerminal(ctx);
-  return { disabled, expired, terminal };
+  const reflection = await reconcileReflection(ctx);
+  return { disabled, expired, terminal, reflection };
 }
 
 /**

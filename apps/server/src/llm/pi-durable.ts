@@ -225,6 +225,12 @@ const marginTutor = defineExtension({
   tools: [],
 });
 
+/** P2.0-D4: the deferred reflection task extension (tools come from the read/mutation extensions). */
+const workspaceReflection = defineExtension({
+  name: "lemma_workspace_reflection",
+  tools: [],
+});
+
 /** Contextual Ask input: the learner's question plus the one selected block. */
 export interface AskRunInput {
   question: string;
@@ -654,6 +660,142 @@ export async function runDurableConversationTurn(
       throw new ProviderCallError(
         "REQUEST_ABORTED",
         "The conversation turn was interrupted.",
+      );
+    }
+    throw error;
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+/**
+ * P2.0-D4 deferred reflection: one durable run over a bounded, server-bound
+ * batch of newly committed learner interactions. The run gets its own native
+ * execution database (`<runId>.sqlite`), the workspace-reflection task skill,
+ * the admitted USER.md/SOUL.md context, the read tools and the single
+ * validated mutation tool (v4 binding). The submission content is the
+ * server-built, byte-bounded source-context envelope; everything in it is
+ * untrusted data. The terminal answer is a short plain-text summary validated
+ * against the same 12k bound; business mutations publish only through the
+ * worker's fenced transaction.
+ */
+export async function runDurableReflection(
+  ref: DiagnosticModelRef,
+  runId: string,
+  databasePath: string,
+  sourceContextJson: string,
+  signal: AbortSignal,
+  personal?: PersonalContextInput,
+): Promise<DiagnosticOutcome> {
+  await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
+  const skill = await readTaskSkill("reflection");
+  const instructions = personal
+    ? composePersonalizedInstructions({
+        skill,
+        user: personal.user,
+        soul: personal.soul,
+      })
+    : skill;
+  const contract: InstructionContractCheck | undefined = personal
+    ? {
+        accepted: personal.instructionsSha256,
+        current: instructionContractSha256(skill),
+      }
+    : undefined;
+  const workspace = workspaceAgentConfiguration(personal);
+  if (personal?.workspaceReadSha256 !== undefined && contract !== undefined) {
+    contract.acceptedWorkspaceRead = personal.workspaceReadSha256;
+    contract.currentWorkspaceRead = workspaceReadCapabilitySha256;
+  }
+  if (
+    personal?.workspaceMutationSha256 !== undefined &&
+    contract !== undefined
+  ) {
+    contract.acceptedWorkspaceMutation = personal.workspaceMutationSha256;
+    contract.currentWorkspaceMutation = workspaceMutationCapabilitySha256;
+  }
+  const taskExtensions = [
+    workspaceReflection,
+    ...(workspace.extension === undefined ? [] : [workspace.extension]),
+    ...(workspace.mutationExtension === undefined
+      ? []
+      : [workspace.mutationExtension]),
+  ];
+  const { models, model } = diagnosticModel(ref);
+  const registry = createRegistry();
+  registry.install(workspaceReflection);
+  if (workspace.extension) registry.install(workspace.extension);
+  if (workspace.mutationExtension)
+    registry.install(workspace.mutationExtension);
+  const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+  const storage = await openNodeSqliteStorage(databasePath);
+  const harness = await Harness.open(
+    storage,
+    {
+      models,
+      registry,
+      settings: {
+        afterFailedRun: "withdraw",
+        retry: { enabled: true, maxRetries: 1, baseDelayMs: 1000 },
+        restartLimit: 2,
+        stream: { maxRetries: 0, timeoutMs: ref.timeoutMs, transport: "sse" },
+      },
+    },
+    context,
+  );
+  try {
+    const root = await harness.root(context, {
+      agent: {
+        model: { provider: model.provider, modelId: model.id },
+        extensions: taskExtensions,
+        instructions,
+        ...(workspace.maxTurns === undefined
+          ? {}
+          : { maxTurns: workspace.maxTurns }),
+      },
+    });
+    await reconcileInstructions(
+      root,
+      storage,
+      runId,
+      instructions,
+      contract,
+      taskExtensions,
+      workspace.maxTurns,
+      context,
+    );
+    const settled = await root
+      .submit(
+        {
+          type: "input",
+          content: sourceContextJson,
+          requestId: runId,
+        },
+        context,
+      )
+      .then((submission) => submission.wait(context));
+    if (settled.status !== "done" || settled.type !== "input") {
+      throw new ProviderCallError(
+        "PROVIDER_ERROR",
+        "The reflection provider request failed.",
+      );
+    }
+    const outcome = await readNativeOutcome(
+      storage,
+      root,
+      settled,
+      workspace.extension !== undefined,
+      context,
+    );
+    if (!outcome.text || outcome.text.length > 12_000) {
+      throw new Error("INVALID_OUTPUT");
+    }
+    return outcome;
+  } catch (error) {
+    if (signal.aborted) {
+      throw new ProviderCallError(
+        "REQUEST_ABORTED",
+        "The reflection run was interrupted.",
       );
     }
     throw error;

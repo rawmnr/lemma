@@ -17,6 +17,7 @@ import { user } from "./auth-schema.js";
 import type {
   AskAttachmentSummary,
   PersonalContextBinding,
+  ReflectionRequest,
 } from "@lemma/contracts";
 
 /** drizzle 0.45 has no `bytea` builder in pg-core; declare the column type. */
@@ -154,6 +155,13 @@ export const agentRuns = app.table(
             /** P2.0-D1: server-generated admitted-context binding. */
             personalContext?: PersonalContextBinding;
           }
+        | {
+            idempotencyKey: string;
+            /** P2.0-D4: server-bound reflection source batch. */
+            reflection: ReflectionRequest;
+            /** P2.0-D1: server-generated admitted-context binding. */
+            personalContext?: PersonalContextBinding;
+          }
       >()
       .notNull(),
     output: jsonb("output").$type<{ text: string } | null>(),
@@ -194,6 +202,12 @@ export const runOwnership = app.table(
   {
     runId: uuid("run_id").primaryKey(),
     ownerId: text("owner_id").notNull(),
+    /**
+     * P2.0-D4: admission timestamp of the run, kept in this non-RLS
+     * directory so the bounded reconciler can order candidate owners by
+     * latest activity without touching the FORCE RLS run table.
+     */
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }),
   },
   (t) => [
     foreignKey({

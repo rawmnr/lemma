@@ -13,6 +13,7 @@ import {
   hasPersonalContextField,
   personalContextOfRequest,
   providerCapabilitiesSchema,
+  REFLECTION_SOURCE_CONTEXT_BYTES,
   type AgentMutationReceipt,
   type DocumentAst,
 } from "@lemma/contracts";
@@ -43,9 +44,15 @@ import {
   runDurableConversationTurn,
   runDurableDiagnostic,
   runDurableDocument,
+  runDurableReflection,
   type PersonalContextInput,
 } from "../llm/pi-durable.js";
 import { resolvePersonalContext } from "../memory/personal-context.js";
+import {
+  buildReflectionSourceContext,
+  markReflectionSourcesProcessedTx,
+  reflectionRequestOf,
+} from "../reflection/reflection-service.js";
 import {
   blockExcerptText,
   resolveAuthorizedBlockTx,
@@ -96,6 +103,11 @@ export interface WorkerContext extends LifecycleContext {
   diagnosticMaxOutputTokens: number;
   maxActiveRunsPerOwner: number;
   piDurableDir: string;
+  /**
+   * P2.0-D4: maximum bytes of injected reflection source context. Defaults
+   * to the spec's 24 KiB when unset (test contexts).
+   */
+  reflectionMaxSourceContextBytes?: number;
   /**
    * Test-only deterministic recovery seams — never set by production entry
    * points (worker.ts leaves them undefined). Native recovery tests use them
@@ -198,6 +210,7 @@ export async function handleDiagnosticJob(
   if (!execution) return;
   const documentRun = execution.runType === "document_generation";
   const askRun = execution.runType === "contextual_ask";
+  const reflectionRun = execution.runType === "reflection";
   const prompt =
     documentRun && "prompt" in execution.request
       ? execution.request.prompt
@@ -209,6 +222,14 @@ export async function handleDiagnosticJob(
   const askRequest =
     askRun && "documentId" in execution.request ? execution.request : null;
   if (askRun && !askRequest) {
+    await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
+    return;
+  }
+  // P2.0-D4: the server-bound reflection batch of a reflection run.
+  const reflectionRequest = reflectionRun
+    ? reflectionRequestOf(execution.request)
+    : null;
+  if (reflectionRun && !reflectionRequest) {
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
   }
@@ -379,6 +400,20 @@ export async function handleDiagnosticJob(
     };
   }
 
+  // P2.0-D4: build the bounded source-context envelope for a reflection run
+  // (committed questions, answers and immediate D3 mutation outcomes of the
+  // admitted batch), capped at the configured injected-context budget. All
+  // of it is untrusted data for the reflection agent.
+  let reflectionContext: string | null = null;
+  if (reflectionRun && reflectionRequest) {
+    reflectionContext = await buildReflectionSourceContext(
+      ctx.db,
+      owner,
+      reflectionRequest.sourceRunIds,
+      ctx.reflectionMaxSourceContextBytes ?? REFLECTION_SOURCE_CONTEXT_BYTES,
+    );
+  }
+
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
     const routes = await tx
       .select()
@@ -486,7 +521,12 @@ export async function handleDiagnosticJob(
       })
       .catch(() => false);
     const skill = await readTaskSkill(
-      documentRun ? "document_generation" : "contextual_ask",
+      documentRun
+        ? "document_generation"
+        : askRun
+          ? "contextual_ask"
+          : // P2.0-D4: reflection runs are checked against their own skill.
+            "reflection",
     );
     if (
       !completedSubmission &&
@@ -571,6 +611,11 @@ export async function handleDiagnosticJob(
           jobId: job.id,
           attempt: job.retryCount,
           onInvalidated: () => controller.abort(),
+          // P2.0-D4: a reflection run's demonstrated evidence may only cite a
+          // committed textual learner source within its admitted batch.
+          ...(reflectionRequest === null
+            ? {}
+            : { reflectionBatch: reflectionRequest.sourceRunIds }),
           ...(ctx.onProposalSettled !== undefined
             ? { onProposalSettled: ctx.onProposalSettled }
             : {}),
@@ -672,6 +717,24 @@ export async function handleDiagnosticJob(
           id: randomUUID(),
         })),
       });
+    } else if (
+      reflectionRun &&
+      reflectionRequest &&
+      reflectionContext !== null
+    ) {
+      // P2.0-D4: deferred reflection over the admitted batch, in the run's
+      // own native execution database, with the workspace-reflection skill.
+      outcome = await runDurableReflection(
+        ref,
+        runId,
+        databasePath,
+        reflectionContext,
+        AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(ref.timeoutMs + 10_000),
+        ]),
+        personal ?? undefined,
+      );
     } else {
       outcome = await runDurableDiagnostic(
         ref,
@@ -855,7 +918,21 @@ export async function handleDiagnosticJob(
           ...(ctx.onPublicationMutation !== undefined
             ? { onMutation: ctx.onPublicationMutation }
             : {}),
+          // P2.0-D4: reflection-specific plan restrictions are re-enforced at
+          // publication inside the fence.
+          ...(reflectionRequest === null
+            ? {}
+            : { reflectionBatch: reflectionRequest.sourceRunIds }),
         });
+      }
+      // P2.0-D4: commit the processed-source checkpoints atomically with the
+      // successful reflection finalization — the run success transition, the
+      // mutation outcome and the usage rows are all in this same fenced
+      // transaction, so a successful reflection (no_change, published or
+      // controlled rejection) consumes its batch exactly once, while an
+      // internal error rolls the checkpoints back with everything else.
+      if (reflectionRequest !== null) {
+        await markReflectionSourcesProcessedTx(tx, ownerId, runId);
       }
       await tx
         .insert(usageEvents)

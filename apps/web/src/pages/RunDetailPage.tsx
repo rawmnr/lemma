@@ -1,11 +1,10 @@
 import { useState } from "react";
+import type { RunType } from "@lemma/contracts";
 import { RunPanel } from "../RunPanel";
 import { navigate } from "../router";
 
 export function RunDetailPage({ runId }: { runId: string }) {
-  const [runType, setRunType] = useState<
-    "diagnostic" | "document_generation" | "contextual_ask" | null
-  >(null);
+  const [runType, setRunType] = useState<RunType | null>(null);
   const isDocument = runType === "document_generation";
   return (
     <div className="stack">

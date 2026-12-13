@@ -11,10 +11,11 @@ import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
 import { httpError, parseBody } from "../http/errors.js";
 import { makeRequireUser } from "../http/middleware.js";
+import { retryReflectionRun } from "../reflection/reflection-service.js";
 import {
   createDiagnosticRun,
   createDocumentGenerationRun,
-  getRun,
+  getRunDetail,
   listRuns,
   requestCancelRun,
   toRunDetail,
@@ -84,9 +85,47 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
   });
   app.get("/:id", async (c) => {
     const user = c.get("user");
-    const run = await getRun(ctx.repo, principalOf(user), c.req.param("id"));
-    if (!run) return httpError(c, 404, "RUN_NOT_FOUND", "Run not found.");
-    return c.json(runDetailSchema.parse(toRunDetail(run)));
+    const detail = await getRunDetail(
+      ctx.repo,
+      principalOf(user),
+      c.req.param("id"),
+    );
+    if (!detail) return httpError(c, 404, "RUN_NOT_FOUND", "Run not found.");
+    return c.json(
+      runDetailSchema.parse(
+        toRunDetail(detail.run, detail.reflection ?? undefined),
+      ),
+    );
+  });
+
+  // P2.0-D4: explicit, bounded, idempotent retry of a failed reflection batch
+  // with the same sources and a fresh admission. The idempotency key makes a
+  // replayed request return the original retry run.
+  app.post("/:id/retry", async (c) => {
+    const body = await parseBody(c, diagnosticRequestSchema);
+    if (!body.ok) return body.response;
+    const user = c.get("user");
+    const principal = principalOf(user);
+    const { run, created } = await retryReflectionRun(
+      ctx.repo,
+      principal,
+      c.req.param("id"),
+      body.value.idempotencyKey,
+      ctx.config.reflection,
+      {
+        maxRunSeconds: ctx.config.maxRunSeconds,
+        maxActiveRunsPerOwner: ctx.config.maxActiveRunsPerOwner,
+        maxGlobalQueuedRuns: ctx.config.maxGlobalQueuedRuns,
+        maxSubmissionsPerMinute: ctx.config.maxRunSubmissionsPerMinute,
+      },
+    );
+    const detail = await getRunDetail(ctx.repo, principal, run.id);
+    return c.json(
+      runDetailSchema.parse(
+        toRunDetail(detail?.run ?? run, detail?.reflection ?? undefined),
+      ),
+      created ? 201 : 200,
+    );
   });
 
   app.post("/:id/cancel", async (c) => {

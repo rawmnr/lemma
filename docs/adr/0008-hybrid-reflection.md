@@ -1,0 +1,32 @@
+# ADR 0008: Hybrid reflection (P2.0-D4)
+
+- **Status:** Accepted for P2.0-D4 (branch `p2/hybrid-reflection`)
+- **Date:** 2026-12-13
+
+## Context
+
+P2 Learning Core §5.3 (D15) requires hybrid reflection: immediate enrichment during tutoring (delivered by P2.0-D3's `propose_workspace_update` on contextual Ask turns) plus a deferred pass over a bounded set of newly committed learner interactions. The technical discovery gate asked to prefer qualified native Pi/Pi Durable mechanisms and otherwise extend the existing bounded reconciler — never a new scheduler, queue, service, custom agent loop, MCP adapter or mutation engine. Reflection must never block tutoring, modify its transcript or invalidate a committed answer.
+
+## Decision
+
+Reflection is an independent durable run with a dedicated `reflection` run type, its own task skill (`skills/workspace-reflection/SKILL.md`), its own native execution database (`<runId>.sqlite` in `LEMMA_PI_DURABLE_DIR`), and the same pg-boss queue, worker, provider routing, fenced lifecycle and v4 admitted context binding (USER.md/SOUL.md + read + mutation capability fingerprints) as the other personalized run types. No new binding version is introduced: reflection admissions simply use binding v4, so historical v2/v3 runs are untouched.
+
+**Trigger and admission.** One extra bounded sweep of the existing reconciler (`reconcile.ts`, sweep D) evaluates deterministic, configurable server-side defaults per learner: trigger after 3 new committed interactions, or after 10 minutes of inactivity with at least 2; maximum 8 source interactions per batch; maximum 1 active reflection per learner; 15-minute cooldown; maximum 4 automatic reflections per rolling 24 hours; maximum 24 KiB of injected source context. No LLM-based trigger classification. Eligible sources are succeeded `contextual_ask` runs (standalone Ask interactions and tutor conversation turns, including their immediate D3 outcomes). Admission is ONE atomic per-owner PostgreSQL transaction: limit checks under the per-owner admission advisory lock (concurrent triggers dedupe through it and the max-one-active rule), FIFO source selection, source reservation rows in `app.reflection_sources` (state `admitted`), run row + binding, and pg-boss enqueue. The immutable batch is bound in the run request (`reflection.sourceRunIds`, `kind`, `rootRunId`).
+
+**Checkpointing.** Processed sources are checkpointed per source run id — never a timestamp watermark, so a late-committing run cannot be skipped — in `app.reflection_sources` with composite ownership keys and FORCE RLS. The flip to `processed` happens inside the worker's fenced successful-run transaction, atomically with the run success, the mutation outcome and usage. Failed/cancelled reflections leave sources unprocessed and eligible again (bounded by cooldown and daily cap); a controlled rejection consumes the batch; internal errors roll back the whole publication transaction including the checkpoints.
+
+**Execution and publication.** The worker builds the byte-bounded source-context envelope (committed question, committed answer, immediate D3 mutation outcome per source; deterministic truncation to the 24 KiB cap) and submits it as the run's single native input. The reflection agent uses the twelve read tools and the single `propose_workspace_update` tool; staging, native lineage verification, fenced transactional publication, budgets, replay guarantees and error classification are the unchanged D3 pipeline. Reflection-specific restrictions are enforced twice (staging receipt + publication fence): demonstrated evidence must cite a committed textual learner source within the admitted batch (`source.runId = "current"` and out-of-batch ids are rejected `SOURCE_NOT_IN_BATCH`), no deferred contrary downgrades (`CONTRARY_NOT_ALLOWED`), and USER.md updates keep the admitted expected-revision fence. Declarations, deletions and SOUL.md mutations remain unrepresentable. Successful outcomes are exactly `no_change`, `published`, `rejected`, surfaced owner-scoped through run detail (`reflection` block: source batch, kind, mutation outcome, safe error code). Explicit retry of a failed batch (`POST /api/runs/:id/retry`) re-admits the same sources with a fresh run, is idempotent by key and bounded per batch.
+
+A standalone contextual Ask's committed question (`app.ask_interactions`) is resolved as the same committed textual learner source as a tutor conversation question when cited as demonstrated evidence (the succeeded-run gate and ownership checks are unchanged).
+
+## Consequences
+
+- No new scheduler, queue, service, agent loop or mutation engine; the reconciler gains one bounded sweep and the worker one run-type branch.
+- Exactly-once business publication and atomic source checkpointing follow from the single fenced PostgreSQL transaction; inference and proposal execution may repeat after a crash (same guarantee level as D2-B/D3 — exactly-once inference is NOT claimed).
+- Reflection runs occupy the ordinary per-owner active-run budget in addition to the max-one-active reflection rule; they never block or modify tutoring runs.
+- The source-context envelope and reflection transcript live in the run's Pi SQLite like other durable tool history; the PostgreSQL ledger stays content-free.
+- Migration 0018 adds the `reflection` run type gate, `app.reflection_sources`, and `run_ownership.created_at` (non-RLS activity ordering for the reconciler sweep).
+
+## Verification
+
+`apps/server/src/reflection/reflection.integration.test.ts` (22 tests, real PostgreSQL 18 + real Pi Durable SQLite + production `handleDiagnosticJob` in-process and as spawned child processes + wire-capturing fake provider) qualifies triggers/cooldown/daily cap/batch cap, atomic admission and concurrent-trigger dedup, owner isolation, cancellation/deadline/stale redelivery, no-op and multi-section publication, immediate/deferred evidence dedup, provenance restrictions, concurrent learner-edit protection, no recursive reflection, 24 KiB cap, run-detail visibility, explicit bounded idempotent retry, and the HR1–HR8 recovery boundaries with real process termination. Unit/contract suites cover the deterministic trigger policy, source-context fitting, plan restrictions and the new contracts. Full contracts/server/web suites, lint, typecheck, formatting and EOL checks run on the exact final HEAD; see the [D4 report](../p2-0-d4-hybrid-reflection.md).

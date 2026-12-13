@@ -54,6 +54,17 @@ export async function main(): Promise<void> {
     diagnosticMaxOutputTokens: cfg.diagnosticMaxOutputTokens,
     log: (message: string) => console.log(`[worker] ${message}`),
     piDurableDir,
+    reflectionMaxSourceContextBytes: cfg.reflection.maxSourceContextBytes,
+    // P2.0-D4: the bounded reconciler also admits deferred reflection runs.
+    reflection: {
+      policy: cfg.reflection,
+      budgets: {
+        maxRunSeconds: cfg.maxRunSeconds,
+        maxActiveRunsPerOwner: cfg.maxActiveRunsPerOwner,
+        maxGlobalQueuedRuns: cfg.maxGlobalQueuedRuns,
+        maxSubmissionsPerMinute: cfg.maxRunSubmissionsPerMinute,
+      },
+    },
   };
   const reconcileStop = startRunReconciler(
     ctx,

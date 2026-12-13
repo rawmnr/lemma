@@ -373,6 +373,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     "0015_personal_memory.sql",
     "0016_workspace_read_budget.sql",
     "0017_workspace_mutation.sql",
+    "0018_reflection.sql",
   ];
 
   let superClient: Client;

@@ -41,6 +41,7 @@ import {
   type WorkspaceReadControl,
   WORKSPACE_READ_EXECUTION_BUDGET,
 } from "./workspace-read.js";
+import { reflectionPlanViolation } from "../reflection/reflection-plan.js";
 
 /**
  * P2.0-D3 validated mutation staging.
@@ -440,7 +441,7 @@ export function createWorkspaceMutationControl(
           FROM app.workspace_mutation_proposals
           WHERE run_id = ${identity.runId} AND status = 'staged'
         `);
-        const rejection =
+        const baseRejection =
           Number(staged.rows[0]?.["n"] ?? 0) > 0
             ? ({
                 status: "rejected",
@@ -452,6 +453,22 @@ export function createWorkspaceMutationControl(
                 identity.runId,
                 plan,
               );
+        // P2.0-D4: reflection runs additionally restrict demonstrated
+        // evidence to the admitted source batch and forbid deferred contrary
+        // downgrades — checked at staging so the model gets a controlled
+        // rejection, and again at publication.
+        const reflectionViolation =
+          baseRejection === null && identity.reflectionBatch !== undefined
+            ? reflectionPlanViolation(plan, identity.reflectionBatch)
+            : null;
+        const rejection =
+          baseRejection ??
+          (reflectionViolation === null
+            ? null
+            : ({
+                status: "rejected",
+                reason: reflectionViolation,
+              } satisfies AgentMutationReceipt));
         receipt =
           rejection ??
           ({

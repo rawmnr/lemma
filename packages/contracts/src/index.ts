@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { runDetailReflectionSchema } from "./agent-reflection.js";
 
 export const roleSchema = z.enum(["admin", "learner"]);
 export const runStatusSchema = z.enum([
@@ -13,6 +14,8 @@ export const runTypeSchema = z.enum([
   "diagnostic",
   "document_generation",
   "contextual_ask",
+  /** P2.0-D4: deferred hybrid reflection run (own durable session). */
+  "reflection",
 ]);
 export const capabilityRoleSchema = z.enum([
   "general_reasoning",
@@ -241,6 +244,12 @@ export const runDetailSchema = runSummarySchema
     result: diagnosticResultSchema.nullable(),
     errorCode: z.string().max(80).nullable(),
     usage: usageSchema.nullable(),
+    /**
+     * P2.0-D4: owner-scoped reflection visibility on reflection runs only —
+     * the bound source batch and the mutation outcome. Absent on every
+     * other run type, so historical run details keep their exact shape.
+     */
+    reflection: runDetailReflectionSchema.optional(),
   })
   .strict();
 
@@ -286,4 +295,5 @@ export * from "./agent-mutation.js";
 export * from "./agent-document-read.js";
 export * from "./agent-conversation-read.js";
 export * from "./agent-context.js";
+export * from "./agent-reflection.js";
 export * from "./json.js";

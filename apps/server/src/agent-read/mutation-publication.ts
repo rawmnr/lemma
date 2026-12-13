@@ -24,6 +24,7 @@ import {
 } from "../mastery/mastery-service.js";
 import { updateLearnerProfileFromAgentTx } from "../memory/memory-service.js";
 import { mutationPlanSha256 } from "./workspace-mutation.js";
+import { reflectionPlanViolation } from "../reflection/reflection-plan.js";
 
 /**
  * P2.0-D3 transactional publication of a staged mutation plan.
@@ -296,6 +297,9 @@ export const CONTROLLED_PUBLICATION_REJECTION_CODES = new Set([
   "ASSESSMENT_RUN_NOT_SUCCEEDED",
   "POLICY_REJECTED",
   "FOREIGN_REFERENCE",
+  // P2.0-D4 reflection-specific controlled rejections.
+  "SOURCE_NOT_IN_BATCH",
+  "CONTRARY_NOT_ALLOWED",
 ]);
 
 export function isControlledPublicationRejection(
@@ -313,6 +317,17 @@ export interface PublicationHooks {
   onMutation?: (step: string) => void;
 }
 
+export interface PublishOptions extends PublicationHooks {
+  /**
+   * P2.0-D4: the admitted source batch when the finalizing run is a
+   * reflection run. Publication re-checks the reflection-specific plan
+   * restrictions (demonstrated evidence must cite a committed textual learner
+   * source within the batch; no deferred contrary downgrades) as a controlled
+   * rejection, so a staged plan can never bypass the staging-time check.
+   */
+  reflectionBatch?: readonly string[];
+}
+
 /**
  * Applies the staged plan inside the caller's (already fenced successful)
  * transaction as one all-or-nothing savepoint. Controlled domain rejections
@@ -327,7 +342,7 @@ export async function publishStagedProposalTx(
   principal: Principal,
   runId: string,
   row: StagedProposalRow,
-  hooks?: PublicationHooks,
+  options?: PublishOptions,
 ): Promise<PublicationOutcome> {
   // Defense in depth: the exact content handed to the business mutation
   // services must be the lineage-verified content. A plan that no longer
@@ -335,6 +350,23 @@ export async function publishStagedProposalTx(
   // closed (non-ApiError propagates past the savepoint handler).
   if (!planMatchesContentHash(row)) {
     throw new Error("MUTATION_LINEAGE_INVALID");
+  }
+  const hooks = options;
+  // P2.0-D4: reflection-specific restrictions are re-enforced at publication
+  // as a CONTROLLED rejection (the batch is consumed, the run answer still
+  // commits, no automatic regeneration).
+  if (options?.reflectionBatch !== undefined) {
+    const violation = reflectionPlanViolation(
+      row.plan,
+      options.reflectionBatch,
+    );
+    if (violation !== null) {
+      throw new ApiError(
+        422,
+        violation,
+        "The reflection plan violates the admitted-batch evidence restrictions.",
+      );
+    }
   }
   const plan = row.plan;
   const savepoint = "lemma_d3_plan";
