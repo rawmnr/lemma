@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import {
   REFLECTION_MAX_ACTIVE_PER_OWNER,
+  REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
   reflectionRequestSchema,
   type ReflectionRequest,
   type ReflectionSourceContext,
@@ -78,36 +79,73 @@ interface EligibleSourceRow {
   finishedAt: Date | null;
 }
 
+interface EligibleSourceSelection {
+  /** The FIFO batch (at most maxBatchSources rows — bounded in SQL). */
+  batch: EligibleSourceRow[];
+  /** Total pending eligible sources (window count over the FULL set). */
+  pendingCount: number;
+  /** Last committed eligible activity (window max over the FULL set). */
+  lastActivityAt: Date | null;
+}
+
 /**
  * Eligible sources: successfully committed contextual Ask/tutor runs of the
- * owner with no processed checkpoint. Per-run-id checkpointing (not a
- * timestamp watermark) means a late-committing run is never skipped. Ordered
- * oldest-first for a deterministic, FIFO batch.
+ * owner with no processed checkpoint and no failed (reserved) batch. The
+ * query is bounded (LIMIT in SQL — never every pending row loaded and sliced in
+ * the app) and indexed (migration 0019); the window functions still see the
+ * FULL pending set, so the trigger count and the inactivity timestamp are
+ * exact while only the batch rows cross the wire. Ordered oldest-first for a
+ * deterministic, FIFO batch.
  */
 async function selectEligibleSourcesTx(
   tx: DbExecutor,
   ownerId: string,
-): Promise<EligibleSourceRow[]> {
+  maxBatchSources: number,
+): Promise<EligibleSourceSelection> {
   const result = await tx.execute(sql`
-    SELECT r.id, r.created_at, r.finished_at
-    FROM app.agent_runs r
-    WHERE r.owner_id = ${ownerId}
-      AND r.run_type = 'contextual_ask'
-      AND r.status = 'succeeded'
-      AND NOT EXISTS (
-        SELECT 1 FROM app.reflection_sources s
-        WHERE s.owner_id = r.owner_id
-          AND s.source_run_id = r.id
-          AND s.state = 'processed'
-      )
-    ORDER BY r.created_at ASC, r.id ASC
+    SELECT e.id, e.created_at, e.finished_at,
+           e.pending_count::int AS pending_count, e.last_activity
+    FROM (
+      SELECT r.id, r.created_at, r.finished_at,
+             count(*) OVER () AS pending_count,
+             max(COALESCE(r.finished_at, r.created_at)) OVER () AS last_activity
+      FROM app.agent_runs r
+      WHERE r.owner_id = ${ownerId}
+        AND r.run_type = 'contextual_ask'
+        AND r.status = 'succeeded'
+        AND NOT EXISTS (
+          SELECT 1 FROM app.reflection_sources s
+          WHERE s.owner_id = r.owner_id
+            AND s.source_run_id = r.id
+            AND s.state IN ('processed', 'failed')
+        )
+    ) e
+    ORDER BY e.created_at ASC, e.id ASC
+    LIMIT ${maxBatchSources}
   `);
-  return result.rows.map((row) => ({
-    id: String(row["id"]),
-    createdAt: new Date(String(row["created_at"])),
-    finishedAt:
-      row["finished_at"] == null ? null : new Date(String(row["finished_at"])),
-  }));
+  const rows = result.rows as {
+    id: string;
+    created_at: string;
+    finished_at: string | null;
+    pending_count: number;
+    last_activity: string | null;
+  }[];
+  const first = rows[0];
+  return {
+    batch: rows.map((row) => ({
+      id: String(row["id"]),
+      createdAt: new Date(String(row["created_at"])),
+      finishedAt:
+        row["finished_at"] == null
+          ? null
+          : new Date(String(row["finished_at"])),
+    })),
+    pendingCount: Number(first?.["pending_count"] ?? 0),
+    lastActivityAt:
+      first?.["last_activity"] == null
+        ? null
+        : new Date(String(first["last_activity"])),
+  };
 }
 
 /** Reflection limit checks inside the admission transaction. */
@@ -199,22 +237,15 @@ export async function admitAutomaticReflection(
     );
   }
   return withPrincipal(repo.db, principal, async (tx) => {
-    // Take the per-owner admission lock BEFORE reading limits, so concurrent
+    // Take the per-owner admission lock BEFORE reading anything, so concurrent
     // triggers serialize and the second one observes the first's committed
-    // active reflection (concurrent-trigger deduplication).
+    // active reflection (concurrent-trigger deduplication). The same lock is
+    // taken by run finalization (worker/reconciler), so admission and
+    // finalization never interleave (R1: no stale source selection).
     await lockAccountForAdmission(tx, principal);
-    const sources = await selectEligibleSourcesTx(tx, principal.id);
-    const lastActivityAt = sources.reduce<Date | null>((latest, source) => {
-      const at = source.finishedAt ?? source.createdAt;
-      return latest === null || at > latest ? at : latest;
-    }, null);
-    const triggered = evaluateReflectionTrigger({
-      pendingCount: sources.length,
-      lastActivityAt,
-      now: new Date(),
-      policy,
-    });
-    if (!triggered) return { status: "skipped", reason: "not_triggered" };
+    // Limit checks BEFORE source selection: the active-reflection/cooldown/cap
+    // verdict must be computed on the state a concurrent finalization is
+    // about to commit, not on a stale snapshot taken before it (R1).
     const limit = await checkReflectionLimitsTx(
       tx,
       principal.id,
@@ -222,8 +253,19 @@ export async function admitAutomaticReflection(
       "automatic",
     );
     if (limit !== null) return { status: "skipped", reason: limit };
-    const batch = sources.slice(0, policy.maxBatchSources);
-    const sourceRunIds = batch.map((source) => source.id);
+    const selection = await selectEligibleSourcesTx(
+      tx,
+      principal.id,
+      policy.maxBatchSources,
+    );
+    const triggered = evaluateReflectionTrigger({
+      pendingCount: selection.pendingCount,
+      lastActivityAt: selection.lastActivityAt,
+      now: new Date(),
+      policy,
+    });
+    if (!triggered) return { status: "skipped", reason: "not_triggered" };
+    const sourceRunIds = selection.batch.map((source) => source.id);
     const runId = randomUUID();
     const reflection: ReflectionRequest = {
       sourceRunIds,
@@ -355,6 +397,21 @@ export async function retryReflectionRun(
         "Only failed or cancelled reflection runs can be retried.",
       );
     }
+    // The active-reflection check runs BEFORE any source re-validation, on the
+    // state a concurrent finalization is about to commit (R1 ordering).
+    const limit = await checkReflectionLimitsTx(
+      tx,
+      principal.id,
+      policy,
+      "retry",
+    );
+    if (limit === "reflection_active") {
+      throw new ApiError(
+        409,
+        "REFLECTION_ACTIVE",
+        "A reflection run is already active for this learner.",
+      );
+    }
     // The batch root bounds the total retry count of this batch.
     const group = await tx.execute(sql`
       SELECT count(*)::int AS n
@@ -371,7 +428,9 @@ export async function retryReflectionRun(
       );
     }
     // Every source must still be an unprocessed, succeeded contextual ask of
-    // this owner; a consumed batch cannot be retried.
+    // this owner; a consumed batch cannot be retried. Sources reserved by a
+    // terminally failed batch (state 'failed') stay retryable — the failed
+    // batch is reserved for exactly this explicit, bounded retry (R8).
     for (const sourceRunId of request.sourceRunIds) {
       const source = await tx.execute(sql`
         SELECT r.run_type, r.status,
@@ -405,19 +464,6 @@ export async function retryReflectionRun(
           "This batch was already successfully processed; it cannot be retried.",
         );
       }
-    }
-    const limit = await checkReflectionLimitsTx(
-      tx,
-      principal.id,
-      policy,
-      "retry",
-    );
-    if (limit === "reflection_active") {
-      throw new ApiError(
-        409,
-        "REFLECTION_ACTIVE",
-        "A reflection run is already active for this learner.",
-      );
     }
     const reflection: ReflectionRequest = {
       sourceRunIds: request.sourceRunIds,
@@ -456,86 +502,275 @@ export async function listReflectionCandidateOwners(
   db: AppDb,
   limit: number,
 ): Promise<string[]> {
+  // Fair, restart-safe discovery (R4): least-recently-SCANNED owners first
+  // (NULLS FIRST), so the same most-recently-active owners cannot monopolize
+  // every bounded sweep and older owners cannot starve. The scan cursor is the
+  // persisted `last_reflection_scan` marker in the existing non-RLS ownership
+  // directory, so it survives process restarts.
   const result = await db.execute(sql`
-    SELECT o.owner_id, max(o.created_at) AS last_activity
+    SELECT o.owner_id, max(o.last_reflection_scan) AS last_scan
     FROM app.run_ownership o
     JOIN public."user" u ON u.id = o.owner_id
     WHERE u.banned = false
     GROUP BY o.owner_id
-    ORDER BY last_activity DESC NULLS LAST
+    ORDER BY last_scan ASC NULLS FIRST, o.owner_id
     LIMIT ${limit}
   `);
   return result.rows.map((row) => String(row["owner_id"]));
 }
 
 /**
- * Processed-source checkpoint, called from the worker's fenced
- * successful-run transaction so the checkpoint commits atomically with the
- * run success, the mutation outcome and usage. Per source run id.
+ * Persists the discovery cursor for the owners a reconciler pass scanned
+ * (admitted or skipped alike) — the restart-safe fairness marker of R4.
  */
-export async function markReflectionSourcesProcessedTx(
+export async function markReflectionOwnersScanned(
+  db: AppDb,
+  ownerIds: readonly string[],
+): Promise<void> {
+  if (ownerIds.length === 0) return;
+  const list = sql.join(
+    ownerIds.map((id) => sql`${id}`),
+    sql`, `,
+  );
+  await db.execute(sql`
+    UPDATE app.run_ownership
+    SET last_reflection_scan = now()
+    WHERE owner_id IN (${list})
+  `);
+}
+
+/**
+ * Source-checkpoint settlement inside the worker's fenced publication
+ * transaction (R1/R3). Verifies the EXACT checkpoint identities — the
+ * reservation rows of this reflection run must match the run request's admitted
+ * batch one-to-one (no missing, extra, duplicated or wrongly-stated rows) —
+ * and then flips them atomically:
+ *
+ * - "processed": successful finalization; commits with the run success,
+ *   the mutation outcome and usage. The partial unique index of migration
+ *   0019 additionally enforces at the database level that a given source
+ *   run id is successfully processed at most once per owner across ALL
+ *   reflection runs.
+ * - "failed": terminal failure; the batch is RESERVED for explicit retry and
+ *   is never automatically re-admitted with a fresh root identity (R8).
+ *
+ * Any mismatch fails the whole transaction closed (internal error, never a
+ * silent partial checkpoint).
+ */
+export async function settleReflectionSourcesTx(
   tx: DbExecutor,
   ownerId: string,
   reflectionRunId: string,
-): Promise<number> {
-  const result = await tx.execute(sql`
-    UPDATE app.reflection_sources
-    SET state = 'processed', processed_at = now()
-    WHERE owner_id = ${ownerId}
-      AND reflection_run_id = ${reflectionRunId}
-      AND state = 'admitted'
-  `);
-  return Number(result.rowCount ?? 0);
+  expectedSourceRunIds: readonly string[],
+  outcome: "processed" | "failed",
+): Promise<void> {
+  if (outcome === "processed") {
+    // Strict exact-membership verification for the success checkpoint: the
+    // reservation rows of this run must be EXACTLY the admitted batch, all
+    // still 'admitted' — no missing, extra, duplicated or wrongly-stated rows.
+    const result = await tx.execute(sql`
+      SELECT source_run_id::text AS src, state
+      FROM app.reflection_sources
+      WHERE owner_id = ${ownerId} AND reflection_run_id = ${reflectionRunId}
+    `);
+    const rows = result.rows as { src: string; state: string }[];
+    const expected = [...expectedSourceRunIds].sort();
+    const actual = rows.map((row) => row.src).sort();
+    const exact =
+      rows.length === expected.length &&
+      expected.every((value, index) => value === actual[index]) &&
+      rows.every((row) => row.state === "admitted");
+    if (!exact) {
+      throw new Error("REFLECTION_SOURCE_BINDING_INVALID");
+    }
+    const updated = await tx.execute(sql`
+      UPDATE app.reflection_sources
+      SET state = 'processed', processed_at = now()
+      WHERE owner_id = ${ownerId}
+        AND reflection_run_id = ${reflectionRunId}
+        AND state = 'admitted'
+    `);
+    if (Number(updated.rowCount ?? 0) !== expected.length) {
+      throw new Error("REFLECTION_SOURCE_BINDING_INVALID");
+    }
+  } else {
+    // Terminal-failure reservation: flip this run's still-admitted rows. (The
+    // strict identity check above guards the success checkpoint; the failure
+    // path must never cascade into an unfinalizable run.)
+    await tx.execute(sql`
+      UPDATE app.reflection_sources
+      SET state = 'failed'
+      WHERE owner_id = ${ownerId}
+        AND reflection_run_id = ${reflectionRunId}
+        AND state = 'admitted'
+    `);
+  }
+}
+
+/**
+ * Reserves the batch of a terminally FAILED reflection run for explicit retry
+ * (R8). Called inside the failure finalization transaction (which shares the
+ * admission advisory lock); a no-op for non-reflection runs and for runs
+ * without a server-bound batch.
+ */
+export async function reserveFailedReflectionBatchTx(
+  tx: DbExecutor,
+  ownerId: string,
+  run: { id: string; runType: string; request: unknown },
+): Promise<void> {
+  if (run.runType !== "reflection") return;
+  const request = reflectionRequestOf(run.request);
+  if (!request) return;
+  await settleReflectionSourcesTx(
+    tx,
+    ownerId,
+    run.id,
+    request.sourceRunIds,
+    "failed",
+  );
+}
+
+/** The result of fitting a source-context envelope to its byte budget. */
+export interface FittedReflectionSourceContext {
+  /** The serialized envelope; its exact UTF-8 byte length never exceeds maxBytes. */
+  text: string;
+  /** The fitted context, with explicit per-entry truncation flags. */
+  context: ReflectionSourceContext;
+  /** Run ids whose committed question was truncated (incomplete learner text). */
+  truncatedQuestionRunIds: string[];
 }
 
 /**
  * Builds the bounded source-context envelope injected into the reflection
- * run's native submission: for each admitted source run, the committed
- * learner question, the committed answer and the immediate D3 mutation
- * outcome of that run. The serialized envelope never exceeds maxBytes; when
- * it would, the longest text field is halved deterministically (ties broken
- * by batch order) until it fits.
+ * run's native submission. The serialized envelope never exceeds maxBytes
+ * (exact UTF-8 byte ceiling, measured with Buffer.byteLength). When it would,
+ * the currently longest truncatable field (question, answer or a mutation
+ * reason; ties broken by batch order, then field order) is replaced by its
+ * first floor((len-1)/2) code units — strictly shorter than before, never
+ * lengthened by an in-band marker — until the envelope fits. Every truncation
+ * is recorded as an explicit per-entry flag, never appended to the text, so
+ * each iteration strictly reduces the byte length: termination is bounded and
+ * monotonic. Throws (fails closed) when the budget is below the minimum
+ * supported value or when even the empty skeleton cannot fit.
  */
 export function fitReflectionSourceContext(
   context: ReflectionSourceContext,
   maxBytes: number,
-): string {
-  const entries = context.sources.map((entry) => ({ ...entry }));
-  const truncate = (value: string): string =>
-    value.length > 1
-      ? `${value.slice(0, Math.max(1, Math.floor(value.length / 2)))}…[truncated]`
-      : "";
+): FittedReflectionSourceContext {
+  if (
+    !Number.isInteger(maxBytes) ||
+    maxBytes < REFLECTION_MIN_SOURCE_CONTEXT_BYTES
+  ) {
+    throw new Error("REFLECTION_SOURCE_CONTEXT_BUDGET_TOO_SMALL");
+  }
+  const entries = context.sources.map((entry) => ({
+    ...entry,
+    mutation: entry.mutation ? { ...entry.mutation } : null,
+  }));
+  type Field = "question" | "answer" | "reason";
+  const fieldValue = (
+    entry: (typeof entries)[number],
+    field: Field,
+  ): string | null =>
+    field === "reason" ? (entry.mutation?.reason ?? null) : entry[field];
+  const setField = (
+    entry: (typeof entries)[number],
+    field: Field,
+    value: string | null,
+  ): void => {
+    if (field === "reason") {
+      if (entry.mutation) entry.mutation.reason = value;
+    } else {
+      entry[field] = value;
+    }
+  };
   let text = JSON.stringify({ sources: entries });
   while (Buffer.byteLength(text, "utf8") > maxBytes) {
-    // Deterministically halve the currently longest field.
-    let target: { entry: number; field: "question" | "answer" } | null = null;
+    // Deterministically pick the currently longest truncatable field.
+    let target: { entry: number; field: Field; len: number } | null = null;
     let longest = 0;
     entries.forEach((entry, index) => {
-      for (const field of ["question", "answer"] as const) {
-        const value = entry[field];
-        if (value !== null && value.length > longest) {
-          longest = value.length;
-          target = { entry: index, field };
+      for (const field of ["question", "answer", "reason"] as const) {
+        const value = fieldValue(entry, field);
+        const len = value === null ? 0 : value.length;
+        if (len > longest) {
+          longest = len;
+          target = { entry: index, field, len };
         }
       }
     });
-    if (target === null || longest === 0) break;
-    const t: { entry: number; field: "question" | "answer" } = target;
-    const current = entries[t.entry]![t.field];
-    entries[t.entry]![t.field] = truncate(current ?? "");
+    if (target === null) break; // only empty fields remain: minimal skeleton
+    const t: { entry: number; field: Field; len: number } = target;
+    const value = fieldValue(entries[t.entry]!, t.field) ?? "";
+    // Strictly monotonic: keep < len for every len >= 1, and never split a
+    // surrogate pair (so removed code units always remove at least one byte).
+    let keep = Math.floor((t.len - 1) / 2);
+    while (keep > 0 && keep < value.length) {
+      const code = value.charCodeAt(keep);
+      if (code >= 0xdc00 && code <= 0xdfff) keep--;
+      else break;
+    }
+    const cut = value.slice(0, keep);
+    setField(entries[t.entry]!, t.field, cut);
+    if (t.field === "question") entries[t.entry]!.questionTruncated = true;
+    if (t.field === "answer") entries[t.entry]!.answerTruncated = true;
     text = JSON.stringify({ sources: entries });
   }
-  return text;
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    // Even the empty skeleton does not fit: the budget is unsupported.
+    throw new Error("REFLECTION_SOURCE_CONTEXT_BUDGET_TOO_SMALL");
+  }
+  return {
+    text,
+    context: { sources: entries },
+    truncatedQuestionRunIds: entries
+      .filter((entry) => entry.questionTruncated)
+      .map((entry) => entry.runId),
+  };
 }
 
 /** Loads the source-context entries for one admitted batch (owner-scoped). */
 export async function buildReflectionSourceContext(
   db: AppDb,
   principal: Principal,
+  reflectionRunId: string,
   sourceRunIds: readonly string[],
   maxBytes: number,
-): Promise<string> {
+): Promise<FittedReflectionSourceContext> {
+  // Fail closed on duplicated source identities (R3).
+  if (new Set(sourceRunIds).size !== sourceRunIds.length) {
+    throw new ApiError(
+      422,
+      "REFLECTION_SOURCE_INVALID",
+      "The admitted reflection batch contains a duplicated source identity.",
+    );
+  }
   return withPrincipal(db, principal, async (tx) => {
+    // Fail closed unless the reservation rows of this reflection run are
+    // EXACTLY the admitted batch, all still 'admitted' (R3: immutable,
+    // versioned source binding).
+    const reservations = await tx.execute(sql`
+      SELECT source_run_id::text AS src, state
+      FROM app.reflection_sources
+      WHERE owner_id = ${principal.id}
+        AND reflection_run_id = ${reflectionRunId}
+    `);
+    const reserved = (
+      reservations.rows as { src: string; state: string }[]
+    ).map((row) => row.src);
+    const exactReservation =
+      reserved.length === sourceRunIds.length &&
+      sourceRunIds.every((id) => reserved.includes(id)) &&
+      (reservations.rows as { state: string }[]).every(
+        (row) => row.state === "admitted",
+      );
+    if (!exactReservation) {
+      throw new ApiError(
+        422,
+        "REFLECTION_SOURCE_INVALID",
+        "The reflection source reservations do not match the admitted batch.",
+      );
+    }
     const entries: ReflectionSourceEntry[] = [];
     for (const sourceRunId of sourceRunIds) {
       const rows = await tx.execute(sql`
@@ -562,20 +797,32 @@ export async function buildReflectionSourceContext(
             answer: string | null;
           }
         | undefined;
-      if (!row) continue;
+      // Fail closed on a missing or non-succeeded source (R3) — never silently
+      // skip it.
+      if (!row || row.status !== "succeeded") {
+        throw new ApiError(
+          422,
+          "REFLECTION_SOURCE_INVALID",
+          "An admitted reflection source is missing or not a committed interaction.",
+        );
+      }
+      // Authoritative immediate D3 outcome of the source run (R7): a published
+      // plan wins over earlier rejected attempts, otherwise the latest one.
       const proposal = await tx.execute(sql`
         SELECT status, outcome->>'reason' AS reason
         FROM app.workspace_mutation_proposals
         WHERE run_id = ${sourceRunId} AND owner_id = ${principal.id}
-        ORDER BY created_at ASC
+        ORDER BY (status = 'published') DESC, created_at DESC, task_id DESC
         LIMIT 1
       `);
       const proposalRow = proposal.rows[0] as
         { status: string; reason: string | null } | undefined;
       entries.push({
         runId: String(row.id),
-        question: row.status === "succeeded" ? (row.question ?? null) : null,
+        question: row.question ?? null,
         answer: row.answer ?? null,
+        questionTruncated: false,
+        answerTruncated: false,
         mutation: proposalRow
           ? {
               status: proposalRow.status as "staged" | "rejected" | "published",

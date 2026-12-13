@@ -4,8 +4,11 @@ import { withPrincipal } from "../db/principal.js";
 import {
   admitAutomaticReflection,
   listReflectionCandidateOwners,
+  markReflectionOwnersScanned,
+  reserveFailedReflectionBatchTx,
   type ReflectionRunBudgets,
 } from "../reflection/reflection-service.js";
+import { lockRunAdmissionTx } from "../runs/runs-service.js";
 import type { ReflectionPolicyConfig } from "../reflection/reflection-policy.js";
 import {
   finalizeRun,
@@ -70,6 +73,10 @@ async function finalizeUnderOwner(
     // Lock the auth owner row first when it still exists: consistent
     // user-before-domain lock order with the admin disable transaction.
     await lockUserBanned(tx, ownerId);
+    // P2.0-D4 review (R1): share the admission advisory lock with reflection
+    // admission, so a terminal finalization here can never race an admission's
+    // source selection.
+    await lockRunAdmissionTx(tx, ownerId);
     const run = await readRun(tx, runId);
     if (!run) return;
     if (settleJobId) {
@@ -106,6 +113,22 @@ async function finalizeUnderOwner(
       jobRetryCount: run.attempt,
       requireClaim: false,
     });
+    // P2.0-D4 review (R8): a terminally failed reflection reserves its batch for
+    // explicit retry (never automatically re-admitted with a fresh root).
+    if (status === "failed") {
+      const meta = await tx.execute(sql`
+        SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
+      `);
+      const row = meta.rows[0] as
+        { run_type: string; request: unknown } | undefined;
+      if (row) {
+        await reserveFailedReflectionBatchTx(tx, ownerId, {
+          id: runId,
+          runType: String(row["run_type"]),
+          request: row["request"],
+        });
+      }
+    }
   });
 }
 
@@ -218,11 +241,14 @@ async function reconcileTerminal(ctx: ReconcileContext): Promise<number> {
 
 /**
  * D. Deferred reflection admission (P2.0-D4). Candidate owners come from the
- * non-RLS ownership directory bounded per pass; each admission is one atomic
- * per-owner transaction (source reservation + run + job enqueue) that
- * re-checks trigger, cooldown, daily cap and the max-one-active rule under
- * the owner's admission lock, so overlapping passes dedupe. Reflection never
- * touches tutoring runs; a skipped owner is an ordinary no-op.
+ * non-RLS ownership directory bounded per pass, ordered least-recently-SCANNED
+ * first (R4: fair, restart-safe discovery — the scan marker is persisted in
+ * `app.run_ownership.last_reflection_scan`, so older owners cannot starve and
+ * the cursor survives restarts); each admission is one atomic per-owner
+ * transaction (source reservation + run + job enqueue) that re-checks trigger,
+ * cooldown, daily cap and the max-one-active rule under the owner's admission
+ * lock, so overlapping passes dedupe. Reflection never touches tutoring runs;
+ * a skipped owner is an ordinary no-op.
  */
 async function reconcileReflection(ctx: ReconcileContext): Promise<number> {
   if (!ctx.reflection) return 0;
@@ -239,6 +265,8 @@ async function reconcileReflection(ctx: ReconcileContext): Promise<number> {
       admitted++;
     }
   }
+  // Persist the discovery cursor for every scanned owner (admitted or not).
+  await markReflectionOwnersScanned(ctx.db, owners);
   return admitted;
 }
 

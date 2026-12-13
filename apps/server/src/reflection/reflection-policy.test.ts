@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { REFLECTION_DEFAULTS } from "@lemma/contracts";
+import {
+  REFLECTION_DEFAULTS,
+  REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+} from "@lemma/contracts";
 import {
   DEFAULT_REFLECTION_POLICY,
   evaluateReflectionTrigger,
@@ -115,11 +118,13 @@ describe("P2.0-D4 reflection source-context fitting", () => {
     runId,
     question,
     answer,
+    questionTruncated: false,
+    answerTruncated: false,
     mutation: null,
   });
 
   it("keeps small contexts intact", () => {
-    const text = fitReflectionSourceContext(
+    const fitted = fitReflectionSourceContext(
       {
         sources: [
           entry(
@@ -131,34 +136,96 @@ describe("P2.0-D4 reflection source-context fitting", () => {
       },
       24 * 1024,
     );
-    const parsed = JSON.parse(text) as { sources: unknown[] };
+    const parsed = JSON.parse(fitted.text) as { sources: unknown[] };
     expect(parsed.sources).toHaveLength(1);
-    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(24 * 1024);
+    expect(Buffer.byteLength(fitted.text, "utf8")).toBeLessThanOrEqual(
+      24 * 1024,
+    );
+    expect(fitted.truncatedQuestionRunIds).toEqual([]);
   });
 
   it("bounds oversized contexts to the byte budget deterministically", () => {
     const big = "x".repeat(40_000);
-    const text = fitReflectionSourceContext(
+    const make = () => ({
+      sources: [
+        entry("11111111-1111-4111-8111-111111111111", big, big),
+        entry("22222222-2222-4222-8222-222222222222", big, big),
+      ],
+    });
+    const fitted = fitReflectionSourceContext(make(), 2_048);
+    expect(Buffer.byteLength(fitted.text, "utf8")).toBeLessThanOrEqual(2_048);
+    const again = fitReflectionSourceContext(make(), 2_048);
+    expect(again.text).toBe(fitted.text);
+    // Truncation is explicit metadata, never an in-band marker.
+    const parsed = JSON.parse(fitted.text) as {
+      sources: { questionTruncated: boolean; answerTruncated: boolean }[];
+    };
+    expect(parsed.sources.every((s) => s.questionTruncated)).toBe(true);
+    expect(parsed.sources.every((s) => s.answerTruncated)).toBe(true);
+    expect(fitted.truncatedQuestionRunIds).toEqual([
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+    ]);
+  });
+
+  it("terminates on adversarial field lengths that used to oscillate (R5)", () => {
+    // Lengths around the old fixed point of "halve then append a 12-char
+    // marker" (23 -> 23) must strictly shrink now.
+    for (const len of [1, 2, 3, 5, 12, 13, 22, 23, 24, 25, 47, 100]) {
+      const value = "y".repeat(len);
+      const fitted = fitReflectionSourceContext(
+        {
+          sources: [
+            entry("11111111-1111-4111-8111-111111111111", value, value),
+          ],
+        },
+        2_048,
+      );
+      expect(Buffer.byteLength(fitted.text, "utf8")).toBeLessThanOrEqual(2_048);
+    }
+  });
+
+  it("guarantees the exact UTF-8 byte ceiling with multibyte text (R5)", () => {
+    // 4-byte code points: byte length must be measured, not char length.
+    const big = "🌀".repeat(3_000) + "é".repeat(3_000);
+    const fitted = fitReflectionSourceContext(
       {
         sources: [
           entry("11111111-1111-4111-8111-111111111111", big, big),
           entry("22222222-2222-4222-8222-222222222222", big, big),
         ],
       },
-      1_024,
+      2_048,
     );
-    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(1_024);
-    const again = fitReflectionSourceContext(
+    expect(Buffer.byteLength(fitted.text, "utf8")).toBeLessThanOrEqual(2_048);
+  });
+
+  it("fits an eight-source batch at the minimum supported budget (R5)", () => {
+    const ids = Array.from({ length: 8 }, (_, i) =>
+      `0000000${i}-1111-4111-8111-111111111111`.slice(0, 36),
+    );
+    const fitted = fitReflectionSourceContext(
       {
-        sources: [
-          entry("11111111-1111-4111-8111-111111111111", big, big),
-          entry("22222222-2222-4222-8222-222222222222", big, big),
-        ],
+        sources: ids.map((id) =>
+          entry(id, "q".repeat(50_000), "a".repeat(50_000)),
+        ),
       },
-      1_024,
+      REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
     );
-    expect(again).toBe(text);
-    expect(text).toContain("truncated");
+    expect(Buffer.byteLength(fitted.text, "utf8")).toBeLessThanOrEqual(
+      REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+    );
+    expect(fitted.context.sources).toHaveLength(8);
+    expect(fitted.truncatedQuestionRunIds).toHaveLength(8);
+  });
+
+  it("fails closed on a budget below the minimum supported value (R5)", () => {
+    expect(() =>
+      fitReflectionSourceContext(
+        { sources: [entry("11111111-1111-4111-8111-111111111111", "q", "a")] },
+        1_024,
+      ),
+    ).toThrow("REFLECTION_SOURCE_CONTEXT_BUDGET_TOO_SMALL");
   });
 });
 
@@ -273,5 +340,41 @@ describe("P2.0-D4 reflection plan restrictions", () => {
       ),
     ).toBeNull();
     expect(reflectionPlanViolation(plan(undefined), batch)).toBeNull();
+  });
+
+  it("rejects demonstrated evidence resting solely on truncated learner text (R5)", () => {
+    expect(
+      reflectionPlanViolation(
+        plan([
+          {
+            kind: "demonstrated",
+            skillId: "33333333-3333-4333-8333-333333333333",
+            source: { kind: "tutor_question", runId: batch[0]! },
+            outcome: "correct",
+            autonomy: "independent",
+            rationale: "x",
+          },
+        ]),
+        batch,
+        [batch[0]!],
+      ),
+    ).toBe("SOURCE_TEXT_TRUNCATED");
+    // A non-truncated batch source stays admissible.
+    expect(
+      reflectionPlanViolation(
+        plan([
+          {
+            kind: "demonstrated",
+            skillId: "33333333-3333-4333-8333-333333333333",
+            source: { kind: "tutor_question", runId: batch[1]! },
+            outcome: "correct",
+            autonomy: "independent",
+            rationale: "x",
+          },
+        ]),
+        batch,
+        [batch[0]!],
+      ),
+    ).toBeNull();
   });
 });

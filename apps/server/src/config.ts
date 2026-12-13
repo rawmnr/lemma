@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { z } from "zod";
+import { REFLECTION_MIN_SOURCE_CONTEXT_BYTES } from "@lemma/contracts";
 import type { ReflectionPolicyConfig } from "./reflection/reflection-policy.js";
 
 const envSchema = z.object({
@@ -124,11 +125,16 @@ const envSchema = z.object({
     .min(0)
     .max(100)
     .default(4),
-  /** Maximum bytes of injected source context per reflection. */
+  /**
+   * Maximum bytes of injected source context per reflection. The floor is the
+   * minimum supported budget (P2.0-D4 review R5): at that budget the
+   * eight-entry envelope skeleton still fits, so the exact UTF-8 byte
+   * ceiling is always representable for a maximum-size batch.
+   */
   LEMMA_REFLECTION_MAX_SOURCE_CONTEXT_BYTES: z.coerce
     .number()
     .int()
-    .min(1_024)
+    .min(REFLECTION_MIN_SOURCE_CONTEXT_BYTES)
     .max(65_536)
     .default(24 * 1024),
   /** Maximum explicit retries of one failed reflection batch. */

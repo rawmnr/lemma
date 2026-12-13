@@ -32,6 +32,7 @@ import type { AppDb } from "../db/pool.js";
 import {
   SYSTEM_ADMIN,
   withPrincipal,
+  type DbExecutor,
   type Principal,
 } from "../db/principal.js";
 import {
@@ -50,8 +51,9 @@ import {
 import { resolvePersonalContext } from "../memory/personal-context.js";
 import {
   buildReflectionSourceContext,
-  markReflectionSourcesProcessedTx,
   reflectionRequestOf,
+  reserveFailedReflectionBatchTx,
+  settleReflectionSourcesTx,
 } from "../reflection/reflection-service.js";
 import {
   blockExcerptText,
@@ -73,6 +75,7 @@ import {
   settleDiagnosticJob,
   type LifecycleContext,
 } from "./lifecycle.js";
+import { lockRunAdmissionTx } from "../runs/runs-service.js";
 import { providerSecretContext } from "../providers/secrets.js";
 import {
   createAgentReadHandlers,
@@ -123,12 +126,20 @@ export interface WorkerContext extends LifecycleContext {
   }) => void;
   onPublicationFence?: () => void;
   /**
-   * Test-only seam fired inside `publishStagedProposalTx` after each actual
-   * business mutation step (graph addition, each observation, memory update)
-   * but before the transaction commits — used to terminate a real worker
-   * child process mid-publication with business writes already executed.
+   * Test-only seam fired after each actual business mutation step (graph
+   * addition, each observation, memory update) but before the transaction
+   * commits — used to terminate a real worker child process mid-publication
+   * with business writes already executed.
    */
   onPublicationMutation?: (step: string) => void;
+  /**
+   * P2.0-D4 review (R9) test-only seam: fires after the native submission has
+   * reached status "done" (durable tool results included) and BEFORE any
+   * PostgreSQL publication write — used to terminate a real worker child
+   * process at the exact "native completion committed, publication not yet"
+   * boundary.
+   */
+  onNativeSubmissionDone?: () => void;
 }
 
 const UUID_RE =
@@ -146,6 +157,30 @@ async function isCancellationRequested(
   });
 }
 
+/**
+ * Reserves the batch of a terminally failed reflection run for explicit retry
+ * (R8), inside the caller's finalization transaction. No-op for non-reflection
+ * runs.
+ */
+async function reserveFailedBatchIfReflection(
+  tx: DbExecutor,
+  ownerId: string,
+  runId: string,
+): Promise<void> {
+  const meta = await tx.execute(sql`
+    SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
+  `);
+  const row = meta.rows[0] as
+    { run_type: string; request: unknown } | undefined;
+  if (row) {
+    await reserveFailedReflectionBatchTx(tx, ownerId, {
+      id: runId,
+      runType: String(row["run_type"]),
+      request: row["request"],
+    });
+  }
+}
+
 async function finalizePostClaim(
   ctx: WorkerContext,
   job: Job<unknown>,
@@ -155,6 +190,10 @@ async function finalizePostClaim(
 ): Promise<void> {
   await withPrincipal(ctx.db, owner, async (tx) => {
     const banned = await lockUserBanned(tx, owner.id);
+    // Share the admission advisory lock with reflection admission (R1), so
+    // a terminal failure's batch reservation can never race an admission's
+    // source selection.
+    await lockRunAdmissionTx(tx, owner.id);
     const run = await readRun(tx, runId);
     if (banned || run?.status === "cancellation_requested") {
       await finalizeRun(ctx, tx, runId, "cancelled", null, {
@@ -164,11 +203,17 @@ async function finalizePostClaim(
       });
       return;
     }
-    await finalizeRun(ctx, tx, runId, "failed", code, {
+    const finalized = await finalizeRun(ctx, tx, runId, "failed", code, {
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: true,
     });
+    // P2.0-D4 review (R8): a terminally failed reflection reserves its batch for
+    // explicit retry — the sources are never automatically re-admitted with a
+    // fresh root identity.
+    if (finalized) {
+      await reserveFailedBatchIfReflection(tx, owner.id, runId);
+    }
   });
 }
 
@@ -242,8 +287,17 @@ export async function handleDiagnosticJob(
   // legacy — it fails closed. Diagnostic runs never carry one. Resolution
   // failures fail closed — no provider call is made.
   let personal: PersonalContextInput | null = null;
+  // P2.0-D4 review (R2): the admitted USER.md revision of the run's immutable
+  // binding — a reflection plan's USER.md update must match THIS revision.
+  const admittedBinding = hasPersonalContextField(execution.request)
+    ? personalContextOfRequest(execution.request)
+    : null;
+  const admittedUserRevision =
+    reflectionRun && admittedBinding !== null
+      ? admittedBinding.user.revision
+      : undefined;
   if (hasPersonalContextField(execution.request)) {
-    const binding = personalContextOfRequest(execution.request);
+    const binding = admittedBinding;
     try {
       if (binding === null) {
         throw new ApiError(
@@ -403,15 +457,32 @@ export async function handleDiagnosticJob(
   // P2.0-D4: build the bounded source-context envelope for a reflection run
   // (committed questions, answers and immediate D3 mutation outcomes of the
   // admitted batch), capped at the configured injected-context budget. All
-  // of it is untrusted data for the reflection agent.
+  // of it is untrusted data for the reflection agent. The builder fails
+  // closed on any missing/invalid/duplicated/mismatched source or reservation
+  // (R3) and returns the explicit truncation metadata (R5).
   let reflectionContext: string | null = null;
+  let truncatedQuestionRunIds: string[] = [];
   if (reflectionRun && reflectionRequest) {
-    reflectionContext = await buildReflectionSourceContext(
-      ctx.db,
-      owner,
-      reflectionRequest.sourceRunIds,
-      ctx.reflectionMaxSourceContextBytes ?? REFLECTION_SOURCE_CONTEXT_BYTES,
-    );
+    // P2.0-D4 review (R3): the builder fails closed on any missing/invalid/
+    // duplicated/mismatched source or reservation; the run is finalized failed
+    // with the exact code (never silently skipped).
+    try {
+      const built = await buildReflectionSourceContext(
+        ctx.db,
+        owner,
+        runId,
+        reflectionRequest.sourceRunIds,
+        ctx.reflectionMaxSourceContextBytes ?? REFLECTION_SOURCE_CONTEXT_BYTES,
+      );
+      reflectionContext = built.text;
+      truncatedQuestionRunIds = built.truncatedQuestionRunIds;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "REFLECTION_SOURCE_INVALID") {
+        await finalizePostClaim(ctx, job, owner, runId, err.code);
+        return;
+      }
+      throw err;
+    }
   }
 
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
@@ -615,7 +686,15 @@ export async function handleDiagnosticJob(
           // committed textual learner source within its admitted batch.
           ...(reflectionRequest === null
             ? {}
-            : { reflectionBatch: reflectionRequest.sourceRunIds }),
+            : {
+                reflectionBatch: reflectionRequest.sourceRunIds,
+                // P2.0-D4 review (R2/R5): the admitted USER.md revision and
+                // the batch sources whose question was truncated.
+                ...(admittedUserRevision === undefined
+                  ? {}
+                  : { admittedUserRevision }),
+                truncatedQuestionSources: truncatedQuestionRunIds,
+              }),
           ...(ctx.onProposalSettled !== undefined
             ? { onProposalSettled: ctx.onProposalSettled }
             : {}),
@@ -771,8 +850,16 @@ export async function handleDiagnosticJob(
         }
       }
     }
+    // P2.0-D4 review (R9) test-only seam: the native submission is done
+    // (durable), no PostgreSQL publication write has happened yet.
+    ctx.onNativeSubmissionDone?.();
     await withPrincipal(ctx.db, owner, async (tx) => {
       const banned = await lockUserBanned(tx, ownerId);
+      // P2.0-D4 review (R1): finalization shares the admission advisory lock,
+      // so a concurrent admission either runs fully before this finalization
+      // (and observes the active run) or fully after it (and observes the
+      // processed checkpoints) — never in between with a stale selection.
+      await lockRunAdmissionTx(tx, ownerId);
       const run = await readRun(tx, runId);
       if (!run) return;
       if (
@@ -803,22 +890,44 @@ export async function handleDiagnosticJob(
         run.deadlineAt &&
         run.deadlineAt <= new Date()
       ) {
-        await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
-          jobId: job.id,
-          jobRetryCount: job.retryCount,
-          requireClaim: true,
-        });
+        const finalized = await finalizeRun(
+          ctx,
+          tx,
+          runId,
+          "failed",
+          "RUN_TIMEOUT",
+          {
+            jobId: job.id,
+            jobRetryCount: job.retryCount,
+            requireClaim: true,
+          },
+        );
+        // R8: a timeout is a terminal failure — reserve the batch for explicit
+        // retry instead of automatic re-admission.
+        if (finalized) {
+          await reserveFailedBatchIfReflection(tx, ownerId, runId);
+        }
         return;
       }
       const validated = documentAst
         ? null
         : diagnosticResultSchema.safeParse({ text: outcome.text.trim() });
       if (!documentAst && !validated?.success) {
-        await finalizeRun(ctx, tx, runId, "failed", "INVALID_OUTPUT", {
-          jobId: job.id,
-          jobRetryCount: job.retryCount,
-          requireClaim: true,
-        });
+        const finalized = await finalizeRun(
+          ctx,
+          tx,
+          runId,
+          "failed",
+          "INVALID_OUTPUT",
+          {
+            jobId: job.id,
+            jobRetryCount: job.retryCount,
+            requireClaim: true,
+          },
+        );
+        if (finalized) {
+          await reserveFailedBatchIfReflection(tx, ownerId, runId);
+        }
         return;
       }
       const outputJson = validated?.success
@@ -919,20 +1028,47 @@ export async function handleDiagnosticJob(
             ? { onMutation: ctx.onPublicationMutation }
             : {}),
           // P2.0-D4: reflection-specific plan restrictions are re-enforced at
-          // publication inside the fence.
+          // publication inside the fence (controlled rejection).
           ...(reflectionRequest === null
             ? {}
-            : { reflectionBatch: reflectionRequest.sourceRunIds }),
+            : {
+                reflectionBatch: reflectionRequest.sourceRunIds,
+                ...(admittedUserRevision === undefined
+                  ? {}
+                  : { admittedUserRevision }),
+                truncatedQuestionSources: truncatedQuestionRunIds,
+              }),
         });
       }
       // P2.0-D4: commit the processed-source checkpoints atomically with the
       // successful reflection finalization — the run success transition, the
       // mutation outcome and the usage rows are all in this same fenced
       // transaction, so a successful reflection (no_change, published or
-      // controlled rejection) consumes its batch exactly once, while an
-      // internal error rolls the checkpoints back with everything else.
+      // controlled rejection) consumes its batch exactly once. The EXACT
+      // checkpoint identities are re-read and verified inside this
+      // transaction (R3); the database-level partial unique index (R1) makes a
+      // duplicate processed source impossible even across racing runs.
       if (reflectionRequest !== null) {
-        await markReflectionSourcesProcessedTx(tx, ownerId, runId);
+        const meta = await tx.execute(sql`
+          SELECT request FROM app.agent_runs WHERE id = ${runId}
+        `);
+        const requestRow = meta.rows[0] as { request: unknown } | undefined;
+        const bound = requestRow
+          ? reflectionRequestOf(requestRow.request)
+          : null;
+        if (
+          bound === null ||
+          bound.sourceRunIds.join() !== reflectionRequest.sourceRunIds.join()
+        ) {
+          throw new Error("REFLECTION_SOURCE_BINDING_INVALID");
+        }
+        await settleReflectionSourcesTx(
+          tx,
+          ownerId,
+          runId,
+          bound.sourceRunIds,
+          "processed",
+        );
       }
       await tx
         .insert(usageEvents)

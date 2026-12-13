@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   REFLECTION_DEFAULTS,
+  REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+  REFLECTION_SOURCE_CONTEXT_BYTES,
   REFLECTION_MAX_BATCH_SOURCES,
   reflectionOutcomeSchema,
   reflectionRequestSchema,
@@ -58,6 +60,17 @@ describe("P2.0-D4 reflection contracts", () => {
       reflectionRequestSchema.safeParse({
         sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
         kind: "spontaneous",
+        rootRunId: "33333333-3333-4333-8333-333333333333",
+      }).success,
+    ).toBe(false);
+    // Duplicated source identities within a batch are rejected (fail closed).
+    expect(
+      reflectionRequestSchema.safeParse({
+        sourceRunIds: [
+          "11111111-1111-4111-8111-111111111111",
+          "11111111-1111-4111-8111-111111111111",
+        ],
+        kind: "automatic",
         rootRunId: "33333333-3333-4333-8333-333333333333",
       }).success,
     ).toBe(false);
@@ -126,17 +139,38 @@ describe("P2.0-D4 reflection contracts", () => {
             runId: "11111111-1111-4111-8111-111111111111",
             question: "q",
             answer: "a",
+            questionTruncated: false,
+            answerTruncated: false,
             mutation: { status: "published", reason: null },
           },
           {
             runId: "22222222-2222-4222-8222-222222222222",
             question: null,
             answer: null,
+            questionTruncated: true,
+            answerTruncated: false,
             mutation: null,
           },
         ],
       }).success,
     ).toBe(true);
+    // Truncation metadata is mandatory and explicit per entry.
+    expect(
+      reflectionSourceContextSchema.safeParse({
+        sources: [
+          {
+            runId: "11111111-1111-4111-8111-111111111111",
+            question: "q",
+            answer: "a",
+            mutation: null,
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    // The minimum supported source-context budget is the floor at which an
+    // eight-entry skeleton still fits.
+    expect(REFLECTION_MIN_SOURCE_CONTEXT_BYTES).toBe(2_048);
+    expect(REFLECTION_SOURCE_CONTEXT_BYTES).toBe(24 * 1024);
   });
 
   it("includes the reflection-specific controlled rejection reasons", () => {

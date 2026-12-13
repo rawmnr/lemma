@@ -197,6 +197,22 @@ export function toRunDetail(
 }
 
 /**
+ * Takes ONLY the per-owner admission advisory lock (transaction-scoped).
+ * Shared by run admission (lockAccountForAdmission) and run finalization
+ * (worker/reconciler), so admission and finalization serialize on one lock
+ * and a concurrent successful finalization can never make an admission's
+ * source selection stale (P2.0-D4 review R1).
+ */
+export async function lockRunAdmissionTx(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  ownerId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || ${ownerId}, 0))`,
+  );
+}
+
+/**
  * Locks the account row (FOR SHARE) and takes the per-owner admission advisory
  * lock. Exported for the P2.0-D4 reflection admission, which must run its
  * limit checks under the same lock before admitting a reflection run.
@@ -216,9 +232,7 @@ export async function lockAccountForAdmission(
       "Account is disabled; runs cannot be created.",
     );
   }
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || ${principal.id}, 0))`,
-  );
+  await lockRunAdmissionTx(tx, principal.id);
 }
 
 async function assertRunBudget(
@@ -615,10 +629,12 @@ export async function getRunDetail(
     if (!reflectionRequest) return { run, reflection: null };
     let mutationOutcome: ReflectionOutcome | null = null;
     if (run.status === "succeeded") {
+      // Authoritative outcome (R7): a published plan wins over earlier
+      // rejected attempts of the same run; otherwise the latest proposal.
       const proposal = await tx.execute(sql`
         SELECT status FROM app.workspace_mutation_proposals
         WHERE run_id = ${runId} AND owner_id = ${principal.id}
-        ORDER BY created_at ASC
+        ORDER BY (status = 'published') DESC, created_at DESC, task_id DESC
         LIMIT 1
       `);
       const status = proposal.rows[0]?.["status"];

@@ -300,6 +300,7 @@ export const CONTROLLED_PUBLICATION_REJECTION_CODES = new Set([
   // P2.0-D4 reflection-specific controlled rejections.
   "SOURCE_NOT_IN_BATCH",
   "CONTRARY_NOT_ALLOWED",
+  "SOURCE_TEXT_TRUNCATED",
 ]);
 
 export function isControlledPublicationRejection(
@@ -322,10 +323,24 @@ export interface PublishOptions extends PublicationHooks {
    * P2.0-D4: the admitted source batch when the finalizing run is a
    * reflection run. Publication re-checks the reflection-specific plan
    * restrictions (demonstrated evidence must cite a committed textual learner
-   * source within the batch; no deferred contrary downgrades) as a controlled
-   * rejection, so a staged plan can never bypass the staging-time check.
+   * source within the batch; no deferred contrary downgrades; no evidence
+   * resting solely on a truncated learner question) as a controlled rejection
+   * INSIDE the savepoint, so a staged plan can never bypass the staging-time
+   * check and the rejection is classified by the controlled-rejection handler.
    */
   reflectionBatch?: readonly string[];
+  /**
+   * P2.0-D4 review (R5): batch sources whose committed question was truncated
+   * out of the injected envelope — not admissible demonstrated evidence.
+   */
+  truncatedQuestionSources?: readonly string[];
+  /**
+   * P2.0-D4 review (R2): the USER.md revision admitted in the run's binding.
+   * A reflection plan's USER.md update must equal this admitted revision at
+   * publication (in addition to the current-storage fence of the memory
+   * service); a mismatch is a controlled STALE_REVISION rejection.
+   */
+  admittedUserRevision?: number;
 }
 
 /**
@@ -352,26 +367,44 @@ export async function publishStagedProposalTx(
     throw new Error("MUTATION_LINEAGE_INVALID");
   }
   const hooks = options;
-  // P2.0-D4: reflection-specific restrictions are re-enforced at publication
-  // as a CONTROLLED rejection (the batch is consumed, the run answer still
-  // commits, no automatic regeneration).
-  if (options?.reflectionBatch !== undefined) {
-    const violation = reflectionPlanViolation(
-      row.plan,
-      options.reflectionBatch,
-    );
-    if (violation !== null) {
-      throw new ApiError(
-        422,
-        violation,
-        "The reflection plan violates the admitted-batch evidence restrictions.",
-      );
-    }
-  }
   const plan = row.plan;
   const savepoint = "lemma_d3_plan";
   await tx.execute(sql.raw(`SAVEPOINT ${savepoint}`));
   try {
+    // P2.0-D4 (R6): reflection-specific validation runs INSIDE the
+    // controlled publication boundary (after the savepoint), so a violation is
+    // classified by the controlled-rejection handler below — the batch is
+    // consumed, a `rejected` receipt is recorded and the run answer still
+    // commits — instead of throwing past it and failing the whole fenced
+    // transaction as an internal error.
+    if (options?.reflectionBatch !== undefined) {
+      const violation = reflectionPlanViolation(
+        plan,
+        options.reflectionBatch,
+        options.truncatedQuestionSources,
+      );
+      if (violation !== null) {
+        throw new ApiError(
+          422,
+          violation,
+          "The reflection plan violates the admitted-batch evidence restrictions.",
+        );
+      }
+    }
+    // P2.0-D4 review (R2): the plan's USER.md update must equal the ADMITTED
+    // profile revision of the run's binding — not merely current storage —
+    // enforced here at publication as a controlled STALE_REVISION.
+    if (
+      options?.admittedUserRevision !== undefined &&
+      plan.memoryUpdate !== undefined &&
+      plan.memoryUpdate.expectedRevision !== options.admittedUserRevision
+    ) {
+      throw new ApiError(
+        409,
+        "STALE_REVISION",
+        "The plan's expected USER.md revision does not match the admitted revision.",
+      );
+    }
     const identities: Record<string, unknown> = {};
     const skillRefToId = new Map<string, string>();
     const addition = plan.graphAddition;

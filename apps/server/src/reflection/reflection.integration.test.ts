@@ -17,7 +17,9 @@ import {
   ToolResultEntry,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { REFLECTION_MIN_SOURCE_CONTEXT_BYTES } from "@lemma/contracts";
 import { createDb, createPool } from "../db/pool.js";
+import { withPrincipal } from "../db/principal.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
@@ -42,9 +44,15 @@ import { publishDocument } from "../documents/documents.js";
 import { applyGraphAddition } from "../graph/graph-service.js";
 import { updatePersonalMemoryDocument } from "../memory/memory-service.js";
 import {
+  loadStagedProposalTx,
+  publishStagedProposalTx,
+} from "../agent-read/mutation-publication.js";
+import { mutationPlanSha256 } from "../agent-read/workspace-mutation.js";
+import {
   admitAutomaticReflection,
   buildReflectionSourceContext,
   retryReflectionRun,
+  settleReflectionSourcesTx,
   type ReflectionRunBudgets,
 } from "./reflection-service.js";
 import {
@@ -272,6 +280,7 @@ describe.skipIf(!superUrl)(
       "0016_workspace_read_budget.sql",
       "0017_workspace_mutation.sql",
       "0018_reflection.sql",
+      "0019_reflection_review.sql",
     ];
 
     const POLICY: ReflectionPolicyConfig = { ...DEFAULT_REFLECTION_POLICY };
@@ -381,7 +390,7 @@ describe.skipIf(!superUrl)(
       signal: new AbortController().signal,
     });
     const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
-      for (let attempt = 0; attempt < 12; attempt++) {
+      for (let attempt = 0; attempt < 200; attempt++) {
         const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
           batchSize: 1,
           includeMetadata: true,
@@ -625,7 +634,9 @@ describe.skipIf(!superUrl)(
      * (HR4); LEMMA_D4_ABORT_AT_PUBLICATION=1 aborts inside the fenced
      * publication tx before any business write;
      * LEMMA_D4_ABORT_AFTER_MUTATION=<step> aborts after that business write
-     * but before commit (HR6).
+     * but before commit (HR6); LEMMA_D4_ABORT_AFTER_NATIVE=1 aborts after
+     * the native submission is done and before PostgreSQL publication
+     * (HR5-native, R9).
      */
     const spawnWorkerChild = (
       runId: string,
@@ -662,6 +673,7 @@ describe.skipIf(!superUrl)(
           ...(process.env.LEMMA_D4_ABORT_AFTER_SETTLE === "1" ? { onProposalSettled: () => process.abort() } : {}),
           ...(process.env.LEMMA_D4_ABORT_AT_PUBLICATION === "1" ? { onPublicationFence: () => process.abort() } : {}),
           ...(process.env.LEMMA_D4_ABORT_AFTER_MUTATION ? { onPublicationMutation: (step) => { if (step === process.env.LEMMA_D4_ABORT_AFTER_MUTATION) process.abort(); } } : {}),
+          ...(process.env.LEMMA_D4_ABORT_AFTER_NATIVE === "1" ? { onNativeSubmissionDone: () => process.abort() } : {}),
         },
         { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
@@ -777,6 +789,34 @@ describe.skipIf(!superUrl)(
             blockId,
             `${prefix}-${randomUUID().slice(0, 8)}`,
           ),
+        );
+      }
+      return ids;
+    };
+
+    /**
+     * Seeds n succeeded contextual-ask run rows (plus ownership rows) directly
+     * via SQL — used for discovery/selection scale tests where the full worker
+     * round-trip per ask is unnecessary. created_at increases with i, so
+     * ids[0] is the oldest (FIFO-first).
+     */
+    const seedSucceededAsks = async (
+      owner: string,
+      n: number,
+    ): Promise<string[]> => {
+      const ids: string[] = [];
+      for (let i = 0; i < n; i++) {
+        const id = randomUUID();
+        ids.push(id);
+        await asSuper(
+          `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request, created_at, updated_at, finished_at)
+           VALUES ('${id}', '${owner}', 'contextual_ask', 'succeeded', '${randomUUID()}',
+                   '{"idempotencyKey":"${randomUUID()}"}'::jsonb,
+                   now() - interval '${n - i} minutes', now() - interval '${n - i} minutes', now() - interval '${n - i} minutes')`,
+        );
+        await asSuper(
+          `INSERT INTO app.run_ownership (run_id, owner_id, created_at, reconciliation_pending)
+           VALUES ('${id}', '${owner}', now() - interval '${n - i} minutes', false)`,
         );
       }
       return ids;
@@ -1616,7 +1656,7 @@ describe.skipIf(!superUrl)(
       expect((await admit(owner)).status).toBe("admitted");
     });
 
-    it("terminalizes an expired reflection run as RUN_TIMEOUT without consuming the batch", async () => {
+    it("terminalizes an expired reflection run as RUN_TIMEOUT and reserves the batch for explicit retry (R8)", async () => {
       const owner = ownerId();
       await createUser(owner);
       const document = await generateAndPublish(owner);
@@ -1633,8 +1673,31 @@ describe.skipIf(!superUrl)(
       const run = await readRun(reflectionRunId, owner);
       expect(run.status).toBe("failed");
       expect(run.error_code).toBe("RUN_TIMEOUT");
+      // R8: the terminally failed batch is RESERVED (state 'failed') — not
+      // automatically re-admitted with a fresh root identity.
       const rows = await reflectionRowsOf(owner, reflectionRunId);
-      expect(rows.every((r) => r.state === "admitted")).toBe(true);
+      expect(rows.every((r) => r.state === "failed")).toBe(true);
+      expect((await counts(owner)).processed).toBe(0);
+      await asSuper(
+        `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE id = '${reflectionRunId}'`,
+      );
+      const again = await admit(owner);
+      expect(again.status).toBe("skipped");
+      if (again.status === "skipped") {
+        expect(["not_triggered", "cooldown", "daily_cap"]).toContain(
+          again.reason,
+        );
+      }
+      // … but the failed batch stays explicitly retryable (bounded per batch).
+      const retry = await retryReflectionRun(
+        repo,
+        principalOf(owner),
+        reflectionRunId,
+        randomUUID(),
+        POLICY,
+        BUDGETS,
+      );
+      expect(retry.created).toBe(true);
     });
 
     it("enforces owner isolation on reflection sources, detail and retry", async () => {
@@ -1698,14 +1761,24 @@ describe.skipIf(!superUrl)(
         await handleOwn(run.id);
         sources.push(run.id);
       }
-      const context = await buildReflectionSourceContext(
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const built = await buildReflectionSourceContext(
         createDb(appPool),
         principalOf(owner),
+        admitted.run.id,
         sources,
         24 * 1024,
       );
-      expect(Buffer.byteLength(context, "utf8")).toBeLessThanOrEqual(24 * 1024);
-      expect(context).toContain("truncated");
+      expect(Buffer.byteLength(built.text, "utf8")).toBeLessThanOrEqual(
+        24 * 1024,
+      );
+      expect(
+        built.context.sources.some(
+          (s) => s.questionTruncated || s.answerTruncated,
+        ),
+      ).toBe(true);
     });
 
     // -------------------------------------------------------------------------
@@ -2166,5 +2239,852 @@ describe.skipIf(!superUrl)(
         ),
       ).rejects.toMatchObject({ code: "REFLECTION_RETRY_LIMIT" });
     });
+
+    // -------------------------------------------------------------------------
+    // Maintainer-review remediation R1–R9
+    // -------------------------------------------------------------------------
+
+    it("R1: admission and finalization share the admission advisory lock", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+
+      // Direction A: while the lock is held, admission blocks on it.
+      await appClient.query("BEGIN");
+      await appClient.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || $1, 0))`,
+        [owner],
+      );
+      let resolved = false;
+      let admitted: Awaited<ReturnType<typeof admit>> | null = null;
+      const pending = admit(owner).then((r) => {
+        resolved = true;
+        admitted = r;
+      });
+      await new Promise((r) => setTimeout(r, 700));
+      expect(resolved).toBe(false);
+      await appClient.query("COMMIT");
+      await pending;
+      const result = admitted as unknown as {
+        status: string;
+        run: { id: string };
+      };
+      expect(result.status).toBe("admitted");
+      const runId = result.run.id;
+
+      // Direction B: while the lock is held, the worker's fenced finalization
+      // blocks on the same lock (the native inference runs first, then the
+      // publication tx waits).
+      fake.script(`reflect:${sources[0]}`, [{ text: "Nothing to change." }]);
+      await appClient.query("BEGIN");
+      await appClient.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || $1, 0))`,
+        [owner],
+      );
+      let done = false;
+      const handling = handleOwn(runId).then(() => {
+        done = true;
+      });
+      await new Promise((r) => setTimeout(r, 700));
+      expect(done).toBe(false);
+      await appClient.query("COMMIT");
+      await handling;
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+    });
+
+    it("R1: concurrent admission during finalization never selects stale sources", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+
+      fake.script(`reflect:${sources[0]}`, [
+        {
+          toolCalls: [
+            proposeCall("c-r1conc", {
+              observations: [
+                {
+                  kind: "inferred",
+                  skillId: graph.skillId,
+                  estimate: "partial",
+                  rationale: "x",
+                  expectedRevision: 0,
+                },
+              ],
+            }),
+          ],
+        },
+        { text: "Nothing durable." },
+      ]);
+      // Start a concurrent admission exactly inside the fenced publication
+      // transaction (it holds the admission lock, so the concurrent admission
+      // serializes AFTER the finalization commits).
+      let concurrent: Promise<Awaited<ReturnType<typeof admit>>> | null = null;
+      workerCtx.onPublicationFence = () => {
+        concurrent = admit(owner);
+      };
+      await handleOwn(runId);
+      delete workerCtx.onPublicationFence;
+      const result = await concurrent!;
+      // The concurrent admission observes the committed processed
+      // checkpoints — it cannot admit a second, stale reflection.
+      expect(result.status).toBe("skipped");
+      const runs = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.agent_runs WHERE run_type = 'reflection'`,
+      );
+      expect(Number((runs[0] as { n: number }).n)).toBe(1);
+      const rows = await reflectionRowsOf(owner);
+      expect(rows).toHaveLength(3);
+      expect(rows.every((r) => r.state === "processed")).toBe(true);
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+    });
+
+    it("R1: processed source identities are unique at the database level", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      fake.script(`reflect:${sources[0]}`, [{ text: "Nothing." }]);
+      await handleOwn(runId);
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+      // Moving one processed row onto another already-processed source must
+      // violate the partial unique index (migration 0019).
+      await expect(
+        asSuper(
+          `UPDATE app.reflection_sources SET source_run_id = '${sources[1]}'
+           WHERE owner_id = '${owner}' AND reflection_run_id = '${runId}' AND source_run_id = '${sources[0]}'`,
+        ),
+      ).rejects.toMatchObject({ code: "23505" });
+      const rows = await reflectionRowsOf(owner, runId);
+      expect(rows).toHaveLength(3);
+      expect(rows.every((r) => r.state === "processed")).toBe(true);
+    });
+
+    it("R2: a USER.md update must match the ADMITTED revision — a model proposing the newer revision is rejected STALE_REVISION", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      // USER.md at revision 1 BEFORE admission (the admitted revision is 1).
+      await updatePersonalMemoryDocument(repo, principalOf(owner), "user", {
+        idempotencyKey: randomUUID(),
+        content: "# Learner\nv1\n",
+        expectedRevision: 0,
+      });
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      const run = await readRun(runId, owner);
+      expect(
+        (run.request as { personalContext?: { user?: { revision?: number } } })
+          .personalContext?.user?.revision,
+      ).toBe(1);
+      // The learner edits USER.md AFTER admission → current revision 2.
+      await updatePersonalMemoryDocument(repo, principalOf(owner), "user", {
+        idempotencyKey: randomUUID(),
+        content: "# Learner\nlearner's own newer edit v2\n",
+        expectedRevision: 1,
+      });
+      // The model proposes the NEWER revision (2) it observed via read tools.
+      const plan = {
+        memoryUpdate: {
+          content: "# Learner\nagent-proposed\n",
+          expectedRevision: 2,
+          rationale: "Batch-derived update on the newest revision.",
+        },
+      };
+      fake.script(`reflect:${sources[0]}`, [
+        { toolCalls: [proposeCall("c-r2", plan)] },
+        { text: "Staged?" },
+      ]);
+      await handleOwn(runId);
+      const rrun = await readRun(runId, owner);
+      expect(rrun.status).toBe("succeeded");
+      const proposals = await proposalsOf(owner, runId);
+      expect(proposals).toHaveLength(1);
+      expect(proposals[0]!.status).toBe("rejected");
+      expect(proposals[0]!.receipt.reason).toBe("STALE_REVISION");
+      // The learner's edit is intact; no agent revision was written.
+      const memory = (await asOwner(
+        owner,
+        `SELECT content FROM app.personal_memory_revisions WHERE kind = 'user' ORDER BY revision DESC`,
+      )) as { content: string }[];
+      expect(memory).toHaveLength(2);
+      expect(memory[0]!.content).toContain("learner's own newer edit v2");
+      // The batch was still consumed (controlled rejection).
+      expect(
+        (await reflectionRowsOf(owner, runId)).every(
+          (r) => r.state === "processed",
+        ),
+      ).toBe(true);
+      const detail = await getRunDetail(repo, principalOf(owner), runId);
+      expect(detail?.reflection?.mutationOutcome).toBe("rejected");
+    });
+
+    it("R3: the source-context builder fails closed on missing, duplicated, mismatched or invalid sources", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      const db = createDb(appPool);
+      // Missing source id.
+      await expect(
+        buildReflectionSourceContext(
+          db,
+          principalOf(owner),
+          runId,
+          [...sources, randomUUID()],
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+      // Duplicated source identity.
+      await expect(
+        buildReflectionSourceContext(
+          db,
+          principalOf(owner),
+          runId,
+          [sources[0]!, sources[0]!],
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+      // Mismatched reservations (subset of the admitted batch).
+      await expect(
+        buildReflectionSourceContext(
+          db,
+          principalOf(owner),
+          runId,
+          sources.slice(0, 2),
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+      // A source that is no longer a succeeded interaction fails closed.
+      await asSuper(
+        `UPDATE app.agent_runs SET status = 'failed' WHERE id = '${sources[0]}'`,
+      );
+      await expect(
+        buildReflectionSourceContext(
+          db,
+          principalOf(owner),
+          runId,
+          sources,
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+      // The publication-time checkpoint settlement verifies the exact
+      // identities too: a mismatched expectation fails the transaction closed.
+      await withPrincipal(db, principalOf(owner), async (tx) => {
+        await expect(
+          settleReflectionSourcesTx(
+            tx,
+            owner,
+            runId,
+            [randomUUID()],
+            "processed",
+          ),
+        ).rejects.toThrow("REFLECTION_SOURCE_BINDING_INVALID");
+      });
+    });
+
+    it("R3: a broken source binding fails the run closed end-to-end (no partial checkpoint)", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      // Break the binding: remove one reservation before execution.
+      await asSuper(
+        `DELETE FROM app.reflection_sources WHERE owner_id = '${owner}' AND reflection_run_id = '${runId}' AND source_run_id = '${sources[0]}'`,
+      );
+      fake.script(`reflect:${sources[1]}`, [{ text: "Nothing." }]);
+      await handleOwn(runId);
+      const run = await readRun(runId, owner);
+      expect(["failed", "running", "queued"]).toContain(run.status);
+      expect(run.status).not.toBe("succeeded");
+      expect(run.error_code).toBe("REFLECTION_SOURCE_INVALID");
+      expect((await counts(owner)).processed).toBe(0);
+    });
+
+    it(
+      "R4: fair restart-safe discovery admits every owner across bounded sweeps (27 owners)",
+      { timeout: 300_000 },
+      async () => {
+        const owners = Array.from({ length: 27 }, () => ownerId());
+        for (const owner of owners) {
+          await createUser(owner);
+          await seedSucceededAsks(owner, 3);
+        }
+        const reconcileCtx: ReconcileContext = {
+          db: createDb(appPool),
+          boss: bossRuntime.boss,
+          maxRunSeconds: MAX_RUN_SECONDS,
+          log: () => {},
+          reflection: { policy: POLICY, budgets: BUDGETS },
+        };
+        // Bounded sweeps rotate through the least-recently-scanned owners, so
+        // repeated passes eventually admit EVERY owner with pending sources —
+        // the same most-recently-active 25 are never re-selected forever.
+        for (let pass = 0; pass < 12; pass++) {
+          await reconcileRuns(reconcileCtx);
+          const grouped = (await asSuper(
+            `SELECT owner_id, count(*)::int AS n FROM app.agent_runs WHERE run_type = 'reflection' GROUP BY owner_id`,
+          )) as { owner_id: string; n: number }[];
+          const mine = grouped.filter((g) => owners.includes(g.owner_id));
+          if (mine.length === 27 && mine.every((g) => g.n === 1)) break;
+        }
+        const grouped = (await asSuper(
+          `SELECT owner_id, count(*)::int AS n FROM app.agent_runs WHERE run_type = 'reflection' GROUP BY owner_id`,
+        )) as { owner_id: string; n: number }[];
+        const mine = grouped.filter((g) => owners.includes(g.owner_id));
+        expect(mine).toHaveLength(27);
+        expect(mine.every((g) => g.n === 1)).toBe(true);
+        // All 27 owners are marked as scanned (persisted, restart-safe cursor).
+        const scanned = (await asSuper(
+          `SELECT count(DISTINCT owner_id)::int AS n FROM app.run_ownership WHERE last_reflection_scan IS NOT NULL AND owner_id = ANY(SELECT unnest(ARRAY[${owners.map((o) => `'${o}'`).join(",")}]::text[]))`,
+        )) as { n: number }[];
+        expect(Number(scanned[0]!.n)).toBe(27);
+      },
+    );
+
+    it("R4: eligible-source selection is bounded in SQL and the trigger counts the full pending set", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const ids = await seedSucceededAsks(owner, 40);
+      // The trigger threshold above the pending count must see ALL 40 pending
+      // rows (window count) even though only the batch is ever selected.
+      const strictPolicy: ReflectionPolicyConfig = {
+        ...POLICY,
+        triggerInteractions: 45,
+      };
+      const strict = await admitAutomaticReflection(
+        repo,
+        principalOf(owner),
+        strictPolicy,
+        BUDGETS,
+      );
+      expect(strict.status).toBe("skipped");
+      if (strict.status === "skipped") {
+        expect(strict.reason).toBe("not_triggered");
+      }
+      // Default policy: batch is exactly the 8 oldest (FIFO), not all 40.
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const run = await readRun(admitted.run.id, owner);
+      expect(run.request.reflection?.sourceRunIds).toHaveLength(8);
+      expect(run.request.reflection?.sourceRunIds).toEqual(ids.slice(0, 8));
+    });
+
+    it(
+      "R5: eight-source batch at the minimum supported budget — exact byte ceiling and no evidence from truncated learner text",
+      { timeout: 180_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources: string[] = [];
+        for (let i = 0; i < 8; i++) {
+          const question = `Q-min-${i}-${randomUUID().slice(0, 8)}-${"q".repeat(3_000)}`;
+          const { run } = await createContextualAsk(
+            repo,
+            principalOf(owner),
+            {
+              idempotencyKey: randomUUID(),
+              documentId: document.id,
+              revisionId: document.revisionId,
+              blockId: block.id,
+              question,
+            },
+            MAX_RUN_SECONDS,
+            20,
+            500,
+            1000,
+          );
+          fake.script(question, [{ text: `Answer ${i} ${"a".repeat(3_000)}` }]);
+          await handleOwn(run.id);
+          sources.push(run.id);
+        }
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        expect(
+          (await readRun(runId, owner)).request.reflection?.sourceRunIds,
+        ).toHaveLength(8);
+
+        const plan = {
+          observations: [
+            {
+              kind: "demonstrated",
+              skillId: graph.skillId,
+              source: { kind: "tutor_question", runId: sources[0] },
+              outcome: "correct",
+              autonomy: "independent",
+              rationale: "Evidence from a truncated question.",
+            },
+          ],
+        };
+        fake.script(`reflect:${sources[0]}`, [
+          { toolCalls: [proposeCall("c-r5", plan)] },
+          { text: "Reflected." },
+        ]);
+        const savedBudget =
+          workerCtx.reflectionMaxSourceContextBytes ?? 24 * 1024;
+        workerCtx.reflectionMaxSourceContextBytes =
+          REFLECTION_MIN_SOURCE_CONTEXT_BYTES;
+        try {
+          await handleOwn(runId);
+        } finally {
+          workerCtx.reflectionMaxSourceContextBytes = savedBudget;
+        }
+
+        // The injected envelope respected the exact UTF-8 byte ceiling with
+        // all eight sources present. (bodies() accumulates across tests, so
+        // take the LAST envelope body — the one of this reflection run.)
+        const envelopeBodies = fake
+          .bodies()
+          .filter((b) =>
+            (
+              b as { messages?: { role: string; content?: unknown }[] }
+            ).messages?.some(
+              (m) =>
+                m.role === "user" &&
+                typeof m.content === "string" &&
+                m.content.startsWith('{"sources":') &&
+                m.content.includes(sources[0]!),
+            ),
+          ) as { messages: { role: string; content?: unknown }[] }[];
+        expect(envelopeBodies.length).toBeGreaterThanOrEqual(1);
+        const body = envelopeBodies[envelopeBodies.length - 1]!;
+        const content = body.messages.find(
+          (m) => m.role === "user" && typeof m.content === "string",
+        )!.content as string;
+        expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(
+          REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+        );
+        const parsed = JSON.parse(content) as {
+          sources: {
+            runId: string;
+            questionTruncated: boolean;
+            answerTruncated: boolean;
+          }[];
+        };
+        expect(parsed.sources).toHaveLength(8);
+        expect(parsed.sources[0]!.questionTruncated).toBe(true);
+
+        // Demonstrated evidence citing the truncated-question source was
+        // rejected at staging with SOURCE_TEXT_TRUNCATED (controlled).
+        const run = await readRun(runId, owner);
+        expect(run.status).toBe("succeeded");
+        const proposals = await proposalsOf(owner, runId);
+        expect(proposals).toHaveLength(1);
+        expect(proposals[0]!.status).toBe("rejected");
+        expect(proposals[0]!.receipt.reason).toBe("SOURCE_TEXT_TRUNCATED");
+        const wire = fake
+          .bodies()
+          .flatMap(
+            (b) =>
+              (b as { messages?: { role: string; content?: unknown }[] })
+                .messages ?? [],
+          )
+          .filter((m) => m.role === "tool")
+          .map((m) => String(m.content));
+        expect(wire.some((t) => t.includes("SOURCE_TEXT_TRUNCATED"))).toBe(
+          true,
+        );
+        expect((await counts(owner)).observations).toBe(0);
+        expect(
+          (await reflectionRowsOf(owner, runId)).every(
+            (r) => r.state === "processed",
+          ),
+        ).toBe(true);
+      },
+    );
+
+    it("R6: reflection-plan violations are controlled rejections inside the publication fence (independent of staging)", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const batchSource = randomUUID();
+      // A reflection run row plus a staged proposal whose plan violates the
+      // admitted-batch restriction (cites a source outside the batch).
+      const runId = randomUUID();
+      await asSuper(
+        `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request, created_at, updated_at)
+         VALUES ('${runId}', '${owner}', 'reflection', 'running', '${randomUUID()}',
+                 '{"idempotencyKey":"${randomUUID()}","reflection":{"sourceRunIds":["${batchSource}"],"kind":"automatic","rootRunId":"${runId}"}}'::jsonb,
+                 now(), now())`,
+      );
+      await asSuper(
+        `INSERT INTO app.run_ownership (run_id, owner_id, created_at, reconciliation_pending)
+         VALUES ('${runId}', '${owner}', now(), false)`,
+      );
+      const plan = {
+        observations: [
+          {
+            kind: "demonstrated",
+            skillId: randomUUID(),
+            source: { kind: "tutor_question", runId: randomUUID() },
+            outcome: "correct",
+            autonomy: "independent",
+            rationale: "Out-of-batch evidence.",
+          },
+        ],
+      };
+      const contentSha256 = mutationPlanSha256(plan);
+      await asSuper(
+        `INSERT INTO app.workspace_mutation_proposals
+           (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
+         VALUES ('${owner}', '${runId}', 'c-r6', '${runId}:c-r6', '${contentSha256}', 'staged',
+                 '${JSON.stringify(plan)}'::jsonb,
+                 '{"status":"staged","proposalId":"${runId}:c-r6","contentSha256":"${contentSha256}"}'::jsonb)`,
+      );
+      // Publication with the admitted batch: the violation must be classified
+      // as a CONTROLLED rejection (no throw), recording a rejected receipt.
+      const outcome = await withPrincipal(
+        createDb(appPool),
+        principalOf(owner),
+        async (tx) => {
+          const row = await loadStagedProposalTx(tx, owner, runId);
+          expect(row).not.toBeNull();
+          return publishStagedProposalTx(tx, principalOf(owner), runId, row!, {
+            reflectionBatch: [batchSource],
+          });
+        },
+      );
+      expect(outcome).toEqual({
+        published: false,
+        reason: "SOURCE_NOT_IN_BATCH",
+      });
+      const rows = await proposalsOf(owner, runId);
+      expect(rows[0]!.status).toBe("rejected");
+      expect(rows[0]!.outcome?.reason).toBe("SOURCE_NOT_IN_BATCH");
+      expect((await counts(owner)).observations).toBe(0);
+    });
+
+    it("R7: rejected → corrected → published yields the authoritative outcome in source context and run detail", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const graph = await seedGraph(owner);
+      // A second skill (own mastery revision 0) so the source ask's published
+      // observation does not advance the revision the reflection plan cites.
+      const alt = await applyGraphAddition(
+        { db: createDb(appPool) },
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          domains: [],
+          concepts: [],
+          skills: [
+            {
+              ref: "r7-alt",
+              capability: "Alternative skill",
+              criterion: "Criterion",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            {
+              kind: "concept_skill",
+              conceptId: graph.conceptId,
+              skillRef: "r7-alt",
+            },
+          ],
+        },
+      );
+      const altSkillId = alt.skills[0]!.id;
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      // A source ask whose model first proposes an invalid plan (rejected)
+      // and then a corrected one (published).
+      const q = `Q-r7-${randomUUID().slice(0, 8)}`;
+      const badPlan = {
+        observations: [
+          {
+            kind: "demonstrated",
+            skillId: graph.skillId,
+            source: { kind: "tutor_question", runId: randomUUID() },
+            outcome: "correct",
+            autonomy: "independent",
+            rationale: "Foreign source.",
+          },
+        ],
+      };
+      const goodPlan = {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: altSkillId,
+            estimate: "partial",
+            rationale: "Corrected plan.",
+            expectedRevision: 0,
+          },
+        ],
+      };
+      fake.script(q, [
+        { toolCalls: [proposeCall("c-bad", badPlan)] },
+        { toolCalls: [proposeCall("c-good", goodPlan)] },
+        { text: "Answer." },
+      ]);
+      const { run: sourceRun } = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: q,
+        },
+        MAX_RUN_SECONDS,
+        20,
+        500,
+        1000,
+      );
+      await handleOwn(sourceRun.id);
+      const sourceRunId = sourceRun.id;
+      expect((await readRun(sourceRunId, owner)).status).toBe("succeeded");
+      const sourceProposals = await proposalsOf(owner, sourceRunId);
+      expect(sourceProposals.map((p) => p.status)).toEqual([
+        "rejected",
+        "published",
+      ]);
+
+      // The source-context entry reports the AUTHORITATIVE (published)
+      // outcome, not the earliest rejected one.
+      const others = await commitAsks(owner, document, block.id, 2);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      const batch = (await readRun(runId, owner)).request.reflection!
+        .sourceRunIds;
+      const built = await buildReflectionSourceContext(
+        createDb(appPool),
+        principalOf(owner),
+        runId,
+        batch,
+        24 * 1024,
+      );
+      const entry = built.context.sources.find((s) => s.runId === sourceRunId);
+      expect(entry?.mutation?.status).toBe("published");
+
+      // The reflection run itself also goes rejected → corrected → published;
+      // run detail must report "published".
+      const reflectionBad = {
+        observations: [
+          {
+            kind: "demonstrated",
+            skillId: graph.skillId,
+            source: { kind: "tutor_question", runId: randomUUID() },
+            outcome: "correct",
+            autonomy: "independent",
+            rationale: "Out of batch.",
+          },
+        ],
+      };
+      const reflectionGood = {
+        observations: [
+          {
+            kind: "inferred",
+            skillId: graph.skillId,
+            estimate: "acquired",
+            rationale: "Corrected reflection plan.",
+            expectedRevision: 0,
+          },
+        ],
+      };
+      fake.script(`reflect:${batch[0]}`, [
+        { toolCalls: [proposeCall("c-r7-bad", reflectionBad)] },
+        { toolCalls: [proposeCall("c-r7-good", reflectionGood)] },
+        { text: "Reflected." },
+      ]);
+      await handleOwn(runId);
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+      const proposals = await proposalsOf(owner, runId);
+      expect(proposals.map((p) => p.status)).toEqual(["rejected", "published"]);
+      const detail = await getRunDetail(repo, principalOf(owner), runId);
+      expect(detail?.reflection?.mutationOutcome).toBe("published");
+      expect((await counts(owner)).observations).toBe(2);
+      expect(others.length).toBe(2);
+    });
+
+    it("R8: a failed batch is reserved for explicit retry while newer unrelated sources stay processable", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const failedRunId = admitted.run.id;
+      // Terminal failure (empty answer → INVALID_OUTPUT).
+      fake.script(`reflect:${sources[0]}`, [{ text: "" }]);
+      await handleOwn(failedRunId);
+      expect((await readRun(failedRunId, owner)).status).toBe("failed");
+      // The failed batch is reserved (state 'failed'), never auto re-admitted.
+      expect(
+        (await reflectionRowsOf(owner, failedRunId)).every(
+          (r) => r.state === "failed",
+        ),
+      ).toBe(true);
+      await asSuper(
+        `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE owner_id = '${owner}' AND run_type = 'reflection'`,
+      );
+      expect((await admit(owner)).status).toBe("skipped");
+
+      // Newer unrelated sources remain processable: the next automatic
+      // reflection admits ONLY the new sources.
+      const newer = await commitAsks(owner, document, block.id, 3, "N");
+      const second = await admit(owner);
+      expect(second.status).toBe("admitted");
+      if (second.status !== "admitted") throw new Error("unadmitted");
+      const secondRun = await readRun(second.run.id, owner);
+      expect([...secondRun.request.reflection!.sourceRunIds].sort()).toEqual(
+        [...newer].sort(),
+      );
+      fake.script(`reflect:${newer[0]}`, [{ text: "New batch only." }]);
+      await handleOwn(second.run.id);
+      expect((await readRun(second.run.id, owner)).status).toBe("succeeded");
+      expect((await counts(owner)).processed).toBe(3);
+      // The failed batch is still reserved, not processed.
+      expect(
+        (await reflectionRowsOf(owner, failedRunId)).every(
+          (r) => r.state === "failed",
+        ),
+      ).toBe(true);
+
+      // … and it can still be retried explicitly (bounded per batch root).
+      const retry = await retryReflectionRun(
+        repo,
+        principalOf(owner),
+        failedRunId,
+        randomUUID(),
+        POLICY,
+        BUDGETS,
+      );
+      expect(retry.created).toBe(true);
+      const retryBatch = (await readRun(retry.run.id, owner)).request
+        .reflection!.sourceRunIds;
+      expect([...retryBatch].sort()).toEqual([...sources].sort());
+      fake.script(`reflect:${sources[0]}`, [{ text: "Retry succeeds." }]);
+      await handleOwn(retry.run.id);
+      expect((await readRun(retry.run.id, owner)).status).toBe("succeeded");
+      expect((await counts(owner)).processed).toBe(6);
+    });
+
+    it(
+      "R9/HR5-native: termination after native submission done, before PostgreSQL publication — recovery without repeated inference, exactly-once publication",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources = await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const reflectionRunId = admitted.run.id;
+
+        const plan = {
+          observations: [
+            {
+              kind: "inferred",
+              skillId: graph.skillId,
+              estimate: "acquired",
+              rationale: "HR5-native plan.",
+              expectedRevision: 0,
+            },
+          ],
+        };
+        fake.script(`reflect:${sources[0]}`, [
+          { toolCalls: [proposeCall("c-hr5n", plan)] },
+          { text: "HR5-native answer." },
+        ]);
+
+        // Real child process terminated AFTER the native submission reached
+        // status "done" and BEFORE any PostgreSQL publication write.
+        const child = spawnWorkerChild(reflectionRunId, {
+          LEMMA_D4_ABORT_AFTER_NATIVE: "1",
+        });
+        const exit = await child.exit;
+        expectSeamTermination(exit, child.stderr());
+
+        // Boundary: native submission done (durable tool result), no PG
+        // publication yet.
+        const native = await nativeStateOf(reflectionRunId, reflectionRunId);
+        expect(native.status).toBe("done");
+        expect(native.toolResults).toHaveLength(1);
+        expect(native.toolResults[0]).toContain('"status":"staged"');
+        expect((await proposalsOf(owner, reflectionRunId))[0]?.status).toBe(
+          "staged",
+        );
+        expect((await readRun(reflectionRunId, owner)).status).not.toBe(
+          "succeeded",
+        );
+        expect((await counts(owner)).processed).toBe(0);
+        const usageForRun = async () =>
+          Number(
+            (
+              (
+                await asOwner(
+                  owner,
+                  `SELECT count(*)::int AS n FROM app.usage_events WHERE run_id = '${reflectionRunId}'`,
+                )
+              )[0] as { n: number }
+            ).n,
+          );
+        expect(await usageForRun()).toBe(0);
+
+        // Redelivery: recovery WITHOUT repeated inference (the durable
+        // submission is recovered by request id — the provider is not called
+        // again), publishing exactly once with usage and checkpoints.
+        const requestsBefore = fake.bodies().length;
+        await redeliver(reflectionRunId, 0);
+        expect(fake.bodies().length).toBe(requestsBefore);
+        const run = await readRun(reflectionRunId, owner);
+        expect(run.status).toBe("succeeded");
+        expect((await proposalsOf(owner, reflectionRunId))[0]?.status).toBe(
+          "published",
+        );
+        const c = await counts(owner);
+        expect(c.observations).toBe(1);
+        expect(c.processed).toBe(3);
+        expect(await usageForRun()).toBe(1);
+        // HR7: further redelivery changes nothing.
+        await redeliver(reflectionRunId, 0);
+        expect(await counts(owner)).toEqual(c);
+        expect(fake.bodies().length).toBe(requestsBefore);
+        expect(await usageForRun()).toBe(1);
+      },
+    );
   },
 );

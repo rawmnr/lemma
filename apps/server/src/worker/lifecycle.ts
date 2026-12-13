@@ -3,6 +3,8 @@ import { fromDrizzle } from "pg-boss";
 import type { Boss } from "./boss.js";
 import { DIAGNOSTIC_QUEUE } from "./queue.js";
 import type { DbExecutor } from "../db/principal.js";
+import { lockRunAdmissionTx } from "../runs/runs-service.js";
+import { reserveFailedReflectionBatchTx } from "../reflection/reflection-service.js";
 
 /**
  * Shared durable-lifecycle core for the diagnostic worker and the reconciler
@@ -198,6 +200,10 @@ export async function claimRun(
   "claimed" | "cancelled" | "timeout" | "budget" | "done" | "gone" | "lost"
 > {
   const banned = await lockUserBanned(tx, ownerId);
+  // P2.0-D4 review (R1): share the admission advisory lock with reflection
+  // admission, so a claim-time timeout finalization's batch reservation can
+  // never race an admission's source selection.
+  await lockRunAdmissionTx(tx, ownerId);
   const run = await readRun(tx, runId);
   if (!run) return "gone";
   if (run.jobId !== job.id || run.attempt > job.retryCount) return "lost";
@@ -240,11 +246,34 @@ export async function claimRun(
       ? new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000
       : nowMs;
   if (nowMs > deadlineMs) {
-    await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
-      jobId: job.id,
-      jobRetryCount: job.retryCount,
-      requireClaim: false,
-    });
+    const finalized = await finalizeRun(
+      ctx,
+      tx,
+      runId,
+      "failed",
+      "RUN_TIMEOUT",
+      {
+        jobId: job.id,
+        jobRetryCount: job.retryCount,
+        requireClaim: false,
+      },
+    );
+    // P2.0-D4 review (R8): a timeout is a terminal failure — reserve the
+    // reflection batch for explicit retry instead of automatic re-admission.
+    if (finalized) {
+      const meta = await tx.execute(sql`
+        SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
+      `);
+      const row = meta.rows[0] as
+        { run_type: string; request: unknown } | undefined;
+      if (row) {
+        await reserveFailedReflectionBatchTx(tx, ownerId, {
+          id: runId,
+          runType: String(row["run_type"]),
+          request: row["request"],
+        });
+      }
+    }
     return "timeout";
   }
   const counted = await tx.execute(sql`

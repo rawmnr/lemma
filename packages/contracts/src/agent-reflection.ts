@@ -31,11 +31,19 @@ const uuid = z
  * fresh admission. `rootRunId` names the automatic run that opened the
  * batch, so the retry count of the whole batch stays bounded.
  */
-export const reflectionRequestSchema = z.strictObject({
-  sourceRunIds: z.array(uuid).min(1).max(REFLECTION_MAX_BATCH_SOURCES),
-  kind: z.enum(["automatic", "retry"]),
-  rootRunId: uuid,
-});
+export const reflectionRequestSchema = z
+  .strictObject({
+    sourceRunIds: z.array(uuid).min(1).max(REFLECTION_MAX_BATCH_SOURCES),
+    kind: z.enum(["automatic", "retry"]),
+    rootRunId: uuid,
+  })
+  // Source identities in one batch are unique (fail closed on duplicates).
+  .refine(
+    (value) => new Set(value.sourceRunIds).size === value.sourceRunIds.length,
+    {
+      message: "sourceRunIds must be unique within a batch",
+    },
+  );
 export type ReflectionRequest = z.output<typeof reflectionRequestSchema>;
 
 /**
@@ -93,15 +101,31 @@ export const REFLECTION_SOURCE_CONTEXT_BYTES =
   REFLECTION_DEFAULTS.maxSourceContextBytes;
 
 /**
+ * Minimum supported injected source-context budget. At this budget the
+ * eight-entry envelope skeleton (all text fields truncated to empty) still
+ * fits with margin, so the byte ceiling is always representable for a
+ * maximum-size batch; smaller budgets are rejected at configuration time and
+ * fail closed in the envelope builder.
+ */
+export const REFLECTION_MIN_SOURCE_CONTEXT_BYTES = 2_048;
+
+/**
  * The reflection source-context envelope injected into the native
  * submission: one entry per admitted source run with the committed learner
  * question, the committed answer (when the run succeeded) and the immediate
- * D3 mutation outcome of that run. All fields are untrusted data.
+ * D3 mutation outcome of that run. All fields are untrusted data. Truncation is
+ * recorded as explicit per-entry metadata flags (`questionTruncated` /
+ * `answerTruncated`) — never as an in-band marker appended to the text, so the
+ * fitting loop is strictly monotonic in bytes.
  */
 export const reflectionSourceEntrySchema = z.strictObject({
   runId: z.string().uuid(),
   question: z.string().nullable(),
   answer: z.string().nullable(),
+  /** True when `question` was cut to fit the byte budget (incomplete text). */
+  questionTruncated: z.boolean(),
+  /** True when `answer` was cut to fit the byte budget. */
+  answerTruncated: z.boolean(),
   mutation: z
     .strictObject({
       status: z.enum(["staged", "rejected", "published"]).nullable(),

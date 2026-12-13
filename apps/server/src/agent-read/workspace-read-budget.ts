@@ -56,6 +56,19 @@ export interface WorkspaceReadRunIdentity {
    * committed textual learner source within this batch.
    */
   reflectionBatch?: readonly string[];
+  /**
+   * P2.0-D4 review (R2): the USER.md revision the run's admitted personal-context
+   * binding was created with. A reflection plan's USER.md update must match
+   * this admitted revision (not merely the current stored one) at staging and
+   * at publication.
+   */
+  admittedUserRevision?: number;
+  /**
+   * P2.0-D4 review (R5): batch sources whose committed learner question was
+   * truncated out of the injected source-context envelope. Demonstrated
+   * evidence may not rest solely on such incomplete learner text.
+   */
+  truncatedQuestionSources?: readonly string[];
 }
 
 /**
