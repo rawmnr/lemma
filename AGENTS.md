@@ -51,3 +51,11 @@ Triage uses the five default Matt Pocock skill labels. See `docs/agents/triage-l
 ### Domain docs
 
 Single-context layout: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
+
+### Durable run types
+
+Every new durable `run_type` must be qualified against the six adversarial families (concurrency, fail-closed, replay, fencing, truncation, recovery) in `docs/agents/durable-run-checklist.md` before it is declared software-ready.
+
+### Pre-commit hook
+
+Install once per clone with `git config core.hooksPath scripts/hooks`. The hook runs EOL, prettier and eslint on staged files only; typecheck and tests stay in CI.
