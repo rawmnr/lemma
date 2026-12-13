@@ -237,44 +237,74 @@ export function diagnosticModel(ref: DiagnosticModelRef) {
       },
     });
     void (async () => {
-      let text = "";
-      let chars = 0;
-      for await (const event of source) {
-        if (event.type === "text_delta") {
-          text += event.delta;
-          chars += event.delta.length;
+      try {
+        let text = "";
+        let chars = 0;
+        for await (const event of source) {
+          if (event.type === "text_delta") {
+            text += event.delta;
+            chars += event.delta.length;
+          }
+          if (chars >= MAX_OUTPUT_CHARS) {
+            limit.abort();
+            break;
+          }
         }
-        if (chars >= MAX_OUTPUT_CHARS) {
-          limit.abort();
-          break;
+        const message = await source.result();
+        if (limit.signal.aborted && !opts?.signal?.aborted) {
+          output.end(
+            safeAssistantMessage(message, {
+              content: [
+                { type: "text", text: text.slice(0, MAX_OUTPUT_CHARS) },
+              ],
+              stopReason: "length",
+            }),
+          );
+        } else if (
+          message.stopReason === "error" ||
+          message.stopReason === "aborted"
+        ) {
+          const code = providerError(message.errorMessage);
+          const retryable =
+            code === "PROVIDER_ERROR" && isRetryableAssistantError(message);
+          output.end(
+            safeAssistantMessage(message, {
+              content: [],
+              stopReason: message.stopReason,
+              errorMessage: retryable
+                ? "PROVIDER_ERROR (service unavailable)"
+                : code,
+            }),
+          );
+        } else {
+          output.end(message);
         }
-      }
-      const message = await source.result();
-      if (limit.signal.aborted && !opts?.signal?.aborted) {
-        output.end(
-          safeAssistantMessage(message, {
-            content: [{ type: "text", text: text.slice(0, MAX_OUTPUT_CHARS) }],
-            stopReason: "length",
-          }),
-        );
-      } else if (
-        message.stopReason === "error" ||
-        message.stopReason === "aborted"
-      ) {
-        const code = providerError(message.errorMessage);
-        const retryable =
-          code === "PROVIDER_ERROR" && isRetryableAssistantError(message);
-        output.end(
-          safeAssistantMessage(message, {
-            content: [],
-            stopReason: message.stopReason,
-            errorMessage: retryable
-              ? "PROVIDER_ERROR (service unavailable)"
-              : code,
-          }),
-        );
-      } else {
-        output.end(message);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        output.end({
+          role: "assistant",
+          content: [],
+          api: selected.api,
+          provider: selected.provider,
+          model: selected.id,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              total: 0,
+            },
+          },
+          stopReason: signal.aborted ? "aborted" : "error",
+          errorMessage: providerError(detail),
+          timestamp: Date.now(),
+        });
       }
     })();
     return output;

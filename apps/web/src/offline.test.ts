@@ -370,3 +370,41 @@ describe("collectRendererAssetUrls", () => {
     expect(urls.some((url) => url.includes("evil.example.org"))).toBe(false);
   });
 });
+
+describe("explicit offline error propagation", () => {
+  it("rethrows CacheStorage failures in readCachedLesson instead of returning null", async () => {
+    const { cacheStorage } = installGlobals();
+    cacheStorage.failOpen = true;
+    await expect(readCachedLesson("user-a", docA.id)).rejects.toThrow(
+      "disk full",
+    );
+  });
+
+  it("throws on corrupt manifest JSON instead of overwriting prior downloads", async () => {
+    const { local } = installGlobals();
+    local.set("lemma-offline:manifest:v1", "{corrupt-json");
+    await expect(listDownloads("user-a")).rejects.toThrow();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    await expect(
+      downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, []),
+    ).rejects.toThrow();
+    expect(local.get("lemma-offline:manifest:v1")).toBe("{corrupt-json");
+  });
+
+  it("clears localStorage and rejects if caches.delete fails during clearOfflineData", async () => {
+    const { cacheStorage, local } = installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    vi.spyOn(cacheStorage, "delete").mockRejectedValueOnce(
+      new Error("cache delete blocked"),
+    );
+    await expect(clearOfflineData()).rejects.toThrow("cache delete blocked");
+    expect(local.get("lemma-offline:manifest:v1")).toBeUndefined();
+  });
+});

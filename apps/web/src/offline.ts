@@ -30,34 +30,26 @@ export interface LastOpenedLesson {
 }
 
 export function saveLastOpenedLesson(lesson: LastOpenedLesson): void {
-  try {
-    window.localStorage.setItem(LAST_LESSON_KEY, JSON.stringify(lesson));
-  } catch {
-    /* best effort */
-  }
+  window.localStorage.setItem(LAST_LESSON_KEY, JSON.stringify(lesson));
 }
 
 export function readLastOpenedLesson(userId: string): LastOpenedLesson | null {
   if (!userId) return null;
-  try {
-    const raw = window.localStorage.getItem(LAST_LESSON_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      (parsed as LastOpenedLesson).userId === userId &&
-      typeof (parsed as LastOpenedLesson).docId === "string" &&
-      typeof (parsed as LastOpenedLesson).title === "string" &&
-      typeof (parsed as LastOpenedLesson).revisionId === "string" &&
-      typeof (parsed as LastOpenedLesson).openedAt === "string"
-    ) {
-      return parsed as LastOpenedLesson;
-    }
-    return null;
-  } catch {
-    return null;
+  const raw = window.localStorage.getItem(LAST_LESSON_KEY);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    (parsed as LastOpenedLesson).userId === userId &&
+    typeof (parsed as LastOpenedLesson).docId === "string" &&
+    typeof (parsed as LastOpenedLesson).title === "string" &&
+    typeof (parsed as LastOpenedLesson).revisionId === "string" &&
+    typeof (parsed as LastOpenedLesson).openedAt === "string"
+  ) {
+    return parsed as LastOpenedLesson;
   }
+  return null;
 }
 
 export interface OfflineEntry {
@@ -83,32 +75,30 @@ function hasCacheApi(): boolean {
 }
 
 function currentGeneration(): number {
-  try {
-    const raw = window.localStorage.getItem(GENERATION_KEY);
-    const value = raw === null ? 0 : Number(raw);
-    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-  } catch {
-    return 0;
+  const raw = window.localStorage.getItem(GENERATION_KEY);
+  if (raw === null) return 0;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error("Offline storage generation counter is corrupted.");
   }
+  return value;
 }
 
 function readManifest(): OfflineEntry[] {
-  try {
-    const raw = window.localStorage.getItem(MANIFEST_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (entry): entry is OfflineEntry =>
-        typeof entry === "object" &&
-        entry !== null &&
-        typeof (entry as OfflineEntry).docId === "string" &&
-        typeof (entry as OfflineEntry).userId === "string" &&
-        typeof (entry as OfflineEntry).revisionId === "string",
-    );
-  } catch {
-    return [];
+  const raw = window.localStorage.getItem(MANIFEST_KEY);
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Offline downloads manifest is corrupted.");
   }
+  return parsed.filter(
+    (entry): entry is OfflineEntry =>
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as OfflineEntry).docId === "string" &&
+      typeof (entry as OfflineEntry).userId === "string" &&
+      typeof (entry as OfflineEntry).revisionId === "string",
+  );
 }
 
 function writeManifest(entries: OfflineEntry[]): void {
@@ -276,17 +266,13 @@ export async function readCachedLesson(
   docId: string,
 ): Promise<PublishedDocument | null> {
   if (!hasCacheApi() || !userId) return null;
-  try {
-    const cache = await caches.open(OFFLINE_CACHE);
-    const response = await cache.match(
-      lessonStorageKey(window.location.origin, userId, docId),
-    );
-    if (!response) return null;
-    const parsed = publishedDocumentSchema.safeParse(await response.json());
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
+  const cache = await caches.open(OFFLINE_CACHE);
+  const response = await cache.match(
+    lessonStorageKey(window.location.origin, userId, docId),
+  );
+  if (!response) return null;
+  const parsed = publishedDocumentSchema.safeParse(await response.json());
+  return parsed.success ? parsed.data : null;
 }
 
 /**
@@ -302,15 +288,11 @@ export async function verifyDownloaded(
   const document = await readCachedLesson(userId, docId);
   if (!document || document.revisionId !== entry.revisionId) return false;
   if (!hasCacheApi()) return false;
-  try {
-    const cache = await caches.open(OFFLINE_CACHE);
-    for (const asset of entry.assets) {
-      if (!(await cache.match(asset))) return false;
-    }
-    return true;
-  } catch {
-    return false;
+  const cache = await caches.open(OFFLINE_CACHE);
+  for (const asset of entry.assets) {
+    if (!(await cache.match(asset))) return false;
   }
+  return true;
 }
 
 /**
@@ -318,21 +300,30 @@ export async function verifyDownloaded(
  * and bumps the generation counter so in-flight downloads fail closed.
  */
 export async function clearOfflineData(): Promise<void> {
+  const errors: unknown[] = [];
   try {
-    window.localStorage.setItem(
-      GENERATION_KEY,
-      String(currentGeneration() + 1),
-    );
+    let nextGen = 1;
+    try {
+      nextGen = currentGeneration() + 1;
+    } catch {
+      nextGen = Date.now();
+    }
+    window.localStorage.setItem(GENERATION_KEY, String(nextGen));
     window.localStorage.removeItem(MANIFEST_KEY);
     window.localStorage.removeItem(LAST_LESSON_KEY);
-  } catch {
-    /* storage unavailable; the cache deletion below still applies */
+  } catch (err) {
+    errors.push(err);
   }
   if (hasCacheApi()) {
     try {
       await caches.delete(OFFLINE_CACHE);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      errors.push(err);
     }
+  }
+  if (errors.length > 0) {
+    throw new Error(
+      `Failed to clear offline data: ${errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`,
+    );
   }
 }

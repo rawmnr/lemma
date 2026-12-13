@@ -380,3 +380,74 @@ it("runs propose_workspace_update through native Pi with staged, already_staged 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("throws explicit errors from propose_workspace_update when admitProposal or recordResult fails instead of fabricating an INTERNAL_ERROR receipt", async () => {
+  const api = {
+    taskId: "task-1",
+    conversationId: "conv-1",
+    snapshot: async () => ({ run: { turns: 1 } }),
+  } as never;
+  const ctx = {} as never;
+  const failingAdmit = createWorkspaceMutationExtension({
+    control: {
+      authorize: async () => true,
+      reserveCall: async () => true,
+      recordResult: async () => true,
+      admitProposal: async () => {
+        throw new Error("staging db failed");
+      },
+    },
+  });
+  const admitTool = failingAdmit.tools!.find(
+    (t) => t.name === WORKSPACE_MUTATION_OPERATION,
+  )!;
+  await expect(
+    admitTool.execute({ plan: validPlan }, api, ctx),
+  ).rejects.toThrow("staging db failed");
+
+  const failingRecord = createWorkspaceMutationExtension({
+    control: {
+      authorize: async () => true,
+      reserveCall: async () => true,
+      recordResult: async () => {
+        throw new Error("ledger write failed");
+      },
+      admitProposal: async () => ({
+        kind: "admitted",
+        receipt: {
+          status: "staged",
+          proposalId: "p1",
+          contentSha256: "a".repeat(64),
+        },
+        text: JSON.stringify({
+          ok: true,
+          data: {
+            status: "staged",
+            proposalId: "p1",
+            contentSha256: "a".repeat(64),
+          },
+        }),
+      }),
+    },
+  });
+  const recordHook = failingRecord.hooks![0]!.handlers as {
+    afterTool: (
+      call: never,
+      result: never,
+      api: never,
+      context: never,
+    ) => Promise<unknown>;
+  };
+  await expect(
+    recordHook.afterTool(
+      { name: WORKSPACE_MUTATION_OPERATION } as never,
+      {
+        output: [],
+        isError: true,
+        diagnostics: [{ code: "invalid_arguments", message: "bad" }],
+      } as never,
+      api,
+      ctx,
+    ),
+  ).rejects.toThrow("ledger write failed");
+});

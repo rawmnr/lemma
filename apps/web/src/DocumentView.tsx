@@ -354,20 +354,16 @@ function Reader({
           };
         })
         .filter((b) => b.id && b.box[2] > b.box[0] && b.box[3] > b.box[1]);
-      try {
-        sendPage({
-          layoutId: layout.id,
-          pageId: current.id,
-          viewportW: document.documentElement.clientWidth,
-          viewportH: document.documentElement.clientHeight,
-          pageRect: [rect.left, rect.top, rect.right, rect.bottom],
-          scrollX: window.scrollX,
-          scrollY: window.scrollY,
-          blocks,
-        });
-      } catch {
-        /* geometry not measurable yet; the next scroll/resize retries */
-      }
+      sendPage({
+        layoutId: layout.id,
+        pageId: current.id,
+        viewportW: document.documentElement.clientWidth,
+        viewportH: document.documentElement.clientHeight,
+        pageRect: [rect.left, rect.top, rect.right, rect.bottom],
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+        blocks,
+      });
     };
     send();
     // Re-send whenever the page rect actually moves: scroll (capture phase also catches
@@ -564,7 +560,9 @@ function Reader({
   const renderSelectionCropCallback = useCallback(
     async (snapshot: SelectionSnapshotMsg): Promise<CropResult | null> => {
       const el = articleRef.current;
-      if (!el || !documentId || !revisionId) return null;
+      if (!el || !documentId || !revisionId) {
+        throw new Error("The active page is not ready for attachment crop.");
+      }
       if (
         !fencePageKey(snapshot.pageKey, {
           documentId,
@@ -572,26 +570,24 @@ function Reader({
           layoutId,
           pageId,
         })
-      )
-        return null;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-      try {
-        return await renderSelectionCrop({
-          article: el,
-          pageRect: {
-            left: rect.left,
-            top: rect.top,
-            width: rect.width,
-            height: rect.height,
-          },
-          blockIds: snapshot.blocks.filter((id) => blocksById.has(id)),
-          strokes: snapshot.strokes,
-        });
-      } catch (error) {
-        console.warn("selection crop failed", error);
-        return null;
+      ) {
+        throw new Error("Selection belongs to another page or layout.");
       }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        throw new Error("Visible page bounds are empty.");
+      }
+      return await renderSelectionCrop({
+        article: el,
+        pageRect: {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        },
+        blockIds: snapshot.blocks.filter((id) => blocksById.has(id)),
+        strokes: snapshot.strokes,
+      });
     },
     [blocksById, documentId, revisionId, layoutId, pageId],
   );

@@ -100,7 +100,7 @@ const errorMessages: Record<AgentReadErrorCode, string> = {
   INTERNAL_ERROR: "Read operation failed.",
 };
 
-function errorCode(error: unknown): AgentReadErrorCode {
+function mapControlledErrorCode(error: unknown): AgentReadErrorCode | null {
   if (error instanceof ApiError) {
     if (
       error.code === "INVALID_CURSOR" ||
@@ -123,7 +123,7 @@ function errorCode(error: unknown): AgentReadErrorCode {
   ) {
     return "EXECUTION_TIMEOUT";
   }
-  return "INTERNAL_ERROR";
+  return null;
 }
 
 function boundedRelations<T>(
@@ -201,7 +201,8 @@ async function invoke<TInput extends z.ZodType, TOutput extends z.ZodType>(
     }
     return response;
   } catch (error) {
-    const code = errorCode(error);
+    const code = mapControlledErrorCode(error);
+    if (code === null) throw error;
     return {
       ok: false,
       error: agentReadErrorSchema.parse({ code, message: errorMessages[code] }),

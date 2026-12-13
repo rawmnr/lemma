@@ -228,26 +228,39 @@ export async function transcribeAudio(
   }
 
   // Always drain or cancel the body so the pinned connection is released.
-  let payload: unknown;
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new TranscriptionError(
+      "PROVIDER_ERROR",
+      `The transcription provider rejected the request (HTTP ${response.status}).`,
+    );
+  }
+  let raw: string;
   try {
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new TranscriptionError(
-        "PROVIDER_ERROR",
-        `The transcription provider rejected the request (HTTP ${response.status}).`,
-      );
-    }
-    const raw = await readCappedBody(response, MAX_PROVIDER_RESPONSE_BYTES);
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      throw new TranscriptionError(
-        "INVALID_PROVIDER_RESPONSE",
-        "The transcription provider returned an unreadable response.",
-      );
-    }
+    raw = await readCappedBody(response, MAX_PROVIDER_RESPONSE_BYTES);
   } catch (err) {
     if (err instanceof TranscriptionError) throw err;
+    if (
+      err instanceof Error &&
+      (err.name === "AbortError" ||
+        err.name === "TimeoutError" ||
+        (err as { code?: string }).code === "UND_ERR_ABORTED" ||
+        (err as { code?: string }).code === "UND_ERR_HEADERS_TIMEOUT")
+    ) {
+      throw new TranscriptionError(
+        "TRANSCRIPTION_TIMEOUT",
+        "The transcription request timed out.",
+      );
+    }
+    throw new TranscriptionError(
+      "PROVIDER_UNREACHABLE",
+      "The transcription provider connection failed while reading the response.",
+    );
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
     throw new TranscriptionError(
       "INVALID_PROVIDER_RESPONSE",
       "The transcription provider returned an unreadable response.",

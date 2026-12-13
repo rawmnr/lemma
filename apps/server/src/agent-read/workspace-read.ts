@@ -161,14 +161,6 @@ export interface WorkspaceReadExtensionInput {
   control: WorkspaceReadControl;
 }
 
-const internalErrorText = JSON.stringify({
-  ok: false,
-  error: agentReadErrorSchema.parse({
-    code: "INTERNAL_ERROR",
-    message: "Read operation failed.",
-  }),
-});
-
 const budgetExhausted =
   '{"ok":false,"error":{"code":"EXECUTION_BUDGET_EXHAUSTED","message":"Workspace-read execution budget exhausted."}}';
 
@@ -315,51 +307,37 @@ export function createWorkspaceReadExtension({
             isError: true,
           };
         }
+        const raw = await handler(args);
         let response: unknown;
-        try {
-          response = await handler(args);
-          if (
-            typeof response === "object" &&
-            response !== null &&
-            "ok" in response &&
-            response.ok === true &&
-            "data" in response
-          ) {
-            response = { ok: true, data: resultSchema.parse(response.data) };
-          } else if (
-            typeof response === "object" &&
-            response !== null &&
-            "ok" in response &&
-            response.ok === false &&
-            "error" in response
-          ) {
-            response = {
-              ok: false,
-              error: agentReadErrorSchema.parse(response.error),
-            };
-          } else {
-            response = {
-              ok: false,
-              error: agentReadErrorSchema.parse({
-                code: "INTERNAL_ERROR",
-                message: "Read operation failed.",
-              }),
-            };
-          }
-        } catch {
+        if (
+          typeof raw === "object" &&
+          raw !== null &&
+          "ok" in raw &&
+          raw.ok === true &&
+          "data" in raw
+        ) {
+          response = { ok: true, data: resultSchema.parse(raw.data) };
+        } else if (
+          typeof raw === "object" &&
+          raw !== null &&
+          "ok" in raw &&
+          raw.ok === false &&
+          "error" in raw
+        ) {
           response = {
             ok: false,
-            error: {
-              code: "INTERNAL_ERROR",
-              message: "Read operation failed.",
-            },
+            error: agentReadErrorSchema.parse(raw.error),
           };
+        } else {
+          throw new Error(
+            `Workspace read handler ${name} returned an invalid response shape.`,
+          );
         }
-        let text: string;
-        try {
-          text = JSON.stringify(response) ?? internalErrorText;
-        } catch {
-          text = internalErrorText;
+        let text = JSON.stringify(response);
+        if (text === undefined) {
+          throw new Error(
+            `Workspace read handler ${name} produced unserializable output.`,
+          );
         }
         const bytes = Buffer.byteLength(text, "utf8");
         const recorded =

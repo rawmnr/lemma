@@ -106,11 +106,7 @@ export function createAuthorizedRunScope(
   const loseAuthorization = () => {
     if (authorizationLost) return;
     authorizationLost = true;
-    try {
-      identity.onInvalidated?.();
-    } catch {
-      return;
-    }
+    identity.onInvalidated?.();
   };
 
   const bindingAccepted = (

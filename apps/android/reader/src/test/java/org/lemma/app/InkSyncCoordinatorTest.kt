@@ -548,4 +548,48 @@ class InkSyncCoordinatorTest {
             .put("index", 0).put("count", 2).put("annotations", remotePage()).toString())
         assertEquals(null, h.store.loadSheet(h.key))
     }
+
+    @Test
+    fun malformedJsonAckMarksOpsTransportFailedAndEmitsErrorStatus() {
+        val h = Harness()
+        h.coordinator.setEnabled(true)
+        h.capture(h.stroke("s1", 0.2f, 0.2f))
+        h.coordinator.onPageAccepted(h.key, h.blocks)
+        val (reqId, _) = h.submitted.single()
+
+        h.coordinator.onTransportResponse(reqId, true, "{not-valid-json")
+
+        assertTrue(h.store.opsInFlight(reqId).isEmpty())
+        assertEquals(1, h.store.ops.values.single().attempts)
+        assertTrue(h.statuses.any { it.second == "error" && it.third?.contains("unreadable", ignoreCase = true) == true })
+    }
+
+    @Test
+    fun refusedAckFormatsOutcomeStringWithoutInterpolationBug() {
+        val h = Harness()
+        h.coordinator.setEnabled(true)
+        h.capture(h.stroke("s1", 0.2f, 0.2f))
+        h.coordinator.onPageAccepted(h.key, h.blocks)
+        val (reqId, requestJson) = h.submitted.single()
+        val op = JSONObject(requestJson).getJSONArray("ops").getJSONObject(0)
+
+        h.coordinator.onTransportResponse(reqId, true, ackBody(op.getString("opId"), op.getString("annotationId"), "rejected", 0))
+
+        val conflictMsg = h.statuses.single { it.second == "conflict" }.third!!
+        assertTrue(conflictMsg.contains("(rejected)"))
+        assertFalse(conflictMsg.contains("AckResult("))
+    }
+
+    @Test
+    fun malformedJsonRestoreCleansUpPendingFetchAndEmitsErrorStatus() {
+        val h = Harness()
+        h.coordinator.setEnabled(true)
+        h.coordinator.onPageAccepted(h.key, h.blocks)
+        val (reqId, _) = h.fetches.single()
+
+        h.coordinator.onTransportResponse(reqId, true, "{bad-fetch-json")
+
+        assertEquals(null, h.store.loadSheet(h.key))
+        assertTrue(h.statuses.any { it.first == h.key.page && it.second == "error" })
+    }
 }

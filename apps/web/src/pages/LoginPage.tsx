@@ -3,7 +3,7 @@ import { useAuth } from "../auth";
 import { ErrorBox } from "../ui";
 
 export function LoginPage() {
-  const { signIn, loading } = useAuth();
+  const { signIn, loading, sessionError } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -28,7 +28,7 @@ export function LoginPage() {
         <p className="eyebrow">LEMMA</p>
         <h1>Sign in</h1>
         <p className="lede">Sign in with your workspace email.</p>
-        <ErrorBox message={error} />
+        <ErrorBox message={error || sessionError} />
         <label>
           Email
           <input

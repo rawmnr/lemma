@@ -9,7 +9,7 @@ import {
 } from "@lemma/contracts";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
-import { httpError, parseBody } from "../http/errors.js";
+import { ApiError, httpError, parseBody } from "../http/errors.js";
 import { makeRequireUser } from "../http/middleware.js";
 import { retryReflectionRun } from "../reflection/reflection-service.js";
 import {
@@ -120,9 +120,16 @@ export function runsApi(ctx: AppContext): Hono<AppEnv> {
       },
     );
     const detail = await getRunDetail(ctx.repo, principal, run.id);
+    if (!detail) {
+      throw new ApiError(
+        500,
+        "INTERNAL_ERROR",
+        "Admitted retry run detail could not be loaded.",
+      );
+    }
     return c.json(
       runDetailSchema.parse(
-        toRunDetail(detail?.run ?? run, detail?.reflection ?? undefined),
+        toRunDetail(detail.run, detail.reflection ?? undefined),
       ),
       created ? 201 : 200,
     );

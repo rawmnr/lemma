@@ -210,4 +210,27 @@ describe("transcribeAudio", () => {
     expect(body).toContain("Content-Type: audio/webm\r\n");
     expect(body).not.toContain("codecs");
   });
+
+  it("maps mid-body stream failures to PROVIDER_UNREACHABLE instead of INVALID_PROVIDER_RESPONSE", async () => {
+    const brokenStream = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new Error("socket reset mid-body");
+      },
+    });
+    const fetchFn = fetchReturning(
+      new Response(brokenStream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(
+      transcribeAudio(REF, AUDIO, {
+        signal: new AbortController().signal,
+        fetchFn,
+      }),
+    ).rejects.toMatchObject({
+      name: "TranscriptionError",
+      code: "PROVIDER_UNREACHABLE",
+    });
+  });
 });

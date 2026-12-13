@@ -96,7 +96,10 @@ async function startFakeProvider(): Promise<FakeProvider> {
   return fake;
 }
 
-function adminApp(db: AppDb) {
+function adminApp(
+  db: AppDb,
+  envelope = createEnvelope(Buffer.alloc(32, 7), "test-key"),
+) {
   const app = new Hono<AppEnv>();
   // Mirrors app.ts: ApiErrors map to their status codes, nothing leaks.
   app.onError(defaultErrorHandler);
@@ -107,10 +110,10 @@ function adminApp(db: AppDb) {
       email: "admin@catalog.test",
       role: "admin",
       banned: false,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
     });
     await next();
   });
-  const envelope = createEnvelope(Buffer.alloc(32, 7), "test-key");
   app.route(
     "/",
     adminCatalogApi({ db, envelope, defaultMaxOutputTokens: 2048 }),
@@ -608,6 +611,43 @@ describe.skipIf(!superUrl)(
           .where(eq(encryptedSecrets.providerConnectionId, id)),
       );
       expect(secrets.length).toBe(0);
+    });
+
+    it("requires an explicit enabled model for pi_native probes and propagates secret decryption failures", async () => {
+      const created = await adminApp(db).request("/providers", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: `pi-${randomUUID().slice(0, 8)}`,
+          protocol: "pi_native",
+          providerId: "openai",
+          apiKey: "sk-test-only",
+        }),
+      });
+      expect(created.status).toBe(201);
+      const { id } = (await created.json()) as { id: string };
+
+      const probeNoModel = await adminApp(db).request(`/providers/${id}/test`, {
+        method: "POST",
+      });
+      expect(probeNoModel.status).toBe(200);
+      expect(await probeNoModel.json()).toMatchObject({
+        ok: false,
+        errorCode: "MODEL_REQUIRED",
+      });
+
+      const wrongKeyEnvelope = createEnvelope(
+        Buffer.alloc(32, 9),
+        "rotated-key",
+      );
+      const rotated = await adminApp(db, wrongKeyEnvelope).request(
+        `/providers/${id}/test`,
+        { method: "POST" },
+      );
+      expect(rotated.status).toBe(500);
+      expect((await rotated.json()) as { error: string }).toMatchObject({
+        error: "SECRET_KEY_ROTATED",
+      });
     });
   },
 );

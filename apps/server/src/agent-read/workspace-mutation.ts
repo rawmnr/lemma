@@ -591,15 +591,10 @@ export function createWorkspaceMutationControl(
         "proposalId" in admission.receipt
           ? admission.receipt.proposalId
           : proposalId;
-      try {
-        identity.onProposalSettled({
-          proposalId: settledProposalId,
-          receipt: admission.receipt,
-        });
-      } catch {
-        // Hook errors are ignored, like onInvalidated: the durable decision
-        // is already committed and the admission stands.
-      }
+      identity.onProposalSettled({
+        proposalId: settledProposalId,
+        receipt: admission.receipt,
+      });
     }
     return admission.recorded
       ? { kind: "admitted", receipt: admission.receipt, text: admission.text }
@@ -653,33 +648,14 @@ export function createWorkspaceMutationExtension({
         };
       }
       const taskId = String(api.taskId);
-      let admission: ProposalAdmission | null;
-      try {
-        // prepareArguments already parsed once; parsing the prepared value
-        // again is idempotent and gives the typed plan (defaults applied).
-        const parsed = agentProposeWorkspaceUpdateInputSchema.parse(args);
-        // One authorized transaction: identity lookup, content validation,
-        // staging acceptance/rejection, result-byte admission and receipt
-        // settlement. The effective receipt is deterministic per identity.
-        admission = await control.admitProposal(taskId, parsed.plan);
-      } catch {
-        // Unexpected failure outside the atomic path: answer a controlled
-        // rejected receipt and keep the attempt budgeted (best effort).
-        const text = JSON.stringify({
-          ok: true,
-          data: { status: "rejected", reason: "INTERNAL_ERROR" },
-        });
-        if (await control.reserveCall(taskId, WORKSPACE_MUTATION_OPERATION)) {
-          await control
-            .recordResult(
-              taskId,
-              WORKSPACE_MUTATION_OPERATION,
-              Buffer.byteLength(text, "utf8"),
-            )
-            .catch(() => false);
-        }
-        return { output: [{ type: "text", text }], isError: false };
-      }
+      // prepareArguments already parsed once; parsing the prepared value
+      // again is idempotent and gives the typed plan (defaults applied).
+      const parsed = agentProposeWorkspaceUpdateInputSchema.parse(args);
+      // One authorized transaction: identity lookup, content validation,
+      // staging acceptance/rejection, result-byte admission and receipt
+      // settlement. Unexpected errors propagate so pi-durable fails/aborts the
+      // tool call explicitly rather than forging a rejected receipt.
+      const admission = await control.admitProposal(taskId, parsed.plan);
       if (admission === null) {
         throw new WorkspaceReadAuthorizationError();
       }

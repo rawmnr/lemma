@@ -77,6 +77,7 @@ internal class ReaderInk(
     private var pageKey: PageKey? = null
     private var sheet = Sheet()
     private var dirty = false
+    private var readOnlyCorruptPage = false
     private var blocks: List<Block> = emptyList()
     private var generation = 0L
     private var syncEnabled = false
@@ -215,6 +216,13 @@ internal class ReaderInk(
                 executor,
                 { r -> mainHandler.post(r) },
                 legacyDir = scopeDir,
+                onCommitFailed = { failedKey, error ->
+                    log.event("Persistence failed for ${failedKey.page}: ${error.message ?: error}")
+                    if (pageKey == failedKey) {
+                        dirty = true
+                    }
+                    bridge.post(InkMessages.Out.Error("Could not save ink changes for this page: ${error.message ?: "storage error"}"))
+                },
             )
             persistence = SyncPagePersistence(newStore)
             val transport = object : InkSyncCoordinator.Transport {
@@ -316,11 +324,13 @@ internal class ReaderInk(
                 log.event("Stale saved-page load rejected for ${key.page}")
                 return@loadAsync
             }
+            val loadFailed = result.isFailure
             val restored = result.getOrElse { error ->
-                log.event("Stored page ${key.page} unreadable (${error.message}); starting empty, durable file untouched")
-                bridge.post(InkMessages.Out.Error("Saved ink for this page could not be read; existing file was not modified."))
+                log.event("Stored page ${key.page} unreadable (${error.message}); starting empty read-only, durable file untouched")
+                bridge.post(InkMessages.Out.Error("Saved ink for this page could not be read; drawing is disabled so the existing file is not overwritten."))
                 Sheet()
             }
+            readOnlyCorruptPage = loadFailed
             sheet = restored
             dirty = false
             pageKey = key
@@ -361,6 +371,10 @@ internal class ReaderInk(
         val key = pageKey
         if (key == null) {
             log.event("Clear ignored: no active page")
+            return
+        }
+        if (readOnlyCorruptPage) {
+            bridge.post(InkMessages.Out.Error("Cannot clear page while saved ink could not be read."))
             return
         }
         backend.resetCapture {
@@ -425,6 +439,7 @@ internal class ReaderInk(
         ink.sheet = Sheet()
         sheet = Sheet()
         dirty = false
+        readOnlyCorruptPage = false
         blocks = emptyList()
         pageKey = null
     }
@@ -559,13 +574,13 @@ internal class ReaderInk(
     }
 
     private fun updateEligibility() {
-        val eligible = resumed && focused && uiActive && !panelOpen && pageKey != null && ink.geometry != null
+        val eligible = resumed && focused && uiActive && !panelOpen && !readOnlyCorruptPage && pageKey != null && ink.geometry != null
         ink.inputEligible = eligible
         backend.eligibility(resumed, eligible)
     }
 
     private fun persistCurrent() {
-        if (!dirty) return
+        if (!dirty || readOnlyCorruptPage) return
         val key = pageKey ?: return
         val currentStore = persistence ?: return
         // With sync enabled, one store transaction commits the lossless sheet

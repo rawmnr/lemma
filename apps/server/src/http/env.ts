@@ -7,7 +7,7 @@ export interface SessionUser {
   email: string;
   role: "admin" | "learner";
   banned: boolean;
-  createdAt?: Date | string;
+  createdAt: Date | string;
 }
 
 export type AccountSummary = z.infer<typeof accountSummarySchema>;

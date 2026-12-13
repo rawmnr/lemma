@@ -116,16 +116,31 @@ internal class InkSyncCoordinator(
                 handleFetchResponse(reqId, restore, ok, body)
             } else if (store.opsInFlight(reqId).isNotEmpty()) {
                 if (ok && body != null) {
-                    val results = store.applyAck(reqId, body, System.currentTimeMillis())
+                    val results = try {
+                        store.applyAck(reqId, body, System.currentTimeMillis())
+                    } catch (e: org.json.JSONException) {
+                        log("Malformed sync ack for $reqId: ${e.message}")
+                        val failed = store.transportFailed(reqId, "malformed ack")
+                        if (failed.any { it.second }) {
+                            onStatus(null, "error", "Synchronization failed after repeated attempts; use Retry.")
+                        } else {
+                            onStatus(null, "error", "Synchronization received an unreadable server response; will retry.")
+                        }
+                        drainLocked()
+                        return@execute
+                    }
                     for (r in results) {
                         if (r.applied) onStatus(null, "synced", "Annotations synchronized.")
-                        else onStatus(null, "conflict", "Server refused an operation ($r.outcome); both versions are preserved.")
+                        else onStatus(null, "conflict", "Server refused an operation (${r.outcome}); both versions are preserved.")
                     }
                     // A response that is missing or malformed for some ops of this
                     // request must not strand them in-flight forever: send them
                     // back to pending so the next drain replays them verbatim.
                     if (store.opsInFlight(reqId).isNotEmpty()) {
-                        store.transportFailed(reqId, "missing or malformed ack")
+                        val failed = store.transportFailed(reqId, "missing or malformed ack")
+                        for ((_, nowFailed) in failed) {
+                            if (nowFailed) onStatus(null, "error", "Synchronization failed after repeated attempts; use Retry.")
+                        }
                     }
                 } else {
                     val failed = store.transportFailed(reqId, "transport")
@@ -150,7 +165,15 @@ internal class InkSyncCoordinator(
         }
         // Chunked transfer: {transferId, index, count, annotations:[...]}; the whole
         // transfer is validated before anything is applied.
-        val envelope = JSONObject(body)
+        val envelope = try {
+            JSONObject(body)
+        } catch (e: org.json.JSONException) {
+            log("Malformed restore payload for ${key.page} ($reqId): ${e.message}")
+            restores.remove(reqId)
+            restoreChunks.remove(reqId)
+            onStatus(key.page, "error", "Remote page response was malformed JSON.")
+            return
+        }
         val count = envelope.optInt("count", 1)
         val index = envelope.optInt("index", 0)
         val annotations = envelope.optJSONArray("annotations") ?: JSONArray()

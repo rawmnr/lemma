@@ -3,14 +3,27 @@ import type { z } from "zod";
 import { apiErrorSchema } from "@lemma/contracts";
 import {
   BodyReadError,
+  DEFAULT_BODY_DEADLINE_MS,
   MAX_JSON_BODY_BYTES,
   readBoundedBody,
-  readBoundedJson,
 } from "./body.js";
 
 /** Statuses the public API emits (Hono's c.json needs literal status types). */
 export type HttpStatus =
   400 | 401 | 403 | 404 | 408 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504;
+
+export function isPgUniqueViolation(err: unknown): boolean {
+  let current: unknown = err;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && typeof current === "object";
+    depth += 1
+  ) {
+    if ((current as { code?: unknown }).code === "23505") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 export class ApiError extends Error {
   constructor(
@@ -47,6 +60,7 @@ export function defaultErrorHandler(err: Error, c: Context): Response {
   if (err instanceof ApiError) {
     return httpError(c, err.status, err.code, err.message);
   }
+  console.error(`[http] unhandled error (${err.name || "Error"})`);
   // Never leak internal details to unauthenticated callers.
   return httpError(c, 500, "INTERNAL_ERROR", "Internal server error.");
 }
@@ -79,7 +93,6 @@ export async function parseBody<S extends z.ZodTypeAny>(
   schema: S,
   maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<ParseResult<z.infer<S>>> {
-  let raw: unknown;
   const stream = c.req.raw.body;
   if (!stream) {
     return {
@@ -92,8 +105,14 @@ export async function parseBody<S extends z.ZodTypeAny>(
       ),
     };
   }
+  let bytes: Uint8Array;
   try {
-    raw = await readBoundedJson(stream, c.req.raw.signal, maxBytes);
+    bytes = await readBoundedBody(
+      stream,
+      maxBytes,
+      DEFAULT_BODY_DEADLINE_MS,
+      c.req.raw.signal,
+    );
   } catch (err) {
     if (err instanceof BodyReadError) {
       if (err.reason === "too_large") {
@@ -128,15 +147,24 @@ export async function parseBody<S extends z.ZodTypeAny>(
         ),
       };
     }
-    return {
-      ok: false,
-      response: httpError(
-        c,
-        400,
-        "INVALID_JSON",
-        "Request body must be valid JSON.",
-      ),
-    };
+    throw err;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return {
+        ok: false,
+        response: httpError(
+          c,
+          400,
+          "INVALID_JSON",
+          "Request body must be valid JSON.",
+        ),
+      };
+    }
+    throw err;
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
@@ -201,16 +229,19 @@ export async function parseBoundedBody<S extends z.ZodTypeAny>(
   let raw: unknown;
   try {
     raw = JSON.parse(Buffer.from(bytes).toString("utf8"));
-  } catch {
-    return {
-      ok: false,
-      response: httpError(
-        c,
-        400,
-        "INVALID_JSON",
-        "Request body must be valid JSON.",
-      ),
-    };
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      return {
+        ok: false,
+        response: httpError(
+          c,
+          400,
+          "INVALID_JSON",
+          "Request body must be valid JSON.",
+        ),
+      };
+    }
+    throw err;
   }
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {

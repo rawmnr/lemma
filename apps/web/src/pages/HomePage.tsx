@@ -3,24 +3,41 @@ import { useAuth } from "../auth";
 import {
   listDownloads,
   readLastOpenedLesson,
+  type LastOpenedLesson,
   type OfflineEntry,
 } from "../offline";
 import { navigate } from "../router";
-import { Card } from "../ui";
+import { Card, ErrorBox } from "../ui";
 
 export function HomePage() {
   const { me, offline } = useAuth();
   const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
+  const [downloadsError, setDownloadsError] = useState("");
+  const [lastLesson, setLastLesson] = useState<LastOpenedLesson | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     if (!me) return;
+    setDownloadsError("");
+    try {
+      setLastLesson(readLastOpenedLesson(me.id));
+    } catch (err) {
+      setLastLesson(null);
+      setDownloadsError(
+        err instanceof Error ? err.message : "Failed to read recent lesson",
+      );
+    }
     listDownloads(me.id)
       .then((entries) => {
         if (!cancelled) setDownloads(entries);
       })
-      .catch(() => {
-        if (!cancelled) setDownloads([]);
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setDownloads([]);
+          setDownloadsError(
+            err instanceof Error ? err.message : "Failed to list downloads",
+          );
+        }
       });
     return () => {
       cancelled = true;
@@ -29,7 +46,6 @@ export function HomePage() {
 
   if (!me) return null;
 
-  const lastLesson = me ? readLastOpenedLesson(me.id) : null;
   const canResumeOffline =
     !offline ||
     (lastLesson !== null &&
@@ -81,6 +97,7 @@ export function HomePage() {
           </span>
         }
       >
+        <ErrorBox message={downloadsError} />
         {offline && (
           <p className="offline-banner" role="status">
             Offline mode — only downloaded lessons are available.

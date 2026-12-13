@@ -20,6 +20,7 @@ export function LibraryPage() {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [runsError, setRunsError] = useState("");
   const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
+  const [downloadsError, setDownloadsError] = useState("");
 
   const loadLibrary = useCallback(async () => {
     try {
@@ -47,9 +48,15 @@ export function LibraryPage() {
     void loadLibrary();
     void loadRuns();
     if (me) {
+      setDownloadsError("");
       listDownloads(me.id)
         .then(setDownloads)
-        .catch(() => setDownloads([]));
+        .catch((err: unknown) => {
+          setDownloads([]);
+          setDownloadsError(
+            err instanceof Error ? err.message : "Failed to load downloads",
+          );
+        });
     }
   }, [loadLibrary, loadRuns, me]);
 
@@ -156,6 +163,7 @@ export function LibraryPage() {
           Lessons stored on this device for offline reading. Cleared on sign out
           or account switch.
         </p>
+        <ErrorBox message={downloadsError} />
         {downloads === null ? (
           <Spinner label="Checking downloads…" />
         ) : downloads.length === 0 ? (
