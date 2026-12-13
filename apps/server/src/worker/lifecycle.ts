@@ -3,6 +3,8 @@ import { fromDrizzle } from "pg-boss";
 import type { Boss } from "./boss.js";
 import { DIAGNOSTIC_QUEUE } from "./queue.js";
 import type { DbExecutor } from "../db/principal.js";
+import { lockRunAdmissionTx } from "../runs/runs-service.js";
+import { reserveFailedReflectionBatchTx } from "../reflection/reflection-service.js";
 
 /**
  * Shared durable-lifecycle core for the diagnostic worker and the reconciler
@@ -182,6 +184,37 @@ export async function finalizeRun(
 }
 
 /**
+ * P2.0-D4 review (R12): the ONE shared fenced terminal-FAILURE path. Wraps
+ * finalizeRun("failed", …) and, atomically in the same transaction, reserves a
+ * reflection run's source batch for explicit bounded retry (R8). Every failure
+ * path — worker post-claim, in-transaction deadline/invalid-output, claim-time
+ * timeout, claim-time RUN_BUDGET_EXCEEDED, reconciler — goes through here, so no
+ * terminal failure can leave a reflection batch unreserved. Cancellation is
+ * NOT routed through here (cancelled runs keep their sources eligible).
+ */
+export async function finalizeFailedRunTx(
+  ctx: LifecycleContext,
+  tx: DbExecutor,
+  ownerId: string,
+  runId: string,
+  errorCode: string | null,
+  options: FinalizeOptions,
+): Promise<boolean> {
+  const finalized = await finalizeRun(
+    ctx,
+    tx,
+    runId,
+    "failed",
+    errorCode,
+    options,
+  );
+  if (finalized) {
+    await reserveFailedReflectionBatchTx(tx, ownerId, runId);
+  }
+  return finalized;
+}
+
+/**
  * S4 claim, fenced and bounded. Checks, in order and inside one transaction:
  * the auth owner row (FOR SHARE; a banned/gone owner cancels the run), the
  * run state (terminal/cancellation_requested), the persisted deadline
@@ -198,6 +231,10 @@ export async function claimRun(
   "claimed" | "cancelled" | "timeout" | "budget" | "done" | "gone" | "lost"
 > {
   const banned = await lockUserBanned(tx, ownerId);
+  // P2.0-D4 review (R1): share the admission advisory lock with reflection
+  // admission, so a claim-time timeout finalization's batch reservation can
+  // never race an admission's source selection.
+  await lockRunAdmissionTx(tx, ownerId);
   const run = await readRun(tx, runId);
   if (!run) return "gone";
   if (run.jobId !== job.id || run.attempt > job.retryCount) return "lost";
@@ -240,7 +277,10 @@ export async function claimRun(
       ? new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000
       : nowMs;
   if (nowMs > deadlineMs) {
-    await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
+    // P2.0-D4 review (R12): all terminal failures go through the shared
+    // finalizer, which reserves a reflection batch for explicit retry
+    // atomically with the failed transition.
+    await finalizeFailedRunTx(ctx, tx, ownerId, runId, "RUN_TIMEOUT", {
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: false,
@@ -259,7 +299,9 @@ export async function claimRun(
       ? Number(counted.rows[0]!["n"])
       : 0;
   if (activeOthers >= ctx.maxActiveRunsPerOwner) {
-    await finalizeRun(ctx, tx, runId, "failed", "RUN_BUDGET_EXCEEDED", {
+    // R12: RUN_BUDGET_EXCEEDED is a terminal failure like any other — the
+    // shared finalizer reserves a reflection batch for explicit retry.
+    await finalizeFailedRunTx(ctx, tx, ownerId, runId, "RUN_BUDGET_EXCEEDED", {
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: false,

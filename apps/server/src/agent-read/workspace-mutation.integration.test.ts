@@ -249,6 +249,8 @@ describe.skipIf(!superUrl)(
       "0015_personal_memory.sql",
       "0016_workspace_read_budget.sql",
       "0017_workspace_mutation.sql",
+      "0018_reflection.sql",
+      "0019_reflection_review.sql",
     ];
 
     let superClient: Client;

@@ -3,7 +3,7 @@ import { access } from "node:fs/promises";
 import { join } from "node:path";
 import type { Job } from "pg-boss";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, UserEntry } from "@earendil-works/pi-durable";
 
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { eq, sql } from "drizzle-orm";
@@ -11,6 +11,7 @@ import {
   diagnosticResultSchema,
   documentAstSchema,
   hasPersonalContextField,
+  PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
   personalContextOfRequest,
   providerCapabilitiesSchema,
   type AgentMutationReceipt,
@@ -43,9 +44,15 @@ import {
   runDurableConversationTurn,
   runDurableDiagnostic,
   runDurableDocument,
+  runDurableReflection,
   type PersonalContextInput,
 } from "../llm/pi-durable.js";
 import { resolvePersonalContext } from "../memory/personal-context.js";
+import {
+  buildReflectionSourceContext,
+  reflectionRequestOf,
+  settleReflectionSourcesTx,
+} from "../reflection/reflection-service.js";
 import {
   blockExcerptText,
   resolveAuthorizedBlockTx,
@@ -60,12 +67,14 @@ import {
 import { ApiError } from "../http/errors.js";
 import {
   claimRun,
+  finalizeFailedRunTx,
   finalizeRun,
   lockUserBanned,
   readRun,
   settleDiagnosticJob,
   type LifecycleContext,
 } from "./lifecycle.js";
+import { lockRunAdmissionTx } from "../runs/runs-service.js";
 import { providerSecretContext } from "../providers/secrets.js";
 import {
   createAgentReadHandlers,
@@ -111,17 +120,124 @@ export interface WorkerContext extends LifecycleContext {
   }) => void;
   onPublicationFence?: () => void;
   /**
-   * Test-only seam fired inside `publishStagedProposalTx` after each actual
-   * business mutation step (graph addition, each observation, memory update)
-   * but before the transaction commits — used to terminate a real worker
-   * child process mid-publication with business writes already executed.
+   * Test-only seam fired after each actual business mutation step (graph
+   * addition, each observation, memory update) but before the transaction
+   * commits — used to terminate a real worker child process mid-publication
+   * with business writes already executed.
    */
   onPublicationMutation?: (step: string) => void;
+  /**
+   * P2.0-D4 review (R9) test-only seam: fires after the native submission has
+   * reached status "done" (durable tool results included) and BEFORE any
+   * PostgreSQL publication write — used to terminate a real worker child
+   * process at the exact "native completion committed, publication not yet"
+   * boundary.
+   */
+  onNativeSubmissionDone?: () => void;
 }
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SECRET_CONTEXT = providerSecretContext;
+
+/**
+ * The admitted native input of a prior delivery of this run, read from its
+ * Pi Durable database.
+ *
+ * P2.0-D4 review (R10): on redelivery the recovered native submission is
+ * authoritative — the rebuilt source-context envelope must be byte-identical
+ * to it. R13: legitimate ABSENCE is distinguished from UNREADABLE or INVALID
+ * existing native input. Absent means the native database file does not
+ * exist (ENOENT only — any other filesystem error propagates), no submission
+ * is recorded, or the input submission is still queued (admitted but not
+ * placed in the transcript, so no native input text exists) — the pre-input
+ * recovery semantics are preserved. Anything else about an EXISTING database
+ * or submission — open/read/scan errors, a non-input record under this
+ * request id, an entry-less submission in a non-queued lifecycle state, or a
+ * placed submission whose user text cannot be extracted — throws, so an
+ * existing submission is never recovered without validating its admitted
+ * context.
+ */
+export type AdmittedNativeInput =
+  | { readonly kind: "absent" }
+  | { readonly kind: "input"; readonly text: string };
+
+export async function readAdmittedNativeInput(
+  databasePath: string,
+  runId: string,
+): Promise<AdmittedNativeInput> {
+  // Legitimate absence: the run's native database file does not exist yet
+  // (ENOENT), so no submission was ever admitted. R13 final hardening: ONLY
+  // ENOENT is absence — any other filesystem error (EACCES, EPERM, EIO,
+  // ENOTDIR, ELOOP, …) on an existing path is NOT absence and propagates to
+  // the caller's fail-closed NATIVE_INPUT_INVALID path.
+  try {
+    await access(databasePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "absent" };
+    }
+    throw error;
+  }
+  // R13: an EXISTING database must be readable. Any open/read/scan error is
+  // NOT absence — it fails closed (the error propagates to the caller).
+  const storage = await openNodeSqliteStorage(databasePath);
+  try {
+    const submission = await storage.submissionByRequest(
+      ROOT_CONVERSATION_ID,
+      runId,
+      BACKGROUND_CONTEXT,
+    );
+    if (!submission) return { kind: "absent" };
+    // The worker only ever submits one `input` submission under this request
+    // id on the root conversation; any other existing record is invalid.
+    if (submission.type !== "input") throw new Error("NATIVE_INPUT_INVALID");
+    if (submission.entry === undefined) {
+      // R13 final hardening: an entry-less submission is pre-input absence
+      // ONLY when its lifecycle state genuinely permits it — a still-queued
+      // input (admitted, not yet placed in the transcript, so no native
+      // input text exists). Any other entry-less state (e.g. terminal
+      // "unanswered") is invalid existing native input and fails closed.
+      if (submission.status === "queued") return { kind: "absent" };
+      throw new Error("NATIVE_INPUT_INVALID");
+    }
+    let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+    do {
+      const page = await storage.scanEntries(
+        {
+          conversationId: ROOT_CONVERSATION_ID,
+          minEntryId: submission.entry,
+          ...(submission.answer === undefined
+            ? {}
+            : { maxEntryId: submission.answer }),
+          order: "ascending",
+        },
+        64,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+      for (const entry of page.items) {
+        if (!UserEntry.is(entry)) continue;
+        const message = entry.model?.[0];
+        if (message?.role !== "user") continue;
+        const content = message.content;
+        if (typeof content === "string") {
+          return { kind: "input", text: content };
+        }
+        const text = content.find((item) => item.type === "text");
+        if (text?.type === "text" && typeof text.text === "string") {
+          return { kind: "input", text: text.text };
+        }
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    // R13: a placed submission exists, but its admitted user text cannot be
+    // extracted — invalid existing native input, never recovered silently.
+    throw new Error("NATIVE_INPUT_INVALID");
+  } finally {
+    await storage.close(BACKGROUND_CONTEXT);
+  }
+}
 
 async function isCancellationRequested(
   ctx: WorkerContext,
@@ -143,6 +259,10 @@ async function finalizePostClaim(
 ): Promise<void> {
   await withPrincipal(ctx.db, owner, async (tx) => {
     const banned = await lockUserBanned(tx, owner.id);
+    // Share the admission advisory lock with reflection admission (R1), so
+    // a terminal failure's batch reservation can never race an admission's
+    // source selection.
+    await lockRunAdmissionTx(tx, owner.id);
     const run = await readRun(tx, runId);
     if (banned || run?.status === "cancellation_requested") {
       await finalizeRun(ctx, tx, runId, "cancelled", null, {
@@ -152,7 +272,9 @@ async function finalizePostClaim(
       });
       return;
     }
-    await finalizeRun(ctx, tx, runId, "failed", code, {
+    // R12: the shared fenced failure finalizer also reserves a reflection
+    // batch for explicit retry, atomically with the failed transition.
+    await finalizeFailedRunTx(ctx, tx, owner.id, runId, code, {
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: true,
@@ -198,6 +320,7 @@ export async function handleDiagnosticJob(
   if (!execution) return;
   const documentRun = execution.runType === "document_generation";
   const askRun = execution.runType === "contextual_ask";
+  const reflectionRun = execution.runType === "reflection";
   const prompt =
     documentRun && "prompt" in execution.request
       ? execution.request.prompt
@@ -212,6 +335,14 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
   }
+  // P2.0-D4: the server-bound reflection batch of a reflection run.
+  const reflectionRequest = reflectionRun
+    ? reflectionRequestOf(execution.request)
+    : null;
+  if (reflectionRun && !reflectionRequest) {
+    await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
+    return;
+  }
 
   // P2.0-D1: resolve the immutable admitted-context binding to the exact
   // accepted USER.md/SOUL.md contents under the trusted run owner. The
@@ -221,8 +352,46 @@ export async function handleDiagnosticJob(
   // legacy — it fails closed. Diagnostic runs never carry one. Resolution
   // failures fail closed — no provider call is made.
   let personal: PersonalContextInput | null = null;
+  // P2.0-D4 review (R2): the admitted USER.md revision of the run's immutable
+  // binding — a reflection plan's USER.md update must match THIS revision.
+  const admittedBinding = hasPersonalContextField(execution.request)
+    ? personalContextOfRequest(execution.request)
+    : null;
+  const admittedUserRevision =
+    reflectionRun && admittedBinding !== null
+      ? admittedBinding.user.revision
+      : undefined;
+  // P2.0-D4 review (R11): reflection has no legitimate legacy execution mode.
+  // A valid v4 personal-context binding is MANDATORY before any inference —
+  // missing, invalid or older (v2/v3) bindings are rejected fail-closed.
+  if (
+    reflectionRun &&
+    (admittedBinding === null ||
+      admittedBinding.version !== PERSONAL_CONTEXT_MUTATION_BINDING_VERSION)
+  ) {
+    await finalizePostClaim(ctx, job, owner, runId, "CONTEXT_UNRESOLVABLE");
+    return;
+  }
+  // P2.0-D4 review (R10/R13): the ACTUAL admitted native input of a prior
+  // delivery (recovered from the run's Pi Durable database), when one exists.
+  // R13: only legitimate absence (no database / no placed submission yet)
+  // proceeds; unreadable or invalid EXISTING native input fails the run
+  // closed — an existing submission is never recovered without validation.
+  let admittedNativeInput: string | null = null;
+  if (reflectionRun) {
+    try {
+      const admitted = await readAdmittedNativeInput(
+        join(ctx.piDurableDir, `${runId}.sqlite`),
+        runId,
+      );
+      if (admitted.kind === "input") admittedNativeInput = admitted.text;
+    } catch {
+      await finalizePostClaim(ctx, job, owner, runId, "NATIVE_INPUT_INVALID");
+      return;
+    }
+  }
   if (hasPersonalContextField(execution.request)) {
-    const binding = personalContextOfRequest(execution.request);
+    const binding = admittedBinding;
     try {
       if (binding === null) {
         throw new ApiError(
@@ -379,6 +548,53 @@ export async function handleDiagnosticJob(
     };
   }
 
+  // P2.0-D4: build the bounded source-context envelope for a reflection run
+  // (committed questions, answers and immediate D3 mutation outcomes of the
+  // admitted batch), capped at the PINNED injected-context budget recorded in
+  // the run request at admission (R10). All of it is untrusted data for the
+  // reflection agent. The builder fails closed on any
+  // missing/invalid/duplicated/mismatched source or reservation (R3/R11) and
+  // returns the explicit truncation metadata (R5).
+  let reflectionContext: string | null = null;
+  let truncatedQuestionRunIds: string[] = [];
+  if (reflectionRun && reflectionRequest) {
+    // P2.0-D4 review (R3/R10): the builder fails closed on any
+    // missing/invalid/duplicated/mismatched source or reservation; the run is
+    // finalized failed with the exact code (never silently skipped).
+    try {
+      const built = await buildReflectionSourceContext(
+        ctx.db,
+        owner,
+        runId,
+        reflectionRequest.sourceRunIds,
+        // R10: the pinned budget from the admission request, never the current
+        // worker configuration.
+        reflectionRequest.sourceContext.maxBytes,
+      );
+      if (admittedNativeInput !== null) {
+        // Redelivery: the admitted native input is authoritative. The
+        // rebuild under the pinned policy must be byte-identical to it — any
+        // drift (changed sources, changed policy) fails closed, so evidence
+        // restrictions always correspond to the actual admitted input.
+        if (built.text !== admittedNativeInput) {
+          throw new ApiError(
+            422,
+            "REFLECTION_SOURCE_INVALID",
+            "The rebuilt source context diverges from the admitted native input.",
+          );
+        }
+      }
+      reflectionContext = built.text;
+      truncatedQuestionRunIds = built.truncatedQuestionRunIds;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "REFLECTION_SOURCE_INVALID") {
+        await finalizePostClaim(ctx, job, owner, runId, err.code);
+        return;
+      }
+      throw err;
+    }
+  }
+
   const config = await withPrincipal(ctx.db, SYSTEM_ADMIN, async (tx) => {
     const routes = await tx
       .select()
@@ -486,7 +702,12 @@ export async function handleDiagnosticJob(
       })
       .catch(() => false);
     const skill = await readTaskSkill(
-      documentRun ? "document_generation" : "contextual_ask",
+      documentRun
+        ? "document_generation"
+        : askRun
+          ? "contextual_ask"
+          : // P2.0-D4: reflection runs are checked against their own skill.
+            "reflection",
     );
     if (
       !completedSubmission &&
@@ -571,6 +792,19 @@ export async function handleDiagnosticJob(
           jobId: job.id,
           attempt: job.retryCount,
           onInvalidated: () => controller.abort(),
+          // P2.0-D4: a reflection run's demonstrated evidence may only cite a
+          // committed textual learner source within its admitted batch.
+          ...(reflectionRequest === null
+            ? {}
+            : {
+                reflectionBatch: reflectionRequest.sourceRunIds,
+                // P2.0-D4 review (R2/R5): the admitted USER.md revision and
+                // the batch sources whose question was truncated.
+                ...(admittedUserRevision === undefined
+                  ? {}
+                  : { admittedUserRevision }),
+                truncatedQuestionSources: truncatedQuestionRunIds,
+              }),
           ...(ctx.onProposalSettled !== undefined
             ? { onProposalSettled: ctx.onProposalSettled }
             : {}),
@@ -672,6 +906,24 @@ export async function handleDiagnosticJob(
           id: randomUUID(),
         })),
       });
+    } else if (
+      reflectionRun &&
+      reflectionRequest &&
+      reflectionContext !== null
+    ) {
+      // P2.0-D4: deferred reflection over the admitted batch, in the run's
+      // own native execution database, with the workspace-reflection skill.
+      outcome = await runDurableReflection(
+        ref,
+        runId,
+        databasePath,
+        reflectionContext,
+        AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(ref.timeoutMs + 10_000),
+        ]),
+        personal ?? undefined,
+      );
     } else {
       outcome = await runDurableDiagnostic(
         ref,
@@ -708,8 +960,16 @@ export async function handleDiagnosticJob(
         }
       }
     }
+    // P2.0-D4 review (R9) test-only seam: the native submission is done
+    // (durable), no PostgreSQL publication write has happened yet.
+    ctx.onNativeSubmissionDone?.();
     await withPrincipal(ctx.db, owner, async (tx) => {
       const banned = await lockUserBanned(tx, ownerId);
+      // P2.0-D4 review (R1): finalization shares the admission advisory lock,
+      // so a concurrent admission either runs fully before this finalization
+      // (and observes the active run) or fully after it (and observes the
+      // processed checkpoints) — never in between with a stale selection.
+      await lockRunAdmissionTx(tx, ownerId);
       const run = await readRun(tx, runId);
       if (!run) return;
       if (
@@ -740,7 +1000,9 @@ export async function handleDiagnosticJob(
         run.deadlineAt &&
         run.deadlineAt <= new Date()
       ) {
-        await finalizeRun(ctx, tx, runId, "failed", "RUN_TIMEOUT", {
+        // R12: shared fenced failure finalizer (reserves the reflection
+        // batch atomically with the failed transition).
+        await finalizeFailedRunTx(ctx, tx, ownerId, runId, "RUN_TIMEOUT", {
           jobId: job.id,
           jobRetryCount: job.retryCount,
           requireClaim: true,
@@ -751,7 +1013,9 @@ export async function handleDiagnosticJob(
         ? null
         : diagnosticResultSchema.safeParse({ text: outcome.text.trim() });
       if (!documentAst && !validated?.success) {
-        await finalizeRun(ctx, tx, runId, "failed", "INVALID_OUTPUT", {
+        // R12: shared fenced failure finalizer (reserves the reflection
+        // batch atomically with the failed transition).
+        await finalizeFailedRunTx(ctx, tx, ownerId, runId, "INVALID_OUTPUT", {
           jobId: job.id,
           jobRetryCount: job.retryCount,
           requireClaim: true,
@@ -855,7 +1119,48 @@ export async function handleDiagnosticJob(
           ...(ctx.onPublicationMutation !== undefined
             ? { onMutation: ctx.onPublicationMutation }
             : {}),
+          // P2.0-D4: reflection-specific plan restrictions are re-enforced at
+          // publication inside the fence (controlled rejection).
+          ...(reflectionRequest === null
+            ? {}
+            : {
+                reflectionBatch: reflectionRequest.sourceRunIds,
+                ...(admittedUserRevision === undefined
+                  ? {}
+                  : { admittedUserRevision }),
+                truncatedQuestionSources: truncatedQuestionRunIds,
+              }),
         });
+      }
+      // P2.0-D4: commit the processed-source checkpoints atomically with the
+      // successful reflection finalization — the run success transition, the
+      // mutation outcome and the usage rows are all in this same fenced
+      // transaction, so a successful reflection (no_change, published or
+      // controlled rejection) consumes its batch exactly once. The EXACT
+      // checkpoint identities are re-read and verified inside this
+      // transaction (R3); the database-level partial unique index (R1) makes a
+      // duplicate processed source impossible even across racing runs.
+      if (reflectionRequest !== null) {
+        const meta = await tx.execute(sql`
+          SELECT request FROM app.agent_runs WHERE id = ${runId}
+        `);
+        const requestRow = meta.rows[0] as { request: unknown } | undefined;
+        const bound = requestRow
+          ? reflectionRequestOf(requestRow.request)
+          : null;
+        if (
+          bound === null ||
+          bound.sourceRunIds.join() !== reflectionRequest.sourceRunIds.join()
+        ) {
+          throw new Error("REFLECTION_SOURCE_BINDING_INVALID");
+        }
+        await settleReflectionSourcesTx(
+          tx,
+          ownerId,
+          runId,
+          bound.sourceRunIds,
+          "processed",
+        );
       }
       await tx
         .insert(usageEvents)

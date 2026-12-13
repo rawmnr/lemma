@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { z } from "zod";
+import { REFLECTION_MIN_SOURCE_CONTEXT_BYTES } from "@lemma/contracts";
+import type { ReflectionPolicyConfig } from "./reflection/reflection-policy.js";
 
 const envSchema = z.object({
   NODE_ENV: z
@@ -77,6 +79,71 @@ const envSchema = z.object({
     .min(5)
     .max(3_600)
     .default(120),
+  /**
+   * P2.0-D4 reflection policy (deterministic server-side defaults; no
+   * LLM-based trigger classification). New committed interactions that
+   * trigger an automatic reflection.
+   */
+  LEMMA_REFLECTION_TRIGGER_INTERACTIONS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(8)
+    .default(3),
+  /** Inactivity trigger: pending committed interactions needed … */
+  LEMMA_REFLECTION_INACTIVITY_MIN_INTERACTIONS: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(8)
+    .default(2),
+  /** … after at least this many seconds of inactivity. */
+  LEMMA_REFLECTION_INACTIVITY_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(60)
+    .max(86_400)
+    .default(600),
+  /** Maximum source interactions admitted into one reflection batch. */
+  LEMMA_REFLECTION_MAX_BATCH_SOURCES: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(8)
+    .default(8),
+  /** Minimum cooldown in seconds between automatic reflections of one learner. */
+  LEMMA_REFLECTION_COOLDOWN_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(86_400)
+    .default(900),
+  /** Maximum automatic reflections per rolling 24 hours per learner. */
+  LEMMA_REFLECTION_DAILY_CAP: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(100)
+    .default(4),
+  /**
+   * Maximum bytes of injected source context per reflection. The floor is the
+   * minimum supported budget (P2.0-D4 review R5): at that budget the
+   * eight-entry envelope skeleton still fits, so the exact UTF-8 byte
+   * ceiling is always representable for a maximum-size batch.
+   */
+  LEMMA_REFLECTION_MAX_SOURCE_CONTEXT_BYTES: z.coerce
+    .number()
+    .int()
+    .min(REFLECTION_MIN_SOURCE_CONTEXT_BYTES)
+    .max(65_536)
+    .default(24 * 1024),
+  /** Maximum explicit retries of one failed reflection batch. */
+  LEMMA_REFLECTION_MAX_RETRIES: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(10)
+    .default(2),
 });
 
 export interface AppConfig {
@@ -102,6 +169,8 @@ export interface AppConfig {
   piDurableDir: string;
   sttMaxAudioBytes: number;
   sttMaxDurationSeconds: number;
+  /** P2.0-D4 deterministic reflection policy (server-side defaults). */
+  reflection: ReflectionPolicyConfig;
 }
 
 export class ConfigError extends Error {
@@ -219,5 +288,15 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     piDurableDir: e.LEMMA_PI_DURABLE_DIR,
     sttMaxAudioBytes: e.LEMMA_STT_MAX_AUDIO_BYTES,
     sttMaxDurationSeconds: e.LEMMA_STT_MAX_DURATION_SECONDS,
+    reflection: {
+      triggerInteractions: e.LEMMA_REFLECTION_TRIGGER_INTERACTIONS,
+      inactivityMinInteractions: e.LEMMA_REFLECTION_INACTIVITY_MIN_INTERACTIONS,
+      inactivitySeconds: e.LEMMA_REFLECTION_INACTIVITY_SECONDS,
+      maxBatchSources: e.LEMMA_REFLECTION_MAX_BATCH_SOURCES,
+      cooldownSeconds: e.LEMMA_REFLECTION_COOLDOWN_SECONDS,
+      dailyCap: e.LEMMA_REFLECTION_DAILY_CAP,
+      maxSourceContextBytes: e.LEMMA_REFLECTION_MAX_SOURCE_CONTEXT_BYTES,
+      maxRetriesPerBatch: e.LEMMA_REFLECTION_MAX_RETRIES,
+    },
   };
 }

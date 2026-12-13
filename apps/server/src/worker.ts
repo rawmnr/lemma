@@ -54,6 +54,18 @@ export async function main(): Promise<void> {
     diagnosticMaxOutputTokens: cfg.diagnosticMaxOutputTokens,
     log: (message: string) => console.log(`[worker] ${message}`),
     piDurableDir,
+    // P2.0-D4: the bounded reconciler also admits deferred reflection runs.
+    // The injected source-context budget is PINNED into each reflection run
+    // request at admission (R10); the worker never reads it from live config.
+    reflection: {
+      policy: cfg.reflection,
+      budgets: {
+        maxRunSeconds: cfg.maxRunSeconds,
+        maxActiveRunsPerOwner: cfg.maxActiveRunsPerOwner,
+        maxGlobalQueuedRuns: cfg.maxGlobalQueuedRuns,
+        maxSubmissionsPerMinute: cfg.maxRunSubmissionsPerMinute,
+      },
+    },
   };
   const reconcileStop = startRunReconciler(
     ctx,

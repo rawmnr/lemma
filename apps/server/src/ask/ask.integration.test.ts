@@ -397,6 +397,8 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0015_personal_memory.sql",
       "0016_workspace_read_budget.sql",
       "0017_workspace_mutation.sql",
+      "0018_reflection.sql",
+      "0019_reflection_review.sql",
     ]) {
       await apply(file);
     }

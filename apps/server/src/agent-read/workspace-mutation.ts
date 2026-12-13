@@ -41,6 +41,7 @@ import {
   type WorkspaceReadControl,
   WORKSPACE_READ_EXECUTION_BUDGET,
 } from "./workspace-read.js";
+import { reflectionPlanViolation } from "../reflection/reflection-plan.js";
 
 /**
  * P2.0-D3 validated mutation staging.
@@ -230,6 +231,7 @@ async function validatePlanForStaging(
   ownerId: string,
   runId: string,
   plan: AgentMutationPlanData,
+  admittedUserRevision?: number,
 ): Promise<AgentMutationReceipt | null> {
   if (
     Buffer.byteLength(canonicalJson(plan), "utf8") >
@@ -300,6 +302,17 @@ async function validatePlanForStaging(
     const current = await findLatestRevision(tx, ownerId, "user");
     const revision = current?.revision ?? 0;
     if (plan.memoryUpdate.expectedRevision !== revision) {
+      return { status: "rejected", reason: "STALE_REVISION" };
+    }
+    // P2.0-D4 review (R2): a reflection run's USER.md update must additionally
+    // equal the ADMITTED profile revision of its binding — not merely the
+    // current stored one — so a learner edit between admission and staging
+    // can never be silently adopted (a model proposing the newer revision is
+    // rejected with STALE_REVISION here and again at publication).
+    if (
+      admittedUserRevision !== undefined &&
+      plan.memoryUpdate.expectedRevision !== admittedUserRevision
+    ) {
       return { status: "rejected", reason: "STALE_REVISION" };
     }
   }
@@ -440,7 +453,7 @@ export function createWorkspaceMutationControl(
           FROM app.workspace_mutation_proposals
           WHERE run_id = ${identity.runId} AND status = 'staged'
         `);
-        const rejection =
+        const baseRejection =
           Number(staged.rows[0]?.["n"] ?? 0) > 0
             ? ({
                 status: "rejected",
@@ -451,7 +464,29 @@ export function createWorkspaceMutationControl(
                 identity.principal.id,
                 identity.runId,
                 plan,
+                identity.admittedUserRevision,
               );
+        // P2.0-D4: reflection runs additionally restrict demonstrated
+        // evidence to the admitted source batch (never a source whose
+        // committed question was truncated out of the injected envelope)
+        // and forbid deferred contrary downgrades — checked at staging so
+        // the model gets a controlled rejection, and again at publication.
+        const reflectionViolation =
+          baseRejection === null && identity.reflectionBatch !== undefined
+            ? reflectionPlanViolation(
+                plan,
+                identity.reflectionBatch,
+                identity.truncatedQuestionSources,
+              )
+            : null;
+        const rejection =
+          baseRejection ??
+          (reflectionViolation === null
+            ? null
+            : ({
+                status: "rejected",
+                reason: reflectionViolation,
+              } satisfies AgentMutationReceipt));
         receipt =
           rejection ??
           ({

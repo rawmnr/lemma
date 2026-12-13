@@ -343,5 +343,15 @@ export const mutationRejectReasonSchema = z.enum([
   "UNAUTHORIZED_PRINCIPAL",
   "MUTATION_IDENTITY_CONFLICT",
   "INTERNAL_ERROR",
+  /** P2.0-D4: a reflection plan cited a source outside its admitted batch. */
+  "SOURCE_NOT_IN_BATCH",
+  /** P2.0-D4: deferred contrary mastery downgrades are not allowed. */
+  "CONTRARY_NOT_ALLOWED",
+  /**
+   * P2.0-D4 review: a reflection plan cited a source whose committed learner
+   * question was truncated out of the source-context envelope, so the only
+   * learner text behind the evidence is incomplete.
+   */
+  "SOURCE_TEXT_TRUNCATED",
 ]);
 export type MutationRejectReason = z.infer<typeof mutationRejectReasonSchema>;

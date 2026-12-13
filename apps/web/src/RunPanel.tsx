@@ -17,6 +17,7 @@ export function RunPanel({ runId, onUpdate, compact }: Props) {
   const [run, setRun] = useState<RunDetail | null>(null);
   const [error, setError] = useState("");
   const [cancelling, setCancelling] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -55,6 +56,22 @@ export function RunPanel({ runId, onUpdate, compact }: Props) {
       setError(err instanceof Error ? err.message : "Cancel failed");
     } finally {
       setCancelling(false);
+    }
+  }
+
+  // P2.0-D4: explicit bounded, idempotent retry of a failed reflection batch.
+  async function retry() {
+    if (!run || retrying) return;
+    setRetrying(true);
+    setError("");
+    try {
+      const updated = await runsApi.retry(run.id, crypto.randomUUID());
+      setRun(updated);
+      onUpdate?.(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Retry failed");
+    } finally {
+      setRetrying(false);
     }
   }
 
@@ -105,12 +122,41 @@ export function RunPanel({ runId, onUpdate, compact }: Props) {
                 {run.providerName ?? "—"} / {run.modelName ?? "—"}
               </dd>
             </div>
+            {run.reflection && (
+              <>
+                <div>
+                  <dt>Reflection batch</dt>
+                  <dd>
+                    {run.reflection.sourceRunIds.length} source{" "}
+                    {run.reflection.sourceRunIds.length === 1 ? "run" : "runs"}{" "}
+                    ({run.reflection.kind})
+                  </dd>
+                </div>
+                {run.reflection.mutationOutcome && (
+                  <div>
+                    <dt>Mutation outcome</dt>
+                    <dd>{run.reflection.mutationOutcome}</dd>
+                  </div>
+                )}
+              </>
+            )}
           </dl>
           {isCancelable(run.status) && (
             <button className="danger" onClick={cancel} disabled={cancelling}>
               {cancelling ? "Cancelling…" : "Cancel run"}
             </button>
           )}
+          {run.reflection &&
+            (run.status === "failed" || run.status === "cancelled") && (
+              <button
+                className="secondary"
+                onClick={retry}
+                disabled={retrying}
+                data-testid="retry-reflection"
+              >
+                {retrying ? "Retrying…" : "Retry reflection"}
+              </button>
+            )}
           {compact && !isTerminal(run.status) && (
             <Spinner label="Waiting for result…" />
           )}

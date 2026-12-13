@@ -156,6 +156,12 @@ export const runsApi = {
   detail: (id: string) => request<RunDetail>(`/api/runs/${id}`),
   cancel: (id: string) =>
     request<RunDetail>(`/api/runs/${id}/cancel`, { method: "POST" }),
+  /** P2.0-D4: explicit bounded, idempotent retry of a failed reflection run. */
+  retry: (id: string, idempotencyKey: string) =>
+    request<RunDetail>(`/api/runs/${id}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ idempotencyKey }),
+    }),
 };
 
 export const documentsApi = {

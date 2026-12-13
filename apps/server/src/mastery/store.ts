@@ -381,9 +381,22 @@ export async function findTutorQuestion(
     LIMIT 1
   `);
   const row = result.rows[0];
-  return row === undefined
+  if (row !== undefined) {
+    return { messageId: String(row["id"]), text: String(row["text"]) };
+  }
+  // P2.0-D4: a standalone contextual Ask commits the same learner-authored
+  // question text in app.ask_interactions (same Ask pipeline, same
+  // succeeded-run gate). It is an equally admissible committed textual
+  // learner source; the run id identifies it uniquely.
+  const ask = await tx.execute(sql`
+    SELECT run_id, question FROM app.ask_interactions
+    WHERE owner_id = ${ownerId} AND run_id = ${runId}
+    LIMIT 1
+  `);
+  const askRow = ask.rows[0];
+  return askRow === undefined
     ? null
-    : { messageId: String(row["id"]), text: String(row["text"]) };
+    : { messageId: String(askRow["run_id"]), text: String(askRow["question"]) };
 }
 
 /**

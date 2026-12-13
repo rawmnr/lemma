@@ -3,7 +3,10 @@ import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import type {
   AskAttachmentSummary,
   PersonalContextBinding,
+  ReflectionOutcome,
+  ReflectionRequest,
   RunDetail,
+  RunDetailReflection,
   RunStatus,
   RunSummary,
   RunType,
@@ -51,6 +54,16 @@ export type RunRequestPayload =
        * fingerprint; absent on legacy pre-D1 runs and on diagnostics.
        */
       personalContext?: PersonalContextBinding;
+    }
+  | {
+      idempotencyKey: string;
+      /**
+       * P2.0-D4: the admitted reflection batch, bound server-side at
+       * admission (never client-supplied). Carries the immutable source run
+       * identities plus the server-generated personal-context binding.
+       */
+      reflection: ReflectionRequest;
+      personalContext?: PersonalContextBinding;
     };
 
 export interface RunRow {
@@ -85,6 +98,11 @@ export type RunRequest =
       question: string;
       conversationId?: string;
       attachments?: AskAttachmentSummary[];
+    }
+  | {
+      runType: "reflection";
+      /** Server-bound source batch (see reflection-service admission). */
+      reflection: ReflectionRequest;
     };
 
 /**
@@ -107,6 +125,7 @@ function assertMatchingIdempotencyRequest(
 ): void {
   const stored = run.request;
   const askStored = "documentId" in stored ? stored : null;
+  const reflectionStored = "reflection" in stored ? stored : null;
   const matches =
     run.runType === request.runType &&
     (request.runType !== "document_generation" ||
@@ -122,7 +141,13 @@ function assertMatchingIdempotencyRequest(
         // P1.2-D2: a reused key with changed attachment content (different
         // sha256/size) is rejected, never silently replayed.
         canonicalAttachments(askStored.attachments) ===
-          canonicalAttachments(request.attachments)));
+          canonicalAttachments(request.attachments))) &&
+    // P2.0-D4: a reused reflection idempotency key must replay the exact
+    // admitted batch, never a different one.
+    (request.runType !== "reflection" ||
+      (reflectionStored !== null &&
+        canonicalJson(reflectionStored.reflection) ===
+          canonicalJson(request.reflection)));
   if (!matches) {
     throw new ApiError(
       409,
@@ -149,7 +174,10 @@ export function toRunSummary(run: RunRow): RunSummary {
   };
 }
 
-export function toRunDetail(run: RunRow): RunDetail {
+export function toRunDetail(
+  run: RunRow,
+  reflection?: RunDetailReflection,
+): RunDetail {
   return {
     id: run.id,
     status: run.status,
@@ -162,10 +190,34 @@ export function toRunDetail(run: RunRow): RunDetail {
     result: run.output,
     errorCode: run.errorCode,
     usage: run.usage,
+    // P2.0-D4: owner-scoped reflection visibility (source batch, kind,
+    // mutation outcome); absent on every non-reflection run.
+    ...(reflection === undefined ? {} : { reflection }),
   };
 }
 
-async function lockAccountForAdmission(
+/**
+ * Takes ONLY the per-owner admission advisory lock (transaction-scoped).
+ * Shared by run admission (lockAccountForAdmission) and run finalization
+ * (worker/reconciler), so admission and finalization serialize on one lock
+ * and a concurrent successful finalization can never make an admission's
+ * source selection stale (P2.0-D4 review R1).
+ */
+export async function lockRunAdmissionTx(
+  tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
+  ownerId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || ${ownerId}, 0))`,
+  );
+}
+
+/**
+ * Locks the account row (FOR SHARE) and takes the per-owner admission advisory
+ * lock. Exported for the P2.0-D4 reflection admission, which must run its
+ * limit checks under the same lock before admitting a reflection run.
+ */
+export async function lockAccountForAdmission(
   tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0],
   principal: Principal,
 ): Promise<void> {
@@ -180,9 +232,7 @@ async function lockAccountForAdmission(
       "Account is disabled; runs cannot be created.",
     );
   }
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtextextended('lemma:run-admission:' || ${principal.id}, 0))`,
-  );
+  await lockRunAdmissionTx(tx, principal.id);
 }
 
 async function assertRunBudget(
@@ -265,6 +315,176 @@ async function assertGlobalQueueBudget(
  */
 export type AdmitHook = (tx: DbExecutor, runId: string) => Promise<void>;
 
+function normalizeRunRequest(request: RunRequest): RunRequest {
+  return request.runType === "document_generation"
+    ? { runType: "document_generation", prompt: request.prompt.trim() }
+    : request.runType === "contextual_ask"
+      ? {
+          ...request,
+          question: request.question.trim(),
+          // Canonical order so the stored request and the idempotency
+          // comparison never depend on client attachment order.
+          ...(request.attachments === undefined
+            ? {}
+            : {
+                attachments: [...request.attachments].sort((a, b) =>
+                  a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0,
+                ),
+              }),
+        }
+      : request;
+}
+
+/**
+ * The admission core, run inside the CALLER's transaction so reflection
+ * admission can make source reservation, run admission and job enqueue one
+ * atomic unit (P2.0-D4). `createRun` wraps it in the owner transaction.
+ */
+export async function createRunTx(
+  tx: DbExecutor,
+  boss: Boss,
+  principal: Principal,
+  idempotencyKey: string,
+  maxRunSeconds: number,
+  maxActiveRunsPerOwner: number,
+  maxGlobalQueuedRuns: number,
+  maxSubmissionsPerMinute: number,
+  request: RunRequest,
+  admit?: AdmitHook,
+  fixedRunId?: string,
+): Promise<{ run: RunRow; created: boolean }> {
+  const normalizedRequest = normalizeRunRequest(request);
+  await lockAccountForAdmission(tx, principal);
+  const existing = await tx
+    .select()
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.idempotencyKey, idempotencyKey),
+        eq(agentRuns.ownerId, principal.id),
+      ),
+    )
+    .limit(1);
+  if (existing[0]) {
+    const run = existing[0] as RunRow;
+    assertMatchingIdempotencyRequest(run, normalizedRequest);
+    return { run, created: false };
+  }
+
+  await assertRunBudget(tx, principal, maxActiveRunsPerOwner);
+  await assertSubmissionRate(tx, principal, maxSubmissionsPerMinute);
+  await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
+
+  const id = fixedRunId ?? randomUUID();
+  // P2.0-D1: every newly admitted PERSONALIZED run (contextual ask —
+  // standalone or conversation turn —, document generation and reflection)
+  // binds the coherent USER.md/SOUL.md snapshot of this admission transaction,
+  // inside the same transaction as the run row and the pg-boss publish, so the
+  // binding, the run and the job commit atomically and a failure rolls all
+  // three back. The binding is derived from the trusted run type, not from
+  // caller discipline: diagnostic runs never carry one and stay
+  // non-personalized. Only the insert path binds — an idempotent replay
+  // returns the original run with its original binding.
+  // P2.0-D3: contextual ask turns are admitted with binding version 4,
+  // which additionally pins the workspace-mutation capability fingerprint
+  // (the native propose_workspace_update tool). Document generation stays
+  // read-only (v3) with respect to the intellectual workspace.
+  // P2.0-D4: reflection runs are admitted with the same v4 read+mutation
+  // binding, so the deferred pass reuses the read tools and the single
+  // validated mutation tool.
+  const personalContext =
+    normalizedRequest.runType === "diagnostic"
+      ? undefined
+      : await bindPersonalContextTx(
+          tx,
+          principal.id,
+          await readTaskSkill(normalizedRequest.runType),
+          workspaceReadCapabilitySha256,
+          normalizedRequest.runType === "contextual_ask" ||
+            normalizedRequest.runType === "reflection"
+            ? workspaceMutationCapabilitySha256
+            : undefined,
+        );
+  const inserted = await tx
+    .insert(agentRuns)
+    .values({
+      id,
+      ownerId: principal.id,
+      runType: normalizedRequest.runType,
+      status: "queued",
+      idempotencyKey,
+      request:
+        normalizedRequest.runType === "document_generation"
+          ? {
+              idempotencyKey,
+              prompt: normalizedRequest.prompt,
+              ...(personalContext === undefined ? {} : { personalContext }),
+            }
+          : normalizedRequest.runType === "contextual_ask"
+            ? {
+                idempotencyKey,
+                documentId: normalizedRequest.documentId,
+                revisionId: normalizedRequest.revisionId,
+                blockId: normalizedRequest.blockId,
+                question: normalizedRequest.question,
+                ...(normalizedRequest.conversationId === undefined
+                  ? {}
+                  : { conversationId: normalizedRequest.conversationId }),
+                ...(normalizedRequest.attachments === undefined
+                  ? {}
+                  : { attachments: normalizedRequest.attachments }),
+                ...(personalContext === undefined ? {} : { personalContext }),
+              }
+            : normalizedRequest.runType === "reflection"
+              ? {
+                  idempotencyKey,
+                  reflection: normalizedRequest.reflection,
+                  ...(personalContext === undefined ? {} : { personalContext }),
+                }
+              : { idempotencyKey },
+    })
+    .onConflictDoNothing({
+      target: [agentRuns.ownerId, agentRuns.idempotencyKey],
+    })
+    .returning();
+  if (inserted[0]) {
+    // Runs after the run insert so dependent rows (ask anchor, reflection
+    // source reservation) can reference it; still inside the admission
+    // transaction, so a throw rolls back both.
+    if (admit) await admit(tx, id);
+    const jobId = await boss.send(
+      DIAGNOSTIC_QUEUE,
+      { runId: id },
+      { db: fromDrizzle(tx, sql), ...diagnosticSendOptions(maxRunSeconds) },
+    );
+    await tx.execute(
+      sql`UPDATE app.agent_runs SET
+            job_id = ${String(jobId)},
+            deadline_at = now() + ${Math.max(1, Math.trunc(maxRunSeconds))} * interval '1 second',
+            updated_at = now()
+          WHERE id = ${id}`,
+    );
+    await tx
+      .insert(runOwnership)
+      .values({ runId: id, ownerId: principal.id, createdAt: new Date() })
+      .onConflictDoNothing();
+    return { run: inserted[0] as RunRow, created: true };
+  }
+  const raced = await tx
+    .select()
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.idempotencyKey, idempotencyKey),
+        eq(agentRuns.ownerId, principal.id),
+      ),
+    )
+    .limit(1);
+  const run = raced[0] as RunRow;
+  assertMatchingIdempotencyRequest(run, normalizedRequest);
+  return { run, created: false };
+}
+
 export async function createRun(
   repo: RunRepo,
   principal: Principal,
@@ -277,25 +497,6 @@ export async function createRun(
   admit?: AdmitHook,
 ): Promise<{ run: RunRow; created: boolean }> {
   const boss = repo.boss;
-  const normalizedRequest: RunRequest =
-    request.runType === "document_generation"
-      ? { runType: "document_generation", prompt: request.prompt.trim() }
-      : request.runType === "contextual_ask"
-        ? {
-            ...request,
-            question: request.question.trim(),
-            // Canonical order so the stored request and the idempotency
-            // comparison never depend on client attachment order.
-            ...(request.attachments === undefined
-              ? {}
-              : {
-                  attachments: [...request.attachments].sort((a, b) =>
-                    a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0,
-                  ),
-                }),
-          }
-        : request;
-
   if (!boss) {
     throw new ApiError(
       503,
@@ -303,126 +504,20 @@ export async function createRun(
       "Job backend is not available; try again later.",
     );
   }
-  return withPrincipal(repo.db, principal, async (tx) => {
-    await lockAccountForAdmission(tx, principal);
-    const existing = await tx
-      .select()
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.idempotencyKey, idempotencyKey),
-          eq(agentRuns.ownerId, principal.id),
-        ),
-      )
-      .limit(1);
-    if (existing[0]) {
-      const run = existing[0] as RunRow;
-      assertMatchingIdempotencyRequest(run, normalizedRequest);
-      return { run, created: false };
-    }
-
-    await assertRunBudget(tx, principal, maxActiveRunsPerOwner);
-    await assertSubmissionRate(tx, principal, maxSubmissionsPerMinute);
-    await assertGlobalQueueBudget(tx, maxGlobalQueuedRuns);
-
-    const id = randomUUID();
-    // P2.0-D1: every newly admitted PERSONALIZED run (contextual ask —
-    // standalone or conversation turn — and document generation) binds the
-    // coherent USER.md/SOUL.md snapshot of this admission transaction, inside
-    // the same transaction as the run row and the pg-boss publish, so the
-    // binding, the run and the job commit atomically and a failure rolls all
-    // three back. The binding is derived from the trusted run type, not from
-    // caller discipline: diagnostic runs never carry one and stay
-    // non-personalized. Only the insert path binds — an idempotent replay
-    // returns the original run with its original binding.
-    // P2.0-D3: contextual ask turns are admitted with binding version 4,
-    // which additionally pins the workspace-mutation capability fingerprint
-    // (the native propose_workspace_update tool). Document generation stays
-    // read-only (v3) with respect to the intellectual workspace.
-    const personalContext =
-      normalizedRequest.runType === "diagnostic"
-        ? undefined
-        : await bindPersonalContextTx(
-            tx,
-            principal.id,
-            await readTaskSkill(normalizedRequest.runType),
-            workspaceReadCapabilitySha256,
-            normalizedRequest.runType === "contextual_ask"
-              ? workspaceMutationCapabilitySha256
-              : undefined,
-          );
-    const inserted = await tx
-      .insert(agentRuns)
-      .values({
-        id,
-        ownerId: principal.id,
-        runType: normalizedRequest.runType,
-        status: "queued",
-        idempotencyKey,
-        request:
-          normalizedRequest.runType === "document_generation"
-            ? {
-                idempotencyKey,
-                prompt: normalizedRequest.prompt,
-                ...(personalContext === undefined ? {} : { personalContext }),
-              }
-            : normalizedRequest.runType === "contextual_ask"
-              ? {
-                  idempotencyKey,
-                  documentId: normalizedRequest.documentId,
-                  revisionId: normalizedRequest.revisionId,
-                  blockId: normalizedRequest.blockId,
-                  question: normalizedRequest.question,
-                  ...(normalizedRequest.conversationId === undefined
-                    ? {}
-                    : { conversationId: normalizedRequest.conversationId }),
-                  ...(normalizedRequest.attachments === undefined
-                    ? {}
-                    : { attachments: normalizedRequest.attachments }),
-                  ...(personalContext === undefined ? {} : { personalContext }),
-                }
-              : { idempotencyKey },
-      })
-      .onConflictDoNothing({
-        target: [agentRuns.ownerId, agentRuns.idempotencyKey],
-      })
-      .returning();
-    if (inserted[0]) {
-      // Runs after the run insert so dependent rows (ask anchor) can reference
-      // it; still inside the admission transaction, so a throw rolls back both.
-      if (admit) await admit(tx, id);
-      const jobId = await boss.send(
-        DIAGNOSTIC_QUEUE,
-        { runId: id },
-        { db: fromDrizzle(tx, sql), ...diagnosticSendOptions(maxRunSeconds) },
-      );
-      await tx.execute(
-        sql`UPDATE app.agent_runs SET
-              job_id = ${String(jobId)},
-              deadline_at = now() + ${Math.max(1, Math.trunc(maxRunSeconds))} * interval '1 second',
-              updated_at = now()
-            WHERE id = ${id}`,
-      );
-      await tx
-        .insert(runOwnership)
-        .values({ runId: id, ownerId: principal.id })
-        .onConflictDoNothing();
-      return { run: inserted[0] as RunRow, created: true };
-    }
-    const raced = await tx
-      .select()
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.idempotencyKey, idempotencyKey),
-          eq(agentRuns.ownerId, principal.id),
-        ),
-      )
-      .limit(1);
-    const run = raced[0] as RunRow;
-    assertMatchingIdempotencyRequest(run, normalizedRequest);
-    return { run, created: false };
-  });
+  return withPrincipal(repo.db, principal, async (tx) =>
+    createRunTx(
+      tx,
+      boss,
+      principal,
+      idempotencyKey,
+      maxRunSeconds,
+      maxActiveRunsPerOwner,
+      maxGlobalQueuedRuns,
+      maxSubmissionsPerMinute,
+      request,
+      admit,
+    ),
+  );
 }
 export function createDiagnosticRun(
   repo: RunRepo,
@@ -504,6 +599,61 @@ export async function getRun(
       .where(and(eq(agentRuns.id, runId), eq(agentRuns.ownerId, principal.id)))
       .limit(1);
     return (rows[0] as RunRow | undefined) ?? null;
+  });
+}
+
+/**
+ * P2.0-D4: run detail with the owner-scoped reflection block. The mutation
+ * outcome is derived from the run's staged proposal row: a succeeded
+ * reflection run with a `published` row is "published", a `rejected` row is
+ * "rejected", and no row is a successful "no_change". Non-terminal runs
+ * carry a null outcome. Only reflection runs carry the block at all.
+ */
+export async function getRunDetail(
+  repo: RunRepo,
+  principal: Principal,
+  runId: string,
+): Promise<{ run: RunRow; reflection: RunDetailReflection | null } | null> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const rows = await tx
+      .select()
+      .from(agentRuns)
+      .where(and(eq(agentRuns.id, runId), eq(agentRuns.ownerId, principal.id)))
+      .limit(1);
+    const run = rows[0] as RunRow | undefined;
+    if (!run || run.runType !== "reflection") {
+      return run ? { run, reflection: null } : null;
+    }
+    const payload = run.request as { reflection?: ReflectionRequest };
+    const reflectionRequest = payload.reflection;
+    if (!reflectionRequest) return { run, reflection: null };
+    let mutationOutcome: ReflectionOutcome | null = null;
+    if (run.status === "succeeded") {
+      // Authoritative outcome (R7): a published plan wins over earlier
+      // rejected attempts of the same run; otherwise the latest proposal.
+      const proposal = await tx.execute(sql`
+        SELECT status FROM app.workspace_mutation_proposals
+        WHERE run_id = ${runId} AND owner_id = ${principal.id}
+        ORDER BY (status = 'published') DESC, created_at DESC, task_id DESC
+        LIMIT 1
+      `);
+      const status = proposal.rows[0]?.["status"];
+      mutationOutcome =
+        status === "published"
+          ? "published"
+          : status === "rejected"
+            ? "rejected"
+            : "no_change";
+    }
+    return {
+      run,
+      reflection: {
+        sourceRunIds: reflectionRequest.sourceRunIds,
+        kind: reflectionRequest.kind,
+        rootRunId: reflectionRequest.rootRunId,
+        mutationOutcome,
+      },
+    };
   });
 }
 
