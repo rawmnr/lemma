@@ -147,29 +147,37 @@ const SECRET_CONTEXT = providerSecretContext;
  * P2.0-D4 review (R10): on redelivery the recovered native submission is
  * authoritative — the rebuilt source-context envelope must be byte-identical
  * to it. R13: legitimate ABSENCE is distinguished from UNREADABLE or INVALID
- * existing native input. Absent means no native database file exists yet, no
- * submission is recorded, or the input submission is still queued (admitted
- * but not placed in the transcript, so no native input text exists) — the
- * pre-input recovery semantics are preserved. Anything else about an EXISTING
- * database or submission — open/read/scan errors, a non-input record under
- * this request id, or a placed submission whose user text cannot be
- * extracted — throws, so an existing submission is never recovered without
- * validating its admitted context.
+ * existing native input. Absent means the native database file does not
+ * exist (ENOENT only — any other filesystem error propagates), no submission
+ * is recorded, or the input submission is still queued (admitted but not
+ * placed in the transcript, so no native input text exists) — the pre-input
+ * recovery semantics are preserved. Anything else about an EXISTING database
+ * or submission — open/read/scan errors, a non-input record under this
+ * request id, an entry-less submission in a non-queued lifecycle state, or a
+ * placed submission whose user text cannot be extracted — throws, so an
+ * existing submission is never recovered without validating its admitted
+ * context.
  */
-type AdmittedNativeInput =
+export type AdmittedNativeInput =
   | { readonly kind: "absent" }
   | { readonly kind: "input"; readonly text: string };
 
-async function readAdmittedNativeInput(
+export async function readAdmittedNativeInput(
   databasePath: string,
   runId: string,
 ): Promise<AdmittedNativeInput> {
-  // Legitimate absence: the run's native database does not exist yet, so no
-  // submission was ever admitted.
+  // Legitimate absence: the run's native database file does not exist yet
+  // (ENOENT), so no submission was ever admitted. R13 final hardening: ONLY
+  // ENOENT is absence — any other filesystem error (EACCES, EPERM, EIO,
+  // ENOTDIR, ELOOP, …) on an existing path is NOT absence and propagates to
+  // the caller's fail-closed NATIVE_INPUT_INVALID path.
   try {
     await access(databasePath);
-  } catch {
-    return { kind: "absent" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "absent" };
+    }
+    throw error;
   }
   // R13: an EXISTING database must be readable. Any open/read/scan error is
   // NOT absence — it fails closed (the error propagates to the caller).
@@ -185,9 +193,13 @@ async function readAdmittedNativeInput(
     // id on the root conversation; any other existing record is invalid.
     if (submission.type !== "input") throw new Error("NATIVE_INPUT_INVALID");
     if (submission.entry === undefined) {
-      // Admitted but not yet placed in the transcript: no native input text
-      // exists yet — legitimate pre-input absence.
-      return { kind: "absent" };
+      // R13 final hardening: an entry-less submission is pre-input absence
+      // ONLY when its lifecycle state genuinely permits it — a still-queued
+      // input (admitted, not yet placed in the transcript, so no native
+      // input text exists). Any other entry-less state (e.g. terminal
+      // "unanswered") is invalid existing native input and fails closed.
+      if (submission.status === "queued") return { kind: "absent" };
+      throw new Error("NATIVE_INPUT_INVALID");
     }
     let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
     do {

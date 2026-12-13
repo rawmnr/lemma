@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -31,6 +31,7 @@ import {
 import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
+  readAdmittedNativeInput,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
 import { reconcileRuns, type ReconcileContext } from "../worker/reconcile.js";
@@ -3612,5 +3613,230 @@ describe.skipIf(!superUrl)(
       expect(secondRows.every((r) => r.state === "admitted")).toBe(true);
       expect(sources.every((s) => !newer.includes(s))).toBe(true);
     });
+
+    // -------------------------------------------------------------------------
+    // Maintainer re-review — final R13 micro-fix: ENOENT-only absence and
+    // lifecycle-state-gated pre-input absence
+    // -------------------------------------------------------------------------
+
+    it("R13-final: native-input reader — only ENOENT is absent; queued entry-less is absent; unanswered entry-less throws; a placed input returns its admitted text", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "lemma-d4-r13f-"));
+      try {
+        const runId = randomUUID();
+        // 1. No file at all (ENOENT) → legitimate absence.
+        const missingPath = join(dir, `${runId}.sqlite`);
+        await expect(
+          readAdmittedNativeInput(missingPath, runId),
+        ).resolves.toEqual({ kind: "absent" });
+
+        // 2. Valid but empty database, no submission → absence.
+        const dbPath = join(dir, `${runId}.sqlite`);
+        const storage = await openNodeSqliteStorage(dbPath);
+        await storage.close(BACKGROUND_CONTEXT);
+        await expect(readAdmittedNativeInput(dbPath, runId)).resolves.toEqual({
+          kind: "absent",
+        });
+
+        const sqlite = new DatabaseSync(dbPath);
+        // 3. Queued input without entry — the lifecycle state genuinely
+        // permits pre-input absence.
+        sqlite
+          .prepare(
+            "INSERT INTO submissions (conversation_id, request_id, status, record) VALUES (1, ?, 'queued', ?)",
+          )
+          .run(
+            runId,
+            JSON.stringify({
+              id: 1,
+              conversationId: 1,
+              requestId: runId,
+              type: "input",
+              status: "queued",
+            }),
+          );
+        await expect(readAdmittedNativeInput(dbPath, runId)).resolves.toEqual({
+          kind: "absent",
+        });
+
+        // 4. Unanswered input without entry — NOT pre-input absence → throws.
+        sqlite
+          .prepare(
+            "UPDATE submissions SET status = 'unanswered', record = ? WHERE request_id = ?",
+          )
+          .run(
+            JSON.stringify({
+              id: 1,
+              conversationId: 1,
+              requestId: runId,
+              type: "input",
+              status: "unanswered",
+              reason: "terminal",
+            }),
+            runId,
+          );
+        await expect(readAdmittedNativeInput(dbPath, runId)).rejects.toThrow(
+          "NATIVE_INPUT_INVALID",
+        );
+
+        // 5. Done input with a placed user entry → returns the admitted text.
+        sqlite
+          .prepare("INSERT INTO conversations (id, record) VALUES (1, ?)")
+          .run(JSON.stringify({ id: 1 }));
+        sqlite
+          .prepare(
+            "INSERT INTO entries (id, conversation_id, commit_seq, record) VALUES (1, 1, 1, ?)",
+          )
+          .run(
+            JSON.stringify({
+              id: 1,
+              conversationId: 1,
+              kind: "pi.user",
+              model: [{ role: "user", content: "admitted envelope text" }],
+            }),
+          );
+        sqlite
+          .prepare(
+            "INSERT INTO entries (id, conversation_id, commit_seq, record) VALUES (2, 1, 2, ?)",
+          )
+          .run(
+            JSON.stringify({
+              id: 2,
+              conversationId: 1,
+              kind: "pi.assistant",
+              model: [
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "answer" }],
+                },
+              ],
+            }),
+          );
+        sqlite
+          .prepare(
+            "UPDATE submissions SET status = 'done', record = ? WHERE request_id = ?",
+          )
+          .run(
+            JSON.stringify({
+              id: 1,
+              conversationId: 1,
+              requestId: runId,
+              type: "input",
+              status: "done",
+              entry: 1,
+              answer: 2,
+            }),
+            runId,
+          );
+        await expect(readAdmittedNativeInput(dbPath, runId)).resolves.toEqual({
+          kind: "input",
+          text: "admitted envelope text",
+        });
+        sqlite.close();
+
+        // 6. An existing but unreadable (garbage) file → throws, never absent.
+        const garbagePath = join(dir, "garbage.sqlite");
+        await writeFile(garbagePath, Buffer.from("not a sqlite database"));
+        await expect(
+          readAdmittedNativeInput(garbagePath, runId),
+        ).rejects.toThrow();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("R13-final: an entry-less UNANSWERED submission fails closed end-to-end (NATIVE_INPUT_INVALID), batch reserved", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      // Existing valid native database with a terminal entry-less input
+      // submission under the run's request id.
+      const dbPath = join(workerCtx.piDurableDir, `${runId}.sqlite`);
+      const storage = await openNodeSqliteStorage(dbPath);
+      await storage.close(BACKGROUND_CONTEXT);
+      const sqlite = new DatabaseSync(dbPath);
+      sqlite
+        .prepare(
+          "INSERT INTO submissions (conversation_id, request_id, status, record) VALUES (1, ?, 'unanswered', ?)",
+        )
+        .run(
+          runId,
+          JSON.stringify({
+            id: 1,
+            conversationId: 1,
+            requestId: runId,
+            type: "input",
+            status: "unanswered",
+            reason: "terminal without entry",
+          }),
+        );
+      sqlite.close();
+      const requestsBefore = fake.bodies().length;
+      await handleOwn(runId);
+      expect(fake.bodies().length).toBe(requestsBefore);
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("failed");
+      expect(run.error_code).toBe("NATIVE_INPUT_INVALID");
+      expect((await counts(owner)).processed).toBe(0);
+      expect(
+        (await reflectionRowsOf(owner, runId)).every(
+          (r) => r.state === "failed",
+        ),
+      ).toBe(true);
+      await asSuper(
+        `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE owner_id = '${owner}' AND run_type = 'reflection'`,
+      );
+      expect((await admit(owner)).status).toBe("skipped");
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "R13-final: a non-ENOENT filesystem error on the native database path (EACCES) fails closed end-to-end",
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        // The native path exists inside a directory without search permission:
+        // access() fails with EACCES, not ENOENT (POSIX semantics; the worker
+        // runs on Linux in production and CI).
+        const lockedDir = join(
+          workerCtx.piDurableDir,
+          `locked-${randomUUID().slice(0, 8)}`,
+        );
+        await mkdir(lockedDir);
+        await chmod(lockedDir, 0);
+        const savedDir = workerCtx.piDurableDir;
+        workerCtx.piDurableDir = lockedDir;
+        try {
+          const requestsBefore = fake.bodies().length;
+          await handleOwn(runId);
+          // EACCES is NOT legitimate absence — fail closed before inference.
+          expect(fake.bodies().length).toBe(requestsBefore);
+          const run = await readRun(runId, owner);
+          expect(run.status).toBe("failed");
+          expect(run.error_code).toBe("NATIVE_INPUT_INVALID");
+          expect((await counts(owner)).processed).toBe(0);
+          expect(
+            (await reflectionRowsOf(owner, runId)).every(
+              (r) => r.state === "failed",
+            ),
+          ).toBe(true);
+        } finally {
+          workerCtx.piDurableDir = savedDir;
+          await chmod(lockedDir, 0o755);
+          await rm(lockedDir, { recursive: true, force: true });
+        }
+      },
+    );
   },
 );
