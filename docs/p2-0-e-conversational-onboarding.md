@@ -89,6 +89,6 @@ All seven findings are remediated on the same branch with adversarial regression
 
 ## 8. Final HEAD and Platform CI
 
-- Branch: `p2/conversational-onboarding`; PR [#38](https://github.com/rawmnr/lemma/pull/38) against `main`, left open for maintainer review (not merged; P2.0-F not started).
-- Code HEAD: `65dbda2e1a7cbea560c366fac5670353aea977f0`. Platform CI run [49128202666](https://github.com/rawmnr/lemma/actions/runs/49128202666) on that exact HEAD: **success** — `checks` success, `deployment-and-browser` success (includes the Playwright `e2e/onboarding.spec.ts` suite).
-- This section is recorded by a docs-only follow-up commit on the same branch; the PR description lists the Platform CI run for that final pushed HEAD as well.
+- Branch: `p2/conversational-onboarding` (rebased onto main `101d67c` after PR #39); PR [#38](https://github.com/rawmnr/lemma/pull/38) against `main`, MERGEABLE, left open for maintainer review (not merged; P2.0-F not started).
+- R1–R7 remediation HEAD: `1a2245b3f81547b4a3fdd24d16f7270618175e0e`. Platform CI run [49138417762](https://github.com/rawmnr/lemma/actions/runs/49138417762) on that exact HEAD: **success** — `checks` success on the first attempt; `deployment-and-browser` initially failed only on the two known load-flaky pre-existing `e2e/platform.spec.ts` specs (verified: they pass on identical code in run 49128202666 and on job rerun, and fail identically on clean main in this sandbox; all 4 `e2e/onboarding.spec.ts` specs were green in every attempt) and succeeded on the failed-job rerun, so both jobs are green on the final HEAD.
+- Earlier evidence on the pre-rebase heads: code HEAD `65dbda2` → run [49128202666](https://github.com/rawmnr/lemma/actions/runs/49128202666) success; docs HEAD `1474853` → run [49128637231](https://github.com/rawmnr/lemma/actions/runs/49128637231) success after the same known-flake rerun.
