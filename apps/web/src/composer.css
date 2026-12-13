@@ -1,0 +1,51 @@
+.learning-composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  padding: 7px;
+  border: 1px solid var(--rule, #727272);
+  background: var(--paper, #fff);
+}
+.learning-composer textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-block-size: 48px;
+  max-block-size: 12rem;
+  field-sizing: content;
+  resize: none;
+  overflow: auto;
+  border: 0;
+  padding: 12px;
+  color: var(--ink, #171717);
+  background: transparent;
+  font: inherit;
+  line-height: 1.5rem;
+}
+.learning-composer textarea::placeholder {
+  color: var(--ink-muted, #515151);
+}
+.learning-composer button[type="submit"] {
+  min-height: 48px;
+  min-width: 48px;
+  color: var(--paper, #fff);
+  background: var(--ink, #171717);
+}
+.learning-composer button[type="submit"]:disabled {
+  color: var(--ink-muted, #515151);
+  background: var(--wash, #f4f4f4);
+  border-color: var(--rule, #727272);
+}
+.learning-composer :focus-visible {
+  outline: 2px solid var(--ink, #171717);
+  outline-offset: 2px;
+}
+.first-send-recovery {
+  margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.first-send-recovery blockquote {
+  margin-inline: 0;
+  white-space: pre-wrap;
+}

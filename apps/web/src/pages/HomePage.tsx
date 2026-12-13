@@ -1,193 +1,321 @@
-import { useEffect, useState } from "react";
-import type { OnboardingState } from "@lemma/contracts";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, askApi, graphApi, onboardingApi } from "../api";
 import { useAuth } from "../auth";
-import { onboardingApi } from "../api";
-import {
-  listDownloads,
-  readLastOpenedLesson,
-  type LastOpenedLesson,
-  type OfflineEntry,
-} from "../offline";
-import { navigate } from "../router";
-import { Card, ErrorBox } from "../ui";
+import { formatDate } from "../format";
+import { NewLearningComposer } from "../learningSession";
+import { listDownloads, readLastOpenedLesson } from "../offline";
+import { getRouteVisit, navigate } from "../router";
+import { ErrorBox } from "../ui";
 
-export function HomePage() {
-  const { me, offline } = useAuth();
-  const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
-  const [downloadsError, setDownloadsError] = useState("");
-  const [lastLesson, setLastLesson] = useState<LastOpenedLesson | null>(null);
-  const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
+const loadDomains = () => graphApi.listDomains({ limit: 3 });
 
+function useHomeRead<T>(load: () => Promise<T>, enabled: boolean) {
+  const { isCurrentSession, sessionEpoch, revalidateLostSession } = useAuth();
+  const [data, setData] = useState<T>();
+  const [failed, setFailed] = useState(false);
+  const [version, setVersion] = useState(0);
   useEffect(() => {
-    let cancelled = false;
-    if (!me) return;
-    setDownloadsError("");
-    try {
-      setLastLesson(readLastOpenedLesson(me.id));
-    } catch (err) {
-      setLastLesson(null);
-      setDownloadsError(
-        err instanceof Error ? err.message : "Failed to read recent lesson",
-      );
-    }
-    listDownloads(me.id)
-      .then((entries) => {
-        if (!cancelled) setDownloads(entries);
+    if (!enabled) return;
+    let live = true;
+    setFailed(false);
+    void load()
+      .then((value) => {
+        if (live) setData(value);
       })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setDownloads([]);
-          setDownloadsError(
-            err instanceof Error ? err.message : "Failed to list downloads",
-          );
-        }
-      });
-    onboardingApi
-      .get()
-      .then((state) => {
-        if (!cancelled) setOnboarding(state);
-      })
-      .catch(() => {
-        if (!cancelled) setOnboarding(null);
+      .catch((error: unknown) => {
+        if (!live || !isCurrentSession(sessionEpoch)) return;
+        if (error instanceof ApiError && error.status === 401)
+          revalidateLostSession();
+        else setFailed(true);
       });
     return () => {
-      cancelled = true;
+      live = false;
     };
-  }, [me]);
+  }, [
+    enabled,
+    load,
+    version,
+    isCurrentSession,
+    sessionEpoch,
+    revalidateLostSession,
+  ]);
+  return {
+    data,
+    setData,
+    failed,
+    retry: () => setVersion((previous) => previous + 1),
+  };
+}
 
+function ReadNotice({
+  name,
+  read,
+}: {
+  name: string;
+  read: { data: unknown; failed: boolean; retry: () => void };
+}) {
+  if (read.failed)
+    return (
+      <div className="actions">
+        <ErrorBox
+          message={`Could not load ${name}.${read.data === undefined ? "" : " Showing the last loaded data."}`}
+        />
+        <button className="secondary" type="button" onClick={read.retry}>
+          Retry {name}
+        </button>
+      </div>
+    );
+  return read.data === undefined ? <p role="status">Loading {name}…</p> : null;
+}
+
+export function HomePage() {
+  const {
+    me,
+    workspaceOffline: offline,
+    isCurrentSession,
+    sessionEpoch,
+    revalidateLostSession,
+  } = useAuth();
+  const ownerId = me?.id ?? "";
+  const loadDownloads = useCallback(() => listDownloads(ownerId), [ownerId]);
+  const loadLastLesson = useCallback(
+    async () => readLastOpenedLesson(ownerId),
+    [ownerId],
+  );
+  const downloads = useHomeRead(loadDownloads, !!me);
+  const lastLesson = useHomeRead(loadLastLesson, !!me);
+  const onboarding = useHomeRead(onboardingApi.get, !offline);
+  const conversations = useHomeRead(askApi.globalConversations, !offline);
+  const domains = useHomeRead(loadDomains, !offline);
+  const onboardingLatch = useRef(false);
+  const [onboardingBusy, setOnboardingBusy] = useState(false);
+  const [onboardingError, setOnboardingError] = useState("");
   if (!me) return null;
 
-  // Onboarding is only offered while it is not finished; returning learners
-  // (completed/skipped) are never prompted again.
-  const showOnboarding =
-    onboarding !== null &&
-    onboarding.status !== "completed" &&
-    onboarding.status !== "skipped";
+  const saved = lastLesson.data;
+  const downloaded =
+    saved && downloads.data?.some((entry) => entry.docId === saved.docId);
+  const reading = saved && (!offline || downloaded) ? saved : undefined;
+  const conversation = conversations.data?.[0];
+  const state = onboarding.data;
+  const optionalOnboarding =
+    state?.status === "not_started" || state?.status === "active";
 
-  const canResumeOffline =
-    !offline ||
-    (lastLesson !== null &&
-      downloads !== null &&
-      downloads.some((entry) => entry.docId === lastLesson.docId));
+  async function changeOnboarding(action: "start" | "skip") {
+    if (
+      offline ||
+      !navigator.onLine ||
+      onboardingLatch.current ||
+      !isCurrentSession(sessionEpoch)
+    )
+      return;
+    onboardingLatch.current = true;
+    setOnboardingBusy(true);
+    setOnboardingError("");
+    const visit = getRouteVisit();
+    const current = () =>
+      isCurrentSession(sessionEpoch) && getRouteVisit() === visit;
+    try {
+      if (action === "skip") {
+        const result = await onboardingApi.skip();
+        if (current()) onboarding.setData(result);
+      } else {
+        const result = await onboardingApi.start();
+        if (current()) {
+          onboarding.setData(result.state);
+          navigate(`/agent/${encodeURIComponent(result.conversation.id)}`);
+        }
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiError && error.status === 401)
+        revalidateLostSession();
+      else
+        setOnboardingError(
+          error instanceof Error
+            ? error.message
+            : "Could not update onboarding.",
+        );
+    } finally {
+      onboardingLatch.current = false;
+      if (current()) setOnboardingBusy(false);
+    }
+  }
+
+  const resumeReading = reading && (
+    <section className="editorial-section">
+      <h2>{offline ? "Continue reading" : "Resume reading"}</h2>
+      <a
+        className="row-link editorial-row"
+        href={`#/documents/${encodeURIComponent(reading.docId)}`}
+      >
+        <span className="row-main">
+          <strong>{reading.title}</strong>
+          <span className="muted small">
+            {offline
+              ? "Available offline"
+              : `Last opened ${formatDate(reading.openedAt)}`}
+          </span>
+        </span>
+      </a>
+    </section>
+  );
+  const deviceDownloads = (
+    <section className="editorial-section" aria-labelledby="home-downloads">
+      <h2 id="home-downloads">Downloaded lessons</h2>
+      <ReadNotice name="downloads" read={downloads} />
+      {downloads.data?.length === 0 && (
+        <p>No lessons downloaded on this device.</p>
+      )}
+      {downloads.data && downloads.data.length > 0 && (
+        <ul className="list">
+          {downloads.data.map((entry) => (
+            <li key={entry.docId}>
+              <a
+                className="row-link editorial-row"
+                href={`#/documents/${encodeURIComponent(entry.docId)}`}
+              >
+                <span className="row-main">
+                  <strong>{entry.title}</strong>
+                  <span className="muted small">Available offline</span>
+                </span>
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+
+  if (offline)
+    return (
+      <div className="stack">
+        <div>
+          <p className="eyebrow">Learning journal</p>
+          <h1 className="editorial-title">Home</h1>
+          <p className="lede">
+            Continue with a lesson downloaded on this device.
+          </p>
+        </div>
+        <p className="offline-banner" role="status">
+          Offline — downloaded lessons are available. Atlas, conversations, and
+          online learning need a connection.
+        </p>
+        {resumeReading}
+        <ReadNotice name="saved reading position" read={lastLesson} />
+        {deviceDownloads}
+      </div>
+    );
 
   return (
-    <div className="stack">
-      {showOnboarding && (
-        <Card title="Welcome to LEMMA">
-          <p className="lede">
-            {onboarding!.status === "active"
-              ? "Your onboarding conversation is in progress — pick up where you left off, or start learning right away."
-              : "A short, optional conversation helps LEMMA learn about you. You can skip it and start exploring immediately."}
-          </p>
-          <div className="actions">
-            <button
-              onClick={() => navigate("/agent")}
-              data-testid="home-onboarding"
-            >
-              {onboarding!.status === "active"
-                ? "Resume onboarding"
-                : "Get started"}
-            </button>
-            <button className="secondary" onClick={() => navigate("/agent")}>
-              Start learning
-            </button>
-          </div>
-        </Card>
-      )}
-      {lastLesson && canResumeOffline && (
-        <Card title="Continue reading">
-          <p className="lede">{lastLesson.title}</p>
-          <p className="muted small">
-            Last opened {lastLesson.openedAt.slice(0, 10)} · revision{" "}
-            {lastLesson.revisionId.slice(0, 8)}
-          </p>
-          <div className="actions">
-            <button onClick={() => navigate(`/documents/${lastLesson.docId}`)}>
-              Resume reading
-            </button>
-            <button
-              className="secondary"
-              onClick={() => navigate("/documents")}
-            >
-              Open library
-            </button>
-          </div>
-        </Card>
-      )}
-      <Card title={`Welcome, ${me.name}`}>
-        <p className="lede">
-          A quiet place to learn, think, and return to what matters. Run a
-          diagnostic to check your current understanding.
-        </p>
-        <div className="actions">
-          <button onClick={() => navigate("/diagnose")} disabled={offline}>
-            New diagnostic
-          </button>
-          <button className="secondary" onClick={() => navigate("/history")}>
-            Run history
-          </button>
-        </div>
-      </Card>
-
-      <Card
-        title="Downloaded lessons"
-        actions={
-          <span className="muted small">
-            {downloads ? `${downloads.length} offline` : ""}
-          </span>
-        }
-      >
-        <ErrorBox message={downloadsError} />
-        {offline && (
-          <p className="offline-banner" role="status">
-            Offline mode — only downloaded lessons are available.
-          </p>
-        )}
-        {downloads === null ? (
-          <p className="muted">Checking downloads…</p>
-        ) : downloads.length === 0 ? (
-          <p className="muted">
-            Nothing downloaded yet — open a lesson in the library and choose
-            “Download for offline”.
-          </p>
-        ) : (
-          <ul className="list">
-            {downloads.map((entry) => (
-              <li key={entry.docId}>
-                <button
-                  className="row-link"
-                  onClick={() => navigate(`/documents/${entry.docId}`)}
-                >
-                  <span className="row-main">
-                    <span>{entry.title}</span>
-                    <span className="muted small">
-                      Downloaded {entry.downloadedAt.slice(0, 10)} · revision{" "}
-                      {entry.revisionId.slice(0, 8)}
-                    </span>
+    <div className="editorial-home stack">
+      <div>
+        <h1 className="editorial-title hero-title">
+          What would you like to understand?
+        </h1>
+        <NewLearningComposer origin="home" />
+      </div>
+      <div className="home-continuity">
+        {resumeReading}
+        <ReadNotice name="saved reading position" read={lastLesson} />
+        {(conversation ||
+          conversations.failed ||
+          conversations.data === undefined) && (
+          <section className="editorial-section">
+            <h2>Resume a conversation</h2>
+            <ReadNotice name="conversations" read={conversations} />
+            {conversation && (
+              <a
+                className="row-link editorial-row"
+                href={`#/agent/${encodeURIComponent(conversation.id)}`}
+              >
+                <span className="row-main">
+                  <strong>
+                    {conversation.intent === "onboarding"
+                      ? "Onboarding conversation"
+                      : "Learning conversation"}
+                  </strong>
+                  <span className="muted small">
+                    Updated {formatDate(conversation.updatedAt)}
                   </span>
-                </button>
-              </li>
-            ))}
-          </ul>
+                </span>
+              </a>
+            )}
+          </section>
         )}
-      </Card>
-
-      <Card title="Profile">
-        <dl className="kv">
-          <div>
-            <dt>Name</dt>
-            <dd>{me.name}</dd>
-          </div>
-          <div>
-            <dt>Email</dt>
-            <dd>{me.email}</dd>
-          </div>
-          <div>
-            <dt>Role</dt>
-            <dd>{me.role}</dd>
-          </div>
-        </dl>
-      </Card>
+      </div>
+      {(optionalOnboarding || onboarding.failed || state === undefined) && (
+        <section className="editorial-section">
+          <h2>
+            Getting to know you <span className="muted small">· Optional</span>
+          </h2>
+          <ReadNotice name="onboarding" read={onboarding} />
+          <ErrorBox message={onboardingError} />
+          {optionalOnboarding && (
+            <>
+              <p>
+                Tell LEMMA how you like to learn, or start with your question
+                above.
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="home-onboarding"
+                  disabled={onboardingBusy}
+                  onClick={() => void changeOnboarding("start")}
+                >
+                  {state.status === "active"
+                    ? "Resume onboarding"
+                    : "Start onboarding"}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={onboardingBusy}
+                  onClick={() => void changeOnboarding("skip")}
+                >
+                  Skip onboarding
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      )}
+      {(!domains.data || domains.data.domains.length > 0 || domains.failed) && (
+        <section className="editorial-section">
+          <h2>Open a domain</h2>
+          <ReadNotice name="domains" read={domains} />
+          {domains.data && (
+            <ul className="list">
+              {domains.data.domains.map((domain) => (
+                <li key={domain.id}>
+                  <a
+                    className="row-link editorial-row"
+                    href={`#/atlas/domains/${encodeURIComponent(domain.id)}`}
+                  >
+                    <span className="row-main">
+                      <strong>{domain.name}</strong>
+                      {domain.description && (
+                        <span className="muted small">
+                          {domain.description}
+                        </span>
+                      )}
+                    </span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+          {domains.data?.nextAfter && (
+            <a className="row-link editorial-row" href="#/atlas">
+              Open Atlas
+            </a>
+          )}
+        </section>
+      )}
+      {(downloads.failed || (downloads.data?.length ?? 0) > 0) &&
+        deviceDownloads}
     </div>
   );
 }

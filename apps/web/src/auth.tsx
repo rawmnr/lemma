@@ -64,8 +64,14 @@ interface AuthContextValue {
   loading: boolean;
   /** True when the session was restored offline from the last account. */
   offline: boolean;
+  /** Browser or session connectivity for screens that require live reads. */
+  workspaceOffline: boolean;
   /** Visible session verification or sign-out error, if any. */
   sessionError: string;
+  /** In-memory identity of this authenticated visit, not the account ID. */
+  sessionEpoch: number;
+  isCurrentSession: (epoch: number) => boolean;
+  revalidateLostSession: () => void;
   /** Sign in via Better Auth email provider, then load the profile. */
   signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -77,7 +83,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
+  const [disconnected, setDisconnected] = useState(() => !navigator.onLine);
   const [sessionError, setSessionError] = useState("");
+  const [sessionEpoch, setSessionEpoch] = useState(0);
+  const epochRef = useRef(0);
+  const endingSession = useRef(false);
+  const invalidateSession = useCallback(() => {
+    setSessionEpoch(++epochRef.current);
+  }, []);
+  const isCurrentSession = useCallback(
+    (epoch: number) => !endingSession.current && epoch === epochRef.current,
+    [],
+  );
   const meRef = useRef<Me | null>(null);
   // Monotonic sequence so a stale concurrent loadMe response can never
   // overwrite the result of a newer one.
@@ -87,6 +104,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [me]);
 
   const loadMe = useCallback(async (): Promise<Me | null> => {
+    if (endingSession.current) return meRef.current;
     const seq = ++loadSeq.current;
     const stale = () => seq !== loadSeq.current;
     try {
@@ -102,6 +120,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // accounts must drop the previous account's private cache first.
       const persisted = readLastAccount();
       if (persisted && persisted.id !== profile.id) {
+        invalidateSession();
+        setMe(null);
         await clearOfflineData();
         sendLogout(persisted.id); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
         if (stale()) return meRef.current;
@@ -118,6 +138,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // and the persisted identity so it cannot be restored offline.
         const revokedAccountId =
           readLastAccount()?.id ?? meRef.current?.id ?? null;
+        invalidateSession();
+        setMe(null);
         await clearOfflineData();
         sendLogout(revokedAccountId);
         if (stale()) return meRef.current;
@@ -159,7 +181,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // state; the next reconnect/resume revalidates again.
       return meRef.current;
     }
-  }, []);
+  }, [invalidateSession]);
+
+  const revalidateLostSession = useCallback(() => {
+    invalidateSession();
+    setMe(null);
+    void loadMe();
+  }, [invalidateSession, loadMe]);
 
   useEffect(() => {
     let cancelled = false;
@@ -191,11 +219,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const onVisible = () => {
       if (document.visibilityState === "visible") revalidate();
     };
-    window.addEventListener("online", revalidate);
+    // Do not change the reader's session mode on a live network event: its
+    // loaded lesson remains usable in memory with online actions disabled.
+    const onOffline = () => setDisconnected(true);
+    const onOnline = () => {
+      setDisconnected(false);
+      revalidate();
+    };
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
     window.addEventListener("pageshow", revalidate);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
-      window.removeEventListener("online", revalidate);
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
       window.removeEventListener("pageshow", revalidate);
       document.removeEventListener("visibilitychange", onVisible);
     };
@@ -213,44 +250,74 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    if (endingSession.current) return;
+    endingSession.current = true;
+    ++loadSeq.current;
+    invalidateSession();
+    setLoading(true);
     setSessionError("");
     try {
-      await authApi.signOut();
-    } catch (err) {
-      if (!(err instanceof ApiError && err.status === 0)) {
-        const message =
+      try {
+        await authApi.signOut();
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 0)) {
+          setSessionError(
+            err instanceof Error
+              ? `Sign-out failed: ${err.message}`
+              : "Sign-out failed.",
+          );
+          return;
+        }
+        // A failed-network logout still clears the local identity.
+      }
+      const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
+      try {
+        await clearOfflineData();
+        sendLogout(signingOutId);
+        writeLastAccount(null);
+        writeLocalLogout(true);
+      } catch (err) {
+        setSessionError(
           err instanceof Error
-            ? `Sign-out failed: ${err.message}`
-            : "Sign-out failed.";
-        setSessionError(message);
+            ? `Failed to clear local session data: ${err.message}`
+            : "Failed to clear local session data.",
+        );
         return;
       }
-      // Offline logout: the network call is unreachable, so local cleanup
-      // still runs and the explicit local-logout marker prevents resurrection.
+      setMe(null);
+      setOffline(false);
+      navigate("/login");
+    } finally {
+      endingSession.current = false;
+      setLoading(false);
     }
-    // Await private cache cleanup before leaving the authenticated shell.
-    const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
-    try {
-      await clearOfflineData();
-      sendLogout(signingOutId); // explicit sign-out hides the scoped local ink (retained durably, never wiped)
-      writeLastAccount(null);
-      writeLocalLogout(true);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? `Failed to clear local session data: ${err.message}`
-          : "Failed to clear local session data.";
-      setSessionError(message);
-      return;
-    }
-    setMe(null);
-    setOffline(false);
-    navigate("/login");
-  }, []);
+  }, [invalidateSession]);
 
   const value = useMemo(
-    () => ({ me, loading, offline, sessionError, signIn, signOut }),
-    [me, loading, offline, sessionError, signIn, signOut],
+    () => ({
+      me,
+      loading,
+      offline,
+      workspaceOffline: offline || disconnected,
+      sessionError,
+      sessionEpoch,
+      isCurrentSession,
+      revalidateLostSession,
+      signIn,
+      signOut,
+    }),
+    [
+      me,
+      loading,
+      offline,
+      disconnected,
+      sessionError,
+      sessionEpoch,
+      isCurrentSession,
+      revalidateLostSession,
+      signIn,
+      signOut,
+    ],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

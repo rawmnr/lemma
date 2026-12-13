@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
 /**
- * P2.0-E Agent surface unit tests: the onboarding card reflects the explicit
- * state (never inferred), start/skip/complete drive the onboarding API, and a
- * global conversation turn submits with its intent (no document anchors).
+ * P2.0-E/F1 Agent surface unit tests: the onboarding card reflects the
+ * explicit state (never inferred), start/skip/complete drive the onboarding
+ * API, a global conversation turn submits with its intent (no document
+ * anchors), the active transcript associates each run status and action with
+ * its learner message, cancellation goes through the existing runs API for a
+ * known run, an explicit resend after terminal failure/cancellation is a new
+ * submission, and an intentional edit of an ambiguous send requires an
+ * explicit abandon warning. Standalone tests render without the auth or
+ * learning-session providers, so the shared new-state composer is absent here.
  */
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,11 +24,19 @@ if (
 }
 // jsdom does not implement scrollIntoView.
 Element.prototype.scrollIntoView = () => undefined;
+// The shared Composer grows its field with CSS.supports; make it inert in jsdom.
+if (typeof globalThis.CSS === "undefined") {
+  (globalThis as Record<string, unknown>)["CSS"] = { supports: () => false };
+} else {
+  const css = globalThis.CSS as { supports?: unknown };
+  if (typeof css.supports !== "function") css.supports = () => false;
+}
 
 const state = vi.hoisted(() => ({
   onboarding: { status: "not_started", conversationId: null as string | null },
   calls: [] as { method: string; path: string; body?: unknown }[],
   submitted: [] as Record<string, unknown>[],
+  cancelled: [] as string[],
   conversationId: "conv-onboarding-1",
   // R2/R6 seams: per-conversation detail impl, conversation list, submit impl.
   conversationList: null as unknown[] | null,
@@ -32,9 +46,11 @@ const state = vi.hoisted(() => ({
   restartCalls: 0,
 }));
 
-vi.mock("./api", () => ({
+vi.mock("./api", async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import("./api")>()).ApiError,
   isTerminal: (status: string) =>
     status === "succeeded" || status === "failed" || status === "cancelled",
+  isCancelable: (status: string) => status === "queued" || status === "running",
   onboardingApi: {
     get: async () => ({
       status: state.onboarding.status,
@@ -184,6 +200,22 @@ vi.mock("./api", () => ({
       errorCode: null,
       usage: null,
     }),
+    cancel: async (id: string) => {
+      state.cancelled.push(id);
+      return {
+        id,
+        status: "cancellation_requested",
+        runType: "contextual_ask",
+        createdAt: "2026-12-10T10:00:01.000Z",
+        providerName: null,
+        modelName: null,
+        startedAt: null,
+        completedAt: null,
+        result: null,
+        errorCode: null,
+        usage: null,
+      };
+    },
   },
 }));
 
@@ -204,6 +236,7 @@ afterEach(() => {
   container.remove();
   state.onboarding = { status: "not_started", conversationId: null };
   state.submitted = [];
+  state.cancelled = [];
   state.conversationList = null;
   state.detailImpl = null;
   state.submitImpl = null;
@@ -228,7 +261,7 @@ function byTestId(id: string): HTMLElement | null {
   return container.querySelector(`[data-testid="${id}"]`);
 }
 
-describe("P2.0-E AgentPage", () => {
+describe("P2.0-E/F1 AgentPage", () => {
   it("shows the onboarding card only while onboarding is unfinished", async () => {
     await renderPage(null);
     expect(byTestId("onboarding-start")).not.toBeNull();
@@ -316,7 +349,7 @@ describe("P2.0-E AgentPage", () => {
     });
   }
 
-  it("R2: a retry after a lost response reuses the same idempotency key; a new message gets a new one", async () => {
+  it("R2: a lost response reuses its key; a new turn after confirmed admission gets a fresh key", async () => {
     state.onboarding = {
       status: "active",
       conversationId: state.conversationId,
@@ -355,9 +388,10 @@ describe("P2.0-E AgentPage", () => {
       state.submitted[0]!["idempotencyKey"],
     );
 
-    // An intentional new message gets a fresh identity.
+    // The replay was confirmed: the next message does not abandon anything.
     await typeMessage("And an integral?");
     await clickSubmit();
+    expect(byTestId("abandon-warning")).toBeNull();
     expect(state.submitted).toHaveLength(3);
     expect(state.submitted[2]!["idempotencyKey"]).not.toBe(
       state.submitted[0]!["idempotencyKey"],
@@ -365,9 +399,58 @@ describe("P2.0-E AgentPage", () => {
     expect(state.submitted[2]!["question"]).toBe("And an integral?");
   });
 
-  function deferred<T>() {
-    let resolve!: (v: T) => void;
-    let reject!: (e: unknown) => void;
+  it("F1: an intentional edit keeps the ambiguous send until abandoned; cancelling the warning sends nothing", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    state.submitImpl = async () => {
+      throw new TypeError("fetch failed");
+    };
+    await renderPage(state.conversationId);
+    await typeMessage("original");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+
+    await typeMessage("edited");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1); // gated by the abandon warning
+    expect(byTestId("abandon-warning")).not.toBeNull();
+
+    await act(async () => {
+      (byTestId("abandon-cancel") as HTMLButtonElement).click();
+    });
+    expect(byTestId("abandon-warning")).toBeNull();
+    expect(state.submitted).toHaveLength(1); // nothing was sent
+    // The edited draft is preserved for the learner to retry or abandon later.
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("edited");
+
+    await clickSubmit();
+    await act(async () => {
+      (byTestId("abandon-confirm") as HTMLButtonElement).click();
+    });
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]).toMatchObject({ question: "edited" });
+    expect(state.submitted[1]!["idempotencyKey"]).not.toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+  });
+
+  interface Deferred<T> {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason: unknown) => void;
+  }
+
+  // Executor form: Promise.withResolvers is ES2024, but this app's tsconfig
+  // targets ES2023, so the executor is the only type-correct stored-resolver
+  // form available here.
+  function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
     const promise = new Promise<T>((res, rej) => {
       resolve = res;
       reject = rej;
@@ -515,7 +598,20 @@ describe("P2.0-E AgentPage", () => {
     state.onboarding = { status: "active", conversationId: "conv-old" };
     state.conversationList = [conv("conv-old", "onboarding", "inconsistent")];
     state.detailImpl = () =>
-      Promise.resolve(detailOf("conv-old", "old question"));
+      Promise.resolve({
+        conversation: conv("conv-old", "onboarding", "inconsistent"),
+        turns: [
+          {
+            runId: "run-old",
+            question: "old question",
+            answer: { text: "old answer" },
+            status: "succeeded",
+            errorCode: null,
+            createdAt: "2026-12-10T10:00:02.000Z",
+            completedAt: "2026-12-10T10:00:03.000Z",
+          },
+        ],
+      });
     await renderPage("conv-old");
     const restart = byTestId("onboarding-restart") as HTMLButtonElement;
     expect(restart).not.toBeNull();
@@ -543,10 +639,8 @@ describe("P2.0-E AgentPage", () => {
 
   /** An admission the test resolves by hand, in submission order. */
   const admissionQueue = () => {
-    const queued: {
-      body: Record<string, unknown>;
-      d: ReturnType<typeof deferred<unknown>>;
-    }[] = [];
+    const queued: { body: Record<string, unknown>; d: Deferred<unknown> }[] =
+      [];
     state.submitImpl = (body) => {
       const d = deferred<unknown>();
       queued.push({ body, d });
@@ -800,5 +894,143 @@ describe("P2.0-E AgentPage", () => {
     // B was not re-opened or re-locked by A's completion.
     await goHash("#/agent/conv-b");
     expect(textareaOf().disabled).toBe(false);
+  });
+
+  // ---- F1: status association, cancel, explicit resend, direct detail ----
+
+  /** Renders a single committed turn for one active conversation. */
+  async function renderTurn(
+    conversationId: string,
+    turn: {
+      status: string;
+      question: string;
+      answer?: { text: string } | null;
+      errorCode?: string | null;
+      runId?: string;
+    },
+  ) {
+    state.conversationList = [conv(conversationId, "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv(conversationId, "learning"),
+        turns: [
+          {
+            runId: turn.runId ?? `run-${conversationId}`,
+            question: turn.question,
+            answer: turn.answer ?? null,
+            status: turn.status,
+            errorCode: turn.errorCode ?? null,
+            createdAt: "2026-12-10T10:00:02.000Z",
+            completedAt: "2026-12-10T10:00:03.000Z",
+          },
+        ],
+      });
+    await renderPage(conversationId);
+  }
+
+  it("F1: a committed queued turn associates its status and Cancel with the learner message, with no committed answer", async () => {
+    await renderTurn("conv-a", {
+      status: "queued",
+      question: "queued question",
+      runId: "run-queued",
+    });
+    expect(byTestId("turn-question")?.textContent).toBe("queued question");
+    expect(byTestId("turn-status")?.textContent).toContain("Queued");
+    expect(byTestId("turn-cancel")).not.toBeNull();
+    expect(byTestId("turn-answer")).toBeNull();
+  });
+
+  it("F1: running, cancellation-requested, failed and cancelled each attach the right status to the learner message", async () => {
+    await renderTurn("conv-run", {
+      status: "running",
+      question: "running question",
+      runId: "run-running",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Running");
+    expect(byTestId("turn-cancel")).not.toBeNull();
+
+    await renderTurn("conv-cancelling", {
+      status: "cancellation_requested",
+      question: "cancelling question",
+      runId: "run-cancelling",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain(
+      "Cancellation requested",
+    );
+    expect(byTestId("turn-cancel")).toBeNull();
+
+    await renderTurn("conv-failed", {
+      status: "failed",
+      question: "failed question",
+      errorCode: "MODEL_UNAVAILABLE",
+      runId: "run-failed",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Failed");
+    expect(byTestId("turn-status")?.textContent).toContain("MODEL_UNAVAILABLE");
+    expect(byTestId("turn-resend")).not.toBeNull();
+
+    await renderTurn("conv-cancelled", {
+      status: "cancelled",
+      question: "cancelled question",
+      runId: "run-cancelled",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Cancelled");
+    expect(byTestId("turn-resend")).not.toBeNull();
+  });
+
+  it("F1: a committed succeeded turn renders its answer text, and only then", async () => {
+    await renderTurn("conv-ok", {
+      status: "succeeded",
+      question: "answerable question",
+      answer: { text: "the committed answer" },
+      runId: "run-ok",
+    });
+    expect(byTestId("turn-answer")?.textContent).toBe("the committed answer");
+    expect(byTestId("turn-status")).toBeNull();
+  });
+
+  it("F1: cancellation is confirmed through the existing runs API for a known run", async () => {
+    await renderTurn("conv-cancel", {
+      status: "queued",
+      question: "cancel me",
+      runId: "run-known",
+    });
+    await act(async () => {
+      (byTestId("turn-cancel") as HTMLButtonElement).click();
+    });
+    expect(state.cancelled).toEqual(["run-known"]);
+  });
+
+  it("F1: an explicit resend after a terminal failure is a new submission with the same question and a fresh key", async () => {
+    await renderTurn("conv-resend", {
+      status: "failed",
+      question: "retry this",
+      runId: "run-failed",
+    });
+    expect(state.submitted).toHaveLength(0);
+    await act(async () => {
+      (byTestId("turn-resend") as HTMLButtonElement).click();
+    });
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["conversationId"]).toBe("conv-resend");
+    expect(state.submitted[0]!["question"]).toBe("retry this");
+    expect(state.submitted[0]!["intent"]).toBe("learning");
+  });
+
+  it("F1: the active conversation takes identity and intent from the authorized detail, not the truncated list", async () => {
+    // The truncated list says "learning"; the authorized detail says onboarding.
+    state.conversationList = [conv("conv-mixed", "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv("conv-mixed", "onboarding"),
+        turns: [],
+      });
+    await renderPage("conv-mixed");
+    expect(byTestId("agent")!.textContent).toContain("Onboarding conversation");
+    await typeMessage("direct detail question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["conversationId"]).toBe("conv-mixed");
+    expect(state.submitted[0]!["intent"]).toBe("onboarding");
   });
 });

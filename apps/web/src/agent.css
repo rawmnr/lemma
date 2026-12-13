@@ -1,0 +1,195 @@
+/* Agent page layout. The integrated field lives in composer.css. */
+.agent.editorial-page {
+  width: min(912px, 100%);
+}
+
+.agent h2 {
+  margin: 0;
+  font-family: var(--type-editorial);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.agent-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 2px 10px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.agent-history-toggle {
+  min-width: 48px;
+  min-height: 48px;
+  white-space: nowrap;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+}
+
+.agent-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  margin-top: 14px;
+}
+
+/* Closed history renders nothing, so the transcript and composer recover the
+   whole width; an open panel is a restrained secondary column. */
+.agent-history {
+  flex: 0 0 260px;
+  max-width: 40%;
+  min-width: 0;
+  border-left: 1px solid var(--line);
+  padding-left: 14px;
+}
+
+.agent-history .list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.agent-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.agent-main > .card {
+  margin: 0;
+}
+
+/* New conversation: a centered greeting with the shared composer. */
+.agent-new {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-self: center;
+  width: 100%;
+  max-width: 760px;
+  min-height: max(0px, calc(var(--agent-viewport, 100vh) - 13rem));
+  padding: 24px 0;
+}
+
+.agent-new h1 {
+  font-size: clamp(2.25rem, 5vw, 3rem);
+  margin-block-end: 20px;
+}
+
+/* Active conversation: single chronological transcript, then the composer in
+   normal flow below (never overlaid). */
+.agent-active {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agent-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Learner messages: right-aligned, discreet bubbles. */
+.turn-question {
+  align-self: flex-end;
+  max-width: 78%;
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px 12px 2px 12px;
+  background: var(--wash);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Editorial replies: left-aligned, unboxed, labeled. */
+.turn-answer {
+  align-self: flex-start;
+  max-width: 92%;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.turn-answer::before {
+  content: "LEMMA";
+  display: block;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+/* Status/actions sit with the matching learner message, grouped by a leading
+   rule so the association is visible without color alone. */
+.turn-status {
+  align-self: flex-end;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-left: 3px solid var(--line);
+  padding-left: 10px;
+  margin-top: 2px;
+}
+
+.turn-status p {
+  margin: 0;
+}
+
+.turn-status button.small {
+  min-height: 48px;
+  min-width: 96px;
+}
+
+/* Explicit abandon of an ambiguous send is a distinct, named step. */
+.abandon {
+  border: 1px solid var(--rule);
+  background: var(--wash);
+  padding: 10px 12px;
+}
+
+.abandon p {
+  margin: 0 0 8px;
+}
+
+/* The shared composer sits in normal flow, bounded by composer.css. */
+.agent-active .learning-composer {
+  margin-top: 2px;
+}
+
+@media (max-width: 640px) {
+  .agent-body,
+  .agent-head {
+    flex-direction: column;
+  }
+  .agent-main {
+    width: 100%;
+  }
+  .turn-status {
+    flex-wrap: wrap;
+  }
+
+  .agent-history {
+    flex-basis: auto;
+    width: 100%;
+    max-width: none;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    padding-left: 0;
+    padding-top: 10px;
+  }
+}

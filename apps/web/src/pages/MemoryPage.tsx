@@ -64,8 +64,12 @@ const hasUnsavedWork = (slice: DocSlice) =>
  * overwrite a newer draft, and a reload never discards unsaved work or binds a
  * dirty draft to a revision the learner has not seen.
  */
-export function MemoryPage() {
-  const [kind, setKind] = useState<MemoryDocumentKind>("user");
+export function MemoryPage({
+  initialKind = "user",
+}: {
+  initialKind?: MemoryDocumentKind;
+}) {
+  const [kind, setKind] = useState<MemoryDocumentKind>(initialKind);
   const [slices, setSlices] = useState<Record<MemoryDocumentKind, DocSlice>>({
     user: emptySlice(),
     soul: emptySlice(),

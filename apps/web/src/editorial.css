@@ -1,0 +1,429 @@
+/**
+ * LEMMA P2.0-F editorial shell, from the approved F0 mockups: mast with the
+ * four primary destinations, editorial typography and tokens.
+ *
+ * Reader isolation: the scientific reader renders inside `.content` without
+ * any `.editorial-*` wrapper, and nothing here changes global font sizing or
+ * box geometry, so the fixed reader profile and page geometry are untouched.
+ * The Android reader shell keeps its compact chrome: `header`/`footer` stay
+ * hidden when `data-lemma-shell="android"` is set, the mast remains visible
+ * (it supersedes the retired header), and all nav/row controls keep 48px
+ * targets in that shell.
+ */
+
+:root {
+  --paper: #ffffff;
+  --ink: #171717;
+  --ink-muted: #515151;
+  --rule: #727272;
+  --line: #c8c8c8;
+  --wash: #f4f4f4;
+  --type-reading: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --type-editorial: Georgia, "Times New Roman", serif;
+}
+
+body {
+  background: var(--paper);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+
+/* ── Shell mast ─────────────────────────────────────────────────────────── */
+
+.shell {
+  background: var(--paper);
+}
+
+.shell .mast {
+  /* Overrides the legacy chrome `header` rules (flex, fixed 88px height,
+   * monospace label font) without touching any other header element. */
+  display: block;
+  height: auto;
+  font: 16px var(--type-reading);
+  letter-spacing: normal;
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper);
+}
+
+.shell .top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-block: 10px;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding-inline: clamp(18px, 4vw, 48px);
+}
+
+.shell .wordmark {
+  font-family: var(--type-editorial);
+  font-size: 27px;
+  font-weight: 400;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+  line-height: 1.13;
+}
+
+.shell nav.primary {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 0;
+  border-bottom: none;
+}
+
+.shell nav.primary a.nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding-inline: 12px;
+  border-bottom: 3px solid transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  text-decoration: none;
+}
+
+.shell nav.primary a.nav-link[aria-current] {
+  border-bottom-color: var(--ink);
+  font-weight: 650;
+}
+
+.shell nav.primary a.nav-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 6px;
+}
+
+.shell .mast-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.shell .mast-actions .nav-user {
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.shell .mast-actions a.mast-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  padding-inline: 6px;
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 15px;
+}
+
+.shell .mast-actions a.mast-link:hover {
+  text-decoration: underline;
+}
+
+.shell .mast-actions button.secondary {
+  min-height: 48px;
+  padding-inline: 12px;
+}
+
+/* ── Editorial pages (Home, Library, Settings, Atlas via its own agent) ── */
+
+.editorial-home,
+.editorial-page {
+  width: min(760px, 100%);
+  margin-inline: auto;
+  color: var(--ink);
+  font-family: var(--type-reading);
+  font-size: 18px;
+  line-height: 1.55;
+}
+
+.editorial-home .intro,
+.editorial-page .intro {
+  padding-bottom: 18px;
+}
+
+.editorial-title {
+  font-family: var(--type-editorial);
+  font-weight: 400;
+  line-height: 1.13;
+  letter-spacing: -0.036em;
+  margin: 8px 0 12px;
+  color: var(--ink);
+  font-size: clamp(36px, 6vw, 56px);
+}
+
+.editorial-home .hero-title {
+  font-size: clamp(2.25rem, 5vw, 3rem);
+  margin-bottom: 20px;
+}
+
+.editorial-home .kicker,
+.editorial-page .kicker {
+  font-size: 14px;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  font-weight: 650;
+  color: var(--ink-muted);
+  margin: 0 0 7px;
+}
+
+.editorial-home .lede,
+.editorial-page .lede {
+  margin: 0;
+  max-width: 61ch;
+  color: var(--ink-muted);
+  font-size: 18px;
+}
+
+.editorial-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block-end: 8px;
+  font-size: 16px;
+  color: var(--ink-muted);
+}
+.editorial-breadcrumb a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  color: var(--ink);
+}
+
+.editorial-section {
+  border-top: 1px solid var(--rule);
+  padding: 16px 0 20px;
+  margin: 0;
+  min-width: 0;
+}
+
+.editorial-section h2 {
+  font-family: var(--type-editorial);
+  font-weight: 400;
+  font-size: 29px;
+  letter-spacing: -0.018em;
+  line-height: 1.13;
+  margin: 0 0 8px;
+  color: var(--ink);
+}
+
+.editorial-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 30px 44px;
+}
+
+/* Full-row links into preserved routes: true anchors with a real href and a
+ * ≥48px target. Supports both the mockup shape (`<strong>` + `<small>`) and
+ * the existing nested `.row-main` pattern. */
+a.row-link.editorial-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 2px;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  color: var(--ink);
+  text-align: left;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+a.row-link.editorial-row:hover,
+a.row-link.editorial-row:focus-visible {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  background: none;
+}
+
+a.row-link.editorial-row strong {
+  font-weight: 650;
+}
+
+a.row-link.editorial-row small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 15px;
+}
+
+a.row-link.editorial-row .row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.editorial-home .muted,
+.editorial-page .muted {
+  color: var(--ink-muted);
+}
+a.row-link.editorial-row .row-main .small {
+  font-size: 15px;
+}
+a.row-link.editorial-row .row-main > span:first-child {
+  font-weight: 650;
+  font-size: 17px;
+}
+
+/* Home continuity grid (parent Home integration): resume actions come first,
+ * inside the initial viewport at both target sizes. */
+.home-continuity:empty {
+  display: none;
+}
+.home-continuity {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 22px;
+}
+
+/* ── Shared editorial controls ──────────────────────────────────────────── */
+
+.editorial-home .notice,
+.editorial-page .notice {
+  border-left: 4px solid var(--ink);
+  background: var(--wash);
+  padding: 14px 18px;
+  margin: 0 0 22px;
+  font-size: 16px;
+}
+
+.notice p:last-child {
+  margin-bottom: 0;
+}
+
+.editorial-home .controls,
+.editorial-page .controls {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 10px 0 2px;
+}
+
+.editorial-home button,
+.editorial-page button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 9px 16px;
+  border: 1px solid var(--ink);
+  background: var(--paper);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.editorial-home button.primary,
+.editorial-page button.primary {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.editorial-home button.secondary,
+.editorial-page button.secondary {
+  background: transparent;
+  color: var(--ink);
+}
+
+.editorial-home button:disabled,
+.editorial-page button:disabled {
+  color: var(--ink-muted);
+  border-color: var(--rule);
+  cursor: default;
+  opacity: 1;
+}
+
+.editorial-home input,
+.editorial-home textarea,
+.editorial-page input,
+.editorial-page textarea {
+  border-color: var(--rule);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.editorial-home textarea:not(.learning-composer textarea),
+.editorial-page textarea:not(.learning-composer textarea) {
+  display: block;
+  min-height: 96px;
+  resize: vertical;
+}
+
+/* Search (Atlas index): explicit typed query, kept only during the view's
+ * active lifetime. */
+.editorial-home .search,
+.editorial-page .search {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  margin: 6px 0 18px;
+}
+
+.editorial-home .search input,
+.editorial-page .search input {
+  min-width: 0;
+}
+
+/* ── Shell footer ───────────────────────────────────────────────────────── */
+
+.shell > footer {
+  min-height: 48px;
+  font: 13px var(--type-reading);
+  letter-spacing: 0.04em;
+  border-top-color: var(--line);
+  color: var(--ink-muted);
+}
+
+@media (max-width: 850px) {
+  .shell .top {
+    gap: 6px;
+  }
+  .shell nav.primary {
+    flex-basis: 100%;
+  }
+  .editorial-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── Android reader shell (WebView UA token LEMMAApp/) ────────────────────
+ * The mast replaces the retired header: it stays visible so
+ * Library and sign-out remain reachable from a cold offline launch at "/".
+ * The footer stays hidden as before. */
+html[data-lemma-shell="android"] .shell .mast {
+  display: block;
+  border-bottom-color: var(--line);
+}
+
+html[data-lemma-shell="android"] .shell .top {
+  gap: 6px;
+  padding-block: 4px;
+}
+
+html[data-lemma-shell="android"] .shell .wordmark {
+  font-size: 21px;
+}
+
+html[data-lemma-shell="android"] .shell nav.primary {
+  gap: 2px;
+}
+
+html[data-lemma-shell="android"] .shell nav.primary a.nav-link,
+html[data-lemma-shell="android"] .shell .mast-actions a.mast-link,
+html[data-lemma-shell="android"] .shell .mast-actions button {
+  min-height: 48px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+html[data-lemma-shell="android"] .shell .mast-actions {
+  gap: 6px;
+}

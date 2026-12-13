@@ -20,6 +20,20 @@ async function signIn(page: Page, email: string, password: string) {
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }
 
+/** Navigate an already-spa-loaded page by hash, as an anchor/direct link
+ * would; the F1 shell then normalizes the hash without a reload. */
+async function openHash(page: Page, hash: string) {
+  await page.evaluate((h) => {
+    window.location.hash = h;
+  }, hash);
+}
+
+/** Administration is a secondary screen reachable from Settings. */
+async function openAdmin(page: Page) {
+  await page.getByRole("link", { name: "Settings" }).click();
+  await page.getByRole("link", { name: "Admin" }).click();
+}
+
 async function restartAppAndWorker(page: Page) {
   const repoRoot = resolve(process.cwd(), "../..");
   execFileSync(
@@ -73,7 +87,7 @@ test.describe("platform end-to-end", () => {
       await page.goto("/");
       await signIn(page, adminEmail, adminPassword);
 
-      await page.getByRole("button", { name: "Admin" }).click();
+      await openAdmin(page);
       await page.getByPlaceholder("Name").fill("Learner A");
       await page.getByPlaceholder("Email").fill(learnerA);
       await page.getByPlaceholder("Initial password").fill(learnerPassword);
@@ -169,12 +183,12 @@ test.describe("platform end-to-end", () => {
     const runText = /A concept is an idea or category/;
     await page.goto("/");
     await signIn(page, learnerA, learnerPassword);
-    await page.getByRole("button", { name: "Diagnose" }).click();
+    await openHash(page, "/diagnose");
     await page.getByRole("button", { name: "Run diagnostic" }).click();
     await expect(page.getByText(runText)).toBeVisible({ timeout: 60_000 });
     runId = await page.locator("dd.mono").first().innerText();
     expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
-    await page.getByRole("button", { name: "History" }).click();
+    await openHash(page, "/history");
     const runLink = page.locator("button.row-link").filter({ hasText: runId });
     await expect(runLink).toBeVisible();
     await runLink.click();
@@ -191,7 +205,7 @@ test.describe("platform end-to-end", () => {
   }) => {
     await page.goto("/");
     await signIn(page, learnerA, learnerPassword);
-    await page.getByRole("button", { name: "Library" }).click();
+    await page.getByRole("link", { name: "Library" }).click();
     await page
       .getByLabel("Learning prompt")
       .fill("Explain energy conservation with one example and an exercise.");
@@ -212,7 +226,7 @@ test.describe("platform end-to-end", () => {
       page.getByText("This draft is already published."),
     ).toBeVisible();
     await page.getByRole("button", { name: "Back to library" }).click();
-    await page.getByRole("button", { name: /Energy conservation/ }).click();
+    await page.getByRole("link", { name: /Energy conservation/ }).click();
     await expect(
       page.getByRole("heading", { name: "Energy conservation" }),
     ).toBeVisible();
@@ -320,7 +334,7 @@ test.describe("platform end-to-end", () => {
     await expect(page.getByText(/Document not found/i)).toBeVisible();
     await page.goto(`/#/runs/${runId}`);
     await expect(page.getByText(/not found|Run not found/i)).toBeVisible();
-    await page.getByRole("button", { name: "History", exact: true }).click();
+    await openHash(page, "/history");
     await expect(
       page.getByText("Nothing here yet — start your first diagnostic above."),
     ).toBeVisible();
@@ -336,7 +350,7 @@ test("admin probes an explicit keyless provider without any API key", async ({
 
   await page.goto("/");
   await signIn(page, adminEmail, adminPassword);
-  await page.getByRole("button", { name: "Admin" }).click();
+  await openAdmin(page);
   await page.getByRole("button", { name: "Providers" }).click();
 
   const providerForm = page

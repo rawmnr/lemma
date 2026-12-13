@@ -281,7 +281,7 @@ test("fresh learner: onboarding start, chat, resume after reload, complete; then
   await page.goto("/");
   await expect(page.getByTestId("home-onboarding")).toBeVisible();
 
-  await page.getByRole("button", { name: "Agent" }).click();
+  await page.getByRole("link", { name: "Agent", exact: true }).click();
   await expect(page.getByTestId("onboarding-start")).toBeVisible();
   await page.getByTestId("onboarding-start").click();
   await expect(page).toHaveURL(new RegExp(`#/agent/${conversationId}$`));
@@ -399,10 +399,12 @@ test("skip onboarding and start learning immediately", async ({
   await page.getByTestId("onboarding-skip").click();
   await expect(page.getByTestId("onboarding-start")).toHaveCount(0);
 
-  await page.getByTestId("new-learning-conversation").click();
-  await expect(page).toHaveURL(new RegExp(`#/agent/${learningId}$`));
   await page.getByLabel("Your message").fill("Teach me about fluid mechanics.");
   await page.getByTestId("turn-submit").click();
+  await expect(page).toHaveURL(new RegExp(`#/agent/${learningId}$`));
+  await expect(page.getByTestId("turn-question")).toContainText(
+    "fluid mechanics",
+  );
   learningTurns[0] = {
     ...(learningTurns[0] as Record<string, unknown>),
     status: "succeeded",
