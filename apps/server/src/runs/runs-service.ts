@@ -691,16 +691,13 @@ export async function requestCancelRun(
     }
     let cancelled = false;
     if (repo.boss && run.jobId) {
-      try {
-        // v12 API: cancel(queue, id, { db }) -> CommandResponse{affected}.
-        const response = await repo.boss.cancel(DIAGNOSTIC_QUEUE, run.jobId, {
-          db: fromDrizzle(tx, sql),
-        });
-        cancelled = response.affected > 0;
-      } catch {
-        // Job already settled (claimed/expired): the worker flag poll or the
-        // reconciler finalizes the run; nothing to do here.
-      }
+      // v12 API: cancel(queue, id, { db }) -> CommandResponse{affected}.
+      // Already-settled jobs return affected=0 without throwing; any thrown
+      // error is a database/queue failure that must abort the transaction.
+      const response = await repo.boss.cancel(DIAGNOSTIC_QUEUE, run.jobId, {
+        db: fromDrizzle(tx, sql),
+      });
+      cancelled = response.affected > 0;
     }
     if (cancelled) {
       const finalized = await tx

@@ -404,4 +404,20 @@ describe("runDiagnosticCompletion — error mapping", () => {
       await fake.close();
     }
   });
+
+  it("propagates stream/preflight exceptions as ProviderCallError instead of hanging or leaking rejections", async () => {
+    await expect(
+      runDiagnosticCompletion(
+        ref("http://127.0.0.1:1/v1", {
+          beforeProviderSend: async () => {
+            throw new Error("preflight exploded");
+          },
+        }),
+        { signal: signal() },
+      ),
+    ).rejects.toMatchObject({
+      name: "ProviderCallError",
+      code: "PROVIDER_ERROR",
+    });
+  });
 });

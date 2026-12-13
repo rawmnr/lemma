@@ -6,6 +6,7 @@ import {
 import {
   WORKSPACE_READ_CAPABILITY_VERSION,
   WORKSPACE_READ_EXECUTION_BUDGET,
+  createWorkspaceReadExtension,
   workspaceReadCapability,
   workspaceReadCapabilitySha256,
 } from "./workspace-read.js";
@@ -53,4 +54,34 @@ it("binds every strict D2-A operation, result schema, and native execution polic
   });
   expect(MAX_AGENT_READ_RESULT_BYTES).toBe(32_768);
   expect(workspaceReadCapabilitySha256).toMatch(/^[0-9a-f]{64}$/);
+});
+
+it("throws explicit errors when a handler fails or returns an invalid shape instead of masking them as ok=false JSON", async () => {
+  const ext = createWorkspaceReadExtension({
+    handlers: {
+      listDomains: async () => {
+        throw new Error("database read failed");
+      },
+      searchGraph: async () => ({ unexpected: true }),
+    } as never,
+    control: {
+      authorize: async () => true,
+      reserveCall: async () => true,
+      recordResult: async () => true,
+    },
+  });
+  const api = {
+    taskId: "task-1",
+    conversationId: "conv-1",
+    snapshot: async () => ({ run: { turns: 1 } }),
+  } as never;
+  const ctx = {} as never;
+  const listTool = ext.tools!.find((t) => t.name === "list_domains")!;
+  await expect(listTool.execute({}, api, ctx)).rejects.toThrow(
+    "database read failed",
+  );
+  const searchTool = ext.tools!.find((t) => t.name === "search_graph")!;
+  await expect(searchTool.execute({ query: "q" }, api, ctx)).rejects.toThrow(
+    "invalid response shape",
+  );
 });

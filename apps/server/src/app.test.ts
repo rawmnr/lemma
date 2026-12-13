@@ -142,4 +142,38 @@ describe("server surface", () => {
     }
     expect(handlerCalls).toBe(2);
   });
+
+  it("returns 500 INTERNAL_ERROR when session resolution fails instead of masking as 401", async () => {
+    const auth = {
+      handler: async () => new Response(null, { status: 404 }),
+      api: {
+        getSession: async () => {
+          throw new Error("database connection lost");
+        },
+      },
+    } as unknown as Auth;
+    const response = await createApp(stubContext({ auth })).request("/api/me");
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toBe("INTERNAL_ERROR");
+  });
+
+  it("returns 500 INTERNAL_ERROR when a resolved session user lacks createdAt", async () => {
+    const auth = {
+      handler: async () => new Response(null, { status: 404 }),
+      api: {
+        getSession: async () => ({
+          user: {
+            id: "u-1",
+            name: "Learner",
+            email: "learner@lemma.test",
+            role: "learner",
+            banned: false,
+          },
+        }),
+      },
+    } as unknown as Auth;
+    const response = await createApp(stubContext({ auth })).request("/api/me");
+    expect(response.status).toBe(500);
+    expect((await response.json()).error).toBe("INTERNAL_ERROR");
+  });
 });

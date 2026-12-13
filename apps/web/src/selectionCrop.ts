@@ -162,11 +162,7 @@ export async function renderSelectionCrop(input: {
   const region = cropRegion(pageWidth, pageHeight, blockBoxes, strokes);
 
   // Wait for fonts so KaTeX math rasterizes identically on every run.
-  try {
-    await document.fonts.ready;
-  } catch {
-    /* best effort */
-  }
+  await document.fonts.ready;
 
   // Off-viewport, fixed-size clone of the page only (no app chrome). Placed
   // far off-screen so it never appears in the UI; removed after rasterizing.

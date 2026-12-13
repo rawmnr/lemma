@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { APIError } from "better-auth";
 import { hashPassword } from "better-auth/crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { provisionAccount } from "../auth/provisioning.js";
@@ -66,8 +67,13 @@ function requirePassword(
   let password: string;
   try {
     password = readFileSync(file, "utf8").replace(/\r?\n$/, "");
-  } catch {
-    throw new Error("Could not read --password-file.");
+  } catch (err) {
+    throw new Error(
+      `Could not read --password-file: ${(err as Error).message}`,
+      {
+        cause: err,
+      },
+    );
   }
   if (!password) throw new Error("Password file is empty.");
   return password;
@@ -99,8 +105,14 @@ async function verifySignIn(
       headers: new Headers(),
     });
     return result?.user?.id != null;
-  } catch {
-    return false;
+  } catch (err) {
+    if (
+      err instanceof APIError &&
+      (err.statusCode === 401 || err.statusCode === 403)
+    ) {
+      return false;
+    }
+    throw err;
   }
 }
 

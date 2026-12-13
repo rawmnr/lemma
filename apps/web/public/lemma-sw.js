@@ -1,4 +1,4 @@
-/* global self, caches, fetch, URL */
+/* global self, caches, fetch, URL, console */
 /* LEMMA offline service worker.
  *
  * Scope is the server origin and it is responsible for PUBLIC shell and
@@ -30,14 +30,14 @@ self.addEventListener("install", (event) => {
           }
           await Promise.all(
             [...urls].map((url) =>
-              cache.add(url).catch(() => {
-                /* individual asset failures are retried at runtime */
+              cache.add(url).catch((err) => {
+                console.warn("[sw] asset precache failed:", url, err);
               }),
             ),
           );
         }
-      } catch {
-        /* offline at install time: runtime caching covers later visits */
+      } catch (err) {
+        console.warn("[sw] install precache aborted:", err);
       }
       await self.skipWaiting();
     })(),

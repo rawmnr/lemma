@@ -3,12 +3,13 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { MAX_JSON_BODY_BYTES } from "./body.js";
-import { parseBody } from "./errors.js";
+import { defaultErrorHandler, parseBody } from "./errors.js";
 
 const schema = z.strictObject({ name: z.string().min(1).max(10) });
 
 function testApp() {
   const app = new Hono();
+  app.onError(defaultErrorHandler);
   const state = { boundedRan: false, legacyRan: false };
   app.post("/bounded", async (c) => {
     const body = await parseBody(c, schema);
@@ -117,6 +118,19 @@ describe("parseBody bounds the request body before JSON.parse", () => {
     state.boundedRan = false;
     const bounded = await app.request("/bounded", post("/bounded", huge));
     expect(bounded.status).toBe(413);
+    expect(state.boundedRan).toBe(false);
+  });
+
+  it("propagates unexpected stream read failures as 500 instead of 400 INVALID_JSON", async () => {
+    const { app, state } = testApp();
+    const broken = new ReadableStream<Uint8Array>({
+      pull() {
+        throw new TypeError("unexpected stream boom");
+      },
+    });
+    const res = await app.request("/bounded", post("/bounded", broken));
+    expect(res.status).toBe(500);
+    expect((await res.json()).error).toBe("INTERNAL_ERROR");
     expect(state.boundedRan).toBe(false);
   });
 });

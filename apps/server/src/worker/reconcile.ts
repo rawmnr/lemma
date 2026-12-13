@@ -249,19 +249,34 @@ async function reconcileReflection(ctx: ReconcileContext): Promise<number> {
   if (!ctx.reflection) return 0;
   const owners = await listReflectionCandidateOwners(ctx.db, RECONCILE_BATCH);
   let admitted = 0;
-  for (const ownerId of owners) {
-    const result = await admitAutomaticReflection(
-      { db: ctx.db, boss: ctx.boss },
-      learner(ownerId),
-      ctx.reflection.policy,
-      ctx.reflection.budgets,
-    ).catch(() => null);
-    if (result !== null && result.status === "admitted" && result.created) {
-      admitted++;
+  const scanned: string[] = [];
+  try {
+    for (const ownerId of owners) {
+      const result = await admitAutomaticReflection(
+        { db: ctx.db, boss: ctx.boss },
+        learner(ownerId),
+        ctx.reflection.policy,
+        ctx.reflection.budgets,
+      );
+      if (result.status === "admitted" && result.created) {
+        admitted++;
+      }
+      scanned.push(ownerId);
     }
+  } catch (err) {
+    if (scanned.length > 0) {
+      await markReflectionOwnersScanned(ctx.db, scanned).catch(
+        (markErr: unknown) => {
+          ctx.log(
+            `reconcile reflection cursor update failed (${(markErr as Error)?.name ?? "Error"})`,
+          );
+        },
+      );
+    }
+    throw err;
   }
   // Persist the discovery cursor for every scanned owner (admitted or not).
-  await markReflectionOwnersScanned(ctx.db, owners);
+  await markReflectionOwnersScanned(ctx.db, scanned);
   return admitted;
 }
 

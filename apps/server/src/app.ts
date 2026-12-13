@@ -75,7 +75,7 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
         email: user.email,
         role: user.role,
         banned: user.banned,
-        createdAt: user.createdAt ?? new Date(),
+        createdAt: user.createdAt,
       }),
     );
   });

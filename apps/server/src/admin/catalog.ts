@@ -22,7 +22,12 @@ import {
 } from "../db/domain-schema.js";
 import type { AppDb } from "../db/pool.js";
 import { withPrincipal, type Principal } from "../db/principal.js";
-import { ApiError, httpError, parseBody } from "../http/errors.js";
+import {
+  ApiError,
+  httpError,
+  isPgUniqueViolation,
+  parseBody,
+} from "../http/errors.js";
 import type { AppEnv } from "../http/env.js";
 import type { Envelope } from "../crypto/envelope.js";
 import {
@@ -214,11 +219,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
       try {
         await tx.insert(providerConnections).values(values);
       } catch (err) {
-        if (
-          String((err as { message?: string }).message).includes(
-            "duplicate key",
-          )
-        ) {
+        if (isPgUniqueViolation(err)) {
           throw new ApiError(
             409,
             "PROVIDER_NAME_EXISTS",
@@ -361,57 +362,52 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
     const { provider, secret } = found;
     const checkedAt = new Date();
     const startedAt = Date.now();
+    const apiKey = await apiKeyOf(deps, secret, providerId);
     let result: { ok: boolean; message: string; errorCode: string | null };
-    try {
-      const apiKey = await apiKeyOf(deps, secret, providerId);
-      if (!apiKey && !provider.keyless) {
-        // Only an explicit keyless provider may be probed without a key.
+    if (!apiKey && !provider.keyless) {
+      // Only an explicit keyless provider may be probed without a key.
+      result = {
+        ok: false,
+        message: "No API key is configured for this provider.",
+        errorCode: "MISSING_CREDENTIAL",
+      };
+    } else {
+      // Probe an explicit enabled model registered on this provider.
+      const probeModelId = await withPrincipal(
+        deps.db,
+        adminPrincipal,
+        async (tx) => {
+          const rows = await tx
+            .select({ modelId: modelsTable.modelId })
+            .from(modelsTable)
+            .where(
+              and(
+                eq(modelsTable.providerConnectionId, providerId),
+                eq(modelsTable.enabled, true),
+              ),
+            )
+            .limit(1);
+          return rows[0]?.modelId ?? null;
+        },
+      );
+      if (probeModelId === null) {
         result = {
           ok: false,
-          message: "No API key is configured for this provider.",
-          errorCode: "MISSING_CREDENTIAL",
+          message: "Add an enabled model to this provider before testing.",
+          errorCode: "MODEL_REQUIRED",
         };
       } else {
-        // Probe the first enabled model id when declared; pi_native falls back
-        // to a catalog model id, but a compat provider with no enabled model
-        // has nothing meaningful to probe.
-        const probeModelId = await withPrincipal(
-          deps.db,
-          adminPrincipal,
-          async (tx) => {
-            const rows = await tx
-              .select({ modelId: modelsTable.modelId })
-              .from(modelsTable)
-              .where(
-                and(
-                  eq(modelsTable.providerConnectionId, providerId),
-                  eq(modelsTable.enabled, true),
-                ),
-              )
-              .limit(1);
-            return (
-              rows[0]?.modelId ??
-              (provider.protocol === "pi_native" ? "gpt-4o-mini" : null)
-            );
-          },
-        );
-        if (probeModelId === null) {
-          result = {
-            ok: false,
-            message: "Add an enabled model to this provider before testing.",
-            errorCode: "MODEL_REQUIRED",
-          };
-        } else {
-          const ref: DiagnosticModelRef = {
-            protocol: provider.protocol,
-            providerName: provider.name,
-            modelId: probeModelId,
-            baseUrl: provider.baseUrl,
-            allowPrivateNetwork: provider.allowPrivateNetwork,
-            apiKey,
-            timeoutMs: provider.timeoutMs,
-            maxOutputTokens: 8,
-          };
+        const ref: DiagnosticModelRef = {
+          protocol: provider.protocol,
+          providerName: provider.name,
+          modelId: probeModelId,
+          baseUrl: provider.baseUrl,
+          allowPrivateNetwork: provider.allowPrivateNetwork,
+          apiKey,
+          timeoutMs: provider.timeoutMs,
+          maxOutputTokens: 8,
+        };
+        try {
           const outcome = await runDiagnosticCompletion(ref, {
             signal: AbortSignal.timeout(provider.timeoutMs + 5_000),
           });
@@ -429,18 +425,26 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
               errorCode: null,
             };
           }
+        } catch (err) {
+          if (
+            err instanceof ProviderSecurityError ||
+            err instanceof ProviderCallError
+          ) {
+            const errorCode =
+              err instanceof ProviderSecurityError ||
+              err.code === "NETWORK_POLICY"
+                ? "DESTINATION_DENIED"
+                : err.code;
+            result = {
+              ok: false,
+              message: safeProbeMessage(errorCode),
+              errorCode,
+            };
+          } else {
+            throw err;
+          }
         }
       }
-    } catch (err) {
-      // Never expose raw provider SDK text or secrets; codes are safe.
-      const errorCode =
-        err instanceof ProviderSecurityError ||
-        (err instanceof ProviderCallError && err.code === "NETWORK_POLICY")
-          ? "DESTINATION_DENIED"
-          : err instanceof ProviderCallError
-            ? err.code
-            : "PROVIDER_TEST_FAILED";
-      result = { ok: false, message: safeProbeMessage(errorCode), errorCode };
     }
     const latencyMs = Date.now() - startedAt;
     const health = result.ok ? ("ok" as const) : ("failed" as const);
@@ -522,11 +526,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           enabled: input.enabled,
         });
       } catch (err) {
-        if (
-          String((err as { message?: string }).message).includes(
-            "duplicate key",
-          )
-        ) {
+        if (isPgUniqueViolation(err)) {
           throw new ApiError(
             409,
             "MODEL_EXISTS",

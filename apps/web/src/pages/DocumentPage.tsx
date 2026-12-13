@@ -70,16 +70,29 @@ export function DocumentPage({ id }: { id: string }) {
       (typeof navigator !== "undefined" && navigator.onLine === false);
     if (isCurrentlyOffline && userId) {
       // Skip doomed network roundtrip when the device is already offline.
-      void loadFromCache().then((hit) => {
-        if (!hit && !cancelled) {
-          setResult({
-            id,
-            status: "error",
-            message:
-              "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
-          });
-        }
-      });
+      void loadFromCache()
+        .then((hit) => {
+          if (!hit && !cancelled) {
+            setResult({
+              id,
+              status: "error",
+              message:
+                "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setResult({
+              id,
+              status: "error",
+              message:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to read downloaded lesson.",
+            });
+          }
+        });
     } else {
       documentsApi
         .get(id)
@@ -90,16 +103,29 @@ export function DocumentPage({ id }: { id: string }) {
         .catch((err: unknown) => {
           if (cancelled) return;
           if (err instanceof ApiError && err.status === 0 && userId) {
-            void loadFromCache().then((hit) => {
-              if (!hit && !cancelled) {
-                setResult({
-                  id,
-                  status: "error",
-                  message:
-                    "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
-                });
-              }
-            });
+            void loadFromCache()
+              .then((hit) => {
+                if (!hit && !cancelled) {
+                  setResult({
+                    id,
+                    status: "error",
+                    message:
+                      "Offline and this lesson was not downloaded. Connect once to download it for offline reading.",
+                  });
+                }
+              })
+              .catch((cacheErr: unknown) => {
+                if (!cancelled) {
+                  setResult({
+                    id,
+                    status: "error",
+                    message:
+                      cacheErr instanceof Error
+                        ? cacheErr.message
+                        : "Failed to read downloaded lesson.",
+                  });
+                }
+              });
             return;
           }
           setResult({
@@ -115,7 +141,15 @@ export function DocumentPage({ id }: { id: string }) {
         .then((value) => {
           if (!cancelled) setDownloaded(value);
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setDownloadError(
+              err instanceof Error
+                ? err.message
+                : "Failed to verify offline download status.",
+            );
+          }
+        });
     }
     return () => {
       cancelled = true;
@@ -124,13 +158,17 @@ export function DocumentPage({ id }: { id: string }) {
 
   useEffect(() => {
     if (!me?.id || current.status !== "ready") return;
-    saveLastOpenedLesson({
-      userId: me.id,
-      docId: current.document.id,
-      title: current.document.ast.title,
-      revisionId: current.document.revisionId,
-      openedAt: new Date().toISOString(),
-    });
+    try {
+      saveLastOpenedLesson({
+        userId: me.id,
+        docId: current.document.id,
+        title: current.document.ast.title,
+        revisionId: current.document.revisionId,
+        openedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error("Failed to record last opened lesson", err);
+    }
   }, [me?.id, current]);
 
   const download = useCallback(async () => {

@@ -29,50 +29,34 @@ const LAST_ACCOUNT_KEY = "lemma:last-account:v1";
 const LOCAL_LOGOUT_KEY = "lemma:local-logout:v1";
 
 function readLastAccount(): Me | null {
-  try {
-    const raw = window.localStorage.getItem(LAST_ACCOUNT_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      typeof (parsed as Me).id === "string" &&
-      typeof (parsed as Me).name === "string" &&
-      typeof (parsed as Me).email === "string" &&
-      typeof (parsed as Me).role === "string"
-    ) {
-      return parsed as Me;
-    }
-    return null;
-  } catch {
-    return null;
+  const raw = window.localStorage.getItem(LAST_ACCOUNT_KEY);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    typeof (parsed as Me).id === "string" &&
+    typeof (parsed as Me).name === "string" &&
+    typeof (parsed as Me).email === "string" &&
+    typeof (parsed as Me).role === "string"
+  ) {
+    return parsed as Me;
   }
+  throw new Error("Stored account metadata is corrupted.");
 }
 
 function writeLastAccount(account: Me | null): void {
-  try {
-    if (account === null) window.localStorage.removeItem(LAST_ACCOUNT_KEY);
-    else window.localStorage.setItem(LAST_ACCOUNT_KEY, JSON.stringify(account));
-  } catch {
-    /* offline restore unavailable; online use is unaffected */
-  }
+  if (account === null) window.localStorage.removeItem(LAST_ACCOUNT_KEY);
+  else window.localStorage.setItem(LAST_ACCOUNT_KEY, JSON.stringify(account));
 }
 
 function readLocalLogout(): boolean {
-  try {
-    return window.localStorage.getItem(LOCAL_LOGOUT_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return window.localStorage.getItem(LOCAL_LOGOUT_KEY) === "1";
 }
 
 function writeLocalLogout(value: boolean): void {
-  try {
-    if (value) window.localStorage.setItem(LOCAL_LOGOUT_KEY, "1");
-    else window.localStorage.removeItem(LOCAL_LOGOUT_KEY);
-  } catch {
-    /* best effort */
-  }
+  if (value) window.localStorage.setItem(LOCAL_LOGOUT_KEY, "1");
+  else window.localStorage.removeItem(LOCAL_LOGOUT_KEY);
 }
 
 interface AuthContextValue {
@@ -80,6 +64,8 @@ interface AuthContextValue {
   loading: boolean;
   /** True when the session was restored offline from the last account. */
   offline: boolean;
+  /** Visible session verification or sign-out error, if any. */
+  sessionError: string;
   /** Sign in via Better Auth email provider, then load the profile. */
   signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -91,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
+  const [sessionError, setSessionError] = useState("");
   const meRef = useRef<Me | null>(null);
   // Monotonic sequence so a stale concurrent loadMe response can never
   // overwrite the result of a newer one.
@@ -121,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setMe(profile);
       setOffline(false);
+      setSessionError("");
       writeLastAccount(profile);
       return profile;
     } catch (err) {
@@ -135,6 +123,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (stale()) return meRef.current;
         writeLastAccount(null);
         setMe(null);
+        setSessionError("");
         return null;
       }
       if (err instanceof ApiError && err.status === 0) {
@@ -145,16 +134,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // about remote revocation until it reconnects.
         if (readLocalLogout()) {
           setMe(null);
+          setSessionError("");
           return null;
         }
         const last = readLastAccount();
         if (last) {
           setMe(last);
           setOffline(true);
+          setSessionError("");
           return last;
         }
         setMe(null);
+        setSessionError("");
         return null;
+      }
+      if (!stale()) {
+        setSessionError(
+          err instanceof Error
+            ? `Session check failed: ${err.message}`
+            : "Session check failed.",
+        );
       }
       // Transient error (e.g. a proxy error page): keep the current session
       // state; the next reconnect/resume revalidates again.
@@ -167,8 +166,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       try {
         await loadMe();
-      } catch {
-        /* keep null; caller sees login screen */
+      } catch (err) {
+        if (!cancelled) {
+          setSessionError(
+            err instanceof Error ? err.message : "Failed to verify session.",
+          );
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -210,26 +213,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const signOut = useCallback(async () => {
+    setSessionError("");
     try {
       await authApi.signOut();
-    } catch {
-      // Offline logout: the server call fails, but local cleanup still runs
-      // and the explicit local-logout marker prevents resurrection.
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 0)) {
+        const message =
+          err instanceof Error
+            ? `Sign-out failed: ${err.message}`
+            : "Sign-out failed.";
+        setSessionError(message);
+        return;
+      }
+      // Offline logout: the network call is unreachable, so local cleanup
+      // still runs and the explicit local-logout marker prevents resurrection.
     }
     // Await private cache cleanup before leaving the authenticated shell.
     const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
-    await clearOfflineData();
-    sendLogout(signingOutId); // explicit sign-out hides the scoped local ink (retained durably, never wiped)
-    writeLastAccount(null);
-    writeLocalLogout(true);
+    try {
+      await clearOfflineData();
+      sendLogout(signingOutId); // explicit sign-out hides the scoped local ink (retained durably, never wiped)
+      writeLastAccount(null);
+      writeLocalLogout(true);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? `Failed to clear local session data: ${err.message}`
+          : "Failed to clear local session data.";
+      setSessionError(message);
+      return;
+    }
     setMe(null);
     setOffline(false);
     navigate("/login");
   }, []);
 
   const value = useMemo(
-    () => ({ me, loading, offline, signIn, signOut }),
-    [me, loading, offline, signIn, signOut],
+    () => ({ me, loading, offline, sessionError, signIn, signOut }),
+    [me, loading, offline, sessionError, signIn, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

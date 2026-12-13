@@ -19,8 +19,8 @@ if (
     location.hostname === "127.0.0.1")
 ) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/lemma-sw.js").catch(() => {
-      /* offline reopen unavailable; online use is unaffected */
+    navigator.serviceWorker.register("/lemma-sw.js").catch((err: unknown) => {
+      console.error("Service worker registration failed:", err);
     });
   });
 }

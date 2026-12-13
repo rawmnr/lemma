@@ -63,6 +63,19 @@ function conversationsRoute(
   });
 }
 
+function sttStatusRoute(context: import("@playwright/test").BrowserContext) {
+  return context.route("**/api/stt/status", (route) =>
+    route.fulfill({
+      json: {
+        implemented: true,
+        configured: false,
+        providerName: null,
+        modelName: null,
+      },
+    }),
+  );
+}
+
 function askSubmitRoute(
   context: import("@playwright/test").BrowserContext,
   handler: (
@@ -139,6 +152,7 @@ test("select, ask, display+inline math answer, reload and reopen; geometry untou
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: interaction({ status: "queued", answer: null }),
@@ -218,6 +232,7 @@ test("switching blocks isolates Ask state per anchor", async ({
   const history = new Map<string, unknown[]>([[blockA, [activeA]]]);
   interactionsRoute(context, history);
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: activeA,
@@ -275,6 +290,7 @@ test("lost submission response retries with the same idempotency key", async ({
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(
     context,
     (_body, all) =>
@@ -328,6 +344,7 @@ test("transient polling failures recover automatically, then pause with manual r
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  sttStatusRoute(context);
   askSubmitRoute(context, () => ({
     status: 201,
     json: interaction({ status: "queued", answer: null }),
@@ -387,6 +404,7 @@ test("reopening the panel recovers an active run from history", async ({
   documentRoute(context);
   interactionsRoute(context, new Map([[blockA, [active]]]));
   conversationsRoute(context);
+  sttStatusRoute(context);
   const counter = { n: 0 };
   context.route(`**/api/runs/${runId}`, (route) => {
     counter.n += 1;
@@ -427,6 +445,7 @@ test("submission is disabled offline with an explicit explanation", async ({
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  sttStatusRoute(context);
   let askCalled = false;
   context.route("**/api/ask", (route) => {
     askCalled = true;
@@ -491,6 +510,7 @@ test("persistent conversation: new conversation, follow-ups, reload and resume",
   documentRoute(context);
   interactionsRoute(context, new Map());
   conversationsRoute(context);
+  sttStatusRoute(context);
   let started = false;
   conversationsRoute(context, {
     list: () => (started ? [conversation] : []),
@@ -665,6 +685,7 @@ test("switching conversations keeps submissions isolated and resumes polling per
   meRoute(context);
   documentRoute(context);
   interactionsRoute(context, new Map());
+  sttStatusRoute(context);
   conversationsRoute(context, {
     list: () => [convA, convB].slice(0, createdCount).reverse().map(convMeta),
     detail: (id) => ({

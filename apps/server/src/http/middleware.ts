@@ -1,7 +1,7 @@
 import type { Context, MiddlewareHandler } from "hono";
 import type { Auth } from "../auth/auth.js";
 import type { AppConfig } from "../config.js";
-import { httpError } from "./errors.js";
+import { ApiError, httpError } from "./errors.js";
 import type { SessionUser } from "./env.js";
 
 export function normalizeRole(
@@ -41,31 +41,25 @@ export function makeRequireUser(
   return async (c, next) => {
     const originFailure = originGuard(c, cfg);
     if (originFailure) return originFailure;
-    let user: {
-      id: string;
-      name: string;
-      email: string;
-      role?: string | null | undefined;
-      banned?: boolean | null | undefined;
-      createdAt?: Date | string | null | undefined;
-    } | null;
-    try {
-      const session = await auth.api.getSession({ headers: c.req.raw.headers });
-      user = session?.user ?? null;
-    } catch {
-      user = null;
-    }
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    const user = session?.user ?? null;
     if (!user || !user.id) {
       return httpError(c, 401, "UNAUTHENTICATED", "Authentication required.");
     }
-    const createdAt = user.createdAt;
+    if (user.createdAt == null) {
+      throw new ApiError(
+        500,
+        "INTERNAL_ERROR",
+        "Authenticated session user is missing createdAt.",
+      );
+    }
     c.set("user", {
       id: user.id,
       name: user.name,
       email: user.email,
       role: normalizeRole(user.role),
       banned: user.banned === true,
-      ...(createdAt != null ? { createdAt } : {}),
+      createdAt: user.createdAt,
     });
     await next();
   };

@@ -271,11 +271,14 @@ export async function claimRun(
     return "cancelled";
   }
   const nowMs = Date.now();
-  const deadlineMs = run.deadlineAt
-    ? new Date(run.deadlineAt).getTime()
-    : run.createdAt
-      ? new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000
-      : nowMs;
+  let deadlineMs: number;
+  if (run.deadlineAt) {
+    deadlineMs = new Date(run.deadlineAt).getTime();
+  } else if (run.createdAt) {
+    deadlineMs = new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000;
+  } else {
+    throw new Error(`Run ${runId} is missing both deadlineAt and createdAt.`);
+  }
   if (nowMs > deadlineMs) {
     // P2.0-D4 review (R12): all terminal failures go through the shared
     // finalizer, which reserves a reflection batch for explicit retry

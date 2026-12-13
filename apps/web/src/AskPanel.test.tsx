@@ -116,6 +116,7 @@ vi.mock("./DocumentView", () => ({
 }));
 
 import { AskPanel } from "./AskPanel";
+import { sttApi } from "./api";
 
 const block: DocumentAst["blocks"][number] = {
   id: "block-1",
@@ -170,7 +171,9 @@ interface Harness {
   render: (inkSnapshot: SelectionSnapshotMsg | null) => void;
 }
 
-function mountPanel(): Harness {
+function mountPanel(
+  cropFn: (snapshot: SelectionSnapshotMsg) => Promise<CropResult> = renderCrop,
+): Harness {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -182,7 +185,7 @@ function mountPanel(): Harness {
           revisionId="rev-1"
           block={block}
           inkSnapshot={inkSnapshot}
-          renderCrop={renderCrop}
+          renderCrop={cropFn}
           onClose={() => undefined}
         />,
       );
@@ -344,5 +347,20 @@ describe("AskPanel synchronous attachment validity", () => {
       snapshot: { strokes: { id: string }[] };
     };
     expect(ink.snapshot.strokes.map((s) => s.id)).toEqual(["stroke-A"]);
+  });
+
+  it("displays explicit errors from rejected renderCrop and sttApi.status", async () => {
+    vi.spyOn(sttApi, "status").mockRejectedValueOnce(new Error("stt offline"));
+    const failingCrop = async (): Promise<CropResult> => {
+      throw new Error("WebView crop bridge failed");
+    };
+    const h = mountPanel(failingCrop);
+    await settle();
+    expect(byTestId(h.container, "ask-ink-failed").textContent).toContain(
+      "WebView crop bridge failed",
+    );
+    expect(byTestId(h.container, "ask-voice-error").textContent).toContain(
+      "stt offline",
+    );
   });
 });

@@ -301,7 +301,9 @@ export async function handleDiagnosticJob(
     .where(eq(runOwnership.runId, runId))
     .limit(1);
   const ownerId: unknown = ownerResult[0]?.ownerId;
-  if (typeof ownerId !== "string") return;
+  if (typeof ownerId !== "string") {
+    throw new Error(`Run ${runId} has no ownership record.`);
+  }
   const owner: Principal = { id: ownerId, role: "learner" };
 
   const claimOutcome = await withPrincipal(ctx.db, owner, async (tx) =>
@@ -317,7 +319,9 @@ export async function handleDiagnosticJob(
       .limit(1);
     return rows[0] ?? null;
   });
-  if (!execution) return;
+  if (!execution) {
+    throw new Error(`Claimed run ${runId} is missing its agent_runs row.`);
+  }
   const documentRun = execution.runType === "document_generation";
   const askRun = execution.runType === "contextual_ask";
   const reflectionRun = execution.runType === "reflection";
@@ -686,21 +690,31 @@ export async function handleDiagnosticJob(
       ctx.piDurableDir,
       `${askContext?.conversationId ?? runId}.sqlite`,
     );
-    const completedSubmission = await access(databasePath)
-      .then(async () => {
-        const storage = await openNodeSqliteStorage(databasePath);
-        try {
-          const submission = await storage.submissionByRequest(
-            ROOT_CONVERSATION_ID,
-            runId,
-            BACKGROUND_CONTEXT,
-          );
-          return submission?.type === "input" && submission.status === "done";
-        } finally {
-          await storage.close(BACKGROUND_CONTEXT);
-        }
-      })
-      .catch(() => false);
+    let completedSubmission = false;
+    let ledgerExists = true;
+    try {
+      await access(databasePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        ledgerExists = false;
+      } else {
+        throw err;
+      }
+    }
+    if (ledgerExists) {
+      const storage = await openNodeSqliteStorage(databasePath);
+      try {
+        const submission = await storage.submissionByRequest(
+          ROOT_CONVERSATION_ID,
+          runId,
+          BACKGROUND_CONTEXT,
+        );
+        completedSubmission =
+          submission?.type === "input" && submission.status === "done";
+      } finally {
+        await storage.close(BACKGROUND_CONTEXT);
+      }
+    }
     const skill = await readTaskSkill(
       documentRun
         ? "document_generation"
@@ -844,7 +858,11 @@ export async function handleDiagnosticJob(
       .then((requested) => {
         if (requested) controller.abort();
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        ctx.log(
+          `cancel poll failed for ${runId} (${(err as Error)?.name ?? "Error"})`,
+        );
+      });
   }, 2_000);
   const cleanup = () => {
     clearInterval(cancelPoll);
@@ -1184,7 +1202,8 @@ export async function handleDiagnosticJob(
           ? err.code
           : err instanceof Error &&
               (err.message === "INVALID_OUTPUT" ||
-                err.message === "MUTATION_LINEAGE_INVALID")
+                err.message === "MUTATION_LINEAGE_INVALID" ||
+                err.message === "REFLECTION_SOURCE_BINDING_INVALID")
             ? err.message
             : "PROVIDER_FAILED";
     if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;

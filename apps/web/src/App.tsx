@@ -9,10 +9,10 @@ import { DraftPage } from "./pages/DraftPage";
 import { DocumentPage } from "./pages/DocumentPage";
 import { AdminPanel } from "./pages/AdminPanel";
 import { navigate, useRoute } from "./router";
-import { Card } from "./ui";
+import { Card, ErrorBox } from "./ui";
 
 function Shell({ children }: { children: ReactNode }) {
-  const { me, offline, signOut } = useAuth();
+  const { me, offline, sessionError, signOut } = useAuth();
   if (!me) return null;
   return (
     <main>
@@ -41,7 +41,10 @@ function Shell({ children }: { children: ReactNode }) {
           Sign out
         </button>
       </nav>
-      <div className="content">{children}</div>
+      <div className="content">
+        <ErrorBox message={sessionError} />
+        {children}
+      </div>
       <footer>
         <span>Private by design.</span>
         <span>Built for careful learning.</span>

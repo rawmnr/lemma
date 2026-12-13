@@ -516,10 +516,14 @@ class MainActivity : Activity() {
         if (!clearLocalLogoutOnce) return
         clearLocalLogoutOnce = false
         webView?.evaluateJavascript(
-            "try{localStorage.removeItem('${Prefill.LOCAL_LOGOUT_KEY}')}catch(e){}",
-            null,
-        )
-        webView?.reload()
+            "(function(){try{localStorage.removeItem('${Prefill.LOCAL_LOGOUT_KEY}');return 'ok';}" +
+                "catch(e){return 'ERR:'+(e&&e.message?e.message:String(e));}})()",
+        ) { result ->
+            if (result != "\"ok\"") {
+                Log.e(TAG, "Failed to clear ${Prefill.LOCAL_LOGOUT_KEY} marker before reload: $result")
+            }
+            webView?.reload()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -636,14 +640,6 @@ class MainActivity : Activity() {
      */
     private fun wipeWebViewData(onComplete: (Boolean) -> Unit) {
         val wv = webView
-        if (wv != null) {
-            // Clear browser storage owned by the web app (Cache API, localStorage).
-            wv.evaluateJavascript(
-                "(async () => { try { localStorage.clear(); } catch (e) {} " +
-                    "try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch (e) {} })()",
-                null,
-            )
-        }
         val cookieManager = CookieManager.getInstance()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         var finished = false
@@ -658,21 +654,42 @@ class MainActivity : Activity() {
             wv?.clearFormData()
             onComplete(ok)
         }
-        // Fail closed: if the cookie callbacks never arrive, do not navigate.
+        // Fail closed: if the storage or cookie callbacks never arrive, do not navigate.
         handler.postDelayed({ finish(false) }, WIPE_TIMEOUT_MS)
-        if (!cookieManager.hasCookies()) {
-            // Nothing to remove; an already-empty cookie store is success.
+        val needStorageClear = wv != null
+        val hasCookies = cookieManager.hasCookies()
+        if (!needStorageClear && !hasCookies) {
+            // Nothing to remove; an already-empty store is success.
             finish(true)
             return
         }
-        var remaining = 2
+        var remaining = (if (needStorageClear) 1 else 0) + (if (hasCookies) 2 else 0)
         var ok = true
-        fun cookieDone(success: Boolean) {
+        fun stepDone(success: Boolean) {
             if (!success) ok = false
             if (--remaining == 0) finish(ok)
         }
-        cookieManager.removeAllCookies { cookieDone(it) }
-        cookieManager.removeSessionCookies { cookieDone(true) }
+        if (wv != null) {
+            // Clear browser storage owned by the web app (Cache API, localStorage).
+            wv.evaluateJavascript(
+                "(function(){if(window.location.origin==='null')return 'opaque';" +
+                    "try{localStorage.clear();}catch(e){return 'ERR:'+(e&&e.message?e.message:String(e));}" +
+                    "if(window.caches&&typeof caches.keys==='function'){" +
+                    "caches.keys().then(function(keys){return Promise.all(keys.map(function(k){return caches.delete(k);}));})" +
+                    ".catch(function(e){console.error('LEMMA cache wipe failed',e);});}" +
+                    "return 'ok';})()",
+            ) { result ->
+                val cleared = result == "\"ok\"" || result == "\"opaque\""
+                if (!cleared) {
+                    Log.e(TAG, "WebView localStorage wipe failed: $result")
+                }
+                stepDone(cleared)
+            }
+        }
+        if (hasCookies) {
+            cookieManager.removeAllCookies { stepDone(it) }
+            cookieManager.removeSessionCookies { stepDone(true) }
+        }
     }
 
     /**

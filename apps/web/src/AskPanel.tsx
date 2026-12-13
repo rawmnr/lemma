@@ -327,10 +327,27 @@ export function AskPanel({
                 ? current
                 : { ...current, run: runDetail },
             );
-          if (activeConversationId)
-            void refreshDetail(activeConversationId).catch(() => undefined);
+          if (activeConversationId) {
+            void refreshDetail(activeConversationId).catch((err: unknown) => {
+              if (!cancelled && anchorRef.current === anchorKey) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to refresh conversation",
+                );
+              }
+            });
+          }
           if (isTerminal(runDetail.status)) {
-            void refreshHistory().catch(() => undefined);
+            void refreshHistory().catch((err: unknown) => {
+              if (!cancelled && anchorRef.current === anchorKey) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to refresh history",
+                );
+              }
+            });
           }
         })
         .catch(() => {
@@ -359,19 +376,30 @@ export function AskPanel({
   // Speech-to-text availability for this panel (missing configuration is an
   // explicit, visible state rather than a first-use failure).
   useEffect(() => {
+    if (offline) {
+      setSttStatus(null);
+      return;
+    }
     let cancelled = false;
     sttApi
       .status()
       .then((status) => {
         if (!cancelled) setSttStatus(status);
       })
-      .catch(() => {
-        if (!cancelled) setSttStatus(null);
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setSttStatus(null);
+          setVoiceError(
+            err instanceof Error
+              ? `Speech-to-text status check failed: ${err.message}`
+              : "Speech-to-text status check failed.",
+          );
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [anchorKey]);
+  }, [anchorKey, offline]);
 
   // Switching conversation or anchor (or unmounting) invalidates any
   // in-flight recording or transcription: a stale result must never land in
@@ -712,9 +740,19 @@ export function AskPanel({
       });
       setOpenId(interaction.id);
       setPollFailures(0);
-      void refreshHistory().catch(() => undefined);
+      void refreshHistory().catch((err: unknown) => {
+        setError(
+          err instanceof Error ? err.message : "Failed to refresh history",
+        );
+      });
       void refreshDetail(activeConversationId ?? undefined).catch(
-        () => undefined,
+        (err: unknown) => {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Failed to refresh conversation",
+          );
+        },
       );
     } catch (err) {
       setError(

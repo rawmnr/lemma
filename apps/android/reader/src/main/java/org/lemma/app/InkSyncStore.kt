@@ -106,6 +106,7 @@ internal class InkSyncStore private constructor(
     private val db: SQLiteDatabase,
     val executor: Executor,
     private val toMain: (Runnable) -> Unit,
+    private val onCommitFailed: ((PageKey, Exception) -> Unit)? = null,
 ) : InkSyncStoreApi {
 
     private val revisionCounter = AtomicLong(0)
@@ -178,6 +179,7 @@ internal class InkSyncStore private constructor(
             executor: Executor,
             toMain: (Runnable) -> Unit,
             legacyDir: File? = null,
+            onCommitFailed: ((PageKey, Exception) -> Unit)? = null,
         ): InkSyncStore {
             scopeDir.mkdirs()
             val db = SQLiteDatabase.openOrCreateDatabase(File(scopeDir, DB_NAME), null)
@@ -196,7 +198,7 @@ internal class InkSyncStore private constructor(
             } finally {
                 db.endTransaction()
             }
-            val store = InkSyncStore(scopeDir, db, executor, toMain)
+            val store = InkSyncStore(scopeDir, db, executor, toMain, onCommitFailed)
             store.migrateLegacy(legacyDir ?: scopeDir)
             return store
         }
@@ -234,11 +236,11 @@ internal class InkSyncStore private constructor(
                 try {
                     insertPageRow(key, SheetCodec.encode(key, Sheet.Snapshot(sheet)), 1)
                     // Durably verify: re-read the row and decode it back.
-                    val row = pageRow(key)
-                    val verified = row != null && runCatching {
-                        SheetCodec.decode(key, row).strokes.size == sheet.strokes.size
-                    }.getOrDefault(false)
-                    if (!verified) throw IllegalStateException("migrated page did not verify")
+                    val row = pageRow(key) ?: throw IllegalStateException("migrated page row missing")
+                    val decoded = SheetCodec.decode(key, row)
+                    if (decoded.strokes.size != sheet.strokes.size) {
+                        throw IllegalStateException("migrated page did not verify")
+                    }
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
@@ -259,7 +261,8 @@ internal class InkSyncStore private constructor(
             try {
                 commitPage(key, snapshot, blocks, System.currentTimeMillis())
             } catch (e: Exception) {
-                android.util.Log.e("InkSyncStore", "commit failed for ${key.page}: $e")
+                android.util.Log.e("InkSyncStore", "commit failed for ${key.page}", e)
+                toMain(Runnable { onCommitFailed?.invoke(key, e) })
             }
         }
         return revision
@@ -267,8 +270,11 @@ internal class InkSyncStore private constructor(
 
     fun loadAsync(key: PageKey, complete: (Result<Sheet>) -> Unit) {
         executor.execute {
-            val result = runCatching { loadSheet(key) ?: Sheet() }
-            toMain(Runnable { complete(result.map { it ?: Sheet() }) })
+            val result = runCatching {
+                val raw = pageRow(key)
+                if (raw == null) Sheet() else SheetCodec.decode(key, raw)
+            }
+            toMain(Runnable { complete(result) })
         }
     }
 
@@ -381,7 +387,7 @@ internal class InkSyncStore private constructor(
                 "WHERE a.annotation_id IS NOT NULL OR o.op_id IS NOT NULL OR p.sync_error IS NOT NULL",
             emptyArray(),
         )
-        return rows.mapNotNull { pageKeyOf(it.getString(0), it.getString(1), it.getString(2), it.getString(3)) }
+        return rows.map { pageKeyOf(it.getString(0), it.getString(1), it.getString(2), it.getString(3)) }
     }
 
     /**
@@ -796,28 +802,24 @@ internal class InkSyncStore private constructor(
     /** The block map captured with the page's ink; [] for legacy imports. */
     private fun pageRowBlocks(key: PageKey): List<Block> {
         val json = pageRowBlocksJson(key)
-        val arr = try {
-            JSONArray(json)
-        } catch (e: Exception) {
-            return emptyList()
-        }
+        val arr = JSONArray(json)
         val out = mutableListOf<Block>()
         for (i in 0 until arr.length()) {
-            val entry = arr.optJSONObject(i) ?: continue
-            val bounds = entry.optJSONArray("bounds") ?: continue
-            if (bounds.length() != 4) continue
-            try {
-                out.add(Block(
-                    entry.getString("id"),
-                    "",
-                    Bounds(
-                        bounds.getDouble(0).toFloat(), bounds.getDouble(1).toFloat(),
-                        bounds.getDouble(2).toFloat(), bounds.getDouble(3).toFloat(),
-                    ),
-                ))
-            } catch (e: Exception) {
-                // An unusable stored block box must not break freezing; skip it.
+            val entry = arr.optJSONObject(i)
+                ?: throw IllegalStateException("corrupt blocks_json entry at index $i for ${key.page}")
+            val bounds = entry.optJSONArray("bounds")
+                ?: throw IllegalStateException("corrupt blocks_json bounds at index $i for ${key.page}")
+            if (bounds.length() != 4) {
+                throw IllegalStateException("corrupt blocks_json bounds length at index $i for ${key.page}")
             }
+            out.add(Block(
+                entry.getString("id"),
+                "",
+                Bounds(
+                    bounds.getDouble(0).toFloat(), bounds.getDouble(1).toFloat(),
+                    bounds.getDouble(2).toFloat(), bounds.getDouble(3).toFloat(),
+                ),
+            ))
         }
         return out
     }
@@ -967,10 +969,6 @@ internal class InkSyncStore private constructor(
         val frozenSignature: String,
     )
 
-    private fun pageKeyOf(document: String, revision: String, layout: String, page: String): PageKey? =
-        try {
-            PageKey(document, revision, layout, page)
-        } catch (e: Exception) {
-            null
-        }
+    private fun pageKeyOf(document: String, revision: String, layout: String, page: String): PageKey =
+        PageKey(document, revision, layout, page)
 }
