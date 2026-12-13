@@ -1,6 +1,6 @@
 # P2.0-D4 — Hybrid reflection
 
-Status: `P2_0_D4_SOFTWARE_READY` pending the maintainer review gate (branch `p2/hybrid-reflection`; report, ADRs and roadmap updated on the exact final HEAD; CI run recorded in §8). The maintainer review findings R1–R9 are remediated and re-qualified on this branch (see §7.3); the phase stays at the review gate — no merge, no P2.0-E.
+Status: `P2_0_D4_SOFTWARE_READY` pending the maintainer review gate (branch `p2/hybrid-reflection`; report, ADRs and roadmap updated on the exact final HEAD; CI run recorded in §8). Maintainer review round 1 findings R1–R9 and round 2 residual findings R10–R12 are remediated and re-qualified on this branch (see §7); the phase stays at the review gate — no merge, no P2.0-E.
 
 ## 1. Goal and scope
 
@@ -27,18 +27,28 @@ reconciler sweep D (every LEMMA_RUN_RECONCILE_INTERVAL_SECONDS, bounded)
       │   personalContext binding v4)                      │  admission +
       → pg-boss send + job_id/deadline + run_ownership     ┘  enqueue)
 worker handleDiagnosticJob (runType 'reflection')
-  → build byte-bounded source-context envelope (fail-closed binding check:
-     exact reservation membership, succeeded contextual sources only;
-     strictly monotonic truncation with explicit metadata) 
+  → mandatory v4 binding check (R11: missing/invalid/older bindings fail
+     closed before any inference)
+  → build byte-bounded source-context envelope with the PINNED admission
+     policy (R10: version + maxBytes recorded in request.reflection.sourceContext;
+     on redelivery the rebuild must be byte-identical to the actual admitted
+     native input recovered from the run's Pi Durable DB — any drift fails
+     closed) — fail-closed binding check: exact reservation membership,
+     succeeded contextual sources with committed question/answer records only
+     (a legitimately empty attachment-only question is kept; a missing record
+     fails closed) (R3/R11); strictly monotonic truncation with explicit
+     metadata (R5)
   → runDurableReflection (own SQLite, workspace-reflection skill, read+mutation tools)
   → D3 unchanged: staging receipt → native lineage → fenced success tx
       (ADMISSION LOCK shared with admission → run success + answer +
        publishStagedProposalTx with reflection checks INSIDE the savepoint +
        exact-identity checkpoint verification → UPDATE app.reflection_sources
        → 'processed' + usage)                    ← checkpoints atomic
-  → terminal failure (any path: claim timeout, post-claim, reconciler):
-      same admission lock → run 'failed' + reservations → 'failed'
-      (batch reserved for explicit bounded retry, never auto re-admitted)
+  → ANY terminal failure (post-claim, in-tx deadline/INVALID_OUTPUT,
+     claim-time RUN_TIMEOUT/RUN_BUDGET_EXCEEDED, reconciler) goes through the
+     ONE shared fenced finalizer finalizeFailedRunTx (R12), which reserves the
+     batch ('failed') atomically with the failed transition; cancellation keeps
+     sources eligible
 ```
 
 Migration 0018 adds the `reflection` run-type gate, `app.reflection_sources` (composite ownership keys `(owner_id, reflection_run_id, source_run_id)`, FORCE RLS, column-scoped grants, cascade on run delete) and `run_ownership.created_at`. Migration 0019 (maintainer review) adds: the `failed` reservation state; the partial UNIQUE index `(owner_id, source_run_id) WHERE state = 'processed'` (database-level uniqueness of successfully processed source identities); the widened eligibility index (`state IN ('processed','failed')`); the indexed eligible-source selection path on `app.agent_runs (owner_id, run_type, status, created_at)`; and the persisted discovery cursor `run_ownership.last_reflection_scan`.
@@ -66,9 +76,9 @@ The D3 staging, validation, lineage verification and fenced transactional public
 - declarations, deletions and SOUL.md mutations remain unrepresentable; USER.md updates must equal the ADMITTED profile revision of the run's binding (in addition to the current-storage fence) at staging and at publication — a learner edit between admission and staging/publication yields `STALE_REVISION`, never an overwrite (a model proposing the newer revision is rejected);
 - semantic evidence deduplication is preserved (immediate D3 `current`-run evidence and deferred batch evidence for the same source/skill collide as `DUPLICATE_OBSERVATION`).
 
-The source binding is fail-closed everywhere: the context builder rejects missing, non-succeeded, duplicated or mismatched sources/reservations (`REFLECTION_SOURCE_INVALID`), and the publication transaction re-reads the run request and verifies the exact checkpoint identities before flipping them to `processed` (any mismatch fails the whole transaction closed). A standalone Ask's committed question (`app.ask_interactions`) resolves as the same committed textual learner source as a tutor conversation question when cited as demonstrated evidence (same succeeded-run gate, same ownership checks). Processed-source checkpoints commit atomically with successful reflection finalization, mutation outcome and usage; the partial unique index additionally guarantees at the database level that a source is successfully processed at most once per owner across all reflection runs. The authoritative per-source D3 outcome is the published proposal when one exists, otherwise the latest (a rejected attempt followed by a published plan reports `published`), in both the injected source context and the run-detail reflection block.
+The source binding is fail-closed everywhere: the context builder rejects missing, non-succeeded, duplicated or mismatched sources/reservations (`REFLECTION_SOURCE_INVALID`), and — distinguishing a legitimately empty attachment-only learner question (the question record exists with empty text) from a missing authoritative record — fails closed on any missing committed question or answer record. Reflection has no legitimate legacy execution mode: a valid v4 personal-context binding is mandatory before inference (missing, invalid or older bindings finalize `CONTEXT_UNRESOLVABLE` with no provider call). The publication transaction re-reads the run request and verifies the exact checkpoint identities before flipping them to `processed` (any mismatch fails the whole transaction closed). A standalone Ask's committed question (`app.ask_interactions`) resolves as the same committed textual learner source as a tutor conversation question when cited as demonstrated evidence (same succeeded-run gate, same ownership checks). Processed-source checkpoints commit atomically with successful reflection finalization, mutation outcome and usage; the partial unique index additionally guarantees at the database level that a source is successfully processed at most once per owner across all reflection runs. The source-context policy (version + byte budget) is pinned into the run request at admission; every redelivery rebuilds the envelope with the pinned policy and requires it to be byte-identical to the actual admitted native input recovered from the run's Pi Durable database, so evidence restrictions always correspond to the admitted native input even after configuration changes. The authoritative per-source D3 outcome is the published proposal when one exists, otherwise the latest (a rejected attempt followed by a published plan reports `published`), in both the injected source context and the run-detail reflection block.
 
-Authoritative successful outcomes: `no_change`, `published`, `rejected` (surfaced owner-scoped in run detail). Controlled rejection consumes the batch without automatic regeneration; internal errors roll back the entire publication transaction including the checkpoints. A terminally FAILED reflection reserves its batch (`app.reflection_sources` state `failed`) for explicit retry only — automatic admission never re-admits reserved sources, while newer unrelated sources remain processable. Explicit retry (`POST /api/runs/:id/retry`) re-admits the same sources with a fresh run, idempotent by idempotency key, bounded per batch (`LEMMA_REFLECTION_MAX_RETRIES`, default 2); successfully processed sources are never reconsidered.
+Authoritative successful outcomes: `no_change`, `published`, `rejected` (surfaced owner-scoped in run detail). Controlled rejection consumes the batch without automatic regeneration; internal errors roll back the entire publication transaction including the checkpoints. A terminally FAILED reflection reserves its batch (`app.reflection_sources` state `failed`) for explicit retry only — automatic admission never re-admits reserved sources, while newer unrelated sources remain processable. Failed-batch settlement is centralized in the ONE shared fenced terminal-failure path (`finalizeFailedRunTx` in `worker/lifecycle.ts`): every failure path — worker post-claim, in-transaction deadline/INVALID_OUTPUT, claim-time RUN_TIMEOUT and RUN_BUDGET_EXCEEDED, reconciler — reserves the batch atomically with the successful failed transition; cancellation semantics are unchanged (cancelled runs keep their sources eligible). Explicit retry (`POST /api/runs/:id/retry`) re-admits the same sources with a fresh run, idempotent by idempotency key, bounded per batch (`LEMMA_REFLECTION_MAX_RETRIES`, default 2); successfully processed sources are never reconsidered.
 
 ## 6. Failure and visibility
 
@@ -76,7 +86,7 @@ Cancellation, deadline, authorization, attempt fencing and native recovery are t
 
 ## 7. Qualification
 
-Real PostgreSQL 18 (migrations 0001–0019), actual Pi Durable SQLite, the production `handleDiagnosticJob` (in-process and as real spawned child processes terminated at exact boundaries), and a deterministic wire-capturing fake provider. 35 integration tests in `apps/server/src/reflection/reflection.integration.test.ts` plus 17 server unit tests (`reflection-policy.test.ts`) and 7 contract tests (`agent-reflection.contract.test.ts`):
+Real PostgreSQL 18 (migrations 0001–0019), actual Pi Durable SQLite, the production `handleDiagnosticJob` (in-process and as real spawned child processes terminated at exact boundaries), and a deterministic wire-capturing fake provider. 40 integration tests in `apps/server/src/reflection/reflection.integration.test.ts` plus 17 server unit tests (`reflection-policy.test.ts`) and 7 contract tests (`agent-reflection.contract.test.ts`):
 
 - **Triggers/limits/discovery**: 3-interaction trigger; 2-after-10-min-inactivity trigger; no trigger below thresholds; batch cap 8 oldest-first; bounded selection over a 40-row pending history (trigger counts the full set); fair discovery across bounded sweeps with 27 owners (every owner admitted exactly once; persisted scan cursor); cooldown skip + re-admission after cooldown (no source loss); daily cap (4/24 h); concurrent `Promise.all` triggers admit exactly one reflection with one reservation set; reconciler sweep admits and re-passes are no-ops while active.
 - **R1 admission/finalization race**: admission and finalization share the admission advisory lock (both directions proven by holding the lock and observing admission/finalization block); a concurrent admission started inside the fenced publication tx serializes after commit and can never select stale sources; processed source identities are unique at the database level (partial unique index, 23505 on violation).
@@ -88,7 +98,9 @@ Real PostgreSQL 18 (migrations 0001–0019), actual Pi Durable SQLite, the produ
 - **Execution/publication**: no-op reflection succeeds with outcome `no_change` and processed checkpoints; multi-section plan (graph addition + batch-sourced demonstrated observation + USER.md) publishes atomically (`published`); run detail exposes the reflection block; HR3 admission-committed-then-executed via fresh fetch.
 - **Dedup/provenance/protection**: immediate-then-deferred duplicate → `DUPLICATE_OBSERVATION` controlled rejection, batch consumed; out-of-batch/`current`/contrary → staging rejections (`SOURCE_NOT_IN_BATCH`/`SOURCE_NOT_COMMITTED`/`CONTRARY_NOT_ALLOWED` on the wire); learner USER.md edit racing staging→publication → `STALE_REVISION`, learner edit intact; 24 KiB cap with large answers (≤ 24 KiB user message on the wire).
 - **R7 authoritative outcomes**: rejected → corrected → published reports `published` in both the source-context entry and the run-detail reflection block.
-- **R8 bounded terminal retries**: terminal failure (INVALID_OUTPUT, RUN_TIMEOUT) reserves the batch (`failed`); automatic re-admission is skipped; newer unrelated sources are admitted and processed normally; explicit retry of the reserved batch succeeds and consumes it; HR8/HR8b retry idempotency and `REFLECTION_RETRY_LIMIT` unchanged.
+- **R8 bounded terminal retries**: terminal failure (INVALID_OUTPUT, RUN_TIMEOUT, RUN_BUDGET_EXCEEDED via the shared finalizer) reserves the batch (`failed`); automatic re-admission is skipped; newer unrelated sources are admitted and processed normally; explicit retry of the reserved batch succeeds and consumes it; HR8/HR8b retry idempotency and `REFLECTION_RETRY_LIMIT` unchanged.
+- **R10 replay-stable context**: the source-context policy (version + maxBytes) is pinned into the run request at admission; interruption after native completion, a changed budget and redelivery produce no provenance drift — no repeated inference, byte-identical rebuild (a drifted rebuild fails closed `REFLECTION_SOURCE_INVALID`), and an unchanged staging/publication decision.
+- **R11 mandatory binding and source integrity**: missing, invalid or v3 bindings on a reflection run finalize `CONTEXT_UNRESOLVABLE` before any inference (no provider call); missing committed question/answer records fail closed while a legitimately empty attachment-only question is kept as `""`.
 - **Isolation/lifecycle**: FORCE RLS owner isolation on `reflection_sources`, cross-owner retry `RUN_NOT_FOUND`, cross-owner detail invisible; mid-run cancellation publishes nothing and leaves sources eligible; expired deadline → `RUN_TIMEOUT` + reserved batch; stale/terminal redelivery creates no duplicates.
 - **Recovery matrix (real process termination)**:
 
@@ -112,14 +124,14 @@ Exactly-once business publication and atomic source checkpointing are proven by 
 
 - contracts: 158 tests / 10 files (incl. `agent-reflection.contract.test.ts`).
 - server unit (non-integration): 218 tests / 21 files (incl. 17 `reflection-policy.test.ts`).
-- server full suite (real PostgreSQL): 588 tests / 38 files, of which 35 D4 reflection integration tests; green (on a single shared local container, two load-sensitive timeouts and one local pg_dump backup/restore test fail under full parallel load but pass in isolation / on CI runners, and the backup/restore test fails identically on the unmodified reviewed HEAD in this environment; no assertion failures).
+- server full suite (real PostgreSQL): 593 tests / 38 files, of which 40 D4 reflection integration tests; green on CI (on a single shared local container, load-sensitive hook/test timeouts and one local pg_dump backup/restore test fail under full parallel load but pass in isolation / on CI runners, and the backup/restore test fails identically on the unmodified reviewed HEAD in this environment; no assertion failures).
 - web vitest: 119 tests / 13 files green.
 - `pnpm check:eol` (LF-only), `pnpm format:check`, `pnpm lint`, and per-package `tsc --noEmit` green locally on the final HEAD.
-- Platform CI on the exact remediation HEAD `d2925c269f1f0ecc8bfcb7f9fe5f3a8e1bbe3634`: run [49084097006](https://github.com/rawmnr/lemma/actions/runs/49084097006) — `checks` green (EOL, prettier, eslint, typecheck, contracts/server/web suites with real PostgreSQL 18) and `deployment-and-browser` green (Playwright + clean-database dump/restore); run conclusion `success`. PR #36.
+- Platform CI on the exact final remediation HEAD `80bc11debfa46c5c12c300bbba7ef2f9f8d3000c`: run [49087404937](https://github.com/rawmnr/lemma/actions/runs/49087404937) — `checks` green (EOL, prettier, eslint, typecheck, contracts/server/web suites with real PostgreSQL 18) and `deployment-and-browser` green (Playwright + clean-database dump/restore); run conclusion `success`. Earlier remediation head `d2925c2`: run [49084097006](https://github.com/rawmnr/lemma/actions/runs/49084097006), both jobs green. PR #36.
 
 ## 9. Limitations
 
-- Reflection inference and proposal execution may repeat after a crash (two stores cannot commit atomically); only business publication and checkpoints are exactly-once. HR5-native qualifies the no-repeated-inference recovery specifically at the native-completion boundary (request-id recovery).
+- Reflection inference and proposal execution may repeat after a crash (two stores cannot commit atomically); only business publication and checkpoints are exactly-once. HR5-native qualifies the no-repeated-inference recovery specifically at the native-completion boundary (request-id recovery). The source-context envelope is replay-stable only under the admission-pinned policy; a redelivery whose rebuilt envelope diverges from the admitted native input fails closed rather than proceeding.
 - The inactivity trigger measures inactivity by the last committed eligible interaction; other activity (e.g. reading) does not reset it.
 - A publication-time controlled rejection cannot be corrected within the same run (by design); the batch is consumed and the next automatic reflection or an explicit retry can propose again.
 - A terminally failed batch is reserved for explicit retry and is not automatically reconsidered (by design, R8); cancelled runs leave their sources eligible.
