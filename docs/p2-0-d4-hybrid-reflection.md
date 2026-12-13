@@ -95,7 +95,7 @@ Exactly-once business publication and atomic source checkpointing are proven by 
 - server full suite (real PostgreSQL): 570 tests / 38 files, of which 22 new D4 reflection integration tests; green (two pre-existing load-sensitive timeouts on a single shared local container pass in isolation and on CI runners; no assertion failures).
 - web vitest: 119 tests / 13 files green.
 - `pnpm check:eol` (LF-only), `pnpm format:check`, `pnpm lint`, and per-package `tsc --noEmit` green locally on the final HEAD.
-- Platform CI (`checks` + `deployment-and-browser`) on the exact final HEAD: run `<CI-RUN-ID>` — both jobs green.
+- Platform CI on the exact final HEAD `d22ebf08a3d2ba64c5d4da1afe1807824fcfbfa5`: run [49043987317](https://github.com/rawmnr/lemma/actions/runs/49043987317) — `checks` green (2m20s: EOL, prettier, eslint, typecheck, contracts/server/web suites with real PostgreSQL 18) and `deployment-and-browser` green (3m30s: Playwright + clean-database dump/restore). PR #36.
 
 ## 9. Limitations
 
