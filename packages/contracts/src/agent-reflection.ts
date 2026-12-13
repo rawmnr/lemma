@@ -19,6 +19,38 @@ export const REFLECTION_MAX_ACTIVE_PER_OWNER = 1;
 /** Maximum explicit retries of one failed batch (bounded, idempotent). */
 export const REFLECTION_MAX_RETRIES_PER_BATCH = 2;
 
+/**
+ * Version of the pinned source-context policy recorded in the run request at
+ * admission. The worker always rebuilds the source-context envelope with the
+ * PINNED policy (never the current configuration), so a redelivery after a
+ * configuration change reproduces the exact admitted native input and the
+ * evidence restrictions always correspond to it.
+ */
+export const REFLECTION_SOURCE_CONTEXT_POLICY_VERSION = 1;
+
+/**
+ * Minimum supported injected source-context budget. At this budget the
+ * eight-entry envelope skeleton (all text fields truncated to empty) still
+ * fits with margin, so the byte ceiling is always representable for a
+ * maximum-size batch; smaller budgets are rejected at configuration time and
+ * fail closed in the envelope builder.
+ */
+export const REFLECTION_MIN_SOURCE_CONTEXT_BYTES = 2_048;
+
+/** The source-context policy pinned into the run request at admission (R10). */
+export const reflectionSourceContextPolicySchema = z.strictObject({
+  version: z.literal(REFLECTION_SOURCE_CONTEXT_POLICY_VERSION),
+  /** Injected source-context byte budget pinned at admission. */
+  maxBytes: z
+    .number()
+    .int()
+    .min(REFLECTION_MIN_SOURCE_CONTEXT_BYTES)
+    .max(65_536),
+});
+export type ReflectionSourceContextPolicy = z.infer<
+  typeof reflectionSourceContextPolicySchema
+>;
+
 const uuid = z
   .string()
   .uuid()
@@ -29,13 +61,20 @@ const uuid = z
  * "automatic" for reconciler-admitted runs and "retry" for an explicit,
  * bounded, idempotent retry of a failed batch with the SAME sources and a
  * fresh admission. `rootRunId` names the automatic run that opened the
- * batch, so the retry count of the whole batch stays bounded.
+ * batch, so the retry count of the whole batch stays bounded. `sourceContext`
+ * pins the source-context policy at admission (R10).
  */
 export const reflectionRequestSchema = z
   .strictObject({
     sourceRunIds: z.array(uuid).min(1).max(REFLECTION_MAX_BATCH_SOURCES),
     kind: z.enum(["automatic", "retry"]),
     rootRunId: uuid,
+    /**
+     * P2.0-D4 review (R10): the source-context policy pinned at admission.
+     * Replay-stable: every redelivery rebuilds the envelope with these exact
+     * values, matching the recovered native submission.
+     */
+    sourceContext: reflectionSourceContextPolicySchema,
   })
   // Source identities in one batch are unique (fail closed on duplicates).
   .refine(
@@ -99,15 +138,6 @@ export const REFLECTION_DEFAULTS = Object.freeze({
 
 export const REFLECTION_SOURCE_CONTEXT_BYTES =
   REFLECTION_DEFAULTS.maxSourceContextBytes;
-
-/**
- * Minimum supported injected source-context budget. At this budget the
- * eight-entry envelope skeleton (all text fields truncated to empty) still
- * fits with margin, so the byte ceiling is always representable for a
- * maximum-size batch; smaller budgets are rejected at configuration time and
- * fail closed in the envelope builder.
- */
-export const REFLECTION_MIN_SOURCE_CONTEXT_BYTES = 2_048;
 
 /**
  * The reflection source-context envelope injected into the native

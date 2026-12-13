@@ -184,6 +184,37 @@ export async function finalizeRun(
 }
 
 /**
+ * P2.0-D4 review (R12): the ONE shared fenced terminal-FAILURE path. Wraps
+ * finalizeRun("failed", …) and, atomically in the same transaction, reserves a
+ * reflection run's source batch for explicit bounded retry (R8). Every failure
+ * path — worker post-claim, in-transaction deadline/invalid-output, claim-time
+ * timeout, claim-time RUN_BUDGET_EXCEEDED, reconciler — goes through here, so no
+ * terminal failure can leave a reflection batch unreserved. Cancellation is
+ * NOT routed through here (cancelled runs keep their sources eligible).
+ */
+export async function finalizeFailedRunTx(
+  ctx: LifecycleContext,
+  tx: DbExecutor,
+  ownerId: string,
+  runId: string,
+  errorCode: string | null,
+  options: FinalizeOptions,
+): Promise<boolean> {
+  const finalized = await finalizeRun(
+    ctx,
+    tx,
+    runId,
+    "failed",
+    errorCode,
+    options,
+  );
+  if (finalized) {
+    await reserveFailedReflectionBatchTx(tx, ownerId, runId);
+  }
+  return finalized;
+}
+
+/**
  * S4 claim, fenced and bounded. Checks, in order and inside one transaction:
  * the auth owner row (FOR SHARE; a banned/gone owner cancels the run), the
  * run state (terminal/cancellation_requested), the persisted deadline
@@ -246,34 +277,14 @@ export async function claimRun(
       ? new Date(run.createdAt).getTime() + ctx.maxRunSeconds * 1000
       : nowMs;
   if (nowMs > deadlineMs) {
-    const finalized = await finalizeRun(
-      ctx,
-      tx,
-      runId,
-      "failed",
-      "RUN_TIMEOUT",
-      {
-        jobId: job.id,
-        jobRetryCount: job.retryCount,
-        requireClaim: false,
-      },
-    );
-    // P2.0-D4 review (R8): a timeout is a terminal failure — reserve the
-    // reflection batch for explicit retry instead of automatic re-admission.
-    if (finalized) {
-      const meta = await tx.execute(sql`
-        SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
-      `);
-      const row = meta.rows[0] as
-        { run_type: string; request: unknown } | undefined;
-      if (row) {
-        await reserveFailedReflectionBatchTx(tx, ownerId, {
-          id: runId,
-          runType: String(row["run_type"]),
-          request: row["request"],
-        });
-      }
-    }
+    // P2.0-D4 review (R12): all terminal failures go through the shared
+    // finalizer, which reserves a reflection batch for explicit retry
+    // atomically with the failed transition.
+    await finalizeFailedRunTx(ctx, tx, ownerId, runId, "RUN_TIMEOUT", {
+      jobId: job.id,
+      jobRetryCount: job.retryCount,
+      requireClaim: false,
+    });
     return "timeout";
   }
   const counted = await tx.execute(sql`
@@ -288,7 +299,9 @@ export async function claimRun(
       ? Number(counted.rows[0]!["n"])
       : 0;
   if (activeOthers >= ctx.maxActiveRunsPerOwner) {
-    await finalizeRun(ctx, tx, runId, "failed", "RUN_BUDGET_EXCEEDED", {
+    // R12: RUN_BUDGET_EXCEEDED is a terminal failure like any other — the
+    // shared finalizer reserves a reflection batch for explicit retry.
+    await finalizeFailedRunTx(ctx, tx, ownerId, runId, "RUN_BUDGET_EXCEEDED", {
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: false,

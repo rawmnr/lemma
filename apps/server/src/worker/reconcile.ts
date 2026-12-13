@@ -5,12 +5,12 @@ import {
   admitAutomaticReflection,
   listReflectionCandidateOwners,
   markReflectionOwnersScanned,
-  reserveFailedReflectionBatchTx,
   type ReflectionRunBudgets,
 } from "../reflection/reflection-service.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
 import type { ReflectionPolicyConfig } from "../reflection/reflection-policy.js";
 import {
+  finalizeFailedRunTx,
   finalizeRun,
   lockUserBanned,
   readRun,
@@ -107,27 +107,22 @@ async function finalizeUnderOwner(
       `);
       return;
     }
-    await finalizeRun(ctx, tx, runId, status, errorCode, {
-      // Exact-job fence against the run's own recorded job id.
-      jobId: run.jobId ?? settleJobId,
-      jobRetryCount: run.attempt,
-      requireClaim: false,
-    });
-    // P2.0-D4 review (R8): a terminally failed reflection reserves its batch for
-    // explicit retry (never automatically re-admitted with a fresh root).
     if (status === "failed") {
-      const meta = await tx.execute(sql`
-        SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
-      `);
-      const row = meta.rows[0] as
-        { run_type: string; request: unknown } | undefined;
-      if (row) {
-        await reserveFailedReflectionBatchTx(tx, ownerId, {
-          id: runId,
-          runType: String(row["run_type"]),
-          request: row["request"],
-        });
-      }
+      // R12: the shared fenced failure finalizer reserves a reflection batch
+      // for explicit retry atomically with the failed transition.
+      await finalizeFailedRunTx(ctx, tx, ownerId, runId, errorCode, {
+        // Exact-job fence against the run's own recorded job id.
+        jobId: run.jobId ?? settleJobId,
+        jobRetryCount: run.attempt,
+        requireClaim: false,
+      });
+    } else {
+      // Cancellation keeps its existing semantics: sources stay eligible.
+      await finalizeRun(ctx, tx, runId, status, errorCode, {
+        jobId: run.jobId ?? settleJobId,
+        jobRetryCount: run.attempt,
+        requireClaim: false,
+      });
     }
   });
 }

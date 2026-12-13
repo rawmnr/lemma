@@ -367,6 +367,7 @@ describe.skipIf(!superUrl)(
             sourceRunIds: string[];
             kind: string;
             rootRunId: string;
+            sourceContext?: { version: number; maxBytes: number };
           };
         };
       };
@@ -951,7 +952,6 @@ describe.skipIf(!superUrl)(
         diagnosticMaxOutputTokens: 512,
         log: () => {},
         piDurableDir: await mkdtemp(join(tmpdir(), `lemma-d4-pi-${suffix}-`)),
-        reflectionMaxSourceContextBytes: 24 * 1024,
       };
     }, 180_000);
 
@@ -1016,6 +1016,11 @@ describe.skipIf(!superUrl)(
       expect(run.status).toBe("queued");
       expect(run.request.reflection?.kind).toBe("automatic");
       expect(run.request.reflection?.rootRunId).toBe(result.run.id);
+      // R10: the source-context policy is pinned at admission.
+      expect(run.request.reflection?.sourceContext).toEqual({
+        version: 1,
+        maxBytes: POLICY.maxSourceContextBytes,
+      });
       expect([...(run.request.reflection?.sourceRunIds ?? [])].sort()).toEqual(
         [...sources].sort(),
       );
@@ -2630,13 +2635,26 @@ describe.skipIf(!superUrl)(
           await handleOwn(run.id);
           sources.push(run.id);
         }
-        const admitted = await admit(owner);
+        // R10: the min-budget is PINNED at admission into the run request.
+        const minPolicy: ReflectionPolicyConfig = {
+          ...POLICY,
+          maxSourceContextBytes: REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+        };
+        const admitted = await admitAutomaticReflection(
+          repo,
+          principalOf(owner),
+          minPolicy,
+          BUDGETS,
+        );
         expect(admitted.status).toBe("admitted");
         if (admitted.status !== "admitted") throw new Error("unadmitted");
         const runId = admitted.run.id;
-        expect(
-          (await readRun(runId, owner)).request.reflection?.sourceRunIds,
-        ).toHaveLength(8);
+        const run0 = await readRun(runId, owner);
+        expect(run0.request.reflection?.sourceRunIds).toHaveLength(8);
+        expect(run0.request.reflection?.sourceContext).toEqual({
+          version: 1,
+          maxBytes: REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+        });
 
         const plan = {
           observations: [
@@ -2654,15 +2672,9 @@ describe.skipIf(!superUrl)(
           { toolCalls: [proposeCall("c-r5", plan)] },
           { text: "Reflected." },
         ]);
-        const savedBudget =
-          workerCtx.reflectionMaxSourceContextBytes ?? 24 * 1024;
-        workerCtx.reflectionMaxSourceContextBytes =
-          REFLECTION_MIN_SOURCE_CONTEXT_BYTES;
-        try {
-          await handleOwn(runId);
-        } finally {
-          workerCtx.reflectionMaxSourceContextBytes = savedBudget;
-        }
+        // The worker uses the PINNED budget from the run request (R10), not
+        // any live configuration.
+        await handleOwn(runId);
 
         // The injected envelope respected the exact UTF-8 byte ceiling with
         // all eight sources present. (bodies() accumulates across tests, so
@@ -2737,7 +2749,7 @@ describe.skipIf(!superUrl)(
       await asSuper(
         `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request, created_at, updated_at)
          VALUES ('${runId}', '${owner}', 'reflection', 'running', '${randomUUID()}',
-                 '{"idempotencyKey":"${randomUUID()}","reflection":{"sourceRunIds":["${batchSource}"],"kind":"automatic","rootRunId":"${runId}"}}'::jsonb,
+                 '{"idempotencyKey":"${randomUUID()}","reflection":{"sourceRunIds":["${batchSource}"],"kind":"automatic","rootRunId":"${runId}","sourceContext":{"version":1,"maxBytes":24576}}}'::jsonb,
                  now(), now())`,
       );
       await asSuper(
@@ -3086,5 +3098,330 @@ describe.skipIf(!superUrl)(
         expect(await usageForRun()).toBe(1);
       },
     );
+
+    // -------------------------------------------------------------------------
+    // Maintainer review round 2: R10, R11, R12
+    // -------------------------------------------------------------------------
+
+    it(
+      "R10: pinned source-context policy — interruption, changed budget, redelivery without provenance drift",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        // Big questions: no truncation at the pinned 24 KiB budget, but heavy
+        // truncation at the 2 KiB minimum — so a budget change would visibly
+        // alter the admitted input.
+        const sources: string[] = [];
+        for (let i = 0; i < 3; i++) {
+          const question = `Q-r10-${i}-${randomUUID().slice(0, 8)}-${"q".repeat(3_900)}`;
+          const { run } = await createContextualAsk(
+            repo,
+            principalOf(owner),
+            {
+              idempotencyKey: randomUUID(),
+              documentId: document.id,
+              revisionId: document.revisionId,
+              blockId: block.id,
+              question,
+            },
+            MAX_RUN_SECONDS,
+            20,
+            500,
+            1000,
+          );
+          fake.script(question, [{ text: `Answer ${i} ${"a".repeat(2_000)}` }]);
+          await handleOwn(run.id);
+          sources.push(run.id);
+        }
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        // R10: the source-context policy is pinned at admission.
+        const run0 = await readRun(runId, owner);
+        expect(run0.request.reflection?.sourceContext).toEqual({
+          version: 1,
+          maxBytes: 24 * 1024,
+        });
+
+        // Demonstrated evidence citing sources[0]: admissible at the pinned
+        // 24 KiB budget (question not truncated).
+        const plan = {
+          observations: [
+            {
+              kind: "demonstrated",
+              skillId: graph.skillId,
+              source: { kind: "tutor_question", runId: sources[0] },
+              outcome: "correct",
+              autonomy: "independent",
+              rationale: "Batch evidence.",
+            },
+          ],
+        };
+        fake.script(`reflect:${sources[0]}`, [
+          { toolCalls: [proposeCall("c-r10", plan)] },
+          { text: "Reflected." },
+        ]);
+
+        // Process interruption after native completion (HR5-native boundary).
+        const child = spawnWorkerChild(runId, {
+          LEMMA_D4_ABORT_AFTER_NATIVE: "1",
+        });
+        const exit = await child.exit;
+        expectSeamTermination(exit, child.stderr());
+        const native = await nativeStateOf(runId, runId);
+        expect(native.status).toBe("done");
+
+        // Redelivery (the worker configuration is irrelevant now — the
+        // budget is pinned in the run request): recovery without repeated
+        // inference, byte-identical rebuild, unchanged staging/publication
+        // decision.
+        const requestsBefore = fake.bodies().length;
+        await redeliver(runId, 0);
+        expect(fake.bodies().length).toBe(requestsBefore);
+        const run = await readRun(runId, owner);
+        expect(run.status).toBe("succeeded");
+        const proposals = await proposalsOf(owner, runId);
+        expect(proposals[0]?.status).toBe("published");
+        expect((await counts(owner)).observations).toBe(1);
+        expect((await counts(owner)).processed).toBe(3);
+
+        // The admitted native input was built under the pinned budget: no
+        // truncation flags on the wire envelope.
+        const envelopeBodies = fake
+          .bodies()
+          .filter((b) =>
+            (
+              b as { messages?: { role: string; content?: unknown }[] }
+            ).messages?.some(
+              (m) =>
+                m.role === "user" &&
+                typeof m.content === "string" &&
+                m.content.startsWith('{"sources":') &&
+                m.content.includes(sources[0]!),
+            ),
+          ) as { messages: { role: string; content?: unknown }[] }[];
+        const envelope = envelopeBodies[envelopeBodies.length - 1]!;
+        const content = envelope.messages.find(
+          (m) => m.role === "user" && typeof m.content === "string",
+        )!.content as string;
+        const parsed = JSON.parse(content) as {
+          sources: { runId: string; questionTruncated: boolean }[];
+        };
+        expect(
+          parsed.sources.find((s) => s.runId === sources[0])!.questionTruncated,
+        ).toBe(false);
+      },
+    );
+
+    it(
+      "R10b: redelivery whose rebuilt context diverges from the admitted native input fails closed",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources = await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        fake.script(`reflect:${sources[0]}`, [{ text: "Nothing." }]);
+        const child = spawnWorkerChild(runId, {
+          LEMMA_D4_ABORT_AFTER_NATIVE: "1",
+        });
+        const exit = await child.exit;
+        expectSeamTermination(exit, child.stderr());
+        expect((await nativeStateOf(runId, runId)).status).toBe("done");
+
+        // Simulate source drift after the native input was admitted.
+        await asSuper(
+          `UPDATE app.ask_interactions SET question = 'tampered after admission' WHERE run_id = '${sources[0]}'`,
+        );
+        const requestsBefore = fake.bodies().length;
+        await redeliver(runId, 0);
+        expect(fake.bodies().length).toBe(requestsBefore);
+        const run = await readRun(runId, owner);
+        expect(run.status).toBe("failed");
+        expect(run.error_code).toBe("REFLECTION_SOURCE_INVALID");
+        expect((await counts(owner)).processed).toBe(0);
+        // The batch is reserved for explicit retry (R8/R12), not consumed.
+        expect(
+          (await reflectionRowsOf(owner, runId)).every(
+            (r) => r.state === "failed",
+          ),
+        ).toBe(true);
+      },
+    );
+
+    it("R11: reflection runs require a valid v4 binding before inference (missing/invalid/older rejected)", async () => {
+      const sha = "a".repeat(64);
+      const cases: {
+        name: string;
+        personalContext: unknown;
+        strip?: boolean;
+      }[] = [
+        { name: "missing", strip: true, personalContext: null },
+        { name: "invalid", personalContext: { version: 99 } },
+        {
+          name: "older v3",
+          personalContext: {
+            version: 3,
+            instructionsSha256: sha,
+            user: { revision: 0, defaultSha256: sha },
+            soul: { revision: 0, defaultSha256: sha },
+            workspaceReadSha256: sha,
+          },
+        },
+      ];
+      for (const c of cases) {
+        const owner = ownerId();
+        await createUser(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources = await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        if (c.strip) {
+          await asSuper(
+            `UPDATE app.agent_runs SET request = request - 'personalContext' WHERE id = '${runId}'`,
+          );
+        } else {
+          await asSuper(
+            `UPDATE app.agent_runs SET request = jsonb_set(request, '{personalContext}', '${JSON.stringify(c.personalContext)}'::jsonb) WHERE id = '${runId}'`,
+          );
+        }
+        const before = fake.bodies().length;
+        await handleOwn(runId);
+        // No inference happened at all.
+        expect(fake.bodies().length).toBe(before);
+        const run = await readRun(runId, owner);
+        expect(run.status).toBe("failed");
+        expect(run.error_code).toBe("CONTEXT_UNRESOLVABLE");
+        expect((await counts(owner)).processed).toBe(0);
+        // R12: the failed batch is reserved for explicit retry.
+        expect(
+          (await reflectionRowsOf(owner, runId)).every(
+            (r) => r.state === "failed",
+          ),
+        ).toBe(true);
+        expect(sources.length).toBe(3);
+      }
+    });
+
+    it("R11: missing committed question/answer records fail closed; a legitimately empty question is kept", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      // A succeeded contextual ask with NO ask_interactions record and no
+      // output: missing authoritative records.
+      const bare = await seedSucceededAsks(owner, 1);
+      const admitted = await admitAutomaticReflection(
+        repo,
+        principalOf(owner),
+        { ...POLICY, triggerInteractions: 1 },
+        BUDGETS,
+      );
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      await expect(
+        buildReflectionSourceContext(
+          createDb(appPool),
+          principalOf(owner),
+          admitted.run.id,
+          bare,
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+
+      // A legitimately empty attachment-only question (record exists, text
+      // empty) plus a committed answer: kept as "", not an error.
+      await asSuper(
+        `INSERT INTO app.ask_interactions (run_id, owner_id, document_id, revision_id, block_id, question)
+         VALUES ('${bare[0]}', '${owner}', '${document.id}', '${document.revisionId}', '${randomUUID()}', '')`,
+      );
+      await asSuper(
+        `UPDATE app.agent_runs SET output = '{"text":"committed answer"}'::jsonb WHERE id = '${bare[0]}'`,
+      );
+      const built = await buildReflectionSourceContext(
+        createDb(appPool),
+        principalOf(owner),
+        admitted.run.id,
+        bare,
+        24 * 1024,
+      );
+      expect(built.context.sources).toHaveLength(1);
+      expect(built.context.sources[0]!.question).toBe("");
+      expect(built.context.sources[0]!.answer).toBe("committed answer");
+      expect(built.context.sources[0]!.questionTruncated).toBe(false);
+
+      // A succeeded run whose answer record is missing fails closed.
+      await asSuper(
+        `UPDATE app.agent_runs SET output = NULL WHERE id = '${bare[0]}'`,
+      );
+      await expect(
+        buildReflectionSourceContext(
+          createDb(appPool),
+          principalOf(owner),
+          admitted.run.id,
+          bare,
+          24 * 1024,
+        ),
+      ).rejects.toMatchObject({ code: "REFLECTION_SOURCE_INVALID" });
+    });
+
+    it("R12: RUN_BUDGET_EXCEEDED finalizes through the shared path and reserves the reflection batch", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      // One other active run + a max-active budget of 1 → claim-time budget
+      // failure (RUN_BUDGET_EXCEEDED).
+      await seedSucceededAsks(owner, 0);
+      await asSuper(
+        `INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request, created_at, updated_at)
+         VALUES ('${randomUUID()}', '${owner}', 'diagnostic', 'running', '${randomUUID()}', '{"idempotencyKey":"${randomUUID()}"}'::jsonb, now(), now())`,
+      );
+      const saved = workerCtx.maxActiveRunsPerOwner;
+      workerCtx.maxActiveRunsPerOwner = 1;
+      try {
+        await handleOwn(runId);
+      } finally {
+        workerCtx.maxActiveRunsPerOwner = saved;
+      }
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("failed");
+      expect(run.error_code).toBe("RUN_BUDGET_EXCEEDED");
+      expect((await counts(owner)).processed).toBe(0);
+      // The batch is reserved for explicit retry, atomically with the failed
+      // transition — exactly like every other terminal failure.
+      expect(
+        (await reflectionRowsOf(owner, runId)).every(
+          (r) => r.state === "failed",
+        ),
+      ).toBe(true);
+      // And it stays explicitly retryable.
+      const retry = await retryReflectionRun(
+        repo,
+        principalOf(owner),
+        runId,
+        randomUUID(),
+        POLICY,
+        BUDGETS,
+      );
+      expect(retry.created).toBe(true);
+    });
   },
 );

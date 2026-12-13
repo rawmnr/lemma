@@ -28,6 +28,7 @@ describe("P2.0-D4 reflection contracts", () => {
       ],
       kind: "automatic",
       rootRunId: "33333333-3333-4333-8333-333333333333",
+      sourceContext: { version: 1, maxBytes: 24 * 1024 },
     });
     expect(ok.success).toBe(true);
     // Uppercase uuids are canonicalized to lowercase.
@@ -36,6 +37,7 @@ describe("P2.0-D4 reflection contracts", () => {
         sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
         kind: "retry",
         rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 24 * 1024 },
       }).sourceRunIds[0],
     ).toBe("11111111-1111-4111-8111-111111111111");
     // Batch bound and shape enforced.
@@ -47,6 +49,7 @@ describe("P2.0-D4 reflection contracts", () => {
         ),
         kind: "automatic",
         rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 24 * 1024 },
       }).success,
     ).toBe(false);
     expect(
@@ -54,6 +57,7 @@ describe("P2.0-D4 reflection contracts", () => {
         sourceRunIds: [],
         kind: "automatic",
         rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 24 * 1024 },
       }).success,
     ).toBe(false);
     expect(
@@ -61,6 +65,7 @@ describe("P2.0-D4 reflection contracts", () => {
         sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
         kind: "spontaneous",
         rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 24 * 1024 },
       }).success,
     ).toBe(false);
     // Duplicated source identities within a batch are rejected (fail closed).
@@ -72,6 +77,31 @@ describe("P2.0-D4 reflection contracts", () => {
         ],
         kind: "automatic",
         rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 24 * 1024 },
+      }).success,
+    ).toBe(false);
+    // R10: the pinned source-context policy is mandatory and bounded.
+    expect(
+      reflectionRequestSchema.safeParse({
+        sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
+        kind: "automatic",
+        rootRunId: "33333333-3333-4333-8333-333333333333",
+      }).success,
+    ).toBe(false);
+    expect(
+      reflectionRequestSchema.safeParse({
+        sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
+        kind: "automatic",
+        rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 1, maxBytes: 1_024 },
+      }).success,
+    ).toBe(false);
+    expect(
+      reflectionRequestSchema.safeParse({
+        sourceRunIds: ["11111111-1111-4111-8111-111111111111"],
+        kind: "automatic",
+        rootRunId: "33333333-3333-4333-8333-333333333333",
+        sourceContext: { version: 2, maxBytes: 24 * 1024 },
       }).success,
     ).toBe(false);
   });

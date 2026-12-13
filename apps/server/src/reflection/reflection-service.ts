@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   REFLECTION_MAX_ACTIVE_PER_OWNER,
   REFLECTION_MIN_SOURCE_CONTEXT_BYTES,
+  REFLECTION_SOURCE_CONTEXT_POLICY_VERSION,
   reflectionRequestSchema,
   type ReflectionRequest,
   type ReflectionSourceContext,
@@ -267,10 +268,17 @@ export async function admitAutomaticReflection(
     if (!triggered) return { status: "skipped", reason: "not_triggered" };
     const sourceRunIds = selection.batch.map((source) => source.id);
     const runId = randomUUID();
+    // P2.0-D4 review (R10): pin the source-context policy into the run
+    // request at admission, so every redelivery rebuilds the exact admitted
+    // native input regardless of later configuration changes.
     const reflection: ReflectionRequest = {
       sourceRunIds,
       kind: "automatic",
       rootRunId: runId,
+      sourceContext: {
+        version: REFLECTION_SOURCE_CONTEXT_POLICY_VERSION,
+        maxBytes: policy.maxSourceContextBytes,
+      },
     };
     const admitted = await createRunTx(
       tx,
@@ -354,6 +362,7 @@ export async function retryReflectionRun(
             sourceRunIds: targetRequest.sourceRunIds,
             kind: "retry",
             rootRunId: targetRequest.rootRunId,
+            sourceContext: targetRequest.sourceContext,
           }
         : null;
       if (
@@ -469,6 +478,9 @@ export async function retryReflectionRun(
       sourceRunIds: request.sourceRunIds,
       kind: "retry",
       rootRunId: request.rootRunId,
+      // The retry re-pins the ORIGINAL batch's source-context policy (R10):
+      // the retry run reproduces the same admitted native input.
+      sourceContext: request.sourceContext,
     };
     return createRunTx(
       tx,
@@ -609,22 +621,28 @@ export async function settleReflectionSourcesTx(
 
 /**
  * Reserves the batch of a terminally FAILED reflection run for explicit retry
- * (R8). Called inside the failure finalization transaction (which shares the
- * admission advisory lock); a no-op for non-reflection runs and for runs
- * without a server-bound batch.
+ * (R8/R12). Called from the shared fenced terminal-failure finalization path
+ * (`finalizeFailedRunTx` in worker/lifecycle), atomically with the run's
+ * failed transition; a no-op for non-reflection runs and for runs without a
+ * server-bound batch.
  */
 export async function reserveFailedReflectionBatchTx(
   tx: DbExecutor,
   ownerId: string,
-  run: { id: string; runType: string; request: unknown },
+  runId: string,
 ): Promise<void> {
-  if (run.runType !== "reflection") return;
-  const request = reflectionRequestOf(run.request);
+  const meta = await tx.execute(sql`
+    SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
+  `);
+  const row = meta.rows[0] as
+    { run_type: string; request: unknown } | undefined;
+  if (!row || String(row["run_type"]) !== "reflection") return;
+  const request = reflectionRequestOf(row["request"]);
   if (!request) return;
   await settleReflectionSourcesTx(
     tx,
     ownerId,
-    run.id,
+    runId,
     request.sourceRunIds,
     "failed",
   );
@@ -773,9 +791,14 @@ export async function buildReflectionSourceContext(
     }
     const entries: ReflectionSourceEntry[] = [];
     for (const sourceRunId of sourceRunIds) {
+      // R11: distinguish a legitimately empty attachment-only learner question
+      // (the question RECORD exists, its text is empty) from a MISSING
+      // authoritative question/answer record — the latter fails closed.
       const rows = await tx.execute(sql`
         SELECT r.id, r.status,
+               (q.run_id IS NOT NULL OR i.run_id IS NOT NULL) AS has_question_record,
                COALESCE(q.text, i.question) AS question,
+               (a.run_id IS NOT NULL OR (r.status = 'succeeded' AND r.output IS NOT NULL)) AS has_answer_record,
                CASE WHEN r.status = 'succeeded'
                     THEN COALESCE(a.text, r.output->>'text') END AS answer
         FROM app.agent_runs r
@@ -793,17 +816,26 @@ export async function buildReflectionSourceContext(
         | {
             id: string;
             status: string;
+            has_question_record: boolean;
             question: string | null;
+            has_answer_record: boolean;
             answer: string | null;
           }
         | undefined;
-      // Fail closed on a missing or non-succeeded source (R3) — never silently
-      // skip it.
-      if (!row || row.status !== "succeeded") {
+      // Fail closed on a missing or non-succeeded source, a missing committed
+      // question record, or a missing committed answer record (R3/R11) —
+      // never silently skip or null them out.
+      if (
+        !row ||
+        row.status !== "succeeded" ||
+        row.has_question_record !== true ||
+        row.has_answer_record !== true ||
+        row.answer === null
+      ) {
         throw new ApiError(
           422,
           "REFLECTION_SOURCE_INVALID",
-          "An admitted reflection source is missing or not a committed interaction.",
+          "An admitted reflection source is missing a committed question or answer record.",
         );
       }
       // Authoritative immediate D3 outcome of the source run (R7): a published
@@ -819,8 +851,10 @@ export async function buildReflectionSourceContext(
         { status: string; reason: string | null } | undefined;
       entries.push({
         runId: String(row.id),
-        question: row.question ?? null,
-        answer: row.answer ?? null,
+        // A legitimately empty attachment-only learner question stays "" (the
+        // record exists); only a MISSING record fails closed above.
+        question: row.question ?? "",
+        answer: row.answer,
         questionTruncated: false,
         answerTruncated: false,
         mutation: proposalRow
