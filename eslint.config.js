@@ -155,6 +155,181 @@ const noMathRandomTokens = {
   },
 };
 
+/**
+ * Bans direct finalizeRun(…, "failed", …) calls in worker code. The
+ * historical mistake (PR #36 review finding R12): terminal failures were
+ * finalized ad hoc in several places, so a reflection batch could be left
+ * unreserved. All terminal failures must go through the ONE shared fenced
+ * finalizer finalizeFailedRunTx, which reserves the batch atomically.
+ */
+const noDirectFinalizeFailed = {
+  meta: {
+    type: "problem",
+    docs: {
+      description:
+        'Ban direct finalizeRun(…, "failed", …) in worker code; use finalizeFailedRunTx.',
+    },
+    messages: {
+      noDirectFinalizeFailed:
+        'Direct finalizeRun(…, "failed", …) bypasses the shared fenced failure finalizer (PR #36 R12): a reflection batch could be left unreserved. Use finalizeFailedRunTx(ctx, tx, ownerId, runId, errorCode, options) instead.',
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const callee = node.callee;
+        if (callee.type !== "Identifier" || callee.name !== "finalizeRun")
+          return;
+        // status is the 4th positional argument (index 3)
+        const statusArg = node.arguments[3];
+        if (
+          !statusArg ||
+          statusArg.type !== "Literal" ||
+          statusArg.value !== "failed"
+        )
+          return;
+        // The ONE legitimate call site is inside the shared finalizer itself.
+        let ancestor = node.parent;
+        while (ancestor) {
+          if (
+            (ancestor.type === "FunctionDeclaration" ||
+              ancestor.type === "FunctionExpression" ||
+              ancestor.type === "ArrowFunctionExpression") &&
+            ancestor.id &&
+            ancestor.id.type === "Identifier" &&
+            ancestor.id.name === "finalizeFailedRunTx"
+          )
+            return;
+          ancestor = ancestor.parent;
+        }
+        context.report({ node, messageId: "noDirectFinalizeFailed" });
+      },
+    };
+  },
+};
+
+/**
+ * Bans filesystem-absence returns without an ENOENT guard. The historical
+ * mistake (PR #36 review finding R13, fixed twice): a catch block returned
+ * { kind: "absent" } for ANY filesystem error, so EACCES/EPERM/EIO on an
+ * existing native database was silently treated as legitimate absence instead
+ * of failing closed. Absence is ENOENT only — every other error must
+ * propagate.
+ */
+const enoentOnlyFsAbsence = {
+  meta: {
+    type: "problem",
+    docs: {
+      description:
+        "Filesystem absence must be ENOENT-only; all other errors propagate.",
+    },
+    messages: {
+      missingEnoentGuard:
+        'This catch returns an absence value without checking for ENOENT (PR #36 R13): absence is ENOENT only — EACCES/EPERM/EIO/ENOTDIR/ELOOP and any other error on an existing path must propagate (fail closed), not be treated as absence. Add `if ((error as NodeJS.ErrnoException).code === "ENOENT") { return { kind: "absent" }; } throw error;`.',
+    },
+    schema: [],
+  },
+  create(context) {
+    // Recursively collect all string literals and return statements in a node.
+    function walk(node, acc) {
+      if (!node || typeof node.type !== "string") return;
+      if (node.type === "Literal" && typeof node.value === "string") {
+        acc.strings.push(node.value);
+      }
+      if (node.type === "ReturnStatement") acc.returns.push(node);
+      for (const key of Object.keys(node)) {
+        if (key === "parent") continue;
+        const child = node[key];
+        if (Array.isArray(child)) {
+          for (const c of child) walk(c, acc);
+        } else if (child && typeof child.type === "string") {
+          walk(child, acc);
+        }
+      }
+    }
+    // True when a return statement returns an object literal with kind:"absent".
+    function isAbsenceReturn(ret) {
+      const arg = ret.argument;
+      if (!arg || arg.type !== "ObjectExpression") return false;
+      return arg.properties.some(
+        (p) =>
+          p.type === "Property" &&
+          !p.computed &&
+          p.key.type === "Identifier" &&
+          p.key.name === "kind" &&
+          p.value.type === "Literal" &&
+          p.value.value === "absent",
+      );
+    }
+    return {
+      CatchClause(node) {
+        const acc = { strings: [], returns: [] };
+        walk(node.body, acc);
+        const hasAbsenceReturn = acc.returns.some(isAbsenceReturn);
+        const hasEnoentGuard = acc.strings.includes("ENOENT");
+        if (hasAbsenceReturn && !hasEnoentGuard) {
+          context.report({ node, messageId: "missingEnoentGuard" });
+        }
+      },
+    };
+  },
+};
+
+/**
+ * Bans JSON.parse in worker code. The historical mistake (PR #36 review
+ * finding R14): the failure path parsed the untrusted run request to extract
+ * reflection source ids for batch reservation, so a malformed payload could
+ * skip reservation. Side-effecting writes must key on trusted database rows
+ * (owner/run identity), never on parsing the request. All request parsing
+ * happens at the admission boundary.
+ */
+const noJsonParseInWorker = {
+  meta: {
+    type: "problem",
+    docs: {
+      description:
+        "Ban JSON.parse in worker code — parse at the admission boundary, not in failure paths.",
+    },
+    messages: {
+      noJsonParseInWorker:
+        "JSON.parse is banned in worker code (PR #36 R14): side-effecting writes must key on trusted database rows, never on parsing the untrusted run request. Parse at the admission boundary instead.",
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      CallExpression(node) {
+        const callee = node.callee;
+        if (
+          callee.type === "MemberExpression" &&
+          !callee.computed &&
+          callee.object.type === "Identifier" &&
+          callee.object.name === "JSON" &&
+          callee.property.type === "Identifier" &&
+          callee.property.name === "parse"
+        ) {
+          context.report({ node, messageId: "noJsonParseInWorker" });
+        }
+      },
+    };
+  },
+};
+
+// Single shared plugin definition — flat config forbids redefining the same
+// plugin name in overlapping blocks, so every lemma/* rule lives here and is
+// gated per-block via `rules`.
+const lemmaPlugin = {
+  rules: {
+    "no-e2e-test-timeout-override": noE2eTestTimeoutOverride,
+    "no-unbounded-json-body": noUnboundedJsonBody,
+    "no-math-random-tokens": noMathRandomTokens,
+    "no-direct-finalize-failed": noDirectFinalizeFailed,
+    "enoent-only-fs-absence": enoentOnlyFsAbsence,
+    "no-json-parse-in-worker": noJsonParseInWorker,
+  },
+};
+
 export default tseslint.config(
   { ignores: ["**/dist/**", "**/node_modules/**", "apps/android/**"] },
   js.configs.recommended,
@@ -163,29 +338,33 @@ export default tseslint.config(
     files: ["scripts/**/*.mjs"],
     rules: { "no-undef": "off" },
   },
+  { plugins: { lemma: lemmaPlugin } },
   {
     files: ["apps/web/src/**/*.{ts,tsx}"],
     ignores: ["**/*.test.ts", "**/*.test.tsx"],
-    plugins: {
-      lemma: { rules: { "no-math-random-tokens": noMathRandomTokens } },
-    },
     rules: { "lemma/no-math-random-tokens": "error" },
   },
   {
     files: ["apps/server/src/**/*.ts"],
     ignores: ["**/*.test.ts", "**/dist/**"],
-    plugins: {
-      lemma: { rules: { "no-unbounded-json-body": noUnboundedJsonBody } },
-    },
     rules: { "lemma/no-unbounded-json-body": "error" },
   },
   {
     files: ["apps/web/e2e/**/*.ts"],
-    plugins: {
-      lemma: {
-        rules: { "no-e2e-test-timeout-override": noE2eTestTimeoutOverride },
-      },
-    },
     rules: { "lemma/no-e2e-test-timeout-override": "error" },
+  },
+  {
+    files: ["apps/server/src/worker/**/*.ts"],
+    ignores: ["**/*.test.ts", "**/dist/**"],
+    rules: {
+      "lemma/no-direct-finalize-failed": "error",
+      "lemma/enoent-only-fs-absence": "error",
+      "lemma/no-json-parse-in-worker": "error",
+    },
+  },
+  {
+    files: ["apps/server/src/llm/**/*.ts"],
+    ignores: ["**/*.test.ts", "**/dist/**"],
+    rules: { "lemma/enoent-only-fs-absence": "error" },
   },
 );

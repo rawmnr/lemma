@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Zero-dependency pre-commit hook. Install once per clone:
+#   git config core.hooksPath scripts/hooks
+# Runs the fast mechanical checks (EOL, prettier, eslint) on staged files only.
+# Typecheck and tests stay in CI — they are too slow for a commit hook.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Staged files only, text files, excluding binaries.
+staged=$(git diff --cached --name-only --diff-filter=ACM | grep -v -E '\.(png|jpe?g|gif|ico|webp|apk|jar|keystore|woff2?|ttf|otf|zip|db|sqlite|pdf)$' || true)
+
+if [ -z "$staged" ]; then
+  exit 0
+fi
+
+fail=0
+
+# 1. LF-only line endings on staged text files (fast, per-file).
+crlf=$(printf '%s\n' "$staged" | while IFS= read -r f; do
+  if [ -f "$f" ] && grep -q $'\r' "$f" 2>/dev/null; then
+    echo "$f"
+  fi
+done)
+if [ -n "$crlf" ]; then
+  echo "ERROR: CRLF line endings in staged file(s):" >&2
+  echo "$crlf" | sed 's/^/  /' >&2
+  echo "This repo is LF-only. Fix: git config core.autocrlf false && re-checkout." >&2
+  fail=1
+fi
+
+# 2. Prettier check on staged files that prettier covers.
+prettier_files=$(printf '%s\n' "$staged" | grep -E '\.(ts|tsx|css|json|ya?ml|mjs)$' || true)
+if [ -n "$prettier_files" ]; then
+  if ! pnpm exec prettier --check $prettier_files >/dev/null 2>&1; then
+    echo "ERROR: prettier check failed on staged files. Run: pnpm exec prettier --write <files>" >&2
+    pnpm exec prettier --check $prettier_files 2>&1 | grep -v '^Checking' | sed 's/^/  /' >&2 || true
+    fail=1
+  fi
+fi
+
+# 3. ESLint on staged TS files.
+ts_files=$(printf '%s\n' "$staged" | grep -E '\.(ts|tsx|mjs)$' || true)
+if [ -n "$ts_files" ]; then
+  if ! pnpm exec eslint $ts_files >/dev/null 2>&1; then
+    echo "ERROR: eslint failed on staged files:" >&2
+    pnpm exec eslint $ts_files 2>&1 | sed 's/^/  /' >&2 || true
+    fail=1
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "" >&2
+  echo "Pre-commit checks failed. Fix the issues above and commit again." >&2
+  echo "To bypass (not recommended): git commit --no-verify" >&2
+  exit 1
+fi

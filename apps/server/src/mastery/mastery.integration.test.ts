@@ -587,6 +587,12 @@ describe.skipIf(!superUrl)("evidence and mastery (real PostgreSQL)", () => {
     await appPool?.end();
     await appClient?.end();
     await superDb?.end();
+    // pg_terminate_backend makes the terminated connections emit 'error'
+    // (FATAL 57P01). Attach no-op listeners so the teardown race never
+    // surfaces as an unhandled rejection after all tests have passed.
+    appPool?.on("error", () => {});
+    appClient?.on("error", () => {});
+    superDb?.on("error", () => {});
     if (superClient) {
       await superClient
         .query(

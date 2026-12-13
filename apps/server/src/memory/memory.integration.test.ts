@@ -397,6 +397,12 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     await appPool?.end();
     await appClient?.end();
     await superDb?.end();
+    // pg_terminate_backend makes the terminated connections emit 'error'
+    // (FATAL 57P01). Attach no-op listeners so the teardown race never
+    // surfaces as an unhandled rejection after all tests have passed.
+    appPool?.on("error", () => {});
+    appClient?.on("error", () => {});
+    superDb?.on("error", () => {});
     if (superClient) {
       await superClient
         .query(
@@ -3776,6 +3782,9 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       }
     } finally {
       await backupPool.end();
+      // See main afterAll: swallow the FATAL 57P01 emitted on terminated
+      // backends so it never becomes an unhandled rejection.
+      backupPool.on("error", () => {});
       await superClient
         .query(
           `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${backupName}'`,
