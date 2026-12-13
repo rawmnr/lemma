@@ -81,5 +81,6 @@ Regressions: full contracts/server/web suites on the final HEAD (see §8); D1–
 
 ## 8. Final HEAD and Platform CI
 
-- Branch: `p2/conversational-onboarding`; PR against `main` left open for maintainer review (not merged; P2.0-F not started).
-- Exact final HEAD and the Platform CI run links for both jobs (`checks`, `deployment-and-browser`) on that HEAD: _(filled after push — see PR description)._
+- Branch: `p2/conversational-onboarding`; PR [#38](https://github.com/rawmnr/lemma/pull/38) against `main`, left open for maintainer review (not merged; P2.0-F not started).
+- Code HEAD: `65dbda2e1a7cbea560c366fac5670353aea977f0`. Platform CI run [49128202666](https://github.com/rawmnr/lemma/actions/runs/49128202666) on that exact HEAD: **success** — `checks` success, `deployment-and-browser` success (includes the Playwright `e2e/onboarding.spec.ts` suite).
+- This section is recorded by a docs-only follow-up commit on the same branch; the PR description lists the Platform CI run for that final pushed HEAD as well.
