@@ -21,6 +21,7 @@ import { inkApi } from "./ink/ink.js";
 import { graphApi } from "./graph/graph.js";
 import { masteryApi } from "./mastery/mastery.js";
 import { memoryApi } from "./memory/memory.js";
+import { onboardingApi } from "./onboarding/onboarding.js";
 
 export interface AppContext {
   config: AppConfig;
@@ -88,6 +89,7 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
   app.route("/api/graph", graphApi(ctx));
   app.route("/api/mastery", masteryApi(ctx));
   app.route("/api/memory", memoryApi(ctx));
+  app.route("/api/onboarding", onboardingApi(ctx));
   app.route("/api/admin", adminApi(ctx));
   app.get("/api/*", (c) => httpError(c, 404, "NOT_FOUND", "Not found."));
   const webRoot = fileURLToPath(new URL("../../web/dist/", import.meta.url));

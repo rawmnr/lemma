@@ -3,7 +3,10 @@ import { readFile } from "node:fs/promises";
 import {
   PERSONAL_CONTEXT_BINDING_VERSION,
   canonicalJson,
+  type ConversationIntent,
 } from "@lemma/contracts";
+
+export type { ConversationIntent };
 
 /**
  * P2.0-D1 minimal instruction composition.
@@ -83,15 +86,31 @@ const TASK_SKILL_URL: Record<PersonalizedRunType, URL> = {
   ),
 };
 
+const GLOBAL_INTENT_SKILL_URL: Record<ConversationIntent, URL> = {
+  onboarding: new URL(
+    "../../../../skills/conversational-onboarding/SKILL.md",
+    import.meta.url,
+  ),
+  learning: new URL(
+    "../../../../skills/learning-companion/SKILL.md",
+    import.meta.url,
+  ),
+};
+
 /**
- * Reads the authoritative task skill content for one personalized run type.
- * This is the single source used both at admission (to fingerprint the
- * instruction contract into the binding) and at execution (to compose the
+ * Reads the authoritative task skill content for one personalized run type
+ * (and, for contextual_ask, the global conversation intent). This is the
+ * single source used both at admission (to fingerprint the instruction
+ * contract into the binding) and at execution (to compose the
  * instructions), so the two can never drift apart.
  */
 export async function readTaskSkill(
   runType: PersonalizedRunType,
+  intent?: ConversationIntent,
 ): Promise<string> {
+  if (runType === "contextual_ask" && intent !== undefined) {
+    return readFile(GLOBAL_INTENT_SKILL_URL[intent], "utf8");
+  }
   return readFile(TASK_SKILL_URL[runType], "utf8");
 }
 

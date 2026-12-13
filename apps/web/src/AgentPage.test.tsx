@@ -1,0 +1,804 @@
+// @vitest-environment jsdom
+/**
+ * P2.0-E Agent surface unit tests: the onboarding card reflects the explicit
+ * state (never inferred), start/skip/complete drive the onboarding API, and a
+ * global conversation turn submits with its intent (no document anchors).
+ */
+import { webcrypto } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
+
+(globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
+if (
+  typeof globalThis.crypto === "undefined" ||
+  typeof globalThis.crypto.randomUUID !== "function"
+) {
+  (globalThis as Record<string, unknown>)["crypto"] = webcrypto;
+}
+// jsdom does not implement scrollIntoView.
+Element.prototype.scrollIntoView = () => undefined;
+
+const state = vi.hoisted(() => ({
+  onboarding: { status: "not_started", conversationId: null as string | null },
+  calls: [] as { method: string; path: string; body?: unknown }[],
+  submitted: [] as Record<string, unknown>[],
+  conversationId: "conv-onboarding-1",
+  // R2/R6 seams: per-conversation detail impl, conversation list, submit impl.
+  conversationList: null as unknown[] | null,
+  detailImpl: null as ((id: string) => Promise<unknown>) | null,
+  submitImpl: null as
+    ((body: Record<string, unknown>) => Promise<unknown>) | null,
+  restartCalls: 0,
+}));
+
+vi.mock("./api", () => ({
+  isTerminal: (status: string) =>
+    status === "succeeded" || status === "failed" || status === "cancelled",
+  onboardingApi: {
+    get: async () => ({
+      status: state.onboarding.status,
+      conversationId: state.onboarding.conversationId,
+      updatedAt: "2026-12-10T10:00:00.000Z",
+    }),
+    start: async () => {
+      state.onboarding = {
+        status: "active",
+        conversationId: state.conversationId,
+      };
+      return {
+        state: {
+          status: "active",
+          conversationId: state.conversationId,
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+        conversation: {
+          id: state.conversationId,
+          kind: "global",
+          documentId: null,
+          revisionId: null,
+          blockId: null,
+          intent: "onboarding",
+          state: "active",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+      };
+    },
+    skip: async () => {
+      state.onboarding = { status: "skipped", conversationId: null };
+      return {
+        status: "skipped",
+        conversationId: null,
+        updatedAt: "2026-12-10T10:00:00.000Z",
+      };
+    },
+    complete: async () => {
+      state.onboarding = {
+        status: "completed",
+        conversationId: state.conversationId,
+      };
+      return {
+        status: "completed",
+        conversationId: state.conversationId,
+        updatedAt: "2026-12-10T10:00:00.000Z",
+      };
+    },
+    startLearningConversation: async () => ({
+      id: "conv-learning-1",
+      kind: "global",
+      documentId: null,
+      revisionId: null,
+      blockId: null,
+      intent: "learning",
+      state: "active",
+      createdAt: "2026-12-10T10:00:00.000Z",
+      updatedAt: "2026-12-10T10:00:00.000Z",
+    }),
+    restart: async () => {
+      state.restartCalls += 1;
+      state.onboarding = {
+        status: "active",
+        conversationId: "conv-onboarding-2",
+      };
+      return {
+        state: {
+          status: "active",
+          conversationId: "conv-onboarding-2",
+          updatedAt: "2026-12-10T10:01:00.000Z",
+        },
+        conversation: {
+          id: "conv-onboarding-2",
+          kind: "global",
+          documentId: null,
+          revisionId: null,
+          blockId: null,
+          intent: "onboarding",
+          state: "active",
+          createdAt: "2026-12-10T10:01:00.000Z",
+          updatedAt: "2026-12-10T10:01:00.000Z",
+        },
+      };
+    },
+  },
+  askApi: {
+    globalConversations: async () =>
+      state.conversationList ?? [
+        {
+          id: state.conversationId,
+          kind: "global",
+          documentId: null,
+          revisionId: null,
+          blockId: null,
+          intent: "onboarding",
+          state: "active",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+      ],
+    conversationDetail: (id: string) =>
+      state.detailImpl
+        ? (state.detailImpl(id) as Promise<never>)
+        : Promise.resolve({
+            conversation: {
+              id: state.conversationId,
+              kind: "global",
+              documentId: null,
+              revisionId: null,
+              blockId: null,
+              intent: "onboarding",
+              state: "active",
+              createdAt: "2026-12-10T10:00:00.000Z",
+              updatedAt: "2026-12-10T10:00:00.000Z",
+            },
+            turns: [],
+          }),
+    submitGlobalTurn: async (body: Record<string, unknown>) => {
+      state.submitted.push(body);
+      if (state.submitImpl) return state.submitImpl(body) as never;
+      return {
+        id: "run-1",
+        conversationId: body["conversationId"],
+        intent: body["intent"],
+        question: body["question"],
+        attachments: [],
+        status: "queued",
+        answer: null,
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:01.000Z",
+        completedAt: null,
+      };
+    },
+  },
+  runsApi: {
+    detail: async () => ({
+      id: "run-1",
+      status: "succeeded",
+      runType: "contextual_ask",
+      createdAt: "2026-12-10T10:00:01.000Z",
+      providerName: null,
+      modelName: null,
+      startedAt: null,
+      completedAt: "2026-12-10T10:00:02.000Z",
+      result: { text: "Welcome!" },
+      errorCode: null,
+      usage: null,
+    }),
+  },
+}));
+
+import { AgentPage, AgentRoutePage } from "./pages/AgentPage";
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  window.location.hash = "#/agent";
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  state.onboarding = { status: "not_started", conversationId: null };
+  state.submitted = [];
+  state.conversationList = null;
+  state.detailImpl = null;
+  state.submitImpl = null;
+  state.restartCalls = 0;
+  window.location.hash = "";
+});
+
+async function renderPage(conversationId: string | null) {
+  // Fresh root per render so the load effect runs again (models a remount /
+  // navigation), like the real router does when the route changes.
+  act(() => root.unmount());
+  container.remove();
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root.render(<AgentPage conversationId={conversationId} />);
+  });
+}
+
+function byTestId(id: string): HTMLElement | null {
+  return container.querySelector(`[data-testid="${id}"]`);
+}
+
+describe("P2.0-E AgentPage", () => {
+  it("shows the onboarding card only while onboarding is unfinished", async () => {
+    await renderPage(null);
+    expect(byTestId("onboarding-start")).not.toBeNull();
+    expect(byTestId("onboarding-status")?.textContent).toContain("Not started");
+
+    state.onboarding = {
+      status: "completed",
+      conversationId: state.conversationId,
+    };
+    await renderPage(null);
+    expect(byTestId("onboarding-start")).toBeNull();
+
+    state.onboarding = { status: "skipped", conversationId: null };
+    await renderPage(null);
+    expect(byTestId("onboarding-start")).toBeNull();
+  });
+
+  it("starts onboarding and navigates to the resumed conversation", async () => {
+    await renderPage(null);
+    const button = byTestId("onboarding-start") as HTMLButtonElement;
+    await act(async () => {
+      button.click();
+    });
+    expect(state.onboarding.status).toBe("active");
+    expect(window.location.hash).toBe(`#/agent/${state.conversationId}`);
+  });
+
+  it("skips onboarding", async () => {
+    await renderPage(null);
+    await act(async () => {
+      (byTestId("onboarding-skip") as HTMLButtonElement).click();
+    });
+    expect(state.onboarding.status).toBe("skipped");
+    expect(byTestId("onboarding-start")).toBeNull();
+  });
+
+  it("submits a global turn with the conversation intent and no anchors", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    await renderPage(state.conversationId);
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(textarea, "I want to learn fluid mechanics.");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      (byTestId("turn-submit") as HTMLButtonElement).click();
+    });
+    expect(state.submitted).toHaveLength(1);
+    const body = state.submitted[0]!;
+    expect(body["conversationId"]).toBe(state.conversationId);
+    expect(body["intent"]).toBe("onboarding");
+    expect(body["question"]).toBe("I want to learn fluid mechanics.");
+    expect("documentId" in body).toBe(false);
+    expect("revisionId" in body).toBe(false);
+    expect("blockId" in body).toBe(false);
+  });
+
+  async function typeMessage(text: string) {
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(textarea, text);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  async function clickSubmit() {
+    await act(async () => {
+      (byTestId("turn-submit") as HTMLButtonElement).click();
+    });
+  }
+
+  it("R2: a retry after a lost response reuses the same idempotency key; a new message gets a new one", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    let calls = 0;
+    state.submitImpl = async (body) => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("fetch failed"); // response lost after server accepted
+      return {
+        id: "run-1",
+        conversationId: body["conversationId"],
+        intent: body["intent"],
+        question: body["question"],
+        attachments: [],
+        status: "queued",
+        answer: null,
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:01.000Z",
+        completedAt: null,
+      };
+    };
+    await renderPage(state.conversationId);
+    await typeMessage("What is a derivative?");
+    await clickSubmit();
+    // Ambiguous failure: the message is kept for retry.
+    expect(state.submitted).toHaveLength(1);
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("What is a derivative?");
+
+    // Retry of the SAME message reuses the key (one logical submission).
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["idempotencyKey"]).toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+
+    // An intentional new message gets a fresh identity.
+    await typeMessage("And an integral?");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(3);
+    expect(state.submitted[2]!["idempotencyKey"]).not.toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+    expect(state.submitted[2]!["question"]).toBe("And an integral?");
+  });
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  const conv = (id: string, intent: string, st = "active") => ({
+    id,
+    kind: "global",
+    documentId: null,
+    revisionId: null,
+    blockId: null,
+    intent,
+    state: st,
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+  });
+
+  const detailOf = (id: string, question: string) => ({
+    conversation: conv(id, "learning"),
+    turns: [
+      {
+        runId: `run-${id}`,
+        question,
+        answer: { text: `answer-for-${id}` },
+        status: "succeeded",
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:02.000Z",
+        completedAt: "2026-12-10T10:00:03.000Z",
+      },
+    ],
+  });
+
+  async function goHash(hash: string) {
+    await act(async () => {
+      window.location.hash = hash;
+      window.dispatchEvent(new Event("hashchange"));
+    });
+  }
+
+  it("R6: a real route transition (no remount) ignores out-of-order detail responses", async () => {
+    state.conversationList = [
+      conv("conv-a", "learning"),
+      conv("conv-b", "learning"),
+    ];
+    const detailA = deferred<unknown>();
+    const detailB = deferred<unknown>();
+    state.detailImpl = (id: string) =>
+      id === "conv-a" ? detailA.promise : detailB.promise;
+
+    // One mounted route component; transitions happen via the hash only.
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await goHash("#/agent/conv-b");
+    // B resolves first, A resolves late (out of order).
+    await act(async () => {
+      detailB.resolve(detailOf("conv-b", "question-B"));
+    });
+    await act(async () => {
+      detailA.resolve(detailOf("conv-a", "question-A"));
+    });
+    const turns = byTestId("conversation-turns");
+    expect(turns).not.toBeNull();
+    expect(turns!.textContent).toContain("answer-for-conv-b");
+    expect(turns!.textContent).not.toContain("answer-for-conv-a");
+    expect(turns!.textContent).not.toContain("question-A");
+  });
+
+  it("R6: navigating away during an active run clears pending state and drafts are per conversation", async () => {
+    state.onboarding = { status: "active", conversationId: "conv-a" };
+    state.conversationList = [
+      conv("conv-a", "onboarding"),
+      conv("conv-b", "learning"),
+    ];
+    state.detailImpl = (id: string) =>
+      Promise.resolve(detailOf(id, `question-of-${id}`));
+    state.submitImpl = async (body) => ({
+      id: "run-pending",
+      conversationId: body["conversationId"],
+      intent: body["intent"],
+      question: body["question"],
+      attachments: [],
+      status: "queued",
+      answer: null,
+      errorCode: null,
+      createdAt: "2026-12-10T10:00:01.000Z",
+      completedAt: null,
+    });
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("unsent draft in A");
+    // An unsubmitted draft survives navigation scoped to its conversation.
+    await goHash("#/agent/conv-b");
+    await goHash("#/agent/conv-a");
+    const draftA = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(draftA.value).toBe("unsent draft in A");
+    await clickSubmit();
+    expect(byTestId("turn-pending")).not.toBeNull();
+
+    // Navigate to B while the run is still active: pending state must not
+    // survive the route change, and B gets its own (empty) draft.
+    await goHash("#/agent/conv-b");
+    expect(byTestId("turn-pending")).toBeNull();
+    let textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+    await typeMessage("draft in B");
+
+    // Back to A: the submitted draft was consumed; navigating again keeps B's
+    // draft scoped to B.
+    await goHash("#/agent/conv-a");
+    textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+    await goHash("#/agent/conv-b");
+    textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("draft in B");
+  });
+
+  it("R5: reopen onboarding after skip and restart an inconsistent conversation", async () => {
+    state.onboarding = { status: "skipped", conversationId: null };
+    await renderPage(null);
+    expect(byTestId("onboarding-start")).toBeNull();
+    const reopen = byTestId("onboarding-reopen") as HTMLButtonElement;
+    expect(reopen).not.toBeNull();
+    await act(async () => {
+      reopen.click();
+    });
+    expect(state.onboarding.status).toBe("active");
+    expect(window.location.hash).toBe(`#/agent/${state.conversationId}`);
+
+    // Inconsistent active onboarding conversation offers a deliberate restart.
+    state.onboarding = { status: "active", conversationId: "conv-old" };
+    state.conversationList = [conv("conv-old", "onboarding", "inconsistent")];
+    state.detailImpl = () =>
+      Promise.resolve(detailOf("conv-old", "old question"));
+    await renderPage("conv-old");
+    const restart = byTestId("onboarding-restart") as HTMLButtonElement;
+    expect(restart).not.toBeNull();
+    await act(async () => {
+      restart.click();
+    });
+    expect(state.restartCalls).toBe(1);
+    expect(window.location.hash).toBe("#/agent/conv-onboarding-2");
+  });
+
+  // ---- R2b / R6b: submission identity and effect fencing across navigation ----
+
+  const turnOf = (body: Record<string, unknown>) => ({
+    id: `run-${String(body["conversationId"])}`,
+    conversationId: body["conversationId"],
+    intent: body["intent"],
+    question: body["question"],
+    attachments: [],
+    status: "queued",
+    answer: null,
+    errorCode: null,
+    createdAt: "2026-12-10T10:00:01.000Z",
+    completedAt: null,
+  });
+
+  /** An admission the test resolves by hand, in submission order. */
+  const admissionQueue = () => {
+    const queued: {
+      body: Record<string, unknown>;
+      d: ReturnType<typeof deferred<unknown>>;
+    }[] = [];
+    state.submitImpl = (body) => {
+      const d = deferred<unknown>();
+      queued.push({ body, d });
+      return d.promise as never;
+    };
+    return queued;
+  };
+
+  const textareaOf = () =>
+    container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+
+  const alertText = () =>
+    container.querySelector('p.error[role="alert"]')?.textContent ?? null;
+
+  const twoConversations = () => {
+    state.conversationList = [
+      conv("conv-a", "learning"),
+      conv("conv-b", "learning"),
+    ];
+    state.detailImpl = (id) => Promise.resolve(detailOf(id, `question-${id}`));
+  };
+
+  it("R2b: a lost response followed by A → B → A navigation still retries the SAME logical submission", async () => {
+    twoConversations();
+    let aSubmits = 0;
+    state.submitImpl = async (body) => {
+      if (body["conversationId"] === "conv-a") {
+        aSubmits += 1;
+        // Accepted by the server, response lost on the way back.
+        if (aSubmits === 1) throw new TypeError("fetch failed");
+      }
+      return turnOf(body);
+    };
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("one logical run");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    const keyA = state.submitted[0]!["idempotencyKey"];
+
+    // Leave the conversation and come back: the draft is restored AND the
+    // unresolved submission identity survives the round trip.
+    await goHash("#/agent/conv-b");
+    await typeMessage("draft in B");
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().value).toBe("one logical run");
+
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["conversationId"]).toBe("conv-a");
+    expect(state.submitted[1]!["question"]).toBe("one logical run");
+    expect(state.submitted[1]!["idempotencyKey"]).toBe(keyA);
+  });
+
+  it("R6b: a delayed admission success for A never touches B's draft, pending run, submission key or errors", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("slow A question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    const keyA = state.submitted[0]!["idempotencyKey"];
+
+    // Navigate to B while A's admission is still in flight. B is not blocked
+    // by A's admission and keeps its own draft.
+    await goHash("#/agent/conv-b");
+    await typeMessage("draft in B");
+    expect(textareaOf().disabled).toBe(false);
+
+    // A's admission succeeds now, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+
+    expect(textareaOf().value).toBe("draft in B"); // B's draft intact
+    expect(byTestId("turn-pending")).toBeNull(); // no A pending run leaking
+    expect(alertText()).toBeNull(); // no error injected
+    expect(textareaOf().disabled).toBe(false); // A's admission did not latch B
+
+    // B's own submission keeps its own identity.
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["conversationId"]).toBe("conv-b");
+    expect(state.submitted[1]!["question"]).toBe("draft in B");
+    expect(state.submitted[1]!["idempotencyKey"]).not.toBe(keyA);
+  });
+
+  it("R6b: a delayed admission failure for A never modifies B's errors or invalidates B's submission key", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A question");
+    await clickSubmit();
+
+    await goHash("#/agent/conv-b");
+    await typeMessage("B question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    const keyB = state.submitted[1]!["idempotencyKey"];
+    // B's response is lost after the server accepted it.
+    await act(async () => {
+      queued[1]!.d.reject(new TypeError("B response lost"));
+    });
+    expect(alertText()).toContain("B response lost");
+
+    // A's admission fails now, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.reject(new TypeError("A late failure"));
+    });
+    expect(alertText()).toContain("B response lost");
+    expect(alertText()).not.toContain("A late failure");
+
+    // B's retry still replays its own logical submission.
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(3);
+    expect(state.submitted[2]!["idempotencyKey"]).toBe(keyB);
+  });
+
+  it("R6b: a delayed admission that lands after A → B applies to A only, and A → B → A shows only A's own state", async () => {
+    twoConversations();
+    const queued = admissionQueue();
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A slow question");
+    await clickSubmit();
+
+    await goHash("#/agent/conv-b");
+    await typeMessage("B draft");
+    // A's own admission is still in flight; B is neither blocked nor touched.
+    expect(textareaOf().disabled).toBe(false);
+
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+    // A's success landing on B's screen changes nothing about B.
+    expect(textareaOf().value).toBe("B draft");
+    expect(byTestId("turn-pending")).toBeNull();
+    expect(alertText()).toBeNull();
+
+    // Returning to A shows A's own conversation and its consumed draft — the
+    // result never migrated to B.
+    await goHash("#/agent/conv-a");
+    expect(byTestId("conversation-turns")!.textContent).toContain(
+      "answer-for-conv-a",
+    );
+    expect(textareaOf().value).toBe("");
+
+    // And B still owns its draft and no pending run.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().value).toBe("B draft");
+    expect(byTestId("turn-pending")).toBeNull();
+    expect(byTestId("conversation-turns")!.textContent).not.toContain(
+      "answer-for-conv-a",
+    );
+  });
+
+  const submitButton = () => byTestId("turn-submit") as HTMLButtonElement;
+
+  /** Submits one message per conversation with both admissions left pending. */
+  async function admitBothQueued() {
+    const queued = admissionQueue();
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A question");
+    await clickSubmit();
+    await goHash("#/agent/conv-b");
+    await typeMessage("B question");
+    await clickSubmit();
+    expect(queued).toHaveLength(2);
+    return queued;
+  }
+
+  it("R6c: simultaneous A and B admissions keep their own admission state", async () => {
+    twoConversations();
+    await admitBothQueued();
+
+    // On B, B's own unresolved admission keeps B locked.
+    expect(textareaOf().disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+
+    // Back on A, A's own unresolved admission keeps A locked too. The bug made
+    // A editable here because the singleton admission state pointed at B.
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().value).toBe("A question");
+    expect(textareaOf().disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(true);
+  });
+
+  it("R6c: A → B → A navigation before either admission settles leaves both locked", async () => {
+    twoConversations();
+    await admitBothQueued();
+
+    // Navigate back and forth without settling anything.
+    await goHash("#/agent/conv-a");
+    await goHash("#/agent/conv-b");
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(true);
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(true);
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(true);
+    expect(state.submitted).toHaveLength(2);
+  });
+
+  it("R6c: stale completion ordering releases only the entry the completing operation owns", async () => {
+    twoConversations();
+    const queued = await admitBothQueued();
+
+    // B's admission completes first, while A is on screen.
+    await goHash("#/agent/conv-a");
+    await act(async () => {
+      queued[1]!.d.resolve(turnOf(queued[1]!.body));
+    });
+    // A is untouched: its own admission is still unresolved.
+    expect(textareaOf().disabled).toBe(true);
+    expect(textareaOf().value).toBe("A question");
+
+    // B released its own entry: editable, its accepted draft consumed.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(false);
+    expect(textareaOf().value).toBe("");
+
+    // A's admission completes last, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(false);
+    expect(textareaOf().value).toBe("");
+    // B was not re-opened or re-locked by A's completion.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(false);
+  });
+});

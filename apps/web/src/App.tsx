@@ -8,6 +8,9 @@ import { LibraryPage } from "./pages/LibraryPage";
 import { DraftPage } from "./pages/DraftPage";
 import { DocumentPage } from "./pages/DocumentPage";
 import { AdminPanel } from "./pages/AdminPanel";
+import { AgentRoutePage } from "./pages/AgentPage";
+import { AtlasPage } from "./pages/AtlasPage";
+import { MemoryPage } from "./pages/MemoryPage";
 import { navigate, useRoute } from "./router";
 import { Card, ErrorBox } from "./ui";
 
@@ -23,6 +26,9 @@ function Shell({ children }: { children: ReactNode }) {
       </header>
       <nav className="nav" aria-label="Primary">
         <button onClick={() => navigate("/")}>Home</button>
+        <button onClick={() => navigate("/agent")}>Agent</button>
+        <button onClick={() => navigate("/atlas")}>Atlas</button>
+        <button onClick={() => navigate("/memory")}>Memory</button>
         <button onClick={() => navigate("/diagnose")}>Diagnose</button>
         <button onClick={() => navigate("/history")}>History</button>
         <button onClick={() => navigate("/documents")}>Library</button>
@@ -86,6 +92,12 @@ export function App() {
   let page: ReactNode;
   if (first === "admin") {
     page = me.role === "admin" ? <AdminPanel /> : <AccessDenied />;
+  } else if (first === "agent") {
+    page = <AgentRoutePage />;
+  } else if (first === "atlas") {
+    page = <AtlasPage />;
+  } else if (first === "memory") {
+    page = <MemoryPage />;
   } else if (first === "diagnose" || first === "history") {
     page = <DiagnosticPage />;
   } else if (first === "runs" && segments[1]) {

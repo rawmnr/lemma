@@ -360,9 +360,11 @@ describe("tutor conversation contracts", () => {
     ).toBe(false);
     const conversation = {
       id: "50000000-0000-4000-8000-000000000001",
+      kind: "block" as const,
       documentId: ask.documentId,
       revisionId: ask.revisionId,
       blockId: ask.blockId,
+      intent: null,
       state: "active" as const,
       createdAt: "2026-12-08T10:00:00.000Z",
       updatedAt: "2026-12-08T10:00:00.000Z",

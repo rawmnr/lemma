@@ -144,6 +144,80 @@ describe.skipIf(!superUrl)(
       return id;
     };
 
+    /** P2.0-E: seeds a global conversation (kind='global', intent, no anchors). */
+    const seedGlobalConversation = async (
+      owner: string,
+      intent: "onboarding" | "learning",
+      createdAt: string,
+    ): Promise<string> => {
+      const id = randomUUID();
+      await superDb.query(
+        `INSERT INTO app.tutor_conversations
+           (id, owner_id, kind, intent, created_at, updated_at)
+         VALUES ($1, $2, 'global', $3, $4::timestamptz, $4::timestamptz)`,
+        [id, owner, intent, createdAt],
+      );
+      return id;
+    };
+
+    /** Seeds one committed global turn (anchor-less request shape). */
+    const seedGlobalTurn = async (
+      owner: string,
+      conversationId: string,
+      turn: Omit<SeededTurn, "answerInConversation"> & {
+        answerInConversation?: string;
+      },
+    ): Promise<void> => {
+      const questionAt = turn.questionAt ?? T0;
+      const answerAt = turn.answerAt ?? questionAt;
+      await superDb.query(
+        `INSERT INTO app.agent_runs
+           (id, owner_id, run_type, status, idempotency_key, request,
+            output, error_code, created_at, finished_at)
+         VALUES ($1, $2, 'contextual_ask', $3, $4, $5::jsonb,
+                 $6::jsonb, $7, $8::timestamptz, $9::timestamptz)`,
+        [
+          turn.runId,
+          owner,
+          turn.status,
+          randomUUID(),
+          {
+            runType: "contextual_ask",
+            idempotencyKey: randomUUID(),
+            conversationId,
+            intent: "learning",
+            question: turn.question,
+          },
+          turn.status === "succeeded"
+            ? { text: turn.answer ?? "answer" }
+            : null,
+          turn.errorCode ?? null,
+          questionAt,
+          answerAt,
+        ],
+      );
+      await superDb.query(
+        `INSERT INTO app.tutor_messages
+           (conversation_id, owner_id, run_id, role, text, created_at)
+         VALUES ($1, $2, $3, 'question', $4, $5::timestamptz)`,
+        [conversationId, owner, turn.runId, turn.question, questionAt],
+      );
+      if (turn.answer !== undefined) {
+        await superDb.query(
+          `INSERT INTO app.tutor_messages
+             (conversation_id, owner_id, run_id, role, text, created_at)
+           VALUES ($1, $2, $3, 'answer', $4, $5::timestamptz)`,
+          [
+            turn.answerInConversation ?? conversationId,
+            owner,
+            turn.runId,
+            turn.answer,
+            answerAt,
+          ],
+        );
+      }
+    };
+
     interface SeededTurn {
       runId: string;
       question: string;
@@ -265,6 +339,7 @@ describe.skipIf(!superUrl)(
         "0007_documents.sql",
         "0008_ask.sql",
         "0009_tutor_conversations.sql",
+        "0020_onboarding.sql",
       ]) {
         const migrator = new Client({ connectionString: migratorUrl });
         await migrator.connect();
@@ -360,7 +435,11 @@ describe.skipIf(!superUrl)(
           principalOf(owner),
           { limit: 36 },
         );
-        expect(firstPage.conversations).toHaveLength(35);
+        // P2.0-E R1: the descriptor gained the additive kind/intent fields, so
+        // one fewer descriptor fits the fixed byte budget — the cut still
+        // happens on the last fetched conversation and the continuation is
+        // exact (asserted below).
+        expect(firstPage.conversations).toHaveLength(34);
         expect(firstPage.next).not.toBeNull();
 
         const secondPage = await listOwnedTutorConversations(
@@ -370,7 +449,7 @@ describe.skipIf(!superUrl)(
         );
         expect(
           secondPage.conversations.map((conversation) => conversation.id),
-        ).toEqual([ids[0]]);
+        ).toEqual([ids[1], ids[0]]);
         expect(secondPage.next).toBeNull();
         expect(
           [...firstPage.conversations, ...secondPage.conversations]
@@ -982,6 +1061,205 @@ describe.skipIf(!superUrl)(
             after: "malformed",
           }),
         ).rejects.toMatchObject({ status: 400, code: "INVALID_CURSOR" });
+      });
+    });
+
+    describe("P2.0-E R1 global conversations", () => {
+      it("discovers global conversations alongside block ones, with kind and document filters", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const doc = await seedDocument(owner, "Anchored");
+        const blockConv = await seedConversation(owner, doc, T0);
+        const globalOnboarding = await seedGlobalConversation(
+          owner,
+          "onboarding",
+          "2026-01-02 00:00:00.000000+00",
+        );
+        const globalLearning = await seedGlobalConversation(
+          owner,
+          "learning",
+          "2026-01-03 00:00:00.000000+00",
+        );
+
+        const all = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 20 },
+        );
+        expect(all.conversations.map((c) => c.id)).toEqual([
+          globalLearning,
+          globalOnboarding,
+          blockConv,
+        ]);
+        const globalDescriptor = all.conversations[0]!;
+        expect(globalDescriptor.kind).toBe("global");
+        expect(globalDescriptor.intent).toBe("learning");
+        expect(globalDescriptor.documentId).toBeNull();
+        expect(globalDescriptor.revisionId).toBeNull();
+        expect(globalDescriptor.blockId).toBeNull();
+        expect(globalDescriptor.documentTitle).toBeNull();
+        const blockDescriptor = all.conversations[2]!;
+        expect(blockDescriptor.kind).toBe("block");
+        expect(blockDescriptor.intent).toBeNull();
+        expect(blockDescriptor.documentId).toBe(doc.id);
+        expect(blockDescriptor.documentTitle).toBe("Anchored");
+
+        const globalsOnly = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 20, kind: "global" },
+        );
+        expect(globalsOnly.conversations.map((c) => c.id)).toEqual([
+          globalLearning,
+          globalOnboarding,
+        ]);
+
+        const blocksOnly = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 20, kind: "block" },
+        );
+        expect(blocksOnly.conversations.map((c) => c.id)).toEqual([blockConv]);
+
+        // A document filter never matches global conversations.
+        const byDoc = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 20, documentId: doc.id },
+        );
+        expect(byDoc.conversations.map((c) => c.id)).toEqual([blockConv]);
+      });
+
+      it("paginates a mixed block/global owner scope by keyset without gaps", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const doc = await seedDocument(owner, "Mixed");
+        const ids: string[] = [];
+        for (let i = 0; i < 3; i++) {
+          ids.push(
+            await seedConversation(
+              owner,
+              doc,
+              `2026-01-0${i + 1} 00:00:00.000000+00`,
+            ),
+          );
+        }
+        for (let i = 0; i < 2; i++) {
+          ids.push(
+            await seedGlobalConversation(
+              owner,
+              i === 0 ? "onboarding" : "learning",
+              `2026-01-1${i} 00:00:00.000000+00`,
+            ),
+          );
+        }
+        const seen: string[] = [];
+        let after: string | null = null;
+        for (;;) {
+          const page = await listOwnedTutorConversations(
+            repo,
+            principalOf(owner),
+            { limit: 1, ...(after === null ? {} : { after }) },
+          );
+          expect(page.conversations).toHaveLength(1);
+          seen.push(page.conversations[0]!.id);
+          if (page.next === null) break;
+          after = page.next;
+          expect(seen.length).toBeLessThan(8);
+        }
+        expect(seen).toHaveLength(5);
+        expect(new Set(seen).size).toBe(5);
+        expect(seen).toEqual([...ids].reverse());
+      });
+
+      it("retrieves an earlier global conversation's committed messages with bounded pages", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const conv = await seedGlobalConversation(owner, "onboarding", T0);
+        const okRun = randomUUID();
+        const failedRun = randomUUID();
+        await seedGlobalTurn(owner, conv, {
+          runId: okRun,
+          question: "What should I learn first?",
+          status: "succeeded",
+          answer: "Let's map fluid mechanics.",
+          questionAt: "2026-01-01 00:00:00.000000+00",
+          answerAt: "2026-01-01 00:00:01.000000+00",
+        });
+        await seedGlobalTurn(owner, conv, {
+          runId: failedRun,
+          question: "And what about turbulence?",
+          status: "failed",
+          errorCode: "PROVIDER_ERROR",
+          questionAt: "2026-01-01 00:01:00.000000+00",
+        });
+
+        const page = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          { conversationId: conv, limit: 20 },
+        );
+        expect(page).not.toBeNull();
+        if (page === null) throw new Error("global conversation missing");
+        expect(page.conversation.kind).toBe("global");
+        expect(page.conversation.intent).toBe("onboarding");
+        expect(page.conversation.documentId).toBeNull();
+        expect(page.messages.map((m) => [m.role, m.status])).toEqual([
+          ["question", "succeeded"],
+          ["answer", "succeeded"],
+          ["question", "failed"],
+        ]);
+        expect(page.messages[1]?.text).toBe("Let's map fluid mechanics.");
+        // The failed turn never publishes an answer.
+        expect(
+          page.messages.some(
+            (m) => m.role === "answer" && m.runId === failedRun,
+          ),
+        ).toBe(false);
+        expect(page.next).toBeNull();
+
+        // runId isolation works for global conversations too.
+        const isolated = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          { conversationId: conv, runId: failedRun, limit: 20 },
+        );
+        expect(isolated?.messages).toHaveLength(1);
+        expect(isolated?.messages[0]?.status).toBe("failed");
+        expect(isolated?.messages[0]?.errorCode).toBe("PROVIDER_ERROR");
+      });
+
+      it("denies cross-owner discovery and retrieval of global conversations", async () => {
+        const owner = ownerId();
+        const other = ownerId();
+        await seedUser(owner);
+        await seedUser(other);
+        const conv = await seedGlobalConversation(owner, "learning", T0);
+        await seedGlobalTurn(owner, conv, {
+          runId: randomUUID(),
+          question: "Secret onboarding question",
+          status: "succeeded",
+          answer: "Secret answer",
+        });
+
+        expect(
+          await readCommittedTutorMessages(repo, principalOf(other), {
+            conversationId: conv,
+            limit: 20,
+          }),
+        ).toBeNull();
+        const otherList = await listOwnedTutorConversations(
+          repo,
+          principalOf(other),
+          { limit: 20 },
+        );
+        expect(otherList.conversations.map((c) => c.id)).not.toContain(conv);
+        const ownerList = await listOwnedTutorConversations(
+          repo,
+          principalOf(owner),
+          { limit: 20, kind: "global" },
+        );
+        expect(ownerList.conversations.map((c) => c.id)).toContain(conv);
       });
     });
   },

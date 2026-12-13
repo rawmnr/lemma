@@ -66,7 +66,7 @@ IDs are stable planning references; no feature is implied to exist today. MUST r
 
 See the detailed [P2 Learning Core specification](p2-learning-core.md) for the design decisions, evidence policy, UX and acceptance scenarios. The following retain the stable requirement IDs.
 
-- **MVP-020 MUST — Conversational onboarding.** Maintain an editable, living USER.md and personal SOUL.md under invariant pedagogical rules; infer relevant background lazily, allow correction without compulsory tests.
+- **MVP-020 MUST — Conversational onboarding.** Maintain an editable, living USER.md and personal SOUL.md under invariant pedagogical rules; infer relevant background lazily, allow correction without compulsory tests. Delivered incrementally: P2.0-C (versioned documents + HTTP surface), P2.0-D1 (admitted context injection), P2.0-E (optional interruptible conversational onboarding with explicit state, progressive USER.md initialization, lazy inference and learner corrections — see [P2.0-E](p2-0-e-conversational-onboarding.md)).
 - **MVP-021 MUST — Personal graph.** Nested domains (topics), concepts, atomic skills, progressive depth, stable cross-domain identities, advisory acyclic prerequisites and symmetric associations; search before create; explicit approval for destructive merges/splits.
 - **MVP-022 MUST — Evidence and mastery.** Four states (unknown, not acquired, partial, acquired); distinct inferred, declared and demonstrated provenance; inspectable observations and historical evidence, no automatic time decay.
 - **MVP-023 MUST — Tutor.** Optional Socratic or direct dialogue, one question at a time when appropriate; text/voice/pen per qualified capabilities; global owner-scoped context.

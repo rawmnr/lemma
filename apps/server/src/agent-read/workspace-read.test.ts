@@ -7,9 +7,19 @@ import {
   WORKSPACE_READ_CAPABILITY_VERSION,
   WORKSPACE_READ_EXECUTION_BUDGET,
   createWorkspaceReadExtension,
+  isCurrentWorkspaceReadSha256,
   workspaceReadCapability,
   workspaceReadCapabilitySha256,
 } from "./workspace-read.js";
+
+/**
+ * The exact pre-P2.0-E capability fingerprint (block-only conversation reads).
+ * Pinned as a data literal, not as an executable value: the run that admitted
+ * it must fail closed rather than execute the current capability, because this
+ * process can only install one version of the read contract.
+ */
+const PRE_P2_0_E_FINGERPRINT =
+  "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a";
 
 function strictObjectSchemas(value: unknown): {
   found: boolean;
@@ -84,4 +94,18 @@ it("throws explicit errors when a handler fails or returns an invalid shape inst
   await expect(searchTool.execute({ query: "q" }, api, ctx)).rejects.toThrow(
     "invalid response shape",
   );
+});
+
+it("P2.0-E R1b: only the current read fingerprint is executable — a superseded one is rejected, not upgraded", () => {
+  // The pre-P2.0-E fingerprint (block-only conversation reads) stays pinned so
+  // the rejection is provably about that exact historical value, but it is
+  // NOT executable: this process installs the current capability only, so
+  // accepting it would silently run a contract the run never admitted.
+  expect(workspaceReadCapabilitySha256).not.toBe(PRE_P2_0_E_FINGERPRINT);
+  expect(workspaceReadCapabilitySha256).toMatch(/^[0-9a-f]{64}$/);
+  expect(isCurrentWorkspaceReadSha256(workspaceReadCapabilitySha256)).toBe(
+    true,
+  );
+  expect(isCurrentWorkspaceReadSha256(PRE_P2_0_E_FINGERPRINT)).toBe(false);
+  expect(isCurrentWorkspaceReadSha256("0".repeat(64))).toBe(false);
 });

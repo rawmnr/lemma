@@ -7,6 +7,7 @@ import {
   askInteractionSchema,
   contextualAskRequestSchema,
   documentAstSchema,
+  globalConversationTurnSchema,
   MAX_AGENT_READ_RESULT_BYTES,
   startConversationRequestSchema,
   tutorConversationDetailSchema,
@@ -20,6 +21,7 @@ import {
   type AgentTutorMessage,
   type AskInteraction,
   type ContextualAskRequest,
+  type GlobalConversationTurn,
   type DocumentAst,
   type StartConversationRequest,
   type TutorConversation,
@@ -160,6 +162,40 @@ export function toAskInteraction(run: RunRow): AskInteraction {
   });
 }
 
+/**
+ * P2.0-E: turn view of a global conversation run (onboarding/learning turn
+ * without a document anchor). The answer is present only on a succeeded run.
+ */
+export function toGlobalTurn(run: RunRow): GlobalConversationTurn {
+  const stored = run.request;
+  if (
+    "documentId" in stored ||
+    !("conversationId" in stored) ||
+    !("intent" in stored)
+  ) {
+    throw new ApiError(
+      500,
+      "INTERNAL_ERROR",
+      "Run is not a global conversation turn.",
+    );
+  }
+  return globalConversationTurnSchema.parse({
+    id: run.id,
+    conversationId: stored.conversationId,
+    intent: stored.intent,
+    question: stored.question,
+    attachments: requestAttachmentSummaries(stored),
+    status: run.status,
+    answer:
+      run.status === "succeeded" && run.output
+        ? { text: run.output.text }
+        : null,
+    errorCode: run.errorCode,
+    createdAt: new Date(run.createdAt).toISOString(),
+    completedAt: run.finishedAt ? toIso(run.finishedAt) : null,
+  });
+}
+
 /** Turns of one conversation that are still occupying a worker slot. */
 const ACTIVE_TURN_STATUSES = sql.raw(
   "'queued','running','cancellation_requested'",
@@ -185,8 +221,10 @@ const INCONSISTENT_ERROR_CODES = sql.raw(
  * Whether a conversation has a committed turn whose durable session lineage
  * could not be verified. Computed from committed run error codes so the
  * conversations table itself never needs an update beyond updated_at.
+ * Exported so the onboarding resume path reports the REAL state instead of
+ * fabricating an active one.
  */
-const INCONSISTENT_EXISTS = sql`
+export const INCONSISTENT_EXISTS = sql`
   EXISTS (
     SELECT 1
     FROM app.tutor_messages q
@@ -196,12 +234,15 @@ const INCONSISTENT_EXISTS = sql`
   )
 `;
 
-function toConversation(row: Record<string, unknown>) {
+/** Maps one conversation row to its contract shape (exported for onboarding). */
+export function toConversation(row: Record<string, unknown>) {
   return tutorConversationSchema.parse({
     id: String(row["id"]),
-    documentId: String(row["document_id"]),
-    revisionId: String(row["revision_id"]),
-    blockId: String(row["block_id"]),
+    kind: String(row["kind"] ?? "block"),
+    documentId: row["document_id"] == null ? null : String(row["document_id"]),
+    revisionId: row["revision_id"] == null ? null : String(row["revision_id"]),
+    blockId: row["block_id"] == null ? null : String(row["block_id"]),
+    intent: row["intent"] == null ? null : String(row["intent"]),
     state: row["inconsistent"] ? "inconsistent" : "active",
     createdAt: toIso(row["created_at"]),
     updatedAt: toIso(row["updated_at"]),
@@ -209,9 +250,10 @@ function toConversation(row: Record<string, unknown>) {
 }
 
 /**
- * Explicitly starts a new tutor conversation anchored to a semantic block.
- * The document/revision/block triple is authorized against the immutable
- * revision before the row is created.
+ * Explicitly starts a new conversation: block-anchored (the
+ * document/revision/block triple is authorized against the immutable revision
+ * before the row is created) or global with an intent (P2.0-E: conversational
+ * onboarding or free learning, no document anchor).
  */
 export async function startConversation(
   repo: AskRepo,
@@ -220,6 +262,24 @@ export async function startConversation(
 ): Promise<TutorConversation> {
   const input = startConversationRequestSchema.parse(rawInput);
   return withPrincipal(repo.db, principal, async (tx) => {
+    // P2.0-E: a global conversation carries an intent and no anchors.
+    if ("intent" in input) {
+      const id = randomUUID();
+      const inserted = await tx.execute(sql`
+        INSERT INTO app.tutor_conversations
+          (id, owner_id, kind, intent)
+        VALUES (
+          ${id},
+          ${principal.id},
+          'global',
+          ${input.intent}
+        )
+        RETURNING id, kind, intent, document_id, revision_id, block_id,
+                  false AS inconsistent,
+                  created_at, updated_at
+      `);
+      return toConversation(inserted.rows[0]!);
+    }
     const resolved = await resolveAuthorizedBlockTx(
       tx,
       principal.id,
@@ -252,11 +312,35 @@ export async function startConversation(
         ${input.revisionId},
         ${input.blockId}
       )
-      RETURNING id, document_id, revision_id, block_id,
+      RETURNING id, kind, intent, document_id, revision_id, block_id,
                 false AS inconsistent,
                 created_at, updated_at
     `);
     return toConversation(inserted.rows[0]!);
+  });
+}
+
+/**
+ * P2.0-E: lists the owner's global conversations (onboarding and learning),
+ * newest first.
+ */
+export async function listGlobalConversations(
+  repo: AskRepo,
+  principal: Principal,
+  limit = 50,
+): Promise<TutorConversation[]> {
+  const bounded = Math.min(Math.max(limit, 1), 100);
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const result = await tx.execute(sql`
+      SELECT id, kind, intent, document_id, revision_id, block_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at
+      FROM app.tutor_conversations
+      WHERE kind = 'global'
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${bounded}
+    `);
+    return tutorConversationListSchema.parse(result.rows.map(toConversation));
   });
 }
 
@@ -272,11 +356,12 @@ export async function listConversations(
   const bounded = Math.min(Math.max(limit, 1), 100);
   return withPrincipal(repo.db, principal, async (tx) => {
     const result = await tx.execute(sql`
-      SELECT id, document_id, revision_id, block_id,
+      SELECT id, kind, intent, document_id, revision_id, block_id,
              ${INCONSISTENT_EXISTS} AS inconsistent,
              created_at, updated_at
       FROM app.tutor_conversations
-      WHERE document_id = ${documentId}
+      WHERE kind = 'block'
+        AND document_id = ${documentId}
         AND block_id = ${blockId}
         AND (${revisionId ?? null}::uuid IS NULL OR revision_id = ${revisionId ?? null}::uuid)
       ORDER BY created_at DESC
@@ -298,7 +383,7 @@ export async function getConversationDetail(
 ): Promise<TutorConversationDetail | null> {
   return withPrincipal(repo.db, principal, async (tx) => {
     const conv = await tx.execute(sql`
-      SELECT id, document_id, revision_id, block_id,
+      SELECT id, kind, intent, document_id, revision_id, block_id,
              ${INCONSISTENT_EXISTS} AS inconsistent,
              created_at, updated_at
       FROM app.tutor_conversations
@@ -366,6 +451,9 @@ export async function createContextualAsk(
   // Validate the full contract again at the service boundary (the route has
   // already parsed it; this keeps direct service callers honest too).
   const input = contextualAskRequestSchema.parse(rawInput);
+  // P2.0-E: the anchor triple is all-or-nothing (contract-enforced); a request
+  // without anchors is a turn of a global conversation.
+  const anchored = input.documentId !== undefined;
   // P1.2-D2: validate and fingerprint the attachments BEFORE admission so the
   // run request carries their content fingerprints — a reused idempotency key
   // with changed attachment bytes is then rejected by the idempotency check.
@@ -384,62 +472,98 @@ export async function createContextualAsk(
     maxSubmissionsPerMinute,
     {
       runType: "contextual_ask",
-      documentId: input.documentId,
-      revisionId: input.revisionId,
-      blockId: input.blockId,
+      // P2.0-E: a global conversation turn carries no document anchors.
+      ...(anchored
+        ? {
+            documentId: input.documentId!,
+            revisionId: input.revisionId!,
+            blockId: input.blockId!,
+          }
+        : {}),
       question: input.question,
       ...(input.conversationId === undefined
         ? {}
         : { conversationId: input.conversationId }),
+      ...(input.intent === undefined ? {} : { intent: input.intent }),
       ...(attachmentSummaries.length === 0
         ? {}
         : { attachments: attachmentSummaries }),
     },
     async (tx, runId) => {
-      const resolved = await resolveAuthorizedBlockTx(
-        tx,
-        principal.id,
-        input.documentId,
-        input.revisionId,
-        input.blockId,
-      );
-      if (resolved.kind === "missing") {
-        throw new ApiError(
-          404,
-          "DOCUMENT_NOT_FOUND",
-          "Document or revision not found.",
-        );
+      // P2.0-E: an anchored request against a GLOBAL conversation is a
+      // mismatch regardless of the anchors' validity — fail before any block
+      // resolution. (Block conversations keep the original precedence below.)
+      if (input.conversationId !== undefined && anchored) {
+        const kind = await tx.execute(sql`
+          SELECT kind FROM app.tutor_conversations
+          WHERE id = ${input.conversationId}
+          LIMIT 1
+        `);
+        const kindRow = kind.rows[0];
+        if (kindRow && String(kindRow["kind"]) === "global") {
+          throw new ApiError(
+            409,
+            "CONVERSATION_ANCHOR_MISMATCH",
+            "A global conversation has no document anchors.",
+          );
+        }
       }
-      if (resolved.kind === "block_missing") {
-        throw new ApiError(
-          404,
-          "BLOCK_NOT_FOUND",
-          "Block not found in this document revision.",
+      // Anchored requests (standalone asks and block conversation turns)
+      // resolve and authorize the document block FIRST, preserving the
+      // original error precedence (DOCUMENT_NOT_FOUND / BLOCK_NOT_FOUND
+      // before any conversation check). P2.0-E: global conversation turns carry
+      // no anchors and skip this entirely.
+      if (anchored) {
+        const resolved = await resolveAuthorizedBlockTx(
+          tx,
+          principal.id,
+          input.documentId!,
+          input.revisionId!,
+          input.blockId!,
         );
+        if (resolved.kind === "missing") {
+          throw new ApiError(
+            404,
+            "DOCUMENT_NOT_FOUND",
+            "Document or revision not found.",
+          );
+        }
+        if (resolved.kind === "block_missing") {
+          throw new ApiError(
+            404,
+            "BLOCK_NOT_FOUND",
+            "Block not found in this document revision.",
+          );
+        }
+        // The ink snapshot must anchor to this exact immutable revision and its
+        // primary anchor block; all referenced blocks must exist in the AST.
+        if (inkAttachment?.kind === "ink") {
+          validateInkSnapshot(
+            inkAttachment.snapshot,
+            input.documentId!,
+            input.revisionId!,
+            input.blockId!,
+            resolved.ast,
+          );
+        }
+        // Persist the accepted immutable context durably in the same
+        // transaction, before the run is acknowledged.
+        await storeAskAttachments(tx, runId, principal.id, prepared);
       }
-      // The ink snapshot must anchor to this exact immutable revision and its
-      // primary anchor block; all referenced blocks must exist in the AST.
-      if (inkAttachment?.kind === "ink") {
-        validateInkSnapshot(
-          inkAttachment.snapshot,
-          input.documentId,
-          input.revisionId,
-          input.blockId,
-          resolved.ast,
-        );
-      }
-      // Persist the accepted immutable context durably in the same
-      // transaction, before the run is acknowledged.
-      await storeAskAttachments(tx, runId, principal.id, prepared);
+      // P2.0-E: when this is a turn, resolve the conversation row (FOR UPDATE)
+      // and check kind/intent/anchors. A global conversation carries no anchors
+      // and takes text-only turns; a block conversation requires the full
+      // matching anchor triple and no intent.
+      let convRow: Record<string, unknown> | undefined;
       if (input.conversationId !== undefined) {
         const conv = await tx.execute(sql`
-          SELECT id, document_id, revision_id, block_id,
+          SELECT id, kind, intent, document_id, revision_id, block_id,
                  ${INCONSISTENT_EXISTS} AS inconsistent
           FROM app.tutor_conversations
           WHERE id = ${input.conversationId}
           FOR UPDATE
         `);
-        const convRow = conv.rows[0];
+        convRow = conv.rows[0];
         if (!convRow) {
           throw new ApiError(
             404,
@@ -447,17 +571,67 @@ export async function createContextualAsk(
             "Conversation not found.",
           );
         }
-        if (
-          String(convRow["document_id"]) !== input.documentId ||
-          String(convRow["revision_id"]) !== input.revisionId ||
-          String(convRow["block_id"]) !== input.blockId
-        ) {
-          throw new ApiError(
-            409,
-            "CONVERSATION_ANCHOR_MISMATCH",
-            "Conversation anchors do not match the submitted document, revision and block.",
-          );
+        const convKind = String(convRow["kind"] ?? "block");
+        if (convKind === "global") {
+          if (anchored) {
+            throw new ApiError(
+              409,
+              "CONVERSATION_ANCHOR_MISMATCH",
+              "A global conversation has no document anchors.",
+            );
+          }
+          if ((convRow["intent"] ?? null) !== (input.intent ?? null)) {
+            throw new ApiError(
+              409,
+              "CONVERSATION_INTENT_MISMATCH",
+              "The turn intent does not match this conversation's intent.",
+            );
+          }
+          // Global turns are text-only in this increment: no ink/image/
+          // transcription attachments without a document anchor.
+          if (attachmentSummaries.length > 0) {
+            throw new ApiError(
+              400,
+              "INVALID_REQUEST",
+              "Attachments are not supported on global conversation turns.",
+            );
+          }
+          if (input.question.length === 0) {
+            throw new ApiError(
+              400,
+              "INVALID_REQUEST",
+              "A global conversation turn needs a non-empty question.",
+            );
+          }
+        } else {
+          if (!anchored) {
+            throw new ApiError(
+              409,
+              "CONVERSATION_ANCHOR_MISMATCH",
+              "This conversation is anchored to a document block; submit documentId, revisionId and blockId.",
+            );
+          }
+          if (input.intent !== undefined) {
+            throw new ApiError(
+              409,
+              "CONVERSATION_INTENT_MISMATCH",
+              "A block-anchored conversation turn carries no intent.",
+            );
+          }
+          if (
+            String(convRow["document_id"]) !== input.documentId ||
+            String(convRow["revision_id"]) !== input.revisionId ||
+            String(convRow["block_id"]) !== input.blockId
+          ) {
+            throw new ApiError(
+              409,
+              "CONVERSATION_ANCHOR_MISMATCH",
+              "Conversation anchors do not match the submitted document, revision and block.",
+            );
+          }
         }
+      }
+      if (input.conversationId !== undefined && convRow !== undefined) {
         // Fail closed: a conversation whose durable session could not be
         // verified against committed turns stays readable but admits no new
         // turns; the learner starts a new conversation instead.
@@ -517,15 +691,16 @@ export async function createContextualAsk(
         `);
         return;
       }
+      // Standalone ask: the contract requires the full anchor triple here.
       await tx.execute(sql`
         INSERT INTO app.ask_interactions
           (run_id, owner_id, document_id, revision_id, block_id, question)
         VALUES (
           ${runId},
           ${principal.id},
-          ${input.documentId},
-          ${input.revisionId},
-          ${input.blockId},
+          ${input.documentId!},
+          ${input.revisionId!},
+          ${input.blockId!},
           ${input.question.trim()}
         )
         ON CONFLICT (run_id) DO NOTHING
@@ -692,11 +867,15 @@ function parseConversationCursor(cursor: string): { at: string; id: string } {
 function toConversationDescriptor(
   row: Record<string, unknown>,
 ): AgentConversationDescriptor {
+  // P2.0-E R1: descriptors cover both kinds — a block conversation carries its
+  // anchor triple and no intent, a global one the reverse (CHECK-mirrored).
   return agentConversationDescriptorSchema.parse({
     id: String(row["id"]),
-    documentId: String(row["document_id"]),
-    revisionId: String(row["revision_id"]),
-    blockId: String(row["block_id"]),
+    kind: String(row["kind"]),
+    documentId: row["document_id"] == null ? null : String(row["document_id"]),
+    revisionId: row["revision_id"] == null ? null : String(row["revision_id"]),
+    blockId: row["block_id"] == null ? null : String(row["block_id"]),
+    intent: row["intent"] == null ? null : String(row["intent"]),
     state: row["inconsistent"] ? "inconsistent" : "active",
     documentTitle:
       row["document_title"] == null ? null : String(row["document_title"]),
@@ -706,14 +885,17 @@ function toConversationDescriptor(
 }
 
 /**
- * Owner-wide discovery of the principal's committed tutor conversations,
- * newest first. The owner scope comes from FORCE RLS (principal bound by
- * withPrincipal); an optional documentId narrows the page. The published
- * revision visibility join (document+revision+owner) adds the immutable
- * title, and a conversation whose revision row is absent stays visible with
- * a null title. Keyset continuation on (created_at, id) with the exact PG
- * timestamp never gaps or duplicates on an unchanged dataset. Page sizing
- * measures the complete success envelope and returned continuation.
+ * Owner-wide discovery of the principal's committed tutor conversations —
+ * block AND global — newest first. The owner scope comes from FORCE RLS
+ * (principal bound by withPrincipal); an optional documentId narrows the
+ * page (global conversations have no document, so they only match an absent
+ * documentId), and an optional kind narrows to one conversation kind. The
+ * published revision visibility join (document+revision+owner) adds the
+ * immutable title, and a conversation whose revision row is absent stays
+ * visible with a null title. Keyset continuation on (created_at, id) with
+ * the exact PG timestamp never gaps or duplicates on an unchanged dataset.
+ * Page sizing measures the complete success envelope and returned
+ * continuation.
  */
 export async function listOwnedTutorConversations(
   repo: AskRepo,
@@ -730,6 +912,8 @@ export async function listOwnedTutorConversations(
     async (tx) => {
       const result = await tx.execute(sql`
       SELECT app.tutor_conversations.id,
+             app.tutor_conversations.kind,
+             app.tutor_conversations.intent,
              app.tutor_conversations.document_id,
              app.tutor_conversations.revision_id,
              app.tutor_conversations.block_id,
@@ -743,7 +927,8 @@ export async function listOwnedTutorConversations(
         ON r.document_id = app.tutor_conversations.document_id
         AND r.id = app.tutor_conversations.revision_id
         AND r.owner_id = app.tutor_conversations.owner_id
-      WHERE (${parsedInput.documentId === undefined ? sql.raw("true") : sql`app.tutor_conversations.document_id = ${parsedInput.documentId}`})
+      WHERE (${parsedInput.kind === undefined ? sql.raw("true") : sql`app.tutor_conversations.kind = ${parsedInput.kind}`})
+        AND (${parsedInput.documentId === undefined ? sql.raw("true") : sql`app.tutor_conversations.document_id = ${parsedInput.documentId}`})
         AND (${cursor === null ? sql.raw("true") : sql`(app.tutor_conversations.created_at, app.tutor_conversations.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`})
       ORDER BY app.tutor_conversations.created_at DESC,
                app.tutor_conversations.id DESC
@@ -818,6 +1003,8 @@ export async function readCommittedTutorMessages(
     async (tx) => {
       const conv = await tx.execute(sql`
       SELECT app.tutor_conversations.id,
+             app.tutor_conversations.kind,
+             app.tutor_conversations.intent,
              app.tutor_conversations.document_id,
              app.tutor_conversations.revision_id,
              app.tutor_conversations.block_id,

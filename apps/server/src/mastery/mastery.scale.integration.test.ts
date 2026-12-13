@@ -173,6 +173,7 @@ describe.skipIf(!superUrl)(
         "0012_ask_attachments_owner_sha_lookup.sql",
         "0013_learning_graph.sql",
         "0014_evidence_mastery.sql",
+        "0020_onboarding.sql",
       ]) {
         const migrator = new Client({
           connectionString: connString(

@@ -143,6 +143,22 @@ export const workspaceReadCapabilitySha256 = createHash("sha256")
   )
   .digest("hex");
 
+/**
+ * P2.0-E R1/R1b: the conversation read tools now cover global conversations
+ * too, which changes the capability fingerprint. Only the current fingerprint
+ * is executable: this process can install exactly one version of the
+ * capability, so accepting a superseded fingerprint would silently execute a
+ * different contract than the run admitted. A run admitted under any other
+ * fingerprint therefore fails closed at the pre-submission capability gate
+ * (`CAPABILITY_CONTRACT_MISMATCH`) instead of running with a capability it did
+ * not admit. Recovery is unaffected: a run whose native submission is already
+ * durable is reacquired by request id without re-validation or re-execution
+ * (`personal-context.integration.test.ts`, C8b).
+ */
+export function isCurrentWorkspaceReadSha256(sha256: string): boolean {
+  return sha256 === workspaceReadCapabilitySha256;
+}
+
 export interface WorkspaceReadControl {
   authorize(): Promise<boolean>;
   reserveCall(

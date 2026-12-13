@@ -139,21 +139,42 @@ export const askAttachmentSummarySchema = z.strictObject({
 export type AskAttachmentSummary = z.infer<typeof askAttachmentSummarySchema>;
 
 /**
+ * P2.0-E: the intent of a global (not document-anchored) conversation.
+ * `onboarding` runs the conversational onboarding task skill; `learning` is
+ * an ordinary free learning conversation. Block-anchored tutor
+ * conversations carry no intent.
+ */
+export const conversationIntentSchema = z.enum(["onboarding", "learning"]);
+export type ConversationIntent = z.infer<typeof conversationIntentSchema>;
+
+/** P2.0-E: block-anchored tutor conversation vs global conversation. */
+export const conversationKindSchema = z.enum(["block", "global"]);
+export type ConversationKind = z.infer<typeof conversationKindSchema>;
+
+/**
  * P1.2-A contextual Ask submission, extended (P1.2-D2) with optional typed
  * attachments. The interaction contract stays independent of input modality:
  * text-only questions work unchanged; `question` may be empty only when at
  * least one attachment is present (handwritten-only submission). When
  * `conversationId` is present the ask is one turn of a persistent tutor
- * conversation anchored to the same document/revision/block.
+ * conversation: anchored to the same document/revision/block for `block`
+ * conversations, or to no document at all (with `intent`) for `global`
+ * conversations (P2.0-E). A standalone ask (no `conversationId`) always
+ * carries the full anchor triple.
  */
 export const contextualAskRequestSchema = z
   .strictObject({
     idempotencyKey: uuid,
-    documentId: uuid,
-    revisionId: uuid,
-    blockId: uuid,
+    documentId: uuid.optional(),
+    revisionId: uuid.optional(),
+    blockId: uuid.optional(),
     question: z.string().trim().max(4000),
     conversationId: uuid.optional(),
+    /**
+     * P2.0-E: intent of a global conversation turn. Only meaningful together
+     * with `conversationId`; admission verifies it matches the conversation.
+     */
+    intent: conversationIntentSchema.optional(),
     attachments: z
       .array(askAttachmentSchema)
       .max(MAX_ASK_ATTACHMENTS)
@@ -180,32 +201,105 @@ export const contextualAskRequestSchema = z
         message: "At most one attachment per kind.",
       });
     }
+    // P2.0-E: the anchor triple is all-or-nothing; a standalone ask always
+    // carries it, a global conversation turn never does (admission enforces).
+    const anchors = [request.documentId, request.revisionId, request.blockId];
+    const anchorCount = anchors.filter((a) => a !== undefined).length;
+    if (anchorCount !== 0 && anchorCount !== 3) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["documentId"],
+        message:
+          "documentId, revisionId and blockId must be given together or not at all.",
+      });
+    }
+    if (anchorCount === 0 && request.conversationId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["documentId"],
+        message:
+          "A standalone ask needs documentId, revisionId and blockId; a conversation turn needs conversationId.",
+      });
+    }
+    if (request.intent !== undefined && request.conversationId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["intent"],
+        message: "An intent requires a conversationId.",
+      });
+    }
   });
 
 /** Explicitly start a new tutor conversation on a semantic block. */
-export const startConversationRequestSchema = z.strictObject({
+export const startBlockConversationRequestSchema = z.strictObject({
   documentId: uuid,
   revisionId: uuid,
   blockId: uuid,
 });
 
 /**
- * Stable conversation identity, scoped to owner, document, revision and
- * semantic block. Standalone Ask interactions (no conversationId) are
- * unaffected and keep their own history. `state` is 'inconsistent' when a
- * committed turn failed with SESSION_INCONSISTENT or SESSION_MODEL_MISMATCH
- * (the durable Pi session could not be verified against committed turns):
- * the conversation stays readable but admits no new turns.
+ * P2.0-E: explicitly start a global conversation (conversational onboarding
+ * or free learning) without a document anchor.
  */
-export const tutorConversationSchema = z.strictObject({
-  id: uuid,
-  documentId: uuid,
-  revisionId: uuid,
-  blockId: uuid,
-  state: z.enum(["active", "inconsistent"]),
-  createdAt: z.iso.datetime(),
-  updatedAt: z.iso.datetime(),
+export const startGlobalConversationRequestSchema = z.strictObject({
+  intent: conversationIntentSchema,
 });
+
+/** Start a block-anchored or a global conversation. */
+export const startConversationRequestSchema = z.union([
+  startBlockConversationRequestSchema,
+  startGlobalConversationRequestSchema,
+]);
+
+/**
+ * Stable conversation identity. Block conversations are scoped to owner,
+ * document, revision and semantic block; global conversations (P2.0-E) have
+ * null anchors and carry an `intent`. Standalone Ask interactions (no
+ * conversationId) are unaffected and keep their own history. `state` is
+ * 'inconsistent' when a committed turn failed with SESSION_INCONSISTENT or
+ * SESSION_MODEL_MISMATCH (the durable Pi session could not be verified
+ * against committed turns): the conversation stays readable but admits no
+ * new turns.
+ */
+export const tutorConversationSchema = z
+  .strictObject({
+    id: uuid,
+    kind: conversationKindSchema,
+    documentId: uuid.nullable(),
+    revisionId: uuid.nullable(),
+    blockId: uuid.nullable(),
+    intent: conversationIntentSchema.nullable(),
+    state: z.enum(["active", "inconsistent"]),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .superRefine((conversation, ctx) => {
+    // Mirrors the migration CHECK: a block conversation always carries its
+    // full anchor triple and no intent; a global one never carries anchors
+    // and always carries an intent.
+    const anchored =
+      conversation.documentId !== null &&
+      conversation.revisionId !== null &&
+      conversation.blockId !== null;
+    if (
+      conversation.kind === "block" &&
+      (!anchored || conversation.intent !== null)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A block conversation needs its anchor triple and no intent.",
+      });
+    }
+    if (
+      conversation.kind === "global" &&
+      (anchored || conversation.intent === null)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A global conversation has no anchors and carries an intent.",
+      });
+    }
+  });
 
 /**
  * One committed turn: the question (possibly empty for a handwritten-only
@@ -245,6 +339,44 @@ export const tutorConversationDetailSchema = z.strictObject({
 });
 
 export const tutorConversationListSchema = z.array(tutorConversationSchema);
+
+/**
+ * P2.0-E: the admitted turn of a global conversation (onboarding or free
+ * learning), as returned by the Ask submission route when the request carries
+ * a global `conversationId`. `id` is the durable run id; the answer is
+ * present only when the run succeeded.
+ */
+export const globalConversationTurnSchema = z
+  .strictObject({
+    id: uuid,
+    conversationId: uuid,
+    intent: conversationIntentSchema,
+    question: z.string().max(4000),
+    attachments: z.array(askAttachmentSummarySchema),
+    status: z.enum([
+      "queued",
+      "running",
+      "succeeded",
+      "failed",
+      "cancellation_requested",
+      "cancelled",
+    ]),
+    answer: z.strictObject({ text: z.string().min(1).max(12_000) }).nullable(),
+    errorCode: z.string().max(80).nullable(),
+    createdAt: z.iso.datetime(),
+    completedAt: z.iso.datetime().nullable(),
+  })
+  .superRefine((turn, ctx) => {
+    if (turn.question.length === 0 && turn.attachments.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A turn needs a question or at least one attachment.",
+      });
+    }
+  });
+export type GlobalConversationTurn = z.infer<
+  typeof globalConversationTurnSchema
+>;
 
 /**
  * A persisted interaction anchored to a semantic block. `id` is the durable
@@ -287,7 +419,7 @@ export const askInteractionListSchema = z.array(askInteractionSchema);
 
 export type ContextualAskRequest = z.infer<typeof contextualAskRequestSchema>;
 export type AskInteraction = z.infer<typeof askInteractionSchema>;
-export type StartConversationRequest = z.infer<
+export type StartConversationRequest = z.input<
   typeof startConversationRequestSchema
 >;
 export type TutorConversation = z.infer<typeof tutorConversationSchema>;

@@ -5,11 +5,29 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
+  GlobalConversationTurn,
+  GraphConceptDetail,
+  GraphDomainDetail,
+  GraphDomainPage,
+  GraphSearchKind,
+  GraphSearchPage,
+  GraphSkillDetail,
   InkAnnotationAckResponse,
   InkAnnotationOpRequest,
   InkAnnotationPage,
+  MasteryCorrectionInput,
+  MasteryMutationResult,
+  MasteryObservationPage,
+  MasteryProjection,
+  MemoryDocument,
+  MemoryDocumentKind,
+  MemoryMutationResult,
+  MemoryRevisionPage,
+  MemorySnapshot,
   ModelInput,
   ModelSummary,
+  OnboardingStartResult,
+  OnboardingState,
   PasswordResetInput,
   ProviderSummary,
   PublishedDocument,
@@ -185,6 +203,20 @@ export const askApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  /**
+   * P2.0-E: submits a turn of a global conversation (onboarding/learning).
+   * The server returns the global turn shape for anchor-less requests.
+   */
+  submitGlobalTurn: (body: {
+    idempotencyKey: string;
+    conversationId: string;
+    intent: "onboarding" | "learning";
+    question: string;
+  }) =>
+    request<GlobalConversationTurn>("/api/ask", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(
       `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
@@ -198,8 +230,89 @@ export const askApi = {
     request<TutorConversation[]>(
       `/api/ask/conversations?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
     ),
+  /** P2.0-E: the owner's global conversations (onboarding + learning). */
+  globalConversations: () =>
+    request<TutorConversation[]>("/api/ask/conversations?kind=global"),
   conversationDetail: (id: string) =>
     request<TutorConversationDetail>(`/api/ask/conversations/${id}`),
+};
+
+/** P2.0-E: conversational onboarding state and lifecycle. */
+export const onboardingApi = {
+  get: () => request<OnboardingState>("/api/onboarding"),
+  start: () =>
+    request<OnboardingStartResult>("/api/onboarding/start", {
+      method: "POST",
+    }),
+  /**
+   * P2.0-E R5: deliberate recovery — a fresh onboarding conversation,
+   * repointing the active state; the previous conversation is preserved.
+   */
+  restart: () =>
+    request<OnboardingStartResult>("/api/onboarding/restart", {
+      method: "POST",
+    }),
+  skip: () =>
+    request<OnboardingState>("/api/onboarding/skip", { method: "POST" }),
+  complete: () =>
+    request<OnboardingState>("/api/onboarding/complete", { method: "POST" }),
+  startLearningConversation: () =>
+    request<TutorConversation>("/api/onboarding/learning-conversation", {
+      method: "POST",
+    }),
+};
+
+/** P2.0-A read surface used by the minimal Atlas views. */
+export const graphApi = {
+  listDomains: (query?: { parentId?: string | null; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (query?.parentId) params.set("parentId", query.parentId);
+    if (query?.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return request<GraphDomainPage>(`/api/graph/domains${qs ? `?${qs}` : ""}`);
+  },
+  getDomain: (id: string) =>
+    request<GraphDomainDetail>(`/api/graph/domains/${id}`),
+  getConcept: (id: string) =>
+    request<GraphConceptDetail>(`/api/graph/concepts/${id}`),
+  getSkill: (id: string) =>
+    request<GraphSkillDetail>(`/api/graph/skills/${id}`),
+  search: (kind: GraphSearchKind, q: string, limit = 20) =>
+    request<GraphSearchPage>(
+      `/api/graph/search?kind=${kind}&q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+};
+
+/** P2.0-B mastery read surface + the learner's explicit correction route. */
+export const masteryApi = {
+  get: (skillId: string) =>
+    request<MasteryProjection>(`/api/mastery/skills/${skillId}`),
+  observations: (skillId: string, limit = 25) =>
+    request<MasteryObservationPage>(
+      `/api/mastery/skills/${skillId}/observations?limit=${limit}`,
+    ),
+  correct: (skillId: string, body: MasteryCorrectionInput) =>
+    request<MasteryMutationResult>(
+      `/api/mastery/skills/${skillId}/corrections`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+};
+
+/** P2.0-C personal memory (USER.md / SOUL.md) read + learner edit surface. */
+export const memoryApi = {
+  snapshot: () => request<MemorySnapshot>("/api/memory"),
+  get: (kind: MemoryDocumentKind) =>
+    request<MemoryDocument>(`/api/memory/${kind}`),
+  update: (
+    kind: MemoryDocumentKind,
+    body: { content: string; expectedRevision: number; idempotencyKey: string },
+  ) =>
+    request<MemoryMutationResult>(`/api/memory/${kind}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  revisions: (kind: MemoryDocumentKind, limit = 25) =>
+    request<MemoryRevisionPage>(`/api/memory/${kind}/revisions?limit=${limit}`),
 };
 
 export const sttApi = {

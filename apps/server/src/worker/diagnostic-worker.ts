@@ -97,6 +97,7 @@ import {
 import {
   instructionContractSha256,
   readTaskSkill,
+  type ConversationIntent,
 } from "../llm/instructions.js";
 
 export interface WorkerContext extends LifecycleContext {
@@ -333,12 +334,23 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
   }
+  // P2.0-E: every contextual_ask run carries a question; a run WITHOUT
+  // document anchors is a turn of a global conversation (onboarding or
+  // learning) and takes the text-only path below.
   const askRequest =
-    askRun && "documentId" in execution.request ? execution.request : null;
+    askRun && "question" in execution.request ? execution.request : null;
   if (askRun && !askRequest) {
     await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
     return;
   }
+  // P2.0-E: boolean views over the ask request (no `in`-narrowing, which
+  // does not narrow optional properties of a single object type).
+  const askAnchored = askRequest !== null && "documentId" in askRequest;
+  const askGlobal = askRequest !== null && !askAnchored;
+  const askIntent: ConversationIntent | undefined =
+    askRequest !== null && askRequest.intent !== undefined
+      ? askRequest.intent
+      : undefined;
   // P2.0-D4: the server-bound reflection batch of a reflection run.
   const reflectionRequest = reflectionRun
     ? reflectionRequestOf(execution.request)
@@ -436,24 +448,56 @@ export async function handleDiagnosticJob(
   // validated the same triple; revisions are immutable so this cannot drift.
   let askContext: {
     question: string;
-    documentTitle: string;
-    block: DocumentAst["blocks"][number];
+    documentTitle: string | null;
+    block: DocumentAst["blocks"][number] | null;
     conversationId: string | null;
     committedAnswers: { runId: string; text: string }[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
+    /** P2.0-E: the intent of a global conversation turn (undefined otherwise). */
+    intent: ConversationIntent | undefined;
   } | null = null;
-  if (askRun && askRequest) {
+  if (askRun && askRequest && askGlobal) {
+    // P2.0-E: a turn of a GLOBAL conversation (onboarding/learning): no
+    // document anchor, text-only (admission rejected attachments and verified
+    // the intent against the conversation row). Only the committed answers of
+    // the conversation are loaded, exactly as for block conversations.
+    const conversationId = askRequest.conversationId ?? null;
+    const committedAnswers = await withPrincipal(ctx.db, owner, async (tx) => {
+      if (!conversationId) return [] as { runId: string; text: string }[];
+      const answers = await tx.execute<{ run_id: string; text: string }>(sql`
+        SELECT run_id, text
+        FROM app.tutor_messages
+        WHERE conversation_id = ${conversationId}
+          AND role = 'answer'
+        ORDER BY created_at, id
+      `);
+      return answers.rows.map(({ run_id, text }) => ({ runId: run_id, text }));
+    });
+    askContext = {
+      question: askRequest.question,
+      documentTitle: null,
+      block: null,
+      conversationId,
+      committedAnswers,
+      ink: null,
+      image: null,
+      contextBlocks: [],
+      intent: askIntent,
+    };
+  }
+  if (askRun && askRequest && askAnchored) {
     const manifest = requestAttachmentSummaries(askRequest);
     const loaded = new Map<string, StoredAttachment | null>();
     const resolved = await withPrincipal(ctx.db, owner, async (tx) => {
       const block = await resolveAuthorizedBlockTx(
         tx,
         ownerId,
-        askRequest.documentId,
-        askRequest.revisionId,
-        askRequest.blockId,
+        // The anchored branch guarantees the full triple (admission-checked).
+        askRequest.documentId!,
+        askRequest.revisionId!,
+        askRequest.blockId!,
       );
       if (block.kind !== "ok") return block;
       let committedAnswers: { runId: string; text: string }[] = [];
@@ -548,6 +592,7 @@ export async function handleDiagnosticJob(
       committedAnswers: resolved.committedAnswers,
       ink: resolved.ink,
       image: resolved.image,
+      intent: undefined,
       contextBlocks: resolved.contextBlocks,
     };
   }
@@ -722,6 +767,9 @@ export async function handleDiagnosticJob(
           ? "contextual_ask"
           : // P2.0-D4: reflection runs are checked against their own skill.
             "reflection",
+      // P2.0-E: a global conversation turn is contract-checked against the
+      // task skill of its intent (onboarding / learning companion).
+      askRun ? askIntent : undefined,
     );
     if (
       !completedSubmission &&
@@ -736,6 +784,10 @@ export async function handleDiagnosticJob(
       );
       return;
     }
+    // P2.0-E R1b: only the admitted-and-current read capability is executable.
+    // Any other fingerprint would run a contract this process cannot honor, so
+    // it fails closed — unless a durable native submission already exists
+    // (`completedSubmission`), which is recovered without re-execution.
     if (
       !completedSubmission &&
       personal.workspaceReadSha256 !== undefined &&

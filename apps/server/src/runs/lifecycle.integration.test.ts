@@ -519,6 +519,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       "0017_workspace_mutation.sql",
       "0018_reflection.sql",
       "0019_reflection_review.sql",
+      "0020_onboarding.sql",
     ];
     for (const file of applyList) {
       await apply(file);

@@ -99,6 +99,7 @@ const ALL_MIGRATIONS = [
   "0017_workspace_mutation.sql",
   "0018_reflection.sql",
   "0019_reflection_review.sql",
+  "0020_onboarding.sql",
 ];
 
 function connString(

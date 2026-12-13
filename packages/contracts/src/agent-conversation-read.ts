@@ -3,6 +3,7 @@ import {
   DEFAULT_AGENT_READ_PAGE_SIZE,
   MAX_AGENT_READ_PAGE_SIZE,
 } from "./agent-read.js";
+import { conversationIntentSchema, conversationKindSchema } from "./ask.js";
 
 const uuid = z.uuid();
 
@@ -13,6 +14,12 @@ const uuid = z.uuid();
  * Both input schemas are strict and define everything the agent can ask for;
  * the server functions are transport-free (the parent wires validation,
  * authorization and HTTP).
+ *
+ * P2.0-E: discovery and retrieval cover BOTH conversation kinds. A block
+ * conversation carries its full document anchor triple and no intent; a
+ * global conversation (onboarding / learning) carries no anchors and an
+ * intent. The descriptor mirrors the `tutor_conversations` CHECK constraint,
+ * so the two kinds can never be confused on the wire.
  *
  * Keyset cursors are opaque strings `"<timestamp>|<uuid>"` rendered by the
  * server with PostgreSQL microsecond precision (to_char ... US) and the row
@@ -57,25 +64,58 @@ const runStatus = z.enum([
 ]);
 
 /**
- * Bounded descriptor of one owned conversation: the existing identity and
- * state, plus the immutable published revision's title when the revision row
- * is visible to the owner (the LEFT JOIN yields null when it is absent — a
+ * Bounded descriptor of one owned conversation, block or global: the
+ * existing identity and state, the kind and (for global conversations) the
+ * intent, the anchor triple that is non-null exactly for block conversations,
+ * plus the immutable published revision's title when the revision row is
+ * visible to the owner (the LEFT JOIN yields null when it is absent — a
  * missing revision never hides the conversation from discovery).
  */
-export const agentConversationDescriptorSchema = z.strictObject({
-  id: uuid,
-  documentId: uuid,
-  revisionId: uuid,
-  blockId: uuid,
-  state: z.enum(["active", "inconsistent"]),
-  documentTitle: z.string().max(200).nullable(),
-  createdAt: z.iso.datetime(),
-  updatedAt: z.iso.datetime(),
-});
+export const agentConversationDescriptorSchema = z
+  .strictObject({
+    id: uuid,
+    kind: conversationKindSchema,
+    documentId: uuid.nullable(),
+    revisionId: uuid.nullable(),
+    blockId: uuid.nullable(),
+    intent: conversationIntentSchema.nullable(),
+    state: z.enum(["active", "inconsistent"]),
+    documentTitle: z.string().max(200).nullable(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .superRefine((conversation, ctx) => {
+    // Mirrors the migration CHECK: a block conversation always carries its
+    // full anchor triple and no intent; a global one the reverse.
+    const anchored =
+      conversation.documentId !== null &&
+      conversation.revisionId !== null &&
+      conversation.blockId !== null;
+    if (
+      conversation.kind === "block" &&
+      (!anchored || conversation.intent !== null)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A block conversation needs its anchor triple and no intent.",
+      });
+    }
+    if (
+      conversation.kind === "global" &&
+      (anchored || conversation.intent === null)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A global conversation has no anchors and carries an intent.",
+      });
+    }
+  });
 
 export const agentListConversationsInputSchema = z.strictObject({
   /** Narrow discovery to one document; absent lists the whole owner scope. */
   documentId: uuid.optional(),
+  /** Narrow discovery to one conversation kind; absent lists both kinds. */
+  kind: conversationKindSchema.optional(),
   /** Opaque keyset cursor (the `next` of the previous page). */
   after: after.optional(),
   limit: discoveryLimit,
