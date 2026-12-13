@@ -265,6 +265,7 @@ describe.skipIf(!superUrl)(
         "0007_documents.sql",
         "0008_ask.sql",
         "0009_tutor_conversations.sql",
+        "0020_onboarding.sql",
       ]) {
         const migrator = new Client({ connectionString: migratorUrl });
         await migrator.connect();

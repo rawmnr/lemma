@@ -54,6 +54,7 @@ import {
   composePersonalizedInstructions,
   instructionContractSha256,
   readTaskSkill,
+  type ConversationIntent,
 } from "./instructions.js";
 /**
  * P2.0-D1: the exact personal-memory contents an admitted run was bound to
@@ -234,8 +235,15 @@ const workspaceReflection = defineExtension({
 /** Contextual Ask input: the learner's question plus the one selected block. */
 export interface AskRunInput {
   question: string;
-  documentTitle: string;
-  block: DocumentAst["blocks"][number];
+  /**
+   * P2.0-E: null on global conversation turns (onboarding/learning), which
+   * have no document anchor; the first turn then carries only the question
+   * plus the conversation intent.
+   */
+  documentTitle?: string | null | undefined;
+  block?: DocumentAst["blocks"][number] | null | undefined;
+  /** P2.0-E: the intent of a global conversation turn. */
+  intent?: ConversationIntent | undefined;
   /**
    * P1.2-D2: accepted attachments of this turn. `ink` is the immutable vector
    * snapshot (delivered inside the text payload — bounded JSON), `image` is
@@ -282,6 +290,14 @@ function askContent(
 
 /** The text part of an ask turn: question + resolved block (+ ink snapshot). */
 function askTextPart(input: AskRunInput): string {
+  // P2.0-E: a global conversation turn has no block; its first message names
+  // the conversation kind and intent so the task skill knows its context.
+  if (input.block == null) {
+    return JSON.stringify({
+      question: input.question,
+      conversation: { kind: "global", intent: input.intent ?? null },
+    });
+  }
   return JSON.stringify({
     question: input.question,
     documentTitle: input.documentTitle,
@@ -462,7 +478,9 @@ export async function runDurableConversationTurn(
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const skill = await readTaskSkill("contextual_ask");
+  // P2.0-E: a global conversation turn executes with the task skill of its
+  // intent (onboarding / learning companion); block turns keep margin-tutor.
+  const skill = await readTaskSkill("contextual_ask", input.intent);
   // P2.0-D1: with an admitted personal-context binding, the effective
   // instructions are the composed invariant + skill + SOUL.md + USER.md
   // layers; without one (legacy run), exactly the skill as before.

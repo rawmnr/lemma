@@ -296,4 +296,5 @@ export * from "./agent-document-read.js";
 export * from "./agent-conversation-read.js";
 export * from "./agent-context.js";
 export * from "./agent-reflection.js";
+export * from "./onboarding.js";
 export * from "./json.js";

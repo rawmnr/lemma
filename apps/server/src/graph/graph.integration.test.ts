@@ -43,6 +43,7 @@ const ALL_MIGRATIONS = [
   "0011_ask_attachments.sql",
   "0012_ask_attachments_owner_sha_lookup.sql",
   "0013_learning_graph.sql",
+  "0020_onboarding.sql",
 ];
 
 function connString(

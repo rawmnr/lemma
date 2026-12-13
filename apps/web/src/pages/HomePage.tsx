@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import type { OnboardingState } from "@lemma/contracts";
 import { useAuth } from "../auth";
+import { onboardingApi } from "../api";
 import {
   listDownloads,
   readLastOpenedLesson,
@@ -14,6 +16,7 @@ export function HomePage() {
   const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
   const [downloadsError, setDownloadsError] = useState("");
   const [lastLesson, setLastLesson] = useState<LastOpenedLesson | null>(null);
+  const [onboarding, setOnboarding] = useState<OnboardingState | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,12 +42,27 @@ export function HomePage() {
           );
         }
       });
+    onboardingApi
+      .get()
+      .then((state) => {
+        if (!cancelled) setOnboarding(state);
+      })
+      .catch(() => {
+        if (!cancelled) setOnboarding(null);
+      });
     return () => {
       cancelled = true;
     };
   }, [me]);
 
   if (!me) return null;
+
+  // Onboarding is only offered while it is not finished; returning learners
+  // (completed/skipped) are never prompted again.
+  const showOnboarding =
+    onboarding !== null &&
+    onboarding.status !== "completed" &&
+    onboarding.status !== "skipped";
 
   const canResumeOffline =
     !offline ||
@@ -54,6 +72,28 @@ export function HomePage() {
 
   return (
     <div className="stack">
+      {showOnboarding && (
+        <Card title="Welcome to LEMMA">
+          <p className="lede">
+            {onboarding!.status === "active"
+              ? "Your onboarding conversation is in progress — pick up where you left off, or start learning right away."
+              : "A short, optional conversation helps LEMMA learn about you. You can skip it and start exploring immediately."}
+          </p>
+          <div className="actions">
+            <button
+              onClick={() => navigate("/agent")}
+              data-testid="home-onboarding"
+            >
+              {onboarding!.status === "active"
+                ? "Resume onboarding"
+                : "Get started"}
+            </button>
+            <button className="secondary" onClick={() => navigate("/agent")}>
+              Start learning
+            </button>
+          </div>
+        </Card>
+      )}
       {lastLesson && canResumeOffline && (
         <Card title="Continue reading">
           <p className="lede">{lastLesson.title}</p>

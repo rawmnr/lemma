@@ -16,6 +16,7 @@ import { user } from "./auth-schema.js";
 
 import type {
   AskAttachmentSummary,
+  ConversationIntent,
   PersonalContextBinding,
   ReflectionRequest,
 } from "@lemma/contracts";
@@ -145,11 +146,14 @@ export const agentRuns = app.table(
           }
         | {
             idempotencyKey: string;
-            documentId: string;
-            revisionId: string;
-            blockId: string;
+            /** P2.0-E: absent on global conversation turns (no document anchor). */
+            documentId?: string;
+            revisionId?: string;
+            blockId?: string;
             question: string;
             conversationId?: string;
+            /** P2.0-E: intent of a global conversation turn. */
+            intent?: ConversationIntent;
             /** P1.2-D2: content fingerprints of the accepted attachments. */
             attachments?: AskAttachmentSummary[];
             /** P2.0-D1: server-generated admitted-context binding. */

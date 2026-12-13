@@ -13,7 +13,7 @@ import type {
 } from "@lemma/contracts";
 import { bindPersonalContextTx } from "../memory/personal-context.js";
 import { canonicalJson } from "../ink/fingerprint.js";
-import { readTaskSkill } from "../llm/instructions.js";
+import { readTaskSkill, type ConversationIntent } from "../llm/instructions.js";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "../worker/boss.js";
 import { agentRuns, runOwnership } from "../db/domain-schema.js";
@@ -41,11 +41,16 @@ export type RunRequestPayload =
     }
   | {
       idempotencyKey: string;
-      documentId: string;
-      revisionId: string;
-      blockId: string;
+      documentId?: string;
+      revisionId?: string;
+      blockId?: string;
       question: string;
       conversationId?: string;
+      /**
+       * P2.0-E: intent of a global conversation turn (no document anchors).
+       * Verified against the conversation row at admission.
+       */
+      intent?: ConversationIntent;
       attachments?: AskAttachmentSummary[];
       /**
        * P2.0-D1: server-generated immutable binding of the accepted USER.md /
@@ -92,11 +97,13 @@ export type RunRequest =
   | { runType: "document_generation"; prompt: string }
   | {
       runType: "contextual_ask";
-      documentId: string;
-      revisionId: string;
-      blockId: string;
+      documentId?: string;
+      revisionId?: string;
+      blockId?: string;
       question: string;
       conversationId?: string;
+      /** P2.0-E: global conversation intent (mutually exclusive with anchors). */
+      intent?: ConversationIntent;
       attachments?: AskAttachmentSummary[];
     }
   | {
@@ -124,7 +131,9 @@ function assertMatchingIdempotencyRequest(
   request: RunRequest,
 ): void {
   const stored = run.request;
-  const askStored = "documentId" in stored ? stored : null;
+  // P2.0-E: global conversation turns have no documentId; the ask payload is
+  // identified by its (always present) question field.
+  const askStored = "question" in stored ? stored : null;
   const reflectionStored = "reflection" in stored ? stored : null;
   const matches =
     run.runType === request.runType &&
@@ -132,12 +141,14 @@ function assertMatchingIdempotencyRequest(
       ("prompt" in stored && stored.prompt === request.prompt)) &&
     (request.runType !== "contextual_ask" ||
       (askStored !== null &&
-        askStored.documentId === request.documentId &&
-        askStored.revisionId === request.revisionId &&
-        askStored.blockId === request.blockId &&
+        // P2.0-E: anchors are optional on global conversation turns.
+        (askStored.documentId ?? null) === (request.documentId ?? null) &&
+        (askStored.revisionId ?? null) === (request.revisionId ?? null) &&
+        (askStored.blockId ?? null) === (request.blockId ?? null) &&
         askStored.question === request.question &&
         (askStored.conversationId ?? null) ===
           (request.conversationId ?? null) &&
+        (askStored.intent ?? null) === (request.intent ?? null) &&
         // P1.2-D2: a reused key with changed attachment content (different
         // sha256/size) is rejected, never silently replayed.
         canonicalAttachments(askStored.attachments) ===
@@ -398,7 +409,15 @@ export async function createRunTx(
       : await bindPersonalContextTx(
           tx,
           principal.id,
-          await readTaskSkill(normalizedRequest.runType),
+          // P2.0-E: a global conversation turn binds the task skill of its
+          // intent (onboarding / learning companion); block conversations
+          // and standalone asks keep the margin-tutor skill.
+          await readTaskSkill(
+            normalizedRequest.runType,
+            normalizedRequest.runType === "contextual_ask"
+              ? normalizedRequest.intent
+              : undefined,
+          ),
           workspaceReadCapabilitySha256,
           normalizedRequest.runType === "contextual_ask" ||
             normalizedRequest.runType === "reflection"
@@ -423,13 +442,21 @@ export async function createRunTx(
           : normalizedRequest.runType === "contextual_ask"
             ? {
                 idempotencyKey,
-                documentId: normalizedRequest.documentId,
-                revisionId: normalizedRequest.revisionId,
-                blockId: normalizedRequest.blockId,
+                // P2.0-E: global conversation turns carry no anchors.
+                ...(normalizedRequest.documentId === undefined
+                  ? {}
+                  : {
+                      documentId: normalizedRequest.documentId,
+                      revisionId: normalizedRequest.revisionId,
+                      blockId: normalizedRequest.blockId,
+                    }),
                 question: normalizedRequest.question,
                 ...(normalizedRequest.conversationId === undefined
                   ? {}
                   : { conversationId: normalizedRequest.conversationId }),
+                ...(normalizedRequest.intent === undefined
+                  ? {}
+                  : { intent: normalizedRequest.intent }),
                 ...(normalizedRequest.attachments === undefined
                   ? {}
                   : { attachments: normalizedRequest.attachments }),

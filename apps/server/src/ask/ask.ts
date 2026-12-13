@@ -4,6 +4,7 @@ import {
   askInteractionListSchema,
   askInteractionSchema,
   contextualAskRequestSchema,
+  globalConversationTurnSchema,
   startConversationRequestSchema,
   tutorConversationDetailSchema,
   tutorConversationListSchema,
@@ -20,8 +21,10 @@ import {
   getRunAttachment,
   listBlockInteractions,
   listConversations,
+  listGlobalConversations,
   startConversation,
   toAskInteraction,
+  toGlobalTurn,
   type AskRepo,
 } from "./ask-service.js";
 
@@ -61,6 +64,14 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
       ctx.config.maxGlobalQueuedRuns,
       ctx.config.maxRunSubmissionsPerMinute,
     );
+    // P2.0-E: a global conversation turn has no document anchor and returns
+    // the global turn shape; block/standalone asks keep the interaction shape.
+    if (!("documentId" in run.request)) {
+      return c.json(
+        globalConversationTurnSchema.parse(toGlobalTurn(run)),
+        created ? 201 : 200,
+      );
+    }
     return c.json(
       askInteractionSchema.parse(toAskInteraction(run)),
       created ? 201 : 200,
@@ -80,8 +91,18 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
     return c.json(tutorConversationSchema.parse(conversation), 201);
   });
 
-  // List a block's conversations (reopen/resume entry points).
+  // List conversations: a block's conversations (documentId + blockId
+  // required), or — with kind=global (P2.0-E) — the owner's global onboarding
+  // and learning conversations (reopen/resume entry points).
   app.get("/conversations", async (c) => {
+    const user = c.get("user");
+    if (c.req.query("kind") === "global") {
+      const conversations = await listGlobalConversations(
+        repo,
+        principalOf(user),
+      );
+      return c.json(tutorConversationListSchema.parse(conversations));
+    }
     const documentId = c.req.query("documentId");
     const blockId = c.req.query("blockId");
     const revisionId = c.req.query("revisionId");
@@ -99,7 +120,6 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
         "Query parameters documentId and blockId must be UUIDs; revisionId, when present, must be a UUID.",
       );
     }
-    const user = c.get("user");
     const conversations = await listConversations(
       repo,
       principalOf(user),
