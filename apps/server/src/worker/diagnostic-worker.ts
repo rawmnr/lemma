@@ -81,7 +81,7 @@ import {
   type AgentReadContext,
 } from "../agent-read/agent-read.js";
 import { createWorkspaceReadControl } from "../agent-read/workspace-read-budget.js";
-import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
+import { isAcceptedWorkspaceReadSha256 } from "../agent-read/workspace-read.js";
 import {
   createWorkspaceMutationControl,
   workspaceMutationCapabilitySha256,
@@ -787,7 +787,7 @@ export async function handleDiagnosticJob(
     if (
       !completedSubmission &&
       personal.workspaceReadSha256 !== undefined &&
-      personal.workspaceReadSha256 !== workspaceReadCapabilitySha256
+      !isAcceptedWorkspaceReadSha256(personal.workspaceReadSha256)
     ) {
       await finalizePostClaim(
         ctx,

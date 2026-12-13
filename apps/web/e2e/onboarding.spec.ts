@@ -70,6 +70,32 @@ function onboardingRoutes(
     }
     if (
       route.request().method() === "POST" &&
+      url.pathname === "/api/onboarding/restart"
+    ) {
+      state.current = { status: "active", conversationId };
+      return route.fulfill({
+        json: {
+          state: {
+            status: "active",
+            conversationId,
+            updatedAt: "2026-12-10T10:00:00.000Z",
+          },
+          conversation: {
+            id: conversationId,
+            kind: "global",
+            documentId: null,
+            revisionId: null,
+            blockId: null,
+            intent: "onboarding",
+            state: "active",
+            createdAt: "2026-12-10T10:00:00.000Z",
+            updatedAt: "2026-12-10T10:00:00.000Z",
+          },
+        },
+      });
+    }
+    if (
+      route.request().method() === "POST" &&
       url.pathname === "/api/onboarding/skip"
     ) {
       state.current = { status: "skipped", conversationId: null };
@@ -358,6 +384,17 @@ test("skip onboarding and start learning immediately", async ({
     succeededRun("Let's start with Bernoulli's principle."),
   );
 
+  await page.goto("/#/agent");
+  await page.getByTestId("onboarding-skip").click();
+  await expect(page.getByTestId("onboarding-start")).toHaveCount(0);
+
+  // R5: after skipping, onboarding stays closed but can be reopened voluntarily.
+  await expect(page.getByTestId("onboarding-reopen")).toBeVisible();
+  await page.getByTestId("onboarding-reopen").click();
+  await expect(page).toHaveURL(new RegExp(`#/agent/${conversationId}$`));
+  await expect(page.getByTestId("onboarding-status")).toContainText(
+    "In progress",
+  );
   await page.goto("/#/agent");
   await page.getByTestId("onboarding-skip").click();
   await expect(page.getByTestId("onboarding-start")).toHaveCount(0);

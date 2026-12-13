@@ -10,6 +10,7 @@ import { makeRequireUser } from "../http/middleware.js";
 import {
   completeOnboarding,
   getOnboardingState,
+  restartOnboarding,
   skipOnboarding,
   startLearningConversation,
   startOnboarding,
@@ -49,6 +50,13 @@ export function onboardingApi(ctx: AppContext): Hono<AppEnv> {
 
   app.post("/start", async (c) => {
     const result = await startOnboarding(repo, principalOf(c.get("user")));
+    return c.json(onboardingStartResultSchema.parse(result));
+  });
+
+  // Deliberate recovery: a fresh onboarding conversation, repointing the
+  // active state; the previous conversation (and its history) is preserved.
+  app.post("/restart", async (c) => {
+    const result = await restartOnboarding(repo, principalOf(c.get("user")));
     return c.json(onboardingStartResultSchema.parse(result));
   });
 

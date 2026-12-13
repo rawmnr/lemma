@@ -244,6 +244,14 @@ export const onboardingApi = {
     request<OnboardingStartResult>("/api/onboarding/start", {
       method: "POST",
     }),
+  /**
+   * P2.0-E R5: deliberate recovery — a fresh onboarding conversation,
+   * repointing the active state; the previous conversation is preserved.
+   */
+  restart: () =>
+    request<OnboardingStartResult>("/api/onboarding/restart", {
+      method: "POST",
+    }),
   skip: () =>
     request<OnboardingState>("/api/onboarding/skip", { method: "POST" }),
   complete: () =>

@@ -221,8 +221,10 @@ const INCONSISTENT_ERROR_CODES = sql.raw(
  * Whether a conversation has a committed turn whose durable session lineage
  * could not be verified. Computed from committed run error codes so the
  * conversations table itself never needs an update beyond updated_at.
+ * Exported so the onboarding resume path reports the REAL state instead of
+ * fabricating an active one.
  */
-const INCONSISTENT_EXISTS = sql`
+export const INCONSISTENT_EXISTS = sql`
   EXISTS (
     SELECT 1
     FROM app.tutor_messages q
@@ -865,11 +867,15 @@ function parseConversationCursor(cursor: string): { at: string; id: string } {
 function toConversationDescriptor(
   row: Record<string, unknown>,
 ): AgentConversationDescriptor {
+  // P2.0-E R1: descriptors cover both kinds — a block conversation carries its
+  // anchor triple and no intent, a global one the reverse (CHECK-mirrored).
   return agentConversationDescriptorSchema.parse({
     id: String(row["id"]),
-    documentId: String(row["document_id"]),
-    revisionId: String(row["revision_id"]),
-    blockId: String(row["block_id"]),
+    kind: String(row["kind"]),
+    documentId: row["document_id"] == null ? null : String(row["document_id"]),
+    revisionId: row["revision_id"] == null ? null : String(row["revision_id"]),
+    blockId: row["block_id"] == null ? null : String(row["block_id"]),
+    intent: row["intent"] == null ? null : String(row["intent"]),
     state: row["inconsistent"] ? "inconsistent" : "active",
     documentTitle:
       row["document_title"] == null ? null : String(row["document_title"]),
@@ -879,14 +885,17 @@ function toConversationDescriptor(
 }
 
 /**
- * Owner-wide discovery of the principal's committed tutor conversations,
- * newest first. The owner scope comes from FORCE RLS (principal bound by
- * withPrincipal); an optional documentId narrows the page. The published
- * revision visibility join (document+revision+owner) adds the immutable
- * title, and a conversation whose revision row is absent stays visible with
- * a null title. Keyset continuation on (created_at, id) with the exact PG
- * timestamp never gaps or duplicates on an unchanged dataset. Page sizing
- * measures the complete success envelope and returned continuation.
+ * Owner-wide discovery of the principal's committed tutor conversations —
+ * block AND global — newest first. The owner scope comes from FORCE RLS
+ * (principal bound by withPrincipal); an optional documentId narrows the
+ * page (global conversations have no document, so they only match an absent
+ * documentId), and an optional kind narrows to one conversation kind. The
+ * published revision visibility join (document+revision+owner) adds the
+ * immutable title, and a conversation whose revision row is absent stays
+ * visible with a null title. Keyset continuation on (created_at, id) with
+ * the exact PG timestamp never gaps or duplicates on an unchanged dataset.
+ * Page sizing measures the complete success envelope and returned
+ * continuation.
  */
 export async function listOwnedTutorConversations(
   repo: AskRepo,
@@ -903,6 +912,8 @@ export async function listOwnedTutorConversations(
     async (tx) => {
       const result = await tx.execute(sql`
       SELECT app.tutor_conversations.id,
+             app.tutor_conversations.kind,
+             app.tutor_conversations.intent,
              app.tutor_conversations.document_id,
              app.tutor_conversations.revision_id,
              app.tutor_conversations.block_id,
@@ -916,7 +927,7 @@ export async function listOwnedTutorConversations(
         ON r.document_id = app.tutor_conversations.document_id
         AND r.id = app.tutor_conversations.revision_id
         AND r.owner_id = app.tutor_conversations.owner_id
-      WHERE app.tutor_conversations.kind = 'block'
+      WHERE (${parsedInput.kind === undefined ? sql.raw("true") : sql`app.tutor_conversations.kind = ${parsedInput.kind}`})
         AND (${parsedInput.documentId === undefined ? sql.raw("true") : sql`app.tutor_conversations.document_id = ${parsedInput.documentId}`})
         AND (${cursor === null ? sql.raw("true") : sql`(app.tutor_conversations.created_at, app.tutor_conversations.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`})
       ORDER BY app.tutor_conversations.created_at DESC,
@@ -992,6 +1003,8 @@ export async function readCommittedTutorMessages(
     async (tx) => {
       const conv = await tx.execute(sql`
       SELECT app.tutor_conversations.id,
+             app.tutor_conversations.kind,
+             app.tutor_conversations.intent,
              app.tutor_conversations.document_id,
              app.tutor_conversations.revision_id,
              app.tutor_conversations.block_id,
@@ -1005,7 +1018,6 @@ export async function readCommittedTutorMessages(
         AND r.id = app.tutor_conversations.revision_id
         AND r.owner_id = app.tutor_conversations.owner_id
       WHERE app.tutor_conversations.id = ${parsedInput.conversationId}
-        AND app.tutor_conversations.kind = 'block'
       LIMIT 1
     `);
       if (conv.rows.length === 0) return null;

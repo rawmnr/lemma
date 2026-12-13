@@ -143,6 +143,29 @@ export const workspaceReadCapabilitySha256 = createHash("sha256")
   )
   .digest("hex");
 
+/**
+ * P2.0-E R1: the conversation read tools now cover global conversations too,
+ * which changes the capability fingerprint. Runs already admitted under the
+ * previous fingerprint keep their original contract — execution accepts both
+ * fingerprints (never silently re-skilling an admitted run), while admission
+ * always stamps the current one. The legacy value is the exact fingerprint of
+ * the pre-P2.0-E capability (block-only conversation reads), pinned by
+ * `workspace-read.test.ts`.
+ */
+export const LEGACY_WORKSPACE_READ_CAPABILITY_SHA256 =
+  "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a";
+
+export const ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256: ReadonlySet<string> =
+  new Set([
+    workspaceReadCapabilitySha256,
+    LEGACY_WORKSPACE_READ_CAPABILITY_SHA256,
+  ]);
+
+/** Whether an admitted run's workspace-read fingerprint is still executable. */
+export function isAcceptedWorkspaceReadSha256(sha256: string): boolean {
+  return ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256.has(sha256);
+}
+
 export interface WorkspaceReadControl {
   authorize(): Promise<boolean>;
   reserveCall(

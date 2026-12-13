@@ -24,7 +24,7 @@ export const agentReadOperationDescriptions: Record<
   read_document:
     "Read the structure or selected semantic blocks of one published immutable document revision.",
   list_conversations:
-    "Discover owned committed tutoring conversations across the learner's documents.",
+    "Discover owned committed tutoring conversations across the learner's documents and global onboarding/learning conversations; pass kind to narrow to one kind.",
   read_conversation:
-    "Read a bounded chronological page of committed learner questions and succeeded assistant answers.",
+    "Read a bounded chronological page of one committed conversation's learner questions and succeeded assistant answers (block or global).",
 };

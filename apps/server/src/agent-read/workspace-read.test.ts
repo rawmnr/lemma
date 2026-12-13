@@ -4,6 +4,9 @@ import {
   MAX_AGENT_READ_RESULT_BYTES,
 } from "@lemma/contracts";
 import {
+  ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256,
+  isAcceptedWorkspaceReadSha256,
+  LEGACY_WORKSPACE_READ_CAPABILITY_SHA256,
   WORKSPACE_READ_CAPABILITY_VERSION,
   WORKSPACE_READ_EXECUTION_BUDGET,
   createWorkspaceReadExtension,
@@ -84,4 +87,29 @@ it("throws explicit errors when a handler fails or returns an invalid shape inst
   await expect(searchTool.execute({ query: "q" }, api, ctx)).rejects.toThrow(
     "invalid response shape",
   );
+});
+
+it("P2.0-E R1: pins the legacy read fingerprint and accepts exactly current + legacy", () => {
+  // The legacy value is the exact pre-P2.0-E fingerprint (block-only
+  // conversation reads); it must stay pinned so previously admitted runs keep
+  // a recognizable contract, and it must differ from the current one.
+  expect(LEGACY_WORKSPACE_READ_CAPABILITY_SHA256).toBe(
+    "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a",
+  );
+  expect(LEGACY_WORKSPACE_READ_CAPABILITY_SHA256).not.toBe(
+    workspaceReadCapabilitySha256,
+  );
+  expect(ACCEPTED_WORKSPACE_READ_CAPABILITY_SHA256).toEqual(
+    new Set([
+      workspaceReadCapabilitySha256,
+      LEGACY_WORKSPACE_READ_CAPABILITY_SHA256,
+    ]),
+  );
+  expect(isAcceptedWorkspaceReadSha256(workspaceReadCapabilitySha256)).toBe(
+    true,
+  );
+  expect(
+    isAcceptedWorkspaceReadSha256(LEGACY_WORKSPACE_READ_CAPABILITY_SHA256),
+  ).toBe(true);
+  expect(isAcceptedWorkspaceReadSha256("0".repeat(64))).toBe(false);
 });

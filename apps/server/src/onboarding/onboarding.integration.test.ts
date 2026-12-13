@@ -1,6 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
@@ -32,10 +34,17 @@ import {
   listGlobalConversations,
   type AskRepo,
 } from "../ask/ask-service.js";
-import type { RunRepo } from "../runs/runs-service.js";
+import {
+  getRunDetail,
+  requestCancelRun,
+  type RunRepo,
+} from "../runs/runs-service.js";
+import { admitAutomaticReflection } from "../reflection/reflection-service.js";
+import { DEFAULT_REFLECTION_POLICY } from "../reflection/reflection-policy.js";
 import {
   completeOnboarding,
   getOnboardingState,
+  skipOnboarding,
   startLearningConversation,
   startOnboarding,
   type OnboardingRepo,
@@ -51,6 +60,7 @@ import {
   recordInferredEstimate,
 } from "../mastery/mastery-service.js";
 import { applyGraphAddition } from "../graph/graph-service.js";
+import { createAgentReadHandlers } from "../agent-read/agent-read.js";
 
 const MIGRATIONS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -1738,5 +1748,1281 @@ describe.skipIf(!superUrl)(
         ),
       ).rejects.toMatchObject({ code: "CONVERSATION_NOT_FOUND" });
     });
+
+    it("R1: a native conversation discovers and reads an earlier global conversation; cross-owner is denied", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // One committed onboarding turn in a global conversation.
+      const start = await startOnboarding(onboardingRepo, principalOf(owner));
+      const onboardingConvId = start.conversation.id;
+      const q1 = "I want to learn about signals.";
+      fake.script(q1, [{ text: "Great — let's map signal processing." }]);
+      const t1 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: onboardingConvId,
+          intent: "onboarding",
+          question: q1,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t1.run.id);
+      expect((await readRun(t1.run.id, owner)).status).toBe("succeeded");
+
+      // The native read handlers bound to the owner (exactly as the worker
+      // builds them) discover and read the earlier global conversation.
+      const handlersOf = (principal: { id: string; role: "learner" }) =>
+        createAgentReadHandlers({
+          principal,
+          db: repo.db,
+          graph: { db: repo.db },
+          mastery: { db: repo.db },
+          memory: { db: repo.db },
+          documents: { db: repo.db },
+          ask: askRepo,
+        });
+      const handlers = handlersOf(principalOf(owner));
+      const list = await handlers.listConversations({
+        kind: "global",
+        limit: 10,
+      });
+      expect(list.ok).toBe(true);
+      if (!list.ok) throw new Error("list failed");
+      expect(list.data.conversations.map((c) => c.id)).toContain(
+        onboardingConvId,
+      );
+      const read = await handlers.readConversation({
+        conversationId: onboardingConvId,
+        limit: 10,
+      });
+      expect(read.ok).toBe(true);
+      if (!read.ok) throw new Error("read failed");
+      expect(read.data.conversation.kind).toBe("global");
+      expect(read.data.conversation.intent).toBe("onboarding");
+      expect(
+        read.data.messages.some((m) => m.role === "question" && m.text === q1),
+      ).toBe(true);
+      expect(read.data.messages.some((m) => m.role === "answer")).toBe(true);
+
+      // From another native Pi conversation (a learning turn) the model calls
+      // the same tools and the wire carries the earlier global conversation.
+      const learning = await startLearningConversation(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      const q2 = "What did we already cover?";
+      fake.script(q2, [
+        {
+          toolCalls: [
+            { id: "l1", name: "list_conversations", args: { kind: "global" } },
+            {
+              id: "r1",
+              name: "read_conversation",
+              args: { conversationId: onboardingConvId },
+            },
+          ],
+        },
+        { text: "We mapped signal processing." },
+      ]);
+      const t2 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: learning.id,
+          intent: "learning",
+          question: q2,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t2.run.id);
+      expect((await readRun(t2.run.id, owner)).status).toBe("succeeded");
+      const bodies = fake.bodies();
+      const last = bodies[bodies.length - 1] as {
+        messages: { role: string; content?: unknown }[];
+      };
+      const wire = JSON.stringify(last.messages);
+      expect(wire).toContain("list_conversations");
+      expect(wire).toContain("read_conversation");
+      // The tool results on the wire carry the earlier global conversation's
+      // identity and its committed question text.
+      expect(wire).toContain(onboardingConvId);
+      expect(wire).toContain(q1);
+
+      // Cross-owner native denial: discovery omits it, retrieval is NOT_FOUND.
+      const other = ownerId();
+      await createUser(other);
+      const foreign = handlersOf(principalOf(other));
+      const foreignList = await foreign.listConversations({ limit: 50 });
+      expect(foreignList.ok).toBe(true);
+      if (!foreignList.ok) throw new Error("list failed");
+      expect(foreignList.data.conversations.map((c) => c.id)).not.toContain(
+        onboardingConvId,
+      );
+      const foreignRead = await foreign.readConversation({
+        conversationId: onboardingConvId,
+        limit: 10,
+      });
+      expect(foreignRead.ok).toBe(false);
+      if (foreignRead.ok) throw new Error("cross-owner read must fail");
+      expect(foreignRead.error.code).toBe("NOT_FOUND");
+    });
+
+    it("R5: skip → learn → voluntary onboarding return, then resume without duplicates", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // Skip from not_started, then start learning immediately.
+      const skipped = await skipOnboarding(onboardingRepo, principalOf(owner));
+      expect(skipped.status).toBe("skipped");
+      const learning = await startLearningConversation(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(learning.intent).toBe("learning");
+
+      // Voluntary return to onboarding: start from 'skipped' begins a fresh
+      // onboarding conversation and never touches the learning one.
+      const returned = await startOnboarding(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(returned.state.status).toBe("active");
+      expect(returned.conversation.intent).toBe("onboarding");
+      expect(returned.conversation.id).not.toBe(learning.id);
+      const convs = await listGlobalConversations(askRepo, principalOf(owner));
+      expect(convs.map((c) => c.id).sort()).toEqual(
+        [learning.id, returned.conversation.id].sort(),
+      );
+
+      // Resume: repeated start returns the SAME conversation (no duplicate).
+      const again = await startOnboarding(onboardingRepo, principalOf(owner));
+      expect(again.conversation.id).toBe(returned.conversation.id);
+      const rows = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.tutor_conversations WHERE kind = 'global' AND intent = 'onboarding'`,
+      );
+      expect((rows[0] as { n: number }).n).toBe(1);
+
+      // Concurrent starts serialize on the admission lock: one conversation.
+      const [c1, c2] = await Promise.all([
+        startOnboarding(onboardingRepo, principalOf(owner)),
+        startOnboarding(onboardingRepo, principalOf(owner)),
+      ]);
+      expect(c1.conversation.id).toBe(returned.conversation.id);
+      expect(c2.conversation.id).toBe(returned.conversation.id);
+      const rowsAfter = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.tutor_conversations WHERE kind = 'global' AND intent = 'onboarding'`,
+      );
+      expect((rowsAfter[0] as { n: number }).n).toBe(1);
+    });
+
+    it("R5: an interrupted active onboarding resumes the same conversation", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const first = await startOnboarding(onboardingRepo, principalOf(owner));
+      expect(first.state.status).toBe("active");
+      // "Interruption": the state is simply read again later (fresh read).
+      const state = await getOnboardingState(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(state.status).toBe("active");
+      expect(state.conversationId).toBe(first.conversation.id);
+      const resumed = await startOnboarding(onboardingRepo, principalOf(owner));
+      expect(resumed.conversation.id).toBe(first.conversation.id);
+      expect(resumed.state.conversationId).toBe(first.conversation.id);
+    });
+
+    it("R5: an inconsistent native session is reported truthfully and recovered by a deliberate restart", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const start = await startOnboarding(onboardingRepo, principalOf(owner));
+      const convId = start.conversation.id;
+
+      // One committed turn, then its durable session is marked unverifiable.
+      const q = "Tell me about waves.";
+      fake.script(q, [{ text: "Waves carry energy." }]);
+      const t = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: convId,
+          intent: "onboarding",
+          question: q,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t.run.id);
+      expect((await readRun(t.run.id, owner)).status).toBe("succeeded");
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs SET status = 'failed', error_code = 'SESSION_INCONSISTENT', finished_at = now() WHERE id = '${t.run.id}'`,
+      );
+
+      // Start (resume) reports the REAL inconsistent state — never a fabricated
+      // active conversation — while the state row stays truthfully 'active'.
+      const resumed = await startOnboarding(onboardingRepo, principalOf(owner));
+      expect(resumed.state.status).toBe("active");
+      expect(resumed.conversation.id).toBe(convId);
+      expect(resumed.conversation.state).toBe("inconsistent");
+      const state = await getOnboardingState(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(state.status).toBe("active");
+
+      // The inconsistent conversation keeps its history but admits no new turn.
+      const detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        convId,
+      );
+      expect(detail?.conversation.state).toBe("inconsistent");
+      expect(detail?.turns).toHaveLength(1);
+      await expect(
+        createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            idempotencyKey: randomUUID(),
+            conversationId: convId,
+            intent: "onboarding",
+            question: "Continue please?",
+          },
+          MAX_RUN_SECONDS,
+          5,
+        ),
+      ).rejects.toMatchObject({ code: "CONVERSATION_INCONSISTENT" });
+
+      // Deliberate recovery over HTTP: restart repoints to a fresh conversation;
+      // the old one and its history are preserved.
+      const restart = await http("POST", "/api/onboarding/restart");
+      expect(restart.status).toBe(200);
+      const newId = (restart.body["conversation"] as { id: string }).id;
+      expect(newId).not.toBe(convId);
+      const oldStillThere = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        convId,
+      );
+      expect(oldStillThere?.turns).toHaveLength(1);
+      expect(oldStillThere?.conversation.state).toBe("inconsistent");
+      const stateAfter = await getOnboardingState(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(stateAfter.conversationId).toBe(newId);
+
+      // The fresh conversation admits a new turn and completes normally.
+      const q2 = "Fresh start question.";
+      fake.script(q2, [{ text: "Welcome back." }]);
+      const t2 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: newId,
+          intent: "onboarding",
+          question: q2,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t2.run.id);
+      expect((await readRun(t2.run.id, owner)).status).toBe("succeeded");
+      const completed = await completeOnboarding(
+        onboardingRepo,
+        principalOf(owner),
+      );
+      expect(completed.status).toBe("completed");
+
+      // Restart is refused when onboarding is not active.
+      const refused = await http("POST", "/api/onboarding/restart");
+      expect(refused.status).toBe(409);
+    });
+
+    const graphPlan = (
+      extra: Record<string, unknown>,
+      memoryUpdate?: Record<string, unknown>,
+    ) => ({
+      plan: {
+        graphAddition: extra,
+        ...(memoryUpdate ? { memoryUpdate } : {}),
+      },
+    });
+
+    it("R7: a shallow seeded map deepens one branch progressively, preserving identities and evidence", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const start = await startOnboarding(onboardingRepo, principalOf(owner));
+      const conversationId = start.conversation.id;
+
+      // Turn 1: shallow seed — one domain, two concepts, foundational skills.
+      const q1 = "I'm an engineer and want to learn fluid mechanics.";
+      fake.script(q1, [
+        {
+          toolCalls: [
+            {
+              id: "s1",
+              name: "search_graph",
+              args: { kind: "domain", q: "fluid" },
+            },
+            {
+              id: "p1",
+              name: "propose_workspace_update",
+              args: graphPlan(
+                {
+                  domains: [{ ref: "fluid", name: "Fluid mechanics" }],
+                  concepts: [
+                    {
+                      ref: "bernoulli",
+                      name: "Bernoulli's principle",
+                      definition: "Speed up, pressure down along a streamline.",
+                    },
+                  ],
+                  skills: [
+                    {
+                      ref: "explain-bernoulli",
+                      capability: "Explain Bernoulli's principle in own words",
+                      criterion: "States the trade-off correctly.",
+                      depth: "foundational",
+                    },
+                  ],
+                  relations: [
+                    {
+                      kind: "domain_concept",
+                      domainRef: "fluid",
+                      conceptRef: "bernoulli",
+                    },
+                    {
+                      kind: "concept_skill",
+                      conceptRef: "bernoulli",
+                      skillRef: "explain-bernoulli",
+                    },
+                  ],
+                },
+                {
+                  content: "# USER.md\n\n- Background: engineering.",
+                  expectedRevision: 0,
+                  rationale: "Stated in onboarding.",
+                },
+              ),
+            },
+          ],
+        },
+        { text: "Let's start with Bernoulli." },
+      ]);
+      const t1 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId,
+          intent: "onboarding",
+          question: q1,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t1.run.id);
+      expect((await readRun(t1.run.id, owner)).status).toBe("succeeded");
+
+      const domains1 = await asOwner(
+        owner,
+        `SELECT id, name FROM app.graph_domains`,
+      );
+      expect(domains1).toHaveLength(1);
+      const fluidId = (domains1[0] as { id: string }).id;
+      const concepts1 = await asOwner(
+        owner,
+        `SELECT id, name FROM app.graph_concepts`,
+      );
+      expect(concepts1).toHaveLength(1);
+      const bernoulliId = (concepts1[0] as { id: string }).id;
+      const skills1 = await asOwner(
+        owner,
+        `SELECT id, capability, depth FROM app.graph_skills`,
+      );
+      expect(skills1).toHaveLength(1);
+      const explainId = (skills1[0] as { id: string }).id;
+      // Inferred evidence exists from turn 1? (no observation in this plan) — add
+      // one via a second shallow observation below instead. USER.md is at rev 1.
+      const mem1 = await getPersonalMemoryDocument(
+        { db: repo.db },
+        principalOf(owner),
+        "user",
+      );
+      expect(mem1.revision).toBe(1);
+
+      // Turn 2: deepen the Bernoulli branch — a subdomain under the EXISTING
+      // domain id, a new concept, an advanced skill, relations reusing the
+      // existing concept id, plus an inferred observation on the existing skill.
+      const q2 = "Let's go deeper into Bernoulli applications.";
+      fake.script(q2, [
+        {
+          toolCalls: [
+            {
+              id: "g1",
+              name: "get_graph_entity",
+              args: { kind: "domain", id: fluidId },
+            },
+            {
+              id: "p2",
+              name: "propose_workspace_update",
+              args: {
+                plan: {
+                  graphAddition: {
+                    domains: [
+                      {
+                        ref: "apps",
+                        name: "Bernoulli applications",
+                        parentId: fluidId,
+                      },
+                    ],
+                    concepts: [
+                      {
+                        ref: "venturi",
+                        name: "Venturi effect",
+                        definition:
+                          "A constriction accelerates flow and drops pressure.",
+                      },
+                    ],
+                    skills: [
+                      {
+                        ref: "explain-venturi",
+                        capability: "Explain the Venturi effect in own words",
+                        criterion: "States the constriction/pressure relation.",
+                        depth: "foundational",
+                      },
+                      {
+                        ref: "apply-venturi",
+                        capability:
+                          "Compute the Venturi pressure drop for given geometry",
+                        criterion: "Correct setup and computation.",
+                        depth: "advanced",
+                      },
+                    ],
+                    relations: [
+                      {
+                        kind: "domain_concept",
+                        domainRef: "apps",
+                        conceptRef: "venturi",
+                      },
+                      {
+                        kind: "concept_skill",
+                        conceptRef: "venturi",
+                        skillRef: "explain-venturi",
+                      },
+                      {
+                        kind: "concept_skill",
+                        conceptRef: "venturi",
+                        skillRef: "apply-venturi",
+                      },
+                      // Reuse the EXISTING concept id: association, not a duplicate node.
+                      {
+                        kind: "association",
+                        conceptAId: bernoulliId,
+                        conceptBRef: "venturi",
+                      },
+                      {
+                        kind: "prerequisite",
+                        prerequisiteSkillId: explainId,
+                        dependentSkillRef: "apply-venturi",
+                      },
+                    ],
+                  },
+                  observations: [
+                    {
+                      kind: "inferred",
+                      skillId: explainId,
+                      estimate: "acquired",
+                      rationale:
+                        "Engineering background plus demonstrated interest.",
+                      // Mastery revision fence: the skill has no observation yet.
+                      expectedRevision: 0,
+                    },
+                  ],
+                  memoryUpdate: {
+                    content:
+                      "# USER.md\n\n- Background: engineering.\n- Exploring Bernoulli applications.",
+                    expectedRevision: 1,
+                    rationale: "Deeper interest stated.",
+                  },
+                },
+              },
+            },
+          ],
+        },
+        { text: "Venturi meters are a classic application." },
+      ]);
+      const t2 = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId,
+          intent: "onboarding",
+          question: q2,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t2.run.id);
+      expect((await readRun(t2.run.id, owner)).status).toBe("succeeded");
+      const proposal2 = await asOwner(
+        owner,
+        `SELECT status, outcome FROM app.workspace_mutation_proposals WHERE run_id = '${t2.run.id}'`,
+      );
+      expect((proposal2[0] as { status: string }).status).toBe("published");
+
+      // Identities preserved: the original domain/concept/skill rows are the
+      // same ids, now with a child domain, second concept, second skill.
+      const domains2 = await asOwner(
+        owner,
+        `SELECT id, name, parent_id FROM app.graph_domains ORDER BY name`,
+      );
+      expect(domains2).toHaveLength(2);
+      expect(domains2.map((d) => (d as { id: string }).id)).toContain(fluidId);
+      const child = domains2.find(
+        (d) => (d as { name: string }).name === "Bernoulli applications",
+      ) as {
+        id: string;
+        parent_id: string;
+      };
+      expect(child.parent_id).toBe(fluidId);
+      const concepts2 = await asOwner(
+        owner,
+        `SELECT id FROM app.graph_concepts ORDER BY name`,
+      );
+      expect(concepts2).toHaveLength(2);
+      expect(concepts2.map((c) => (c as { id: string }).id)).toContain(
+        bernoulliId,
+      );
+      const skills2 = await asOwner(
+        owner,
+        `SELECT id, depth FROM app.graph_skills ORDER BY capability`,
+      );
+      expect(skills2).toHaveLength(3);
+      expect(skills2.map((s) => (s as { id: string }).id)).toContain(explainId);
+      // Evidence on the existing skill was added, not replaced.
+      const mastery = await getSkillMastery(
+        { db: repo.db },
+        principalOf(owner),
+        explainId,
+      );
+      expect(mastery.state).toBe("acquired");
+      expect(mastery.provenance).toBe("inferred"); // never demonstrated
+      const obs = await listSkillObservations(
+        { db: repo.db },
+        principalOf(owner),
+        explainId,
+        {},
+      );
+      expect(obs.observations).toHaveLength(1);
+      // USER.md advanced to revision 2 by the agent.
+      const mem2 = await getPersonalMemoryDocument(
+        { db: repo.db },
+        principalOf(owner),
+        "user",
+      );
+      expect(mem2.revision).toBe(2);
+      expect(mem2.content).toContain("Bernoulli applications");
+      // Both proposals published exactly once.
+      const proposals = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.workspace_mutation_proposals WHERE status = 'published'`,
+      );
+      expect((proposals[0] as { n: number }).n).toBe(2);
+    }, 60_000);
+
+    it("R7: D4 reflection over committed global conversation sources with exactly-once checkpoint/publication", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const conv = await startLearningConversation(
+        onboardingRepo,
+        principalOf(owner),
+      );
+
+      // Three committed global turns (contextual_ask runs with committed
+      // question+answer message pairs).
+      const runIds: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        const q = `Global question ${i} about learning?`;
+        fake.script(q, [{ text: `Global answer ${i}.` }]);
+        const t = await createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            idempotencyKey: randomUUID(),
+            conversationId: conv.id,
+            intent: "learning",
+            question: q,
+          },
+          MAX_RUN_SECONDS,
+          5,
+        );
+        await handleOwn(t.run.id);
+        expect((await readRun(t.run.id, owner)).status).toBe("succeeded");
+        runIds.push(t.run.id);
+      }
+
+      // The reflection batch admits exactly those committed global sources.
+      const admitted = await admitAutomaticReflection(
+        repo,
+        principalOf(owner),
+        DEFAULT_REFLECTION_POLICY,
+        {
+          maxRunSeconds: MAX_RUN_SECONDS,
+          maxActiveRunsPerOwner: 20,
+          maxGlobalQueuedRuns: 500,
+          maxSubmissionsPerMinute: 1000,
+        },
+      );
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const reflectionRunId = admitted.run.id;
+      const detail = await getRunDetail(
+        repo,
+        principalOf(owner),
+        reflectionRunId,
+      );
+      expect([...(detail?.reflection?.sourceRunIds ?? [])].sort()).toEqual(
+        [...runIds].sort(),
+      );
+
+      // No-op reflection over the global sources.
+      fake.script(`reflect:${runIds[0]}`, [
+        { text: "Nothing durable to change." },
+      ]);
+      await handleOwn(reflectionRunId);
+      const run = await readRun(reflectionRunId, owner);
+      expect(run.status).toBe("succeeded");
+      const sources = await asOwner(
+        owner,
+        `SELECT source_run_id::text AS src, state FROM app.reflection_sources WHERE reflection_run_id = '${reflectionRunId}' ORDER BY src`,
+      );
+      expect(sources).toHaveLength(3);
+      expect(
+        sources.every((s) => (s as { state: string }).state === "processed"),
+      ).toBe(true);
+      const detailAfter = await getRunDetail(
+        repo,
+        principalOf(owner),
+        reflectionRunId,
+      );
+      expect(detailAfter?.reflection?.mutationOutcome).toBe("no_change");
+
+      // Exactly-once: redelivering the SAME job (stale retryCount) changes nothing.
+      const jobIdRow = await appClient.query<{ id: string }>(
+        `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
+        [DIAGNOSTIC_QUEUE, reflectionRunId],
+      );
+      const jobId = jobIdRow.rows[0]!.id;
+      await handleDiagnosticJob(
+        workerCtx,
+        pseudoJob({
+          id: jobId,
+          retryCount: 0,
+          data: { runId: reflectionRunId },
+        }),
+        new AbortController().signal,
+      );
+      const sourcesAfter = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.reflection_sources WHERE reflection_run_id = '${reflectionRunId}'`,
+      );
+      expect((sourcesAfter[0] as { n: number }).n).toBe(3);
+      const runAfter = await readRun(reflectionRunId, owner);
+      expect(runAfter.status).toBe("succeeded");
+      const proposals = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.workspace_mutation_proposals WHERE run_id = '${reflectionRunId}'`,
+      );
+      expect((proposals[0] as { n: number }).n).toBe(0);
+      // Cooldown: an immediate second sweep does not admit another reflection.
+      const again = await admitAutomaticReflection(
+        repo,
+        principalOf(owner),
+        DEFAULT_REFLECTION_POLICY,
+        {
+          maxRunSeconds: MAX_RUN_SECONDS,
+          maxActiveRunsPerOwner: 20,
+          maxGlobalQueuedRuns: 500,
+          maxSubmissionsPerMinute: 1000,
+        },
+      );
+      expect(again.status).toBe("skipped");
+    }, 60_000);
+
+    const spawnWorkerChild = (
+      runId: string,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      const childScript = `
+      import { createPool, createDb } from "./src/db/pool.ts";
+      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
+      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
+      import { createEnvelope } from "./src/crypto/envelope.ts";
+      const pool = createPool(process.env.LEMMA_APP_URL, "p2e-child");
+      const db = createDb(pool);
+      const runtime = await createRuntimeBoss(pool);
+      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      let job = null;
+      for (let i = 0; i < 32 && !job; i++) {
+        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const fetched = jobs[0];
+        if (!fetched) break;
+        if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
+        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+      }
+      if (!job) throw new Error("child: job not found");
+      await handleDiagnosticJob(
+        {
+          db,
+          boss: runtime.boss,
+          envelope: createEnvelope(Buffer.alloc(32).fill(7), "test-key"),
+          maxRunSeconds: 60,
+          maxActiveRunsPerOwner: 20,
+          diagnosticMaxOutputTokens: 512,
+          log: () => {},
+          piDurableDir: process.env.LEMMA_PI_DIR,
+          ...(process.env.LEMMA_P2E_ABORT_AFTER_SETTLE === "1" ? { onProposalSettled: () => process.abort() } : {}),
+        },
+        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        new AbortController().signal,
+      );
+      process.exit(0);
+    `;
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrl,
+            LEMMA_RUN_ID: runId,
+            LEMMA_PI_DIR: workerCtx.piDurableDir,
+            ...extraEnv,
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      );
+      let childStderr = "";
+      child.stderr.setEncoding("utf8").on("data", (c: string) => {
+        childStderr += c;
+      });
+      const exit = new Promise<{ code: number | null; signal: string | null }>(
+        (resolve) => {
+          child.once("exit", (code, signal) => resolve({ code, signal }));
+        },
+      );
+      return { child, exit, stderr: () => childStderr };
+    };
+
+    const jobIdForRun = async (runId: string): Promise<string> => {
+      const result = await appClient.query<{ id: string }>(
+        `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
+        [DIAGNOSTIC_QUEUE, runId],
+      );
+      if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
+      return result.rows[0].id;
+    };
+
+    const requeueJob = async (runId: string) => {
+      const jobId = await jobIdForRun(runId);
+      await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+        id: jobId,
+        retryCount: 0,
+      });
+      await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, jobId);
+    };
+
+    // Like handleOwn, but polls until the requeued job becomes fetchable.
+    const handleOwnPolling = async (runId: string): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+          batchSize: 1,
+          includeMetadata: true,
+        });
+        const job = jobs[0] as FetchedJob | undefined;
+        if (job) {
+          if (String(job.data?.runId) === runId) {
+            await handleDiagnosticJob(
+              workerCtx,
+              pseudoJob(job),
+              new AbortController().signal,
+            );
+            return;
+          }
+          await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`job for run ${runId} never became fetchable`);
+    };
+
+    const stagingPlan = {
+      plan: {
+        graphAddition: {
+          domains: [{ ref: "signals", name: "Signals" }],
+          concepts: [
+            {
+              ref: "fourier",
+              name: "Fourier analysis",
+              definition: "Decomposing signals into sinusoids.",
+            },
+          ],
+          skills: [
+            {
+              ref: "fft",
+              capability: "Compute a Fourier transform",
+              criterion: "Correct transform.",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            {
+              kind: "domain_concept",
+              domainRef: "signals",
+              conceptRef: "fourier",
+            },
+            { kind: "concept_skill", conceptRef: "fourier", skillRef: "fft" },
+          ],
+        },
+      },
+    };
+
+    it("R7: cancellation and stale-attempt fencing after a global turn stages a mutation", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const conv = await startLearningConversation(
+        onboardingRepo,
+        principalOf(owner),
+      );
+
+      // A global turn whose provider stages a mutation; a REAL child worker
+      // aborts right after the staging transaction commits.
+      const q = "Map signals for me.";
+      fake.script(q, [
+        {
+          toolCalls: [
+            { id: "p1", name: "propose_workspace_update", args: stagingPlan },
+          ],
+        },
+        { text: "Mapped." },
+      ]);
+      const t = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: conv.id,
+          intent: "learning",
+          question: q,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      const runId = t.run.id;
+      const child = spawnWorkerChild(runId, {
+        LEMMA_P2E_ABORT_AFTER_SETTLE: "1",
+      });
+      const exited = await child.exit;
+      // Aborted after staging (SIGABRT) — never a clean exit.
+      expect(exited.signal === "SIGABRT" || exited.code !== 0).toBe(true);
+
+      // The proposal is staged but NOT published; the run is not finalized.
+      const staged = await asOwner(
+        owner,
+        `SELECT status, outcome FROM app.workspace_mutation_proposals WHERE run_id = '${runId}'`,
+      );
+      expect(staged).toHaveLength(1);
+      expect((staged[0] as { status: string }).status).not.toBe("published");
+      expect((await readRun(runId, owner)).status).not.toBe("succeeded");
+      const graphBefore = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.graph_domains`,
+      );
+      expect((graphBefore[0] as { n: number }).n).toBe(0);
+
+      // Cancellation is requested while the staged mutation is pending; the
+      // pg-boss job is cancelled with it.
+      const cancel = await requestCancelRun(repo, principalOf(owner), runId);
+      expect(["cancellation_requested", "cancelled"]).toContain(cancel.status);
+
+      // A stale redelivery of the dead child's job attempt finalizes the run as
+      // cancelled and never publishes the staged proposal.
+      const jobId = await jobIdForRun(runId);
+      await handleDiagnosticJob(
+        workerCtx,
+        pseudoJob({ id: jobId, retryCount: 0, data: { runId } }),
+        new AbortController().signal,
+      );
+      const run = await readRun(runId, owner);
+      expect(["cancelled", "cancellation_requested"]).toContain(run.status);
+      const proposalsAfter = await asOwner(
+        owner,
+        `SELECT status FROM app.workspace_mutation_proposals WHERE run_id = '${runId}'`,
+      );
+      expect(proposalsAfter).toHaveLength(1);
+      expect((proposalsAfter[0] as { status: string }).status).not.toBe(
+        "published",
+      );
+      const graphAfter = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.graph_domains`,
+      );
+      expect((graphAfter[0] as { n: number }).n).toBe(0);
+
+      // A second stale redelivery of the same job changes nothing (fencing).
+      await handleDiagnosticJob(
+        workerCtx,
+        pseudoJob({ id: jobId, retryCount: 0, data: { runId } }),
+        new AbortController().signal,
+      );
+      const proposalsFinal = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n, count(*) FILTER (WHERE status = 'published')::int AS pub FROM app.workspace_mutation_proposals WHERE run_id = '${runId}'`,
+      );
+      expect((proposalsFinal[0] as { n: number }).n).toBe(1);
+      expect((proposalsFinal[0] as { pub: number }).pub).toBe(0);
+      const graphFinal = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.graph_domains`,
+      );
+      expect((graphFinal[0] as { n: number }).n).toBe(0);
+    }, 60_000);
+
+    it("R7: actual process interruption and recovery of a global conversation turn at native durability boundaries", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const conv = await startLearningConversation(
+        onboardingRepo,
+        principalOf(owner),
+      );
+
+      const q = "Teach me Fourier and map it.";
+      fake.script(q, [
+        {
+          toolCalls: [
+            { id: "p1", name: "propose_workspace_update", args: stagingPlan },
+          ],
+        },
+        { text: "Fourier maps signals." },
+      ]);
+      const t = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId: conv.id,
+          intent: "learning",
+          question: q,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      const runId = t.run.id;
+
+      // REAL child worker process; SIGKILL it at the SECOND native wire
+      // request — the proposal is staged and its tool result committed, but
+      // the answer is not yet committed.
+      const baseline = fake.bodies().length;
+      let killNow: () => void = () => {};
+      const wireHit = new Promise<void>((resolve) => {
+        killNow = resolve;
+      });
+      fake.onRequest(() => {
+        if (fake.bodies().length >= baseline + 2) killNow();
+      });
+      const child = spawnWorkerChild(runId);
+      await Promise.race([
+        wireHit,
+        child.exit.then(({ code, signal }) => {
+          throw new Error(
+            `child exited before the wire: ${code}/${signal} ${child.stderr()}`,
+          );
+        }),
+      ]);
+      expect(child.child.kill("SIGKILL")).toBe(true);
+      const killed = await child.exit;
+      expect(killed.signal).toBe("SIGKILL");
+      fake.onRequest(() => {});
+
+      // The native session durably recorded exactly one submission for the run.
+      const sessionPath = join(workerCtx.piDurableDir, `${conv.id}.sqlite`);
+      const durable = new DatabaseSync(sessionPath, { readOnly: true });
+      try {
+        const all = durable
+          .prepare(`SELECT request_id, status FROM submissions`)
+          .all() as { request_id: string; status: string }[];
+        // The submission is durably placed under the run's request id.
+        expect(
+          all.some((s) => s.request_id === runId && s.status !== "queued"),
+        ).toBe(true);
+      } finally {
+        durable.close();
+      }
+
+      // Requeue the orphaned job and recover in a fresh handler: the run
+      // recovers by request id (no duplicate submission), publishes the
+      // staged plan exactly once, and commits exactly one answer.
+      await requeueJob(runId);
+      await handleOwnPolling(runId);
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("succeeded");
+      expect(run.output?.text).toContain("Fourier");
+
+      const durable2 = new DatabaseSync(sessionPath, { readOnly: true });
+      try {
+        const allSubs = durable2
+          .prepare(`SELECT request_id, status FROM submissions`)
+          .all() as { request_id: string; status: string }[];
+        // Recovered by request id: a submission for the run's request id is done.
+        expect(
+          allSubs.some((s) => s.request_id === runId && s.status === "done"),
+        ).toBe(true);
+        const answerEntries = durable2
+          .prepare(`SELECT record FROM entries`)
+          .all() as { record: string }[];
+        // Exactly one textual assistant answer (the tool-call message is also a
+        // pi.assistant entry and is excluded).
+        const answers = answerEntries.filter(
+          (e) =>
+            JSON.parse(e.record)["kind"] === "pi.assistant" &&
+            !e.record.includes("tool_calls"),
+        );
+        expect(answers).toHaveLength(1);
+      } finally {
+        durable2.close();
+      }
+
+      const messages = await asOwner(
+        owner,
+        `SELECT role, count(*)::int AS n FROM app.tutor_messages WHERE conversation_id = '${conv.id}' GROUP BY role ORDER BY role`,
+      );
+      expect(messages).toEqual([
+        { role: "answer", n: 1 },
+        { role: "question", n: 1 },
+      ]);
+      const proposals = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n, count(*) FILTER (WHERE status = 'published')::int AS pub FROM app.workspace_mutation_proposals WHERE run_id = '${runId}'`,
+      );
+      expect((proposals[0] as { n: number }).n).toBe(1);
+      expect((proposals[0] as { pub: number }).pub).toBe(1);
+      const domains = await asOwner(
+        owner,
+        `SELECT count(*)::int AS n FROM app.graph_domains WHERE name = 'Signals'`,
+      );
+      expect((domains[0] as { n: number }).n).toBe(1);
+    }, 60_000);
+
+    it("R7: a real process restart reopens persisted memory, graph, mastery and conversation state", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const start = await startOnboarding(onboardingRepo, principalOf(owner));
+      const conversationId = start.conversation.id;
+
+      const q = "I studied engineering; teach me fluid mechanics.";
+      fake.script(q, [
+        {
+          toolCalls: [
+            {
+              id: "p1",
+              name: "propose_workspace_update",
+              args: {
+                plan: {
+                  graphAddition: {
+                    domains: [{ ref: "fluid", name: "Fluid mechanics" }],
+                    concepts: [
+                      {
+                        ref: "bernoulli",
+                        name: "Bernoulli's principle",
+                        definition: "Speed up, pressure down.",
+                      },
+                    ],
+                    skills: [
+                      {
+                        ref: "explain-bernoulli",
+                        capability: "Explain Bernoulli's principle",
+                        criterion: "States the trade-off.",
+                        depth: "foundational",
+                      },
+                    ],
+                    relations: [
+                      {
+                        kind: "domain_concept",
+                        domainRef: "fluid",
+                        conceptRef: "bernoulli",
+                      },
+                      {
+                        kind: "concept_skill",
+                        conceptRef: "bernoulli",
+                        skillRef: "explain-bernoulli",
+                      },
+                    ],
+                  },
+                  observations: [
+                    {
+                      kind: "inferred",
+                      skillRef: "explain-bernoulli",
+                      estimate: "partial",
+                      rationale: "Engineering background.",
+                      expectedRevision: 0,
+                    },
+                  ],
+                  memoryUpdate: {
+                    content: "# USER.md\n\n- Background: engineering.",
+                    expectedRevision: 0,
+                    rationale: "Stated in onboarding.",
+                  },
+                },
+              },
+            },
+          ],
+        },
+        { text: "Welcome! Let's begin with Bernoulli." },
+      ]);
+      const t = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          conversationId,
+          intent: "onboarding",
+          question: q,
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await handleOwn(t.run.id);
+      expect((await readRun(t.run.id, owner)).status).toBe("succeeded");
+      const skills = await asOwner(owner, `SELECT id FROM app.graph_skills`);
+      const skillId = (skills[0] as { id: string }).id;
+
+      // REAL restart: a brand-new OS process with fresh pools reopens all state
+      // over HTTP against the same PostgreSQL.
+      const childScript = `
+      import { createPool, createDb } from "./src/db/pool.ts";
+      import { createApp } from "./src/app.ts";
+      import { loadConfig } from "./src/config.ts";
+      import { createRuntimeBoss } from "./src/worker/boss.ts";
+      import { createEnvelope } from "./src/crypto/envelope.ts";
+      const pool = createPool(process.env.LEMMA_APP_URL, "p2e-restart");
+      const db = createDb(pool);
+      const runtime = await createRuntimeBoss(pool);
+      const envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
+      const stubAuth = {
+        handler: async () => new Response(JSON.stringify({ error: "nf" }), { status: 404 }),
+        api: { getSession: async () => ({ user: { id: process.env.LEMMA_OWNER, name: "L", email: "l@l.test", role: "learner", banned: false, createdAt: new Date() } }) },
+      };
+      const config = loadConfig({ DATABASE_URL: process.env.LEMMA_APP_URL, BETTER_AUTH_SECRET: process.env.LEMMA_SECRET });
+      const app = createApp({ config, db, pool, auth: stubAuth, boss: runtime.boss, envelope, repo: { db, boss: runtime.boss } });
+      const get = async (p) => { const r = await app.request(p, { headers: { origin: "http://localhost:3000" } }); return { status: r.status, body: await r.json() }; };
+      const out = {
+        onboarding: await get("/api/onboarding"),
+        conversations: await get("/api/ask/conversations?kind=global"),
+        detail: await get(\`/api/ask/conversations/\${process.env.LEMMA_CONV_ID}\`),
+        memory: await get("/api/memory/user"),
+        domains: await get("/api/graph/domains?limit=100"),
+        mastery: await get(\`/api/mastery/skills/\${process.env.LEMMA_SKILL_ID}\`),
+      };
+      console.log("STATE:" + JSON.stringify(out));
+      process.exit(0);
+    `;
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrl,
+            LEMMA_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef",
+            LEMMA_OWNER: owner,
+            LEMMA_CONV_ID: conversationId,
+            LEMMA_SKILL_ID: skillId,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (c: string) => {
+        stdout += c;
+      });
+      child.stderr.setEncoding("utf8").on("data", (c: string) => {
+        stderr += c;
+      });
+      const exit = new Promise<{ code: number | null; signal: string | null }>(
+        (resolve) =>
+          child.once("exit", (code, signal) => resolve({ code, signal })),
+      );
+      const { code } = await exit;
+      expect(code).toBe(0);
+      const line = stdout.split("\n").find((l) => l.startsWith("STATE:"));
+      expect(line).toBeDefined();
+      if (!line) throw new Error(stderr);
+      const state = JSON.parse(line.slice("STATE:".length)) as {
+        onboarding: {
+          status: number;
+          body: { status: string; conversationId: string };
+        };
+        conversations: {
+          status: number;
+          body: { id: string; intent: string }[];
+        };
+        detail: {
+          status: number;
+          body: {
+            turns: { question: string; answer: { text: string } | null }[];
+          };
+        };
+        memory: {
+          status: number;
+          body: { revision: number; content: string; origin: string };
+        };
+        domains: { status: number; body: { domains: { name: string }[] } };
+        mastery: {
+          status: number;
+          body: { state: string; provenance: string };
+        };
+      };
+      expect(state.onboarding.body.status).toBe("active");
+      expect(state.onboarding.body.conversationId).toBe(conversationId);
+      expect(state.conversations.body.map((c) => c.id)).toContain(
+        conversationId,
+      );
+      expect(state.detail.body.turns).toHaveLength(1);
+      expect(state.detail.body.turns[0]!.answer?.text).toContain("Bernoulli");
+      expect(state.memory.body.revision).toBe(1);
+      expect(state.memory.body.content).toContain("engineering");
+      expect(state.memory.body.origin).toBe("agent");
+      expect(state.domains.body.domains.map((d) => d.name)).toContain(
+        "Fluid mechanics",
+      );
+      expect(state.mastery.body.state).toBe("partial");
+      expect(state.mastery.body.provenance).toBe("inferred");
+    }, 60_000);
   },
 );

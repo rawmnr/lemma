@@ -39,6 +39,20 @@ export function AgentPage({
   const [loadError, setLoadError] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
 
+  // R6: every asynchronous result is scoped to the route's conversation id;
+  // stale responses from another conversation are ignored.
+  const routeIdRef = useRef<string | null>(conversationId);
+  routeIdRef.current = conversationId;
+  // R6: drafts are scoped per conversation identity.
+  const draftsRef = useRef<Map<string, string>>(new Map());
+  // R2: one stable logical submission identity per (conversation, message),
+  // reused across retries of an ambiguous failure.
+  const submissionRef = useRef<{
+    conversationId: string;
+    question: string;
+    key: string;
+  } | null>(null);
+
   const activeConversation = conversations.find((c) => c.id === conversationId);
 
   const refreshConversations = useCallback(async () => {
@@ -49,8 +63,22 @@ export function AgentPage({
 
   const refreshDetail = useCallback(async (id: string) => {
     const value = await askApi.conversationDetail(id);
+    if (routeIdRef.current !== id) return; // R6: stale response
     setDetail(value);
   }, []);
+
+  // R6: switching the route conversation resets all conversation-scoped state
+  // and restores that conversation's own draft.
+  useEffect(() => {
+    setDetail(null);
+    setPendingRunId(null);
+    setError("");
+    setPollFailures(0);
+    submissionRef.current = null;
+    setQuestion(
+      conversationId ? (draftsRef.current.get(conversationId) ?? "") : "",
+    );
+  }, [conversationId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -60,40 +88,29 @@ export function AgentPage({
         if (!cancelled) setState(s);
       })
       .catch(() => undefined);
-    refreshConversations()
-      .then((list) => {
-        if (cancelled) return;
-        if (conversationId) {
-          if (list.some((c) => c.id === conversationId)) {
-            void refreshDetail(conversationId).catch(() => undefined);
-          }
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled)
-          setLoadError(
-            err instanceof Error ? err.message : "Failed to load conversations",
-          );
-      });
+    refreshConversations().catch((err: unknown) => {
+      if (!cancelled)
+        setLoadError(
+          err instanceof Error ? err.message : "Failed to load conversations",
+        );
+    });
     return () => {
       cancelled = true;
     };
-  }, [conversationId, refreshConversations, refreshDetail]);
+  }, [refreshConversations]);
 
-  // Open conversation: load its committed turns.
+  // Open conversation: load its committed turns (scoped to the route id).
   useEffect(() => {
-    if (!conversationId) {
-      setDetail(null);
-      return;
-    }
+    if (!conversationId) return;
     let cancelled = false;
     askApi
       .conversationDetail(conversationId)
       .then((value) => {
-        if (!cancelled) setDetail(value);
+        if (!cancelled && routeIdRef.current === conversationId)
+          setDetail(value);
       })
       .catch((err: unknown) => {
-        if (!cancelled)
+        if (!cancelled && routeIdRef.current === conversationId)
           setError(
             err instanceof Error ? err.message : "Failed to load conversation",
           );
@@ -117,8 +134,10 @@ export function AgentPage({
       runsApi
         .detail(watchId)
         .then((run) => {
-          if (cancelled || !isTerminal(run.status)) {
-            if (!cancelled) setPollTick((t) => t + 1);
+          // R6: ignore results that landed after the route conversation changed.
+          if (cancelled || routeIdRef.current !== conversationId) return;
+          if (!isTerminal(run.status)) {
+            setPollTick((t) => t + 1);
             return;
           }
           setPollFailures(0);
@@ -129,7 +148,8 @@ export function AgentPage({
           void refreshConversations().catch(() => undefined);
         })
         .catch(() => {
-          if (!cancelled) setPollFailures((f) => f + 1);
+          if (!cancelled && routeIdRef.current === conversationId)
+            setPollFailures((f) => f + 1);
         });
     }, POLL_INTERVAL_MS);
     return () => {
@@ -211,14 +231,56 @@ export function AgentPage({
     }
   }
 
+  // R5: deliberate recovery from an inconsistent onboarding conversation —
+  // a fresh conversation, the old one preserved.
+  async function restartOnboarding() {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await onboardingApi.restart();
+      setState(result.state);
+      await refreshConversations();
+      navigate(`/agent/${result.conversation.id}`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to restart onboarding",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function changeQuestion(value: string) {
+    if (conversationId) draftsRef.current.set(conversationId, value);
+    setQuestion(value);
+    // R2: editing the text starts a new logical submission.
+    if (
+      submissionRef.current !== null &&
+      submissionRef.current.question !== value
+    ) {
+      submissionRef.current = null;
+    }
+  }
+
   async function submitTurn() {
     const trimmed = question.trim();
     if (!conversationId || !activeConversation || trimmed.length === 0 || busy)
       return;
     const intent = activeConversation.intent;
     if (intent !== "onboarding" && intent !== "learning") return;
-    // Stable key for a retry of the same logical submission.
-    const key = crypto.randomUUID();
+    // R2: retain one stable logical submission identity across retries. The key
+    // is reused only while the same message is retried in the same
+    // conversation; a new message (or conversation) gets a fresh key, so an
+    // accepted-but-lost response replays as the original run instead of
+    // creating another turn.
+    const existing = submissionRef.current;
+    const key =
+      existing !== null &&
+      existing.conversationId === conversationId &&
+      existing.question === trimmed
+        ? existing.key
+        : crypto.randomUUID();
+    submissionRef.current = { conversationId, question: trimmed, key };
     setBusy(true);
     setError("");
     try {
@@ -228,12 +290,17 @@ export function AgentPage({
         intent,
         question: trimmed,
       });
+      // The submission was accepted: the identity is consumed.
+      submissionRef.current = null;
       setQuestion("");
+      draftsRef.current.set(conversationId, "");
       setPendingRunId(turn.id);
       setPollFailures(0);
       await refreshDetail(conversationId);
       await refreshConversations();
     } catch (err) {
+      // R2: on an ambiguous failure the message AND the key are kept, so
+      // pressing Send again retries the same logical submission.
       setError(
         err instanceof Error
           ? err.message
@@ -340,6 +407,27 @@ export function AgentPage({
         )}
       </Card>
 
+      {state !== null &&
+        (state.status === "skipped" || state.status === "completed") && (
+          <Card title="Onboarding">
+            <p className="muted small" data-testid="onboarding-reopen-note">
+              You {state.status === "skipped" ? "skipped" : "completed"}{" "}
+              onboarding. You can reopen it any time — you will never be asked
+              automatically.
+            </p>
+            <div className="actions">
+              <button
+                className="secondary"
+                onClick={() => void startOnboarding()}
+                disabled={busy}
+                data-testid="onboarding-reopen"
+              >
+                Reopen onboarding
+              </button>
+            </div>
+          </Card>
+        )}
+
       {conversationId && (
         <Card
           title={
@@ -349,6 +437,26 @@ export function AgentPage({
           }
         >
           <ErrorBox message={error} />
+          {activeConversation?.state === "inconsistent" &&
+            activeConversation.intent === "onboarding" && (
+              <div className="actions">
+                <p
+                  className="muted small"
+                  data-testid="onboarding-inconsistent"
+                >
+                  This conversation can no longer be continued, but its history
+                  is preserved below.
+                </p>
+                <button
+                  className="secondary"
+                  onClick={() => void restartOnboarding()}
+                  disabled={busy}
+                  data-testid="onboarding-restart"
+                >
+                  Start a fresh onboarding conversation
+                </button>
+              </div>
+            )}
           {pollFailures >= MAX_CONSECUTIVE_POLL_ERRORS && (
             <p className="error" role="alert" data-testid="poll-error">
               Lost contact while waiting for the answer.
@@ -390,7 +498,7 @@ export function AgentPage({
             <textarea
               aria-label="Your message"
               value={question}
-              onChange={(e) => setQuestion(e.target.value)}
+              onChange={(e) => changeQuestion(e.target.value)}
               rows={3}
               disabled={busy}
             />

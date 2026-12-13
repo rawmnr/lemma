@@ -24,6 +24,12 @@ const state = vi.hoisted(() => ({
   calls: [] as { method: string; path: string; body?: unknown }[],
   submitted: [] as Record<string, unknown>[],
   conversationId: "conv-onboarding-1",
+  // R2/R6 seams: per-conversation detail impl, conversation list, submit impl.
+  conversationList: null as unknown[] | null,
+  detailImpl: null as ((id: string) => Promise<unknown>) | null,
+  submitImpl: null as
+    ((body: Record<string, unknown>) => Promise<unknown>) | null,
+  restartCalls: 0,
 }));
 
 vi.mock("./api", () => ({
@@ -89,37 +95,67 @@ vi.mock("./api", () => ({
       createdAt: "2026-12-10T10:00:00.000Z",
       updatedAt: "2026-12-10T10:00:00.000Z",
     }),
+    restart: async () => {
+      state.restartCalls += 1;
+      state.onboarding = {
+        status: "active",
+        conversationId: "conv-onboarding-2",
+      };
+      return {
+        state: {
+          status: "active",
+          conversationId: "conv-onboarding-2",
+          updatedAt: "2026-12-10T10:01:00.000Z",
+        },
+        conversation: {
+          id: "conv-onboarding-2",
+          kind: "global",
+          documentId: null,
+          revisionId: null,
+          blockId: null,
+          intent: "onboarding",
+          state: "active",
+          createdAt: "2026-12-10T10:01:00.000Z",
+          updatedAt: "2026-12-10T10:01:00.000Z",
+        },
+      };
+    },
   },
   askApi: {
-    globalConversations: async () => [
-      {
-        id: state.conversationId,
-        kind: "global",
-        documentId: null,
-        revisionId: null,
-        blockId: null,
-        intent: "onboarding",
-        state: "active",
-        createdAt: "2026-12-10T10:00:00.000Z",
-        updatedAt: "2026-12-10T10:00:00.000Z",
-      },
-    ],
-    conversationDetail: async () => ({
-      conversation: {
-        id: state.conversationId,
-        kind: "global",
-        documentId: null,
-        revisionId: null,
-        blockId: null,
-        intent: "onboarding",
-        state: "active",
-        createdAt: "2026-12-10T10:00:00.000Z",
-        updatedAt: "2026-12-10T10:00:00.000Z",
-      },
-      turns: [],
-    }),
+    globalConversations: async () =>
+      state.conversationList ?? [
+        {
+          id: state.conversationId,
+          kind: "global",
+          documentId: null,
+          revisionId: null,
+          blockId: null,
+          intent: "onboarding",
+          state: "active",
+          createdAt: "2026-12-10T10:00:00.000Z",
+          updatedAt: "2026-12-10T10:00:00.000Z",
+        },
+      ],
+    conversationDetail: (id: string) =>
+      state.detailImpl
+        ? (state.detailImpl(id) as Promise<never>)
+        : Promise.resolve({
+            conversation: {
+              id: state.conversationId,
+              kind: "global",
+              documentId: null,
+              revisionId: null,
+              blockId: null,
+              intent: "onboarding",
+              state: "active",
+              createdAt: "2026-12-10T10:00:00.000Z",
+              updatedAt: "2026-12-10T10:00:00.000Z",
+            },
+            turns: [],
+          }),
     submitGlobalTurn: async (body: Record<string, unknown>) => {
       state.submitted.push(body);
+      if (state.submitImpl) return state.submitImpl(body) as never;
       return {
         id: "run-1",
         conversationId: body["conversationId"],
@@ -151,7 +187,7 @@ vi.mock("./api", () => ({
   },
 }));
 
-import { AgentPage } from "./pages/AgentPage";
+import { AgentPage, AgentRoutePage } from "./pages/AgentPage";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -168,6 +204,10 @@ afterEach(() => {
   container.remove();
   state.onboarding = { status: "not_started", conversationId: null };
   state.submitted = [];
+  state.conversationList = null;
+  state.detailImpl = null;
+  state.submitImpl = null;
+  state.restartCalls = 0;
   window.location.hash = "";
 });
 
@@ -254,5 +294,235 @@ describe("P2.0-E AgentPage", () => {
     expect("documentId" in body).toBe(false);
     expect("revisionId" in body).toBe(false);
     expect("blockId" in body).toBe(false);
+  });
+
+  async function typeMessage(text: string) {
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      setter.call(textarea, text);
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+
+  async function clickSubmit() {
+    await act(async () => {
+      (byTestId("turn-submit") as HTMLButtonElement).click();
+    });
+  }
+
+  it("R2: a retry after a lost response reuses the same idempotency key; a new message gets a new one", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    let calls = 0;
+    state.submitImpl = async (body) => {
+      calls += 1;
+      if (calls === 1) throw new TypeError("fetch failed"); // response lost after server accepted
+      return {
+        id: "run-1",
+        conversationId: body["conversationId"],
+        intent: body["intent"],
+        question: body["question"],
+        attachments: [],
+        status: "queued",
+        answer: null,
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:01.000Z",
+        completedAt: null,
+      };
+    };
+    await renderPage(state.conversationId);
+    await typeMessage("What is a derivative?");
+    await clickSubmit();
+    // Ambiguous failure: the message is kept for retry.
+    expect(state.submitted).toHaveLength(1);
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("What is a derivative?");
+
+    // Retry of the SAME message reuses the key (one logical submission).
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]!["idempotencyKey"]).toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+
+    // An intentional new message gets a fresh identity.
+    await typeMessage("And an integral?");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(3);
+    expect(state.submitted[2]!["idempotencyKey"]).not.toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+    expect(state.submitted[2]!["question"]).toBe("And an integral?");
+  });
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  const conv = (id: string, intent: string, st = "active") => ({
+    id,
+    kind: "global",
+    documentId: null,
+    revisionId: null,
+    blockId: null,
+    intent,
+    state: st,
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+  });
+
+  const detailOf = (id: string, question: string) => ({
+    conversation: conv(id, "learning"),
+    turns: [
+      {
+        runId: `run-${id}`,
+        question,
+        answer: { text: `answer-for-${id}` },
+        status: "succeeded",
+        errorCode: null,
+        createdAt: "2026-12-10T10:00:02.000Z",
+        completedAt: "2026-12-10T10:00:03.000Z",
+      },
+    ],
+  });
+
+  async function goHash(hash: string) {
+    await act(async () => {
+      window.location.hash = hash;
+      window.dispatchEvent(new Event("hashchange"));
+    });
+  }
+
+  it("R6: a real route transition (no remount) ignores out-of-order detail responses", async () => {
+    state.conversationList = [
+      conv("conv-a", "learning"),
+      conv("conv-b", "learning"),
+    ];
+    const detailA = deferred<unknown>();
+    const detailB = deferred<unknown>();
+    state.detailImpl = (id: string) =>
+      id === "conv-a" ? detailA.promise : detailB.promise;
+
+    // One mounted route component; transitions happen via the hash only.
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await goHash("#/agent/conv-b");
+    // B resolves first, A resolves late (out of order).
+    await act(async () => {
+      detailB.resolve(detailOf("conv-b", "question-B"));
+    });
+    await act(async () => {
+      detailA.resolve(detailOf("conv-a", "question-A"));
+    });
+    const turns = byTestId("conversation-turns");
+    expect(turns).not.toBeNull();
+    expect(turns!.textContent).toContain("answer-for-conv-b");
+    expect(turns!.textContent).not.toContain("answer-for-conv-a");
+    expect(turns!.textContent).not.toContain("question-A");
+  });
+
+  it("R6: navigating away during an active run clears pending state and drafts are per conversation", async () => {
+    state.onboarding = { status: "active", conversationId: "conv-a" };
+    state.conversationList = [
+      conv("conv-a", "onboarding"),
+      conv("conv-b", "learning"),
+    ];
+    state.detailImpl = (id: string) =>
+      Promise.resolve(detailOf(id, `question-of-${id}`));
+    state.submitImpl = async (body) => ({
+      id: "run-pending",
+      conversationId: body["conversationId"],
+      intent: body["intent"],
+      question: body["question"],
+      attachments: [],
+      status: "queued",
+      answer: null,
+      errorCode: null,
+      createdAt: "2026-12-10T10:00:01.000Z",
+      completedAt: null,
+    });
+
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("unsent draft in A");
+    // An unsubmitted draft survives navigation scoped to its conversation.
+    await goHash("#/agent/conv-b");
+    await goHash("#/agent/conv-a");
+    const draftA = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(draftA.value).toBe("unsent draft in A");
+    await clickSubmit();
+    expect(byTestId("turn-pending")).not.toBeNull();
+
+    // Navigate to B while the run is still active: pending state must not
+    // survive the route change, and B gets its own (empty) draft.
+    await goHash("#/agent/conv-b");
+    expect(byTestId("turn-pending")).toBeNull();
+    let textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+    await typeMessage("draft in B");
+
+    // Back to A: the submitted draft was consumed; navigating again keeps B's
+    // draft scoped to B.
+    await goHash("#/agent/conv-a");
+    textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("");
+    await goHash("#/agent/conv-b");
+    textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("draft in B");
+  });
+
+  it("R5: reopen onboarding after skip and restart an inconsistent conversation", async () => {
+    state.onboarding = { status: "skipped", conversationId: null };
+    await renderPage(null);
+    expect(byTestId("onboarding-start")).toBeNull();
+    const reopen = byTestId("onboarding-reopen") as HTMLButtonElement;
+    expect(reopen).not.toBeNull();
+    await act(async () => {
+      reopen.click();
+    });
+    expect(state.onboarding.status).toBe("active");
+    expect(window.location.hash).toBe(`#/agent/${state.conversationId}`);
+
+    // Inconsistent active onboarding conversation offers a deliberate restart.
+    state.onboarding = { status: "active", conversationId: "conv-old" };
+    state.conversationList = [conv("conv-old", "onboarding", "inconsistent")];
+    state.detailImpl = () =>
+      Promise.resolve(detailOf("conv-old", "old question"));
+    await renderPage("conv-old");
+    const restart = byTestId("onboarding-restart") as HTMLButtonElement;
+    expect(restart).not.toBeNull();
+    await act(async () => {
+      restart.click();
+    });
+    expect(state.restartCalls).toBe(1);
+    expect(window.location.hash).toBe("#/agent/conv-onboarding-2");
   });
 });

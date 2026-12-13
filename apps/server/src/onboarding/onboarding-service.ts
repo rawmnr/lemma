@@ -13,7 +13,7 @@ import type { AppDb } from "../db/pool.js";
 import { withPrincipal, type Principal } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
-import { toConversation } from "../ask/ask-service.js";
+import { INCONSISTENT_EXISTS, toConversation } from "../ask/ask-service.js";
 
 export interface OnboardingRepo {
   db: AppDb;
@@ -78,8 +78,10 @@ export async function getOnboardingState(
  * conversation with intent 'onboarding', pointed at by the state row. The
  * admission advisory lock serializes concurrent starts, so a double submit
  * can never create two onboarding conversations. Starting from
- * 'completed'/'skipped' simply begins again — returning learners are never
- * forced through onboarding, but may reopen it deliberately.
+ * 'completed'/'skipped' is the explicit VOLUNTARY return — returning
+ * learners are never forced through onboarding, but may reopen it
+ * deliberately; it begins a fresh conversation and leaves any earlier one
+ * (and its history) intact.
  */
 export async function startOnboarding(
   repo: OnboardingRepo,
@@ -105,11 +107,15 @@ export async function startOnboarding(
     if (!row) {
       throw new ApiError(500, "INTERNAL_ERROR", "Onboarding state missing.");
     }
-    // Resume: an active state pointing at a live onboarding conversation.
+    // Resume: an active state pointing at a live onboarding conversation. The
+    // reported state is the REAL one — a conversation whose durable session
+    // could not be verified is returned as `inconsistent` (never fabricated
+    // active); it stays readable for its history and admits no new turns, so
+    // the deliberate recovery is `restartOnboarding` below.
     if (row.status === "active" && row.conversation_id != null) {
       const conv = await tx.execute(sql`
         SELECT id, kind, intent, document_id, revision_id, block_id,
-               false AS inconsistent, created_at, updated_at
+               ${INCONSISTENT_EXISTS} AS inconsistent, created_at, updated_at
         FROM app.tutor_conversations
         WHERE id = ${String(row.conversation_id)}
           AND owner_id = ${principal.id}
@@ -260,6 +266,66 @@ export function skipOnboarding(
   principal: Principal,
 ): Promise<OnboardingState> {
   return transitionOnboarding(repo, principal, "skipped");
+}
+
+/**
+ * Deliberate recovery: starts a FRESH onboarding conversation and repoints
+ * the active state at it. The previous conversation is preserved untouched
+ * (its committed history stays readable; an inconsistent one keeps its real
+ * state). Allowed only from 'active'; repeating it creates another fresh
+ * conversation — an explicit learner action, never an implicit duplicate.
+ */
+export async function restartOnboarding(
+  repo: OnboardingRepo,
+  principal: Principal,
+): Promise<OnboardingStartResult> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    await lockRunAdmissionTx(tx, principal.id);
+    const rows = await tx.execute(sql`
+      SELECT status, conversation_id, updated_at
+      FROM app.onboarding_state
+      WHERE owner_id = ${principal.id}
+      FOR UPDATE
+    `);
+    const row = rows.rows[0] as
+      | { status: string; conversation_id: unknown; updated_at: unknown }
+      | undefined;
+    if (!row || row.status !== "active") {
+      throw new ApiError(
+        409,
+        "ONBOARDING_NOT_ACTIVE",
+        "Onboarding is not active; use start to begin it.",
+      );
+    }
+    const id = randomUUID();
+    const inserted = await tx.execute(sql`
+      INSERT INTO app.tutor_conversations (id, owner_id, kind, intent)
+      VALUES (${id}, ${principal.id}, 'global', 'onboarding')
+      RETURNING id, kind, intent, document_id, revision_id, block_id,
+                false AS inconsistent, created_at, updated_at
+    `);
+    await tx.execute(sql`
+      UPDATE app.onboarding_state
+      SET conversation_id = ${id}, updated_at = now()
+      WHERE owner_id = ${principal.id}
+    `);
+    const updated = await tx.execute(sql`
+      SELECT status, conversation_id, updated_at
+      FROM app.onboarding_state
+      WHERE owner_id = ${principal.id}
+      LIMIT 1
+    `);
+    return onboardingStartResultSchema.parse({
+      state: stateOf(
+        updated.rows[0] as {
+          status: string;
+          conversation_id: unknown;
+          updated_at: unknown;
+        },
+      ),
+      conversation: toConversation(inserted.rows[0]!),
+    });
+  });
 }
 
 /** Starts a global learning conversation (no onboarding involved). */

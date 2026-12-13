@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   MemoryDocument,
   MemoryDocumentKind,
@@ -8,75 +8,206 @@ import { memoryApi } from "../api";
 import { formatDate } from "../format";
 import { Card, EmptyState, ErrorBox } from "../ui";
 
+interface DocSlice {
+  doc: MemoryDocument | null;
+  revisions: MemoryRevisionMeta[];
+  draft: string;
+  dirty: boolean;
+  saving: boolean;
+  error: string;
+  /** Monotonic per-document token: async results are applied only when the
+   * token still matches, so stale responses never overwrite newer state. */
+  token: number;
+  /** Idempotency key of the in-flight (or last failed) save of the current
+   * draft content; a retry of the same content reuses it. */
+  saveKey: string | null;
+  savedContent: string | null;
+}
+
+const emptySlice = (): DocSlice => ({
+  doc: null,
+  revisions: [],
+  draft: "",
+  dirty: false,
+  saving: false,
+  error: "",
+  token: 0,
+  saveKey: null,
+  savedContent: null,
+});
+
 /**
  * P2.0-E minimal personal-memory view: USER.md and SOUL.md are inspectable and
  * editable by the learner (full-document replacement under optimistic
  * concurrency with a stable idempotency key), with the revision history
  * inspectable. The agent's own USER.md updates arrive through the same
  * versioned document and show up here as agent-origin revisions.
+ *
+ * R4 integrity: every piece of state (loaded document, revisions, draft,
+ * dirty flag, submission identity, async results) is scoped to its document
+ * kind in its own slice. Tab switches and mid-save edits can never mix
+ * documents, never overwrite a newer draft, and a save response that lands
+ * after a reload is dropped in favor of the freshly loaded state.
  */
 export function MemoryPage() {
   const [kind, setKind] = useState<MemoryDocumentKind>("user");
-  const [doc, setDoc] = useState<MemoryDocument | null>(null);
-  const [revisions, setRevisions] = useState<MemoryRevisionMeta[]>([]);
-  const [draft, setDraft] = useState("");
-  const [dirty, setDirty] = useState(false);
-  const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [slices, setSlices] = useState<Record<MemoryDocumentKind, DocSlice>>({
+    user: emptySlice(),
+    soul: emptySlice(),
+  });
+  const kindRef = useRef<MemoryDocumentKind>(kind);
+  kindRef.current = kind;
+  // Per-document monotonic tokens, readable inside effects without
+  // retriggering them.
+  const tokensRef = useRef<Record<MemoryDocumentKind, number>>({
+    user: 0,
+    soul: 0,
+  });
 
+  const updateSlice = (
+    k: MemoryDocumentKind,
+    patch: Partial<DocSlice> | ((slice: DocSlice) => Partial<DocSlice>),
+  ) =>
+    setSlices((prev) => {
+      const current = prev[k];
+      const next = typeof patch === "function" ? patch(current) : patch;
+      return { ...prev, [k]: { ...current, ...next } };
+    });
+
+  // Load one document kind; results are applied only if no newer load/save
+  // for that kind superseded them (token check).
   useEffect(() => {
+    const k = kind;
+    const token = tokensRef.current[k] + 1;
+    tokensRef.current[k] = token;
+    updateSlice(k, {
+      doc: null,
+      draft: "",
+      dirty: false,
+      saving: false,
+      error: "",
+      token,
+      saveKey: null,
+      savedContent: null,
+    });
     let cancelled = false;
-    setDoc(null);
-    setDraft("");
-    setDirty(false);
-    setError("");
-    Promise.all([memoryApi.get(kind), memoryApi.revisions(kind)])
+    Promise.all([memoryApi.get(k), memoryApi.revisions(k)])
       .then(([d, page]) => {
         if (cancelled) return;
-        setDoc(d);
-        setDraft(d.content);
-        setRevisions(page.revisions);
+        setSlices((prev) => {
+          const current = prev[k];
+          if (current.token !== token) return prev; // stale load
+          return {
+            ...prev,
+            [k]: {
+              ...current,
+              doc: d,
+              draft: d.content,
+              revisions: page.revisions,
+            },
+          };
+        });
       })
       .catch((err: unknown) => {
-        if (!cancelled)
-          setError(
-            err instanceof Error ? err.message : "Failed to load memory",
-          );
+        if (cancelled) return;
+        setSlices((prev) => {
+          const current = prev[k];
+          if (current.token !== token) return prev;
+          return {
+            ...prev,
+            [k]: {
+              ...current,
+              error:
+                err instanceof Error ? err.message : "Failed to load memory",
+            },
+          };
+        });
       });
     return () => {
       cancelled = true;
     };
   }, [kind]);
 
+  function changeDraft(k: MemoryDocumentKind, value: string) {
+    updateSlice(k, (slice) => ({
+      draft: value,
+      dirty: value !== (slice.doc?.content ?? ""),
+    }));
+  }
+
   async function save() {
-    if (!doc || saving || !dirty) return;
-    setSaving(true);
-    setError("");
+    const k = kindRef.current;
+    const slice = slices[k];
+    if (!slice.doc || slice.saving || !slice.dirty) return;
+    // R4: reuse the submission identity while the draft content is unchanged,
+    // so a retry after an ambiguous failure replays instead of duplicating.
+    const key =
+      slice.saveKey !== null && slice.savedContent === slice.draft
+        ? slice.saveKey
+        : crypto.randomUUID();
+    const content = slice.draft;
+    const expectedRevision = slice.doc.revision;
+    const token = slice.token;
+    updateSlice(k, {
+      saving: true,
+      error: "",
+      saveKey: key,
+      savedContent: content,
+    });
     try {
-      const result = await memoryApi.update(kind, {
-        content: draft,
-        expectedRevision: doc.revision,
-        idempotencyKey: crypto.randomUUID(),
+      await memoryApi.update(k, {
+        content,
+        expectedRevision,
+        idempotencyKey: key,
       });
       const [d, page] = await Promise.all([
-        memoryApi.get(kind),
-        memoryApi.revisions(kind),
+        memoryApi.get(k),
+        memoryApi.revisions(k),
       ]);
-      setDoc(d);
-      setDraft(d.content);
-      setDirty(false);
-      setRevisions(page.revisions);
-      void result;
+      setSlices((prev) => {
+        const current = prev[k];
+        // A reload (token change) superseded this save: the freshly loaded
+        // state wins and this response is dropped.
+        if (current.token !== token) return prev;
+        const editedDuringSave = current.draft !== content;
+        return {
+          ...prev,
+          [k]: {
+            ...current,
+            doc: d,
+            revisions: page.revisions,
+            // R4: never discard edits made during the save; the unsaved draft
+            // stays dirty on top of the new revision.
+            draft: editedDuringSave ? current.draft : d.content,
+            dirty: editedDuringSave ? current.dirty : false,
+            saving: false,
+            saveKey: null,
+            savedContent: null,
+          },
+        };
+      });
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to save — the document may have changed; reload to retry.",
-      );
-    } finally {
-      setSaving(false);
+      setSlices((prev) => {
+        const current = prev[k];
+        if (current.token !== token) return prev;
+        return {
+          ...prev,
+          [k]: {
+            ...current,
+            saving: false,
+            // The draft and dirty flag are preserved; the key is kept so a
+            // retry of the same content reuses the submission identity.
+            error:
+              err instanceof Error
+                ? err.message
+                : "Failed to save — the document may have changed; retry.",
+          },
+        };
+      });
     }
   }
+
+  const slice = slices[kind];
 
   return (
     <div className="stack">
@@ -98,40 +229,37 @@ export function MemoryPage() {
           </button>
         </div>
         <p className="muted small" data-testid="memory-meta">
-          {doc
-            ? `${doc.name} · revision ${doc.revision}` +
-              (doc.isDefault ? " · default" : "") +
-              (doc.origin ? ` · last origin ${doc.origin}` : "")
+          {slice.doc
+            ? `${slice.doc.name} · revision ${slice.doc.revision}` +
+              (slice.doc.isDefault ? " · default" : "") +
+              (slice.doc.origin ? ` · last origin ${slice.doc.origin}` : "")
             : "…"}
         </p>
-        <ErrorBox message={error} />
+        <ErrorBox message={slice.error} />
         <textarea
           aria-label={`${kind === "user" ? "USER.md" : "SOUL.md"} content`}
           data-testid="memory-editor"
           rows={16}
-          value={draft}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            setDirty(true);
-          }}
+          value={slice.draft}
+          onChange={(e) => changeDraft(kind, e.target.value)}
         />
         <div className="actions">
           <button
             onClick={() => void save()}
-            disabled={!dirty || saving || !doc}
+            disabled={!slice.dirty || slice.saving || !slice.doc}
             data-testid="memory-save"
           >
-            {saving ? "Saving…" : "Save"}
+            {slice.saving ? "Saving…" : "Save"}
           </button>
         </div>
       </Card>
 
       <Card title="Revision history">
-        {revisions.length === 0 ? (
+        {slice.revisions.length === 0 ? (
           <EmptyState message="No revisions yet." />
         ) : (
           <ul className="list" data-testid="memory-revisions">
-            {revisions.map((revision) => (
+            {slice.revisions.map((revision) => (
               <li key={revision.revision}>
                 <span className="row-main">
                   <span>Revision {revision.revision}</span>

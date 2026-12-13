@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   GraphConceptDetail,
   GraphDomainDetail,
@@ -234,9 +234,21 @@ function SkillView({ id }: { id: string }) {
   const [correcting, setCorrecting] = useState(false);
   const [note, setNote] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  // R3: the skill identity the currently loaded data belongs to.
+  const loadedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    // R3: navigating to another skill immediately drops the previous skill's
+    // data, so a stale response can never authorize a correction against it.
+    loadedIdRef.current = null;
+    setDetail(null);
+    setMastery(null);
+    setObservations([]);
+    setError("");
+    setCorrectionError("");
+    setNote("");
+    setCorrecting(false);
     Promise.all([
       graphApi.getSkill(id),
       masteryApi.get(id),
@@ -244,6 +256,7 @@ function SkillView({ id }: { id: string }) {
     ])
       .then(([d, m, o]) => {
         if (cancelled) return;
+        loadedIdRef.current = id;
         setDetail(d);
         setMastery(m);
         setObservations(o.observations);
@@ -257,16 +270,26 @@ function SkillView({ id }: { id: string }) {
     };
   }, [id, reloadKey]);
 
+  // R3: a correction is bound to the loaded skill identity AND its mastery
+  // revision; while identity is unresolved the mutation is disabled.
+  const correctionReady =
+    detail !== null &&
+    detail.skill.id === id &&
+    mastery !== null &&
+    !correcting;
+
   async function correct(state: MasteryState) {
-    if (!mastery || correcting) return;
+    if (!correctionReady || loadedIdRef.current !== id) return;
+    const targetId = id;
+    const revision = mastery!.revision;
     setCorrecting(true);
     setCorrectionError("");
     try {
-      await masteryApi.correct(id, {
+      await masteryApi.correct(targetId, {
         estimate: state,
         note: note.trim().length > 0 ? note.trim() : undefined,
         idempotencyKey: crypto.randomUUID(),
-        expectedRevision: mastery.revision,
+        expectedRevision: revision,
       });
       setNote("");
       setReloadKey((k) => k + 1);
@@ -316,7 +339,7 @@ function SkillView({ id }: { id: string }) {
             <button
               key={state}
               className="secondary"
-              disabled={correcting}
+              disabled={!correctionReady || loadedIdRef.current !== id}
               onClick={() => void correct(state)}
               data-testid={`correct-${state}`}
             >

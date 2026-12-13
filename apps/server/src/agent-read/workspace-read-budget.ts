@@ -15,7 +15,7 @@ import type { AppDb } from "../db/pool.js";
 import { lockUserBanned } from "../worker/lifecycle.js";
 import {
   WORKSPACE_READ_EXECUTION_BUDGET,
-  workspaceReadCapabilitySha256,
+  isAcceptedWorkspaceReadSha256,
 } from "./workspace-read.js";
 import { MAX_AGENT_READ_RESULT_BYTES } from "@lemma/contracts";
 import type { WorkspaceReadControl } from "./workspace-read.js";
@@ -115,7 +115,9 @@ export function createAuthorizedRunScope(
     if (binding === null) return false;
     if (!policy.acceptVersions.includes(binding.version)) return false;
     if (!("workspaceReadSha256" in binding)) return false;
-    if (binding.workspaceReadSha256 !== workspaceReadCapabilitySha256)
+    // P2.0-E R1: the read capability gained global-conversation support; runs
+    // admitted under the previous fingerprint keep their original contract.
+    if (!isAcceptedWorkspaceReadSha256(binding.workspaceReadSha256))
       return false;
     if (policy.requireMutationSha256 !== undefined) {
       return (
