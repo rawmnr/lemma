@@ -718,4 +718,87 @@ describe("P2.0-E AgentPage", () => {
       "answer-for-conv-a",
     );
   });
+
+  const submitButton = () => byTestId("turn-submit") as HTMLButtonElement;
+
+  /** Submits one message per conversation with both admissions left pending. */
+  async function admitBothQueued() {
+    const queued = admissionQueue();
+    await act(async () => {
+      root.render(<AgentRoutePage />);
+    });
+    await goHash("#/agent/conv-a");
+    await typeMessage("A question");
+    await clickSubmit();
+    await goHash("#/agent/conv-b");
+    await typeMessage("B question");
+    await clickSubmit();
+    expect(queued).toHaveLength(2);
+    return queued;
+  }
+
+  it("R6c: simultaneous A and B admissions keep their own admission state", async () => {
+    twoConversations();
+    await admitBothQueued();
+
+    // On B, B's own unresolved admission keeps B locked.
+    expect(textareaOf().disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+
+    // Back on A, A's own unresolved admission keeps A locked too. The bug made
+    // A editable here because the singleton admission state pointed at B.
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().value).toBe("A question");
+    expect(textareaOf().disabled).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(true);
+  });
+
+  it("R6c: A → B → A navigation before either admission settles leaves both locked", async () => {
+    twoConversations();
+    await admitBothQueued();
+
+    // Navigate back and forth without settling anything.
+    await goHash("#/agent/conv-a");
+    await goHash("#/agent/conv-b");
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(true);
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(true);
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(true);
+    expect(state.submitted).toHaveLength(2);
+  });
+
+  it("R6c: stale completion ordering releases only the entry the completing operation owns", async () => {
+    twoConversations();
+    const queued = await admitBothQueued();
+
+    // B's admission completes first, while A is on screen.
+    await goHash("#/agent/conv-a");
+    await act(async () => {
+      queued[1]!.d.resolve(turnOf(queued[1]!.body));
+    });
+    // A is untouched: its own admission is still unresolved.
+    expect(textareaOf().disabled).toBe(true);
+    expect(textareaOf().value).toBe("A question");
+
+    // B released its own entry: editable, its accepted draft consumed.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(false);
+    expect(textareaOf().value).toBe("");
+
+    // A's admission completes last, while B is on screen.
+    await act(async () => {
+      queued[0]!.d.resolve(turnOf(queued[0]!.body));
+    });
+    await goHash("#/agent/conv-a");
+    expect(textareaOf().disabled).toBe(false);
+    expect(textareaOf().value).toBe("");
+    // B was not re-opened or re-locked by A's completion.
+    await goHash("#/agent/conv-b");
+    expect(textareaOf().disabled).toBe(false);
+  });
 });

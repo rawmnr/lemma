@@ -62,14 +62,17 @@ export function AgentPage({
   const submissionsRef = useRef<Map<string, UnresolvedSubmission>>(new Map());
   // R6b: monotonic operation identity for submission effects.
   const submissionOpRef = useRef(0);
-  // R6b: the conversation whose turn is currently being admitted. Scoped per
-  // conversation so a slow admission never blocks or unblocks another one.
-  const [admitterId, setAdmitterId] = useState<string | null>(null);
+  // R6c: in-flight admissions, per conversation, each owned by the operation
+  // identity that started it. A conversation is admitting while its own entry
+  // exists, so a slow admission elsewhere can neither block nor unblock it, and
+  // a completion releases only the entry it owns.
+  const [admissions, setAdmissions] = useState<ReadonlyMap<string, number>>(
+    new Map(),
+  );
 
   const activeConversation = conversations.find((c) => c.id === conversationId);
-  // R6b: this conversation's own turn is being admitted. Another
-  // conversation's admission never blocks this one.
-  const admitting = conversationId !== null && admitterId === conversationId;
+  // R6c: THIS conversation's own turn is being admitted.
+  const admitting = conversationId !== null && admissions.has(conversationId);
 
   const refreshConversations = useCallback(async () => {
     const list = await askApi.globalConversations();
@@ -313,7 +316,7 @@ export function AgentPage({
     // R6b: view state (draft on screen, pending run, errors, poll state)
     // belongs to the conversation the route currently shows.
     const isVisible = () => routeIdRef.current === conversation;
-    setAdmitterId(conversation);
+    setAdmissions((prev) => new Map(prev).set(conversation, op));
     setError("");
     try {
       const turn = await askApi.submitGlobalTurn({
@@ -343,8 +346,14 @@ export function AgentPage({
           : "Failed to send. The message is kept — press Send to retry.",
       );
     } finally {
-      // R6b: only this conversation's own admission may release its busy state.
-      setAdmitterId((prev) => (prev === conversation ? null : prev));
+      // R6c: release only this attempt's own admission entry. Another
+      // conversation's admission, or a newer attempt for this one, is untouched.
+      setAdmissions((prev) => {
+        if (prev.get(conversation) !== op) return prev;
+        const next = new Map(prev);
+        next.delete(conversation);
+        return next;
+      });
     }
   }
 
