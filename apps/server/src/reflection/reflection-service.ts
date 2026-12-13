@@ -34,17 +34,17 @@ import {
  *
  * The trigger is evaluated by the existing bounded reconciler (one extra
  * sweep); admission is one atomic PostgreSQL transaction per learner:
- * reflection limits → eligible source selection → source reservation
- * (`app.reflection_sources`, state 'admitted') → run row + admitted
- * USER.md/SOUL.md/capability binding → pg-boss enqueue. Concurrent triggers
- * dedupe through the per-owner admission advisory lock and the max-one-active
- * reflection rule, so two passes can never reserve overlapping batches.
- *
+ * reflection limits (checked BEFORE source selection) → bounded indexed
+ * eligible source selection → source reservation (`app.reflection_sources`,
+ * state 'admitted') → run row + admitted USER.md/SOUL.md/capability binding
+ * → pg-boss enqueue. Concurrent triggers dedupe through the per-owner
+ * admission advisory lock, which finalization also takes, so admission and
+ * finalization serialize and can never interleave on a stale selection.
  * Processed-source checkpointing is per source run id (never a timestamp
- * watermark, which could skip late commits) and commits atomically with
- * successful reflection finalization, the mutation outcome and usage — see
- * `markReflectionSourcesProcessedTx`, called from the worker's fenced
- * successful-run transaction.
+ * watermark), unique per (owner, source) at the database level, verified for
+ * exact batch membership inside the publication transaction, and commits
+ * atomically with successful reflection finalization. Terminally failed
+ * batches are reserved (`failed`) for explicit bounded retry.
  */
 
 export interface ReflectionRunBudgets {
