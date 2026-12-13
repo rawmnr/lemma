@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -3422,6 +3423,194 @@ describe.skipIf(!superUrl)(
         BUDGETS,
       );
       expect(retry.created).toBe(true);
+    });
+
+    // -------------------------------------------------------------------------
+    // Maintainer review round 3 (final hardening): R13, R14
+    // -------------------------------------------------------------------------
+
+    it("R13: an unreadable EXISTING native database fails closed (NATIVE_INPUT_INVALID) and reserves the batch", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      // The native database EXISTS but is unreadable — not legitimate absence.
+      await writeFile(
+        join(workerCtx.piDurableDir, `${runId}.sqlite`),
+        Buffer.from("this is not a sqlite database"),
+      );
+      const requestsBefore = fake.bodies().length;
+      await handleOwn(runId);
+      // Fail closed before any inference.
+      expect(fake.bodies().length).toBe(requestsBefore);
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("failed");
+      expect(run.error_code).toBe("NATIVE_INPUT_INVALID");
+      expect((await counts(owner)).processed).toBe(0);
+      // The batch is reserved for explicit retry (R12/R14), not consumed.
+      expect(
+        (await reflectionRowsOf(owner, runId)).every(
+          (r) => r.state === "failed",
+        ),
+      ).toBe(true);
+      // No automatic readmission of the reserved batch (backdated past the
+      // cooldown, so the skip is attributable to the reserved sources).
+      await asSuper(
+        `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE owner_id = '${owner}' AND run_type = 'reflection'`,
+      );
+      expect((await admit(owner)).status).toBe("skipped");
+    });
+
+    it(
+      "R13: redelivery with an existing placed submission whose admitted input is invalid fails closed",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources = await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+        const runId = admitted.run.id;
+        fake.script(`reflect:${sources[0]}`, [{ text: "Nothing." }]);
+        // Real child terminated after the native submission reached "done".
+        const child = spawnWorkerChild(runId, {
+          LEMMA_D4_ABORT_AFTER_NATIVE: "1",
+        });
+        const exit = await child.exit;
+        expectSeamTermination(exit, child.stderr());
+        expect((await nativeStateOf(runId, runId)).status).toBe("done");
+
+        // Tamper: the placed submission's user entry is no longer a valid
+        // user input — invalid EXISTING native input, not absence.
+        const dbPath = join(workerCtx.piDurableDir, `${runId}.sqlite`);
+        const sqlite = new DatabaseSync(dbPath);
+        const submissionRow = sqlite
+          .prepare("SELECT record FROM submissions WHERE request_id = ?")
+          .get(runId) as { record: string };
+        const entryId = (JSON.parse(submissionRow.record) as { entry: number })
+          .entry;
+        sqlite
+          .prepare(
+            "UPDATE entries SET record = json_set(record, '$.kind', 'pi.assistant') WHERE id = ?",
+          )
+          .run(entryId);
+        sqlite.close();
+
+        const requestsBefore = fake.bodies().length;
+        await redeliver(runId, 0);
+        // The existing submission is never recovered without validation.
+        expect(fake.bodies().length).toBe(requestsBefore);
+        const run = await readRun(runId, owner);
+        expect(run.status).toBe("failed");
+        expect(run.error_code).toBe("NATIVE_INPUT_INVALID");
+        expect((await counts(owner)).processed).toBe(0);
+        expect(
+          (await reflectionRowsOf(owner, runId)).every(
+            (r) => r.state === "failed",
+          ),
+        ).toBe(true);
+        await asSuper(
+          `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE owner_id = '${owner}' AND run_type = 'reflection'`,
+        );
+        expect((await admit(owner)).status).toBe("skipped");
+      },
+    );
+
+    it("R13: legitimate pre-input absence still recovers (no native database, or a database without a placed submission)", async () => {
+      // Case 1: no native database file at all — first delivery proceeds.
+      const ownerA = ownerId();
+      await createUser(ownerA);
+      const docA = await generateAndPublish(ownerA);
+      const blockA = docA.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sourcesA = await commitAsks(ownerA, docA, blockA.id, 3);
+      const admittedA = await admit(ownerA);
+      expect(admittedA.status).toBe("admitted");
+      if (admittedA.status !== "admitted") throw new Error("unadmitted");
+      fake.script(`reflect:${sourcesA[0]}`, [{ text: "Nothing." }]);
+      const requestsBeforeA = fake.bodies().length;
+      await handleOwn(admittedA.run.id);
+      expect(fake.bodies().length).toBeGreaterThan(requestsBeforeA);
+      expect((await readRun(admittedA.run.id, ownerA)).status).toBe(
+        "succeeded",
+      );
+
+      // Case 2: a valid native database EXISTS but holds no submission yet
+      // (pre-input) — still legitimate absence, the run proceeds.
+      const ownerB = ownerId();
+      await createUser(ownerB);
+      const docB = await generateAndPublish(ownerB);
+      const blockB = docB.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sourcesB = await commitAsks(ownerB, docB, blockB.id, 3);
+      const admittedB = await admit(ownerB);
+      expect(admittedB.status).toBe("admitted");
+      if (admittedB.status !== "admitted") throw new Error("unadmitted");
+      const emptyDbPath = join(
+        workerCtx.piDurableDir,
+        `${admittedB.run.id}.sqlite`,
+      );
+      const emptyStorage = await openNodeSqliteStorage(emptyDbPath);
+      await emptyStorage.close(BACKGROUND_CONTEXT);
+      fake.script(`reflect:${sourcesB[0]}`, [{ text: "Nothing." }]);
+      const requestsBeforeB = fake.bodies().length;
+      await handleOwn(admittedB.run.id);
+      expect(fake.bodies().length).toBeGreaterThan(requestsBeforeB);
+      expect((await readRun(admittedB.run.id, ownerB)).status).toBe(
+        "succeeded",
+      );
+    });
+
+    it("R14: an invalid reflection request still reserves the admitted batch on terminal failure — no automatic readmission", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const runId = admitted.run.id;
+      // Corrupt the persisted request payload; the trusted run_type stays
+      // 'reflection'. The worker's request parse fails → INVALID_REQUEST.
+      await asSuper(
+        `UPDATE app.agent_runs SET request = '{"reflection": {"sourceRunIds": "not-an-array"}}'::jsonb WHERE id = '${runId}'`,
+      );
+      const requestsBefore = fake.bodies().length;
+      await handleOwn(runId);
+      // No inference happens.
+      expect(fake.bodies().length).toBe(requestsBefore);
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("failed");
+      expect(run.error_code).toBe("INVALID_REQUEST");
+      expect((await counts(owner)).processed).toBe(0);
+      // Reservation used the trusted owner/run identity, NOT the malformed
+      // request: all admitted rows are reserved atomically with the failure.
+      const rows = await reflectionRowsOf(owner, runId);
+      expect(rows).toHaveLength(3);
+      expect(rows.every((r) => r.state === "failed")).toBe(true);
+      // No automatic readmission with a fresh root identity (backdated past
+      // the cooldown, so the skip is attributable to the reserved sources).
+      await asSuper(
+        `UPDATE app.agent_runs SET created_at = now() - interval '20 minutes' WHERE owner_id = '${owner}' AND run_type = 'reflection'`,
+      );
+      expect((await admit(owner)).status).toBe("skipped");
+      // Newer unrelated sources remain processable.
+      const newer = await commitAsks(owner, document, block.id, 3, "Q-r14");
+      const second = await admit(owner);
+      expect(second.status).toBe("admitted");
+      if (second.status !== "admitted") throw new Error("unadmitted");
+      expect(second.run.id).not.toBe(runId);
+      const secondRows = await reflectionRowsOf(owner, second.run.id);
+      expect(secondRows.map((r) => r.src).sort()).toEqual([...newer].sort());
+      expect(secondRows.every((r) => r.state === "admitted")).toBe(true);
+      expect(sources.every((s) => !newer.includes(s))).toBe(true);
     });
   },
 );

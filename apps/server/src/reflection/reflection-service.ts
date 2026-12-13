@@ -609,14 +609,27 @@ export async function settleReflectionSourcesTx(
     // Terminal-failure reservation: flip this run's still-admitted rows. (The
     // strict identity check above guards the success checkpoint; the failure
     // path must never cascade into an unfinalizable run.)
-    await tx.execute(sql`
-      UPDATE app.reflection_sources
-      SET state = 'failed'
-      WHERE owner_id = ${ownerId}
-        AND reflection_run_id = ${reflectionRunId}
-        AND state = 'admitted'
-    `);
+    await reserveAdmittedReflectionSourcesTx(tx, ownerId, reflectionRunId);
   }
+}
+
+/**
+ * Flips a reflection run's still-`admitted` source rows to `failed` (reserved
+ * for explicit retry). Keyed purely by the trusted owner/run identity stored
+ * in the reservation rows themselves — never by parsing the run request.
+ */
+export async function reserveAdmittedReflectionSourcesTx(
+  tx: DbExecutor,
+  ownerId: string,
+  reflectionRunId: string,
+): Promise<void> {
+  await tx.execute(sql`
+    UPDATE app.reflection_sources
+    SET state = 'failed'
+    WHERE owner_id = ${ownerId}
+      AND reflection_run_id = ${reflectionRunId}
+      AND state = 'admitted'
+  `);
 }
 
 /**
@@ -625,6 +638,11 @@ export async function settleReflectionSourcesTx(
  * (`finalizeFailedRunTx` in worker/lifecycle), atomically with the run's
  * failed transition; a no-op for non-reflection runs and for runs without a
  * server-bound batch.
+ *
+ * R14: reservation never depends on request validity. The run type comes
+ * from the trusted `agent_runs` row and the admitted source rows are reserved
+ * directly by owner/run identity — even when the malformed request payload is
+ * what caused the terminal failure.
  */
 export async function reserveFailedReflectionBatchTx(
   tx: DbExecutor,
@@ -632,20 +650,11 @@ export async function reserveFailedReflectionBatchTx(
   runId: string,
 ): Promise<void> {
   const meta = await tx.execute(sql`
-    SELECT run_type, request FROM app.agent_runs WHERE id = ${runId}
+    SELECT run_type FROM app.agent_runs WHERE id = ${runId}
   `);
-  const row = meta.rows[0] as
-    { run_type: string; request: unknown } | undefined;
+  const row = meta.rows[0] as { run_type: string } | undefined;
   if (!row || String(row["run_type"]) !== "reflection") return;
-  const request = reflectionRequestOf(row["request"]);
-  if (!request) return;
-  await settleReflectionSourcesTx(
-    tx,
-    ownerId,
-    runId,
-    request.sourceRunIds,
-    "failed",
-  );
+  await reserveAdmittedReflectionSourcesTx(tx, ownerId, runId);
 }
 
 /** The result of fitting a source-context envelope to its byte budget. */

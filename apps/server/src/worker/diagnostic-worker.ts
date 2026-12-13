@@ -141,66 +141,90 @@ const UUID_RE =
 const SECRET_CONTEXT = providerSecretContext;
 
 /**
- * Reads the ACTUAL admitted native input (the user message) of a prior
- * delivery of this run from its Pi Durable database, or null when none
- * exists yet. P2.0-D4 review (R10): on redelivery the recovered native
- * submission is authoritative — the rebuilt source-context envelope must be
- * byte-identical to it.
+ * The admitted native input of a prior delivery of this run, read from its
+ * Pi Durable database.
+ *
+ * P2.0-D4 review (R10): on redelivery the recovered native submission is
+ * authoritative — the rebuilt source-context envelope must be byte-identical
+ * to it. R13: legitimate ABSENCE is distinguished from UNREADABLE or INVALID
+ * existing native input. Absent means no native database file exists yet, no
+ * submission is recorded, or the input submission is still queued (admitted
+ * but not placed in the transcript, so no native input text exists) — the
+ * pre-input recovery semantics are preserved. Anything else about an EXISTING
+ * database or submission — open/read/scan errors, a non-input record under
+ * this request id, or a placed submission whose user text cannot be
+ * extracted — throws, so an existing submission is never recovered without
+ * validating its admitted context.
  */
+type AdmittedNativeInput =
+  | { readonly kind: "absent" }
+  | { readonly kind: "input"; readonly text: string };
+
 async function readAdmittedNativeInput(
   databasePath: string,
   runId: string,
-): Promise<string | null> {
-  return access(databasePath)
-    .then(async () => {
-      const storage = await openNodeSqliteStorage(databasePath);
-      try {
-        const submission = await storage.submissionByRequest(
-          ROOT_CONVERSATION_ID,
-          runId,
-          BACKGROUND_CONTEXT,
-        );
-        if (
-          !submission ||
-          submission.type !== "input" ||
-          submission.entry === undefined
-        ) {
-          return null;
+): Promise<AdmittedNativeInput> {
+  // Legitimate absence: the run's native database does not exist yet, so no
+  // submission was ever admitted.
+  try {
+    await access(databasePath);
+  } catch {
+    return { kind: "absent" };
+  }
+  // R13: an EXISTING database must be readable. Any open/read/scan error is
+  // NOT absence — it fails closed (the error propagates to the caller).
+  const storage = await openNodeSqliteStorage(databasePath);
+  try {
+    const submission = await storage.submissionByRequest(
+      ROOT_CONVERSATION_ID,
+      runId,
+      BACKGROUND_CONTEXT,
+    );
+    if (!submission) return { kind: "absent" };
+    // The worker only ever submits one `input` submission under this request
+    // id on the root conversation; any other existing record is invalid.
+    if (submission.type !== "input") throw new Error("NATIVE_INPUT_INVALID");
+    if (submission.entry === undefined) {
+      // Admitted but not yet placed in the transcript: no native input text
+      // exists yet — legitimate pre-input absence.
+      return { kind: "absent" };
+    }
+    let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
+    do {
+      const page = await storage.scanEntries(
+        {
+          conversationId: ROOT_CONVERSATION_ID,
+          minEntryId: submission.entry,
+          ...(submission.answer === undefined
+            ? {}
+            : { maxEntryId: submission.answer }),
+          order: "ascending",
+        },
+        64,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+      for (const entry of page.items) {
+        if (!UserEntry.is(entry)) continue;
+        const message = entry.model?.[0];
+        if (message?.role !== "user") continue;
+        const content = message.content;
+        if (typeof content === "string") {
+          return { kind: "input", text: content };
         }
-        let cursor: Awaited<ReturnType<typeof storage.scanEntries>>["next"];
-        do {
-          const page = await storage.scanEntries(
-            {
-              conversationId: ROOT_CONVERSATION_ID,
-              minEntryId: submission.entry,
-              ...(submission.answer === undefined
-                ? {}
-                : { maxEntryId: submission.answer }),
-              order: "ascending",
-            },
-            64,
-            cursor,
-            BACKGROUND_CONTEXT,
-          );
-          for (const entry of page.items) {
-            if (!UserEntry.is(entry)) continue;
-            const message = entry.model?.[0];
-            if (message?.role !== "user") continue;
-            const content = message.content;
-            if (typeof content === "string") return content;
-            const text = content.find((item) => item.type === "text");
-            if (text?.type === "text" && typeof text.text === "string") {
-              return text.text;
-            }
-          }
-          cursor = page.next;
-        } while (cursor !== undefined);
-        return null;
-      } finally {
-        await storage.close(BACKGROUND_CONTEXT);
+        const text = content.find((item) => item.type === "text");
+        if (text?.type === "text" && typeof text.text === "string") {
+          return { kind: "input", text: text.text };
+        }
       }
-    })
-    .catch(() => null);
+      cursor = page.next;
+    } while (cursor !== undefined);
+    // R13: a placed submission exists, but its admitted user text cannot be
+    // extracted — invalid existing native input, never recovered silently.
+    throw new Error("NATIVE_INPUT_INVALID");
+  } finally {
+    await storage.close(BACKGROUND_CONTEXT);
+  }
 }
 
 async function isCancellationRequested(
@@ -336,14 +360,23 @@ export async function handleDiagnosticJob(
     await finalizePostClaim(ctx, job, owner, runId, "CONTEXT_UNRESOLVABLE");
     return;
   }
-  // P2.0-D4 review (R10): the ACTUAL admitted native input of a prior delivery
-  // (recovered from the run's Pi Durable database), when one exists.
+  // P2.0-D4 review (R10/R13): the ACTUAL admitted native input of a prior
+  // delivery (recovered from the run's Pi Durable database), when one exists.
+  // R13: only legitimate absence (no database / no placed submission yet)
+  // proceeds; unreadable or invalid EXISTING native input fails the run
+  // closed — an existing submission is never recovered without validation.
   let admittedNativeInput: string | null = null;
   if (reflectionRun) {
-    admittedNativeInput = await readAdmittedNativeInput(
-      join(ctx.piDurableDir, `${runId}.sqlite`),
-      runId,
-    );
+    try {
+      const admitted = await readAdmittedNativeInput(
+        join(ctx.piDurableDir, `${runId}.sqlite`),
+        runId,
+      );
+      if (admitted.kind === "input") admittedNativeInput = admitted.text;
+    } catch {
+      await finalizePostClaim(ctx, job, owner, runId, "NATIVE_INPUT_INVALID");
+      return;
+    }
   }
   if (hasPersonalContextField(execution.request)) {
     const binding = admittedBinding;
