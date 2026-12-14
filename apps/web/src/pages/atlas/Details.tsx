@@ -1,0 +1,317 @@
+import type { ReactNode } from "react";
+import type { GraphDomain, GraphNeighborKind } from "@lemma/contracts";
+import { graphApi } from "../../api";
+import type { AtlasContext, CanonicalRoute } from "../../router";
+import { useBreadcrumbs } from "./breadcrumbs";
+import { ConceptSkills } from "./ConceptSkills";
+import { type AtlasNeighbor, useAtlasRead, useNeighbors } from "./data";
+import {
+  atlasLink,
+  AtlasIntro,
+  AtlasRow,
+  Breadcrumbs,
+  CollectionStatus,
+  CollectionTitle,
+  DEPTHS,
+  ReadStatus,
+} from "./ui";
+import { SkillMastery } from "./SkillMastery";
+
+function Relation<K extends GraphNeighborKind>({
+  id,
+  kind,
+  title,
+  empty,
+  label,
+  keyOf,
+  row,
+  children,
+}: {
+  id: string;
+  kind: K;
+  title: string;
+  empty: string;
+  label: string;
+  keyOf: (item: AtlasNeighbor<K>) => string;
+  row: (item: AtlasNeighbor<K>) => ReactNode;
+  children?: ReactNode;
+}) {
+  const page = useNeighbors(id, kind, keyOf);
+  return (
+    <section className="editorial-section" aria-labelledby={kind}>
+      <CollectionTitle id={kind} title={title} label={label} page={page} />
+      {children}
+      {page.items && page.items.length > 0 && (
+        <ul className="list">{page.items.map(row)}</ul>
+      )}
+      <CollectionStatus page={page} label={label} empty={empty} />
+    </section>
+  );
+}
+
+function ContextualDetail({
+  route,
+  title,
+  kind,
+  parent,
+  intro,
+  children,
+}: {
+  route: CanonicalRoute;
+  title: string;
+  kind: string;
+  parent?: GraphDomain | null;
+  intro?: ReactNode;
+  children: (context: AtlasContext) => ReactNode;
+}) {
+  const crumbs = useBreadcrumbs(route, parent);
+  return (
+    <>
+      <Breadcrumbs
+        trail={crumbs.value?.trail ?? []}
+        current={route.section === "skills" ? "Skill" : title}
+      />
+      <AtlasIntro kind={kind} title={title}>
+        {intro}
+      </AtlasIntro>
+      {(route.context.domain || route.context.concept) && (
+        <ReadStatus read={crumbs} label="breadcrumb context" />
+      )}
+      {children(crumbs.value?.context ?? {})}
+    </>
+  );
+}
+
+export function AtlasDetails({ route }: { route: CanonicalRoute }) {
+  const id = route.id.toLowerCase();
+  const section = route.section;
+  const kind = { domains: "Domain", concepts: "Concept", skills: "Skill" }[
+    section
+  ];
+  const read = useAtlasRead(async () => {
+    switch (section) {
+      case "domains": {
+        const detail = await graphApi.getDomain(id);
+        if (detail.domain.id !== id)
+          throw new Error("Unexpected domain response");
+        return { section, detail } as const;
+      }
+      case "concepts": {
+        const detail = await graphApi.getConcept(id);
+        if (detail.concept.id !== id)
+          throw new Error("Unexpected concept response");
+        return { section, detail } as const;
+      }
+      case "skills": {
+        const detail = await graphApi.getSkill(id);
+        if (detail.skill.id !== id)
+          throw new Error("Unexpected skill response");
+        return { section, detail } as const;
+      }
+    }
+  });
+  const canonical = { ...route, id };
+  const record = read.value;
+  if (!record)
+    return (
+      <>
+        <Breadcrumbs trail={[]} current={kind} />
+        <AtlasIntro kind="Personal knowledge" title={kind} />
+        <ReadStatus read={read} label={kind.toLowerCase()} />
+      </>
+    );
+
+  if (record.section === "domains") {
+    const { domain, parent } = record.detail;
+    return (
+      <ContextualDetail
+        route={canonical}
+        title={domain.name}
+        kind={kind}
+        parent={parent}
+        intro={
+          domain.description && <p className="lede">{domain.description}</p>
+        }
+      >
+        {() => (
+          <>
+            <Relation
+              id={id}
+              kind="domain_concepts"
+              title="Concepts"
+              label="concepts"
+              empty="No concepts are mapped directly to this domain yet."
+              keyOf={(item) => item.id}
+              row={(item) => (
+                <AtlasRow
+                  key={item.id}
+                  title={item.name}
+                  href={atlasLink("concepts", item.id, { domain: id })}
+                >
+                  {item.definition}
+                </AtlasRow>
+              )}
+            />
+            <Relation
+              id={id}
+              kind="domain_children"
+              title="Subdomains"
+              label="subdomains"
+              empty="No subdomains yet."
+              keyOf={(item) => item.id}
+              row={(item) => (
+                <AtlasRow
+                  key={item.id}
+                  title={item.name}
+                  href={atlasLink("domains", item.id, { domain: id })}
+                >
+                  {item.description}
+                </AtlasRow>
+              )}
+            />
+          </>
+        )}
+      </ContextualDetail>
+    );
+  }
+  if (record.section === "concepts") {
+    const { concept } = record.detail;
+    return (
+      <ContextualDetail
+        route={canonical}
+        title={concept.name}
+        kind={kind}
+        intro={
+          <>
+            <p className="lede">{concept.definition}</p>
+            {concept.aliases.length > 0 && (
+              <p className="atlas-aliases">
+                Also known as {concept.aliases.join(" · ")}
+              </p>
+            )}
+          </>
+        }
+      >
+        {({ domain }) => (
+          <>
+            <ConceptSkills id={id} domain={domain} />
+            <Relation
+              id={id}
+              kind="concept_domains"
+              title="Domains"
+              label="domains"
+              empty="This concept has no direct domain memberships yet."
+              keyOf={(item) => item.id}
+              row={(item) => (
+                <AtlasRow
+                  key={item.id}
+                  title={item.name}
+                  href={atlasLink("domains", item.id)}
+                >
+                  Direct membership
+                </AtlasRow>
+              )}
+            />
+            <Relation
+              id={id}
+              kind="concept_associations"
+              title="Associated concepts"
+              label="associations"
+              empty="No direct associations yet."
+              keyOf={(item) => item.conceptId}
+              row={(item) => (
+                <AtlasRow
+                  key={item.conceptId}
+                  title={item.name}
+                  href={atlasLink("concepts", item.conceptId)}
+                >
+                  Direct association
+                </AtlasRow>
+              )}
+            />
+          </>
+        )}
+      </ContextualDetail>
+    );
+  }
+  const { skill } = record.detail;
+  return (
+    <ContextualDetail
+      route={canonical}
+      title={skill.capability}
+      kind={`${kind} · ${DEPTHS[skill.depth]}`}
+      intro={
+        <div className="atlas-criterion">
+          <strong>Success criterion</strong>
+          <p className="lede">{skill.criterion}</p>
+        </div>
+      }
+    >
+      {({ domain, concept }) => (
+        <>
+          <SkillMastery id={id} />
+          <Relation
+            id={id}
+            kind="skill_concepts"
+            title="Related concepts"
+            label="concepts"
+            empty="This skill has no direct concept memberships yet."
+            keyOf={(item) => item.id}
+            row={(item) => (
+              <AtlasRow
+                key={item.id}
+                title={item.name}
+                href={atlasLink(
+                  "concepts",
+                  item.id,
+                  item.id === concept ? { domain } : {},
+                )}
+              >
+                Direct membership
+              </AtlasRow>
+            )}
+          />
+          <Relation
+            id={id}
+            kind="skill_prerequisites"
+            title="Prerequisites"
+            label="prerequisites"
+            empty="No prerequisites recorded."
+            keyOf={(item) => item.skillId}
+            row={(item) => (
+              <AtlasRow
+                key={item.skillId}
+                title={item.capability}
+                href={atlasLink("skills", item.skillId)}
+              >
+                {DEPTHS[item.depth]}
+              </AtlasRow>
+            )}
+          >
+            <p className="atlas-status">
+              Suggestions for what to revisit. Prerequisites never block
+              learning or a correction.
+            </p>
+          </Relation>
+          <Relation
+            id={id}
+            kind="skill_dependents"
+            title="Dependent skills"
+            label="dependents"
+            empty="No dependent skills recorded."
+            keyOf={(item) => item.skillId}
+            row={(item) => (
+              <AtlasRow
+                key={item.skillId}
+                title={item.capability}
+                href={atlasLink("skills", item.skillId)}
+              >
+                {DEPTHS[item.depth]}
+              </AtlasRow>
+            )}
+          />
+        </>
+      )}
+    </ContextualDetail>
+  );
+}

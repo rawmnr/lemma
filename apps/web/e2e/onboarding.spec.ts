@@ -448,6 +448,25 @@ test("atlas: inspect domain, skill mastery and provenance; record a declared cor
       },
     }),
   );
+  const bernoulli = {
+    id: "80000000-0000-4000-8000-000000000003",
+    name: "Bernoulli's principle",
+    definition: "Speed up, pressure down.",
+    aliases: ["Bernoulli equation"],
+    lifecycle: "active",
+    createdAt: "2026-12-10T10:00:00.000Z",
+    updatedAt: "2026-12-10T10:00:00.000Z",
+  };
+  context.route(`**/api/graph/neighbors/*/*?**`, (route) => {
+    const kind = new URL(route.request().url()).pathname.split("/")[4];
+    return route.fulfill({
+      json: {
+        kind,
+        items: kind === "domain_concepts" ? [bernoulli] : [],
+        nextAfter: null,
+      },
+    });
+  });
   context.route(`**/api/graph/domains/${domainId}**`, (route) =>
     route.fulfill({
       json: {
@@ -463,17 +482,7 @@ test("atlas: inspect domain, skill mastery and provenance; record a declared cor
         parent: null,
         children: [],
         childrenTruncated: false,
-        concepts: [
-          {
-            id: "80000000-0000-4000-8000-000000000003",
-            name: "Bernoulli's principle",
-            definition: "Speed up, pressure down.",
-            aliases: ["Bernoulli equation"],
-            lifecycle: "active",
-            createdAt: "2026-12-10T10:00:00.000Z",
-            updatedAt: "2026-12-10T10:00:00.000Z",
-          },
-        ],
+        concepts: [bernoulli],
         conceptsTruncated: false,
       },
     }),

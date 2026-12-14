@@ -193,6 +193,20 @@ describe("navigate and history semantics", () => {
 });
 
 describe("route-visit fence", () => {
+  it("keeps the canonical visit when invalid optional context is removed", () => {
+    const canonical = `#/atlas/concepts/${UUID}`;
+    window.location.hash = `${canonical}?domain=${PARENT}`;
+    fireHashChange();
+    const visit = getRouteVisit();
+    const entries = history.length;
+    replaceRoute(canonical);
+    expect(window.location.hash).toBe(canonical);
+    expect(getRouteVisit()).toBe(visit);
+    expect(history.length).toBe(entries);
+    navigate(`${canonical}?domain=${PARENT}`);
+    expect(getRouteVisit()).toBe(visit + 1);
+  });
+
   it("increments on every change, including A→B→A, via any hash source", () => {
     window.history.replaceState(null, "", "/");
     const start = getRouteVisit();

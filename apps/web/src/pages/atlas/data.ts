@@ -1,0 +1,245 @@
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { GraphNeighborKind, GraphNeighborPage } from "@lemma/contracts";
+import { ApiError, graphApi } from "../../api";
+import { useAuth } from "../../auth";
+import { getRouteVisit } from "../../router";
+
+export const ATLAS_PAGE_SIZE = 20;
+
+export function useAtlasScope() {
+  const {
+    sessionEpoch,
+    isCurrentSession,
+    canMutateSession,
+    revalidateLostSession,
+  } = useAuth();
+  const visit = getRouteVisit();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const isLive = () =>
+    mounted.current &&
+    getRouteVisit() === visit &&
+    isCurrentSession(sessionEpoch) &&
+    navigator.onLine;
+  return {
+    isLive,
+    canStart: () => isLive() && canMutateSession(sessionEpoch),
+    onError: (error: unknown) => {
+      if (error instanceof ApiError && error.status === 401)
+        revalidateLostSession();
+    },
+  };
+}
+
+function useRequest() {
+  const scope = useAtlasScope();
+  const request = useRef({ sequence: 0, pending: false });
+  useLayoutEffect(
+    () => () => {
+      // StrictMode can remount effects without changing the route or session.
+      request.current = {
+        sequence: request.current.sequence + 1,
+        pending: false,
+      };
+    },
+    [],
+  );
+  return async function run<T>(
+    load: () => Promise<T>,
+    onStart: () => void,
+    onSuccess: (value: T) => void,
+    onFailure: (error: unknown) => void,
+    replace: boolean,
+  ) {
+    if (!scope.canStart() || (request.current.pending && !replace)) return;
+    const sequence = ++request.current.sequence;
+    request.current.pending = true;
+    const isCurrent = () =>
+      scope.isLive() && request.current.sequence === sequence;
+    onStart();
+    try {
+      const value = await load();
+      if (isCurrent()) onSuccess(value);
+    } catch (error) {
+      if (isCurrent()) {
+        onFailure(error);
+        scope.onError(error);
+      }
+    } finally {
+      if (request.current.sequence === sequence)
+        request.current.pending = false;
+    }
+  };
+}
+
+function denied(error: unknown) {
+  return (
+    error instanceof ApiError && (error.status === 403 || error.status === 404)
+  );
+}
+
+function useInitialRead(read: () => void) {
+  const initial = useEffectEvent(read);
+  const { verifyingIdentity } = useAuth();
+  const started = useRef(false);
+  useEffect(() => {
+    if (!verifyingIdentity && !started.current) {
+      started.current = true;
+      initial();
+    }
+  }, [verifyingIdentity]);
+  useEffect(
+    () => () => {
+      started.current = false;
+    },
+    [],
+  );
+}
+
+export function useAtlasRead<T>(load: () => Promise<T>) {
+  const [state, setState] = useState<{
+    value: T | undefined;
+    pending: boolean;
+    error?: unknown;
+  }>({ value: undefined, pending: true });
+  const run = useRequest();
+  const refresh = () =>
+    void run(
+      load,
+      () => setState((old) => ({ value: old.value, pending: true })),
+      (value) => setState({ value, pending: false }),
+      (error) =>
+        setState((old) => ({
+          value: denied(error) ? undefined : old.value,
+          error,
+          pending: false,
+        })),
+      true,
+    );
+  useInitialRead(refresh);
+  return { ...state, refresh };
+}
+
+type Slice<T> = { items: T[]; nextAfter: string | null };
+
+export type PagedCollection<T> = {
+  items: T[] | undefined;
+  nextAfter: string | null;
+  pending: boolean;
+  continuing: boolean;
+  error?: unknown;
+  failedContinuation: boolean;
+  generation: number;
+  more: () => void;
+  retry: () => void;
+  refresh: () => void;
+};
+
+export function useAtlasPage<T>(
+  load: (after: string | null) => Promise<Slice<T>>,
+  keyOf: (item: T) => string,
+): PagedCollection<T> {
+  const [state, setState] = useState<
+    Omit<PagedCollection<T>, "more" | "retry" | "refresh">
+  >({
+    items: undefined,
+    nextAfter: null,
+    pending: true,
+    continuing: false,
+    failedContinuation: false,
+    generation: 0,
+  });
+  const run = useRequest();
+  function read(after: string | null) {
+    void run(
+      async () => {
+        const page = await load(after);
+        if (after !== null && after === page.nextAfter)
+          throw new Error("Continuation did not advance");
+        return page;
+      },
+      () =>
+        setState((old) => ({
+          ...old,
+          pending: true,
+          continuing: after !== null,
+          error: undefined,
+        })),
+      ({ items, nextAfter }) =>
+        setState((old) => {
+          const combined = after !== null ? (old.items?.slice() ?? []) : [];
+          const seen = new Set(combined.map(keyOf));
+          for (const item of items) {
+            const key = keyOf(item);
+            if (!seen.has(key)) {
+              seen.add(key);
+              combined.push(item);
+            }
+          }
+          return {
+            items: combined,
+            nextAfter,
+            pending: false,
+            continuing: false,
+            failedContinuation: false,
+            generation: old.generation + (after === null ? 1 : 0),
+          };
+        }),
+      (error) =>
+        setState((old) => ({
+          ...old,
+          ...(denied(error) ? { items: undefined, nextAfter: null } : {}),
+          pending: false,
+          continuing: false,
+          error,
+          failedContinuation: after !== null && !denied(error),
+        })),
+      after === null,
+    );
+  }
+  useInitialRead(() => read(null));
+  return {
+    ...state,
+    more: () => {
+      if (state.nextAfter !== null) read(state.nextAfter);
+    },
+    retry: () => read(state.failedContinuation ? state.nextAfter : null),
+    refresh: () => read(null),
+  };
+}
+
+type NeighborsByKind = {
+  [Page in GraphNeighborPage as Page["kind"]]: Page["items"][number];
+};
+export type AtlasNeighbor<K extends GraphNeighborKind> = NeighborsByKind[K];
+
+export function useNeighbors<K extends GraphNeighborKind>(
+  id: string,
+  kind: K,
+  keyOf: (item: AtlasNeighbor<K>) => string,
+) {
+  return useAtlasPage<AtlasNeighbor<K>>(async (after) => {
+    const page = await graphApi.neighbors(kind, id, {
+      after,
+      limit: ATLAS_PAGE_SIZE,
+    });
+    if (page.kind !== kind || page.items.length > ATLAS_PAGE_SIZE) {
+      throw new Error("Unexpected relationship page");
+    }
+    return {
+      items: page.items as AtlasNeighbor<K>[],
+      nextAfter: page.nextAfter,
+    };
+  }, keyOf);
+}

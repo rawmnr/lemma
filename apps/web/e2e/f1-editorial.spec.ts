@@ -20,6 +20,18 @@ const RUN = "70000000-0000-4000-8000-000000000001";
 const DOMAIN = "80000000-0000-4000-8000-000000000001";
 const CONCEPT = "80000000-0000-4000-8000-000000000002";
 const STAMP = "2026-12-10T10:00:00.000Z";
+const GRAPH_FIELDS = {
+  lifecycle: "active",
+  createdAt: STAMP,
+  updatedAt: STAMP,
+};
+const ROME = {
+  ...GRAPH_FIELDS,
+  id: DOMAIN,
+  parentId: null,
+  name: "Ancient Rome",
+  description: "History and literature",
+};
 const QUESTION = "How does 季語 work in haiku?";
 const EARLIEST = "Why compare a poem and a painting?";
 const LATEST = "余白はどのように読めますか。";
@@ -185,13 +197,11 @@ async function installApi(context: BrowserContext) {
                 onboarding === "not_started"
                   ? []
                   : [
+                      ROME,
                       {
-                        id: DOMAIN,
-                        name: "Ancient Rome",
-                        description: "History and literature",
-                      },
-                      {
+                        ...GRAPH_FIELDS,
                         id: B,
+                        parentId: null,
                         name: "日本語",
                         description: "Language and poetry",
                       },
@@ -199,6 +209,48 @@ async function installApi(context: BrowserContext) {
               nextAfter: null,
             },
           });
+    if (path === `/api/graph/domains/${DOMAIN}`) {
+      return route.fulfill({
+        json: {
+          domain: ROME,
+          parent: null,
+          children: [],
+          childrenTruncated: false,
+          concepts: [],
+          conceptsTruncated: false,
+        },
+      });
+    }
+    if (path === `/api/graph/concepts/${CONCEPT}`) {
+      return route.fulfill({
+        json: {
+          concept: {
+            ...GRAPH_FIELDS,
+            id: CONCEPT,
+            name: "Rhetoric",
+            definition: "The art of persuasion.",
+            aliases: [],
+          },
+          domains: [],
+          domainsTruncated: false,
+          skills: [],
+          skillsTruncated: false,
+          associations: [],
+          associationsTruncated: false,
+        },
+      });
+    }
+    if (path === "/api/graph/membership") {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: {
+          kind: "domain_concept",
+          exists:
+            query.get("domainId") === DOMAIN &&
+            query.get("conceptId") === CONCEPT,
+        },
+      });
+    }
     return route.fulfill({ status: 404, json: { error: "NOT_FOUND" } });
   });
   return {
@@ -1138,6 +1190,11 @@ test("hash routes preserve direct context and browser history without interpreti
   );
   await page.reload();
   await expect(page).toHaveURL(new RegExp(`domain=${DOMAIN}$`));
+  await expect(
+    page
+      .getByRole("navigation", { name: "Breadcrumb" })
+      .getByRole("link", { name: "Ancient Rome" }),
+  ).toBeVisible();
   await page.goto(`/#/atlas/concepts/${CONCEPT}?domain=%E0%A4%A`);
   await expect(page).toHaveURL(new RegExp(`${CONCEPT}$`));
   await page.goBack();

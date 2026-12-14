@@ -145,9 +145,20 @@ export function navigate(path: string): void {
  * optional context, or canonicalizes a nonsemantic redirect. Never pushes. */
 export function replaceRoute(path: string): void {
   const target = path.startsWith("#") ? path : `#${path}`;
-  const normalized = parseRouteHash(target).normalizedHash;
+  const next = parseRouteHash(target);
+  const normalized = next.normalizedHash;
   if (window.location.hash === normalized) return;
+  syncVisit();
+  const prior = routeForCurrentHash().canonical;
   window.history.replaceState(null, "", normalized);
+  // Dropping unverified crumbs keeps the same canonical visit and reads.
+  if (
+    prior &&
+    prior.section === next.canonical?.section &&
+    prior.id === next.canonical.id
+  ) {
+    observedHash = normalized;
+  }
   currentHash = normalized;
   currentRoute = parseRouteHash(normalized);
   for (const listener of listeners) listener();
@@ -191,7 +202,7 @@ function onHashChange(): void {
   // or a meaningless query never adds a history entry.
   if (window.location.hash !== route.normalizedHash) {
     window.history.replaceState(null, "", route.normalizedHash);
-    currentHash = window.location.hash;
+    observedHash = currentHash = window.location.hash;
   }
   for (const listener of listeners) listener();
 }

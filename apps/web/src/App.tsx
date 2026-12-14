@@ -12,6 +12,7 @@ import { DocumentPage } from "./pages/DocumentPage";
 import { AdminPanel } from "./pages/AdminPanel";
 import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasPage } from "./pages/AtlasPage";
+import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
 import { MemoryPage } from "./pages/MemoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { replaceRoute, useRoute } from "./router";
@@ -230,19 +231,7 @@ export function App() {
     ) : offlineOnly ? (
       <UnavailableNotice title="Atlas" />
     ) : (
-      <div className="editorial-page">
-        {route.canonical && (
-          <Breadcrumb
-            parent={{ href: "#/atlas", label: "Atlas" }}
-            current={
-              { domains: "Domain", concepts: "Concept", skills: "Skill" }[
-                route.canonical.section
-              ]
-            }
-          />
-        )}
-        <AtlasPage />
-      </div>
+      <AtlasPage />
     );
   } else if (first === "memory") {
     page = offlineOnly ? (
@@ -298,7 +287,9 @@ export function App() {
       key={`${me.id}:${sessionEpoch}`}
       sessionEpoch={sessionEpoch}
     >
-      <Shell>{page}</Shell>
+      <AtlasCorrectionSession>
+        <Shell>{page}</Shell>
+      </AtlasCorrectionSession>
     </LearningSessionProvider>
   );
 }
