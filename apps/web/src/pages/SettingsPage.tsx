@@ -12,7 +12,6 @@ export function SettingsPage() {
   return (
     <div className="editorial-page">
       <div className="intro">
-        <div className="kicker">Your workspace</div>
         <h1 className="editorial-title">Settings</h1>
         <p className="lede">
           Manage what the agent knows about you and how it teaches.
@@ -23,11 +22,11 @@ export function SettingsPage() {
           <h2>Personal memory</h2>
           <a className="row-link editorial-row" href="#/memory">
             <strong>About me</strong>
-            <small>USER.md · Interests, background, and preferences</small>
+            <small>Interests, background, and preferences</small>
           </a>
           <a className="row-link editorial-row" href="#/memory/teaching-style">
             <strong>Teaching style</strong>
-            <small>SOUL.md · Tone, depth, and feedback</small>
+            <small>Tone, depth, and feedback</small>
           </a>
         </section>
 

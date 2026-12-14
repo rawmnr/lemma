@@ -1,3 +1,4 @@
+import { globalConversationTurnSchema } from "@lemma/contracts";
 import type {
   AccountCreateInput,
   AskInteraction,
@@ -226,6 +227,11 @@ export const askApi = {
       method: "POST",
       body: JSON.stringify(body),
       signal: signal ?? null,
+    }).then((value) => {
+      const parsed = globalConversationTurnSchema.safeParse(value);
+      if (!parsed.success)
+        throw new Error("The admission response could not be verified.");
+      return parsed.data;
     }),
   interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(

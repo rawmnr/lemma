@@ -584,6 +584,170 @@ test("logout during admission drops the old result even after same-account sign-
   expect(api.asks).toHaveLength(1);
 });
 
+test("review R1: admission converges on the second visit to the same conversation", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  const admission = hold();
+  api.admit(async (route, body) => {
+    await admission.until;
+    await accepted(route, body);
+  });
+  await page.goto(`/#/agent/${A}`);
+  await input(page).fill(QUESTION);
+  await page.getByTestId("turn-submit").click();
+  await expect.poll(() => api.asks.length).toBe(1);
+  await page.goto(`/#/agent/${B}`);
+  await expect(input(page)).toHaveValue("");
+  await page.goto(`/#/agent/${A}`);
+  await expect(page.getByTestId("local-submission")).toContainText("Sending");
+  await expect(page.getByText(/^Say hello/)).toBeVisible();
+  admission.release();
+  await expect(page.getByTestId("turn-pending")).toContainText(QUESTION);
+  await expect
+    .poll(() => api.reads.filter((path) => path === `/api/runs/${RUN}`))
+    .not.toHaveLength(0);
+  api.turns([committedTurn(1, QUESTION)]);
+  api.status("succeeded");
+  await expect(page.getByTestId("turn-answer")).toHaveText(REPLY);
+  await expect(page.getByTestId("turn-question")).toHaveCount(1);
+  expect(api.asks).toHaveLength(1);
+});
+
+for (const stage of ["creation", "admission", "polling"] as const) {
+  for (const revoked of [false, true]) {
+    test(`review R2: ${stage} 401 waits for ${revoked ? "confirmed revocation" : "same identity"}`, async ({
+      page,
+      context,
+    }) => {
+      const api = await installApi(context);
+      const verifyStarted = hold();
+      const verification = hold();
+      api.history([conversation()]);
+      const unauthorized = (route: Route) =>
+        route.fulfill({ status: 401, json: { error: "UNAUTHENTICATED" } });
+      if (stage === "creation") api.create(unauthorized);
+      if (stage === "admission")
+        api.admit((route, body, n) =>
+          n === 1 ? unauthorized(route) : accepted(route, body, 200),
+        );
+      if (stage === "polling")
+        await context.route(`**/api/runs/${RUN}`, unauthorized, { times: 1 });
+      await page.goto(stage === "polling" ? `/#/agent/${A}` : "/");
+      const send =
+        stage === "polling" ? page.getByTestId("turn-submit") : homeSend(page);
+      await input(page).fill(QUESTION);
+      await context.route(
+        "**/api/me",
+        async (route) => {
+          verifyStarted.release();
+          await verification.until;
+          if (revoked) await unauthorized(route);
+          else await route.fallback();
+        },
+        { times: 1 },
+      );
+      await send.click();
+      await verifyStarted.until;
+      try {
+        await expect(
+          page.getByRole("navigation", { name: "Primary" }),
+        ).toBeVisible({ timeout: 1_500 });
+        if (stage === "polling") {
+          await expect(page.getByTestId("turn-pending")).toContainText(
+            QUESTION,
+          );
+          await input(page).fill(LATEST);
+        } else {
+          await expect(input(page)).toHaveValue(QUESTION);
+        }
+        await expect(send).toBeDisabled();
+      } finally {
+        verification.release();
+      }
+
+      if (revoked) {
+        await expect(
+          page.getByRole("button", { name: "Sign in" }),
+        ).toBeVisible();
+        await page.getByLabel("Email").fill("learner-a@lemma.test");
+        await page.getByLabel("Password").fill("disposable-test-password");
+        await page.getByRole("button", { name: "Sign in" }).click();
+        await expect(input(page)).toHaveValue("");
+        await expect(page.getByTestId("local-submission")).toHaveCount(0);
+        await expect(page.getByTestId("turn-pending")).toHaveCount(0);
+        expect(api.asks).toHaveLength(stage === "creation" ? 0 : 1);
+      } else if (stage === "creation") {
+        await expect(page.getByText(/creation is unconfirmed/)).toBeVisible();
+        await page
+          .getByRole("button", { name: /^Learning conversation Updated/ })
+          .click();
+        await expect(input(page)).toHaveValue(QUESTION);
+        await send.click();
+        await expect(page.getByTestId("turn-pending")).toContainText(QUESTION);
+        expect(api.creates()).toBe(1);
+        expect(api.asks).toHaveLength(1);
+      } else if (stage === "admission") {
+        await expect(send).toHaveText("Retry send");
+        await send.click();
+        await expect(page.getByTestId("turn-pending")).toContainText(QUESTION);
+        expect(api.creates()).toBe(1);
+        expect(api.asks).toHaveLength(2);
+        expect(api.asks[1]).toEqual(api.asks[0]);
+      } else {
+        api.turns([committedTurn(1, QUESTION)]);
+        api.status("succeeded");
+        await expect(page.getByTestId("turn-answer")).toHaveText(REPLY);
+        await expect(input(page)).toHaveValue(LATEST);
+        await expect(send).toBeEnabled();
+        expect(api.asks).toHaveLength(1);
+      }
+    });
+  }
+}
+
+test("review R3: Home and Agent share one frozen submission across delayed retry", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  const retry = hold();
+  api.history([conversation()]);
+  api.admit(async (route, body, n) => {
+    if (n === 1) return route.abort("failed");
+    await retry.until;
+    await accepted(route, body, 200);
+  });
+  await page.goto("/");
+  await input(page).fill(QUESTION);
+  await homeSend(page).click();
+  await expect(page.getByText(/admission is unconfirmed/)).toBeVisible();
+  await page
+    .getByRole("link", { name: /^Learning conversation Updated/ })
+    .first()
+    .click();
+  await expect(input(page)).toHaveValue(QUESTION, { timeout: 1_500 });
+  await page.getByRole("button", { name: "Retry send" }).click();
+  await expect.poll(() => api.asks.length).toBe(2);
+  expect(api.asks[1]).toEqual(api.asks[0]);
+  await page.getByRole("link", { name: "Home", exact: true }).click();
+  await expect(input(page)).toHaveValue(QUESTION);
+  await expect(homeSend(page)).toBeDisabled();
+  await homeSend(page).evaluate((button) => {
+    (button as HTMLButtonElement).form?.requestSubmit();
+  });
+  retry.release();
+  await expect(input(page)).toHaveValue("");
+  await expect(page).toHaveURL(/#\/$/);
+  await page
+    .getByRole("link", { name: /^Learning conversation Updated/ })
+    .click();
+  await expect(page.getByTestId("turn-pending")).toContainText(QUESTION);
+  expect(api.creates()).toBe(1);
+  expect(api.asks).toHaveLength(2);
+});
+
 test("Agent retries the original key across primary destinations and cancels only the admitted run", async ({
   page,
   context,
@@ -625,6 +789,69 @@ test("Agent retries the original key across primary destinations and cancels onl
   await expect(page.getByTestId("turn-status")).toContainText("Cancelled");
   await expect(page.getByTestId("turn-answer")).toHaveCount(0);
   await capture(page, "agent-cancelled-boox");
+});
+
+test("review R4: an authoritative active run blocks new Send but not editing", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  api.turns([
+    { ...committedTurn(1, EARLIEST), answer: null, status: "running" },
+  ]);
+  await page.goto(`/#/agent/${A}`);
+  await expect(page.getByTestId("turn-pending")).toContainText(EARLIEST);
+  await input(page).fill(QUESTION);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await expect(send).toBeDisabled();
+  await input(page).press("Control+Enter");
+  await expect(input(page)).toHaveValue(QUESTION);
+  api.turns([committedTurn(1, EARLIEST)]);
+  api.status("succeeded");
+  await expect(send).toBeEnabled();
+  expect(api.asks).toEqual([]);
+  await send.click();
+  await expect.poll(() => api.asks.length).toBe(1);
+  expect(api.asks[0]).toMatchObject({ question: QUESTION, conversationId: A });
+});
+
+test("review R5/R6: New conversation refreshes open history once on confirmed creation", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  api.history([conversation(B)]);
+  api.create(async (route) => {
+    api.history([conversation(), conversation(B)]);
+    await route.fulfill({ status: 201, json: conversation() });
+  });
+  await page.goto(`/#/agent/${B}`);
+  await expect(input(page)).toBeVisible();
+  const history = page.getByTestId("conversation-history");
+  await page.getByRole("button", { name: "Conversation history" }).click();
+  await expect(history.getByRole("link")).toHaveCount(1);
+  const before = api.reads.length;
+  const newConversation = page.getByRole("link", { name: "New conversation" });
+  await newConversation.focus();
+  await newConversation.press("Enter");
+  await expect(page).toHaveURL(/#\/agent$/);
+  expect(api.creates()).toBe(0);
+  await input(page).fill(QUESTION);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`#/agent/${A}$`));
+  await expect(history.getByRole("link")).toHaveCount(2);
+  await expect(history.locator("[aria-current=page]")).toHaveAttribute(
+    "href",
+    `#/agent/${A}`,
+  );
+  const newReads = api.reads.slice(before);
+  expect(
+    newReads.filter((path) => path === "/api/ask/conversations"),
+  ).toHaveLength(1);
+  expect(
+    newReads.filter((path) => path.startsWith("/api/ask/conversations/")),
+  ).toEqual([`/api/ask/conversations/${A}`]);
+  expect(newReads).not.toContain("/api/onboarding");
 });
 
 for (const profile of [
@@ -756,17 +983,24 @@ test("short and narrow viewports retain transcript endpoints and a bounded named
     page.getByRole("link", { name: /^Learning conversation Updated/ }).first(),
   ).not.toBeVisible();
   expect((await input(page).boundingBox())!.width).toBe(closedWidth);
-  await input(page).fill(Array.from({ length: 24 }, () => QUESTION).join("\n"));
+  const draft = Array.from({ length: 24 }, () => QUESTION).join("\n");
+  await input(page).fill(draft);
   await input(page).focus();
   await page.keyboard.press("Tab");
   const send = page.getByTestId("turn-submit");
   await expect(send).toBeFocused();
   await expect(send).toBeInViewport();
+  await page.keyboard.press("End");
+  await inViewport(page, page.locator(".learning-composer"));
+  await inViewport(page, input(page));
+  await inViewport(page, send);
   const layout = await input(page).evaluate((element) => ({
     client: element.clientHeight,
     content: element.scrollHeight,
-    bottom: element.getBoundingClientRect().bottom,
+    position: getComputedStyle(element.closest("form")!).position,
   }));
+  expect(layout.position).toBe("static");
+  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
   expect(layout.client).toBeLessThanOrEqual(192);
   expect(layout.content).toBeGreaterThan(layout.client);
   expect(
@@ -781,6 +1015,12 @@ test("short and narrow viewports retain transcript endpoints and a bounded named
   );
   expect(api.asks).toEqual([]);
   await capture(page, "agent-composer-narrow");
+  await page.setViewportSize({ width: 992, height: 510 });
+  await send.focus();
+  await send.press("Enter");
+  await expect
+    .poll(() => api.asks)
+    .toMatchObject([{ conversationId: A, question: draft }]);
 });
 
 test("hash routes preserve direct context and browser history without interpreting encoded separators", async ({

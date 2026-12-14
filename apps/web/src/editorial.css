@@ -108,9 +108,9 @@ body {
   flex-wrap: wrap;
 }
 
-.shell .mast-actions .nav-user {
+.shell .mast-account {
   color: var(--ink-muted);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .shell .mast-actions a.mast-link {
@@ -372,16 +372,6 @@ a.row-link.editorial-row .row-main > span:first-child {
   min-width: 0;
 }
 
-/* ── Shell footer ───────────────────────────────────────────────────────── */
-
-.shell > footer {
-  min-height: 48px;
-  font: 13px var(--type-reading);
-  letter-spacing: 0.04em;
-  border-top-color: var(--line);
-  color: var(--ink-muted);
-}
-
 @media (max-width: 850px) {
   .shell .top {
     gap: 6px;
@@ -396,8 +386,7 @@ a.row-link.editorial-row .row-main > span:first-child {
 
 /* ── Android reader shell (WebView UA token LEMMAApp/) ────────────────────
  * The mast replaces the retired header: it stays visible so
- * Library and sign-out remain reachable from a cold offline launch at "/".
- * The footer stays hidden as before. */
+ * Library and sign-out remain reachable from a cold offline launch at "/". */
 html[data-lemma-shell="android"] .shell .mast {
   display: block;
   border-bottom-color: var(--line);

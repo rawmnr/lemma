@@ -44,7 +44,14 @@ const OFFLINE_PRIVATE_PAGES: Record<string, true> = {
 };
 
 function Shell({ children }: { children: ReactNode }) {
-  const { me, workspaceOffline: offline, sessionError, signOut } = useAuth();
+  const {
+    me,
+    workspaceOffline: offline,
+    sessionError,
+    verifyingIdentity,
+    verifySession,
+    signOut,
+  } = useAuth();
   const { segments } = useRoute();
   if (!me) return null;
   const first = segments[0];
@@ -87,9 +94,7 @@ function Shell({ children }: { children: ReactNode }) {
                 Offline
               </span>
             )}
-            <span className="nav-user">
-              {me.name} · {me.role}
-            </span>
+            <span className="mast-account">{me.name}</span>
             <a className="mast-link" href="#/settings">
               Settings
             </a>
@@ -101,12 +106,16 @@ function Shell({ children }: { children: ReactNode }) {
       </header>
       <div className="content">
         <ErrorBox message={sessionError} />
+        {verifyingIdentity &&
+          (sessionError ? (
+            <button type="button" className="secondary" onClick={verifySession}>
+              Retry session check
+            </button>
+          ) : (
+            <p role="status">Checking your session…</p>
+          ))}
         {children}
       </div>
-      <footer>
-        <span>Private by design.</span>
-        <span>Built for careful learning.</span>
-      </footer>
     </main>
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   OnboardingState,
   RunStatus,
@@ -17,11 +17,7 @@ import { formatDate } from "../format";
 import { getRouteVisit, navigate, useRoute } from "../router";
 import { Card, EmptyState, ErrorBox } from "../ui";
 import { Composer } from "../Composer";
-import {
-  NewLearningComposer,
-  useAdmittedFirstTurn,
-  useAgentTurnWorkspace,
-} from "../learningSession";
+import { NewLearningComposer, useAgentTurnWorkspace } from "../learningSession";
 import "../agent.css";
 
 const POLL_INTERVAL_MS = 1500;
@@ -48,9 +44,8 @@ interface DisplayTurn {
  * chronological transcript whose statuses and actions sit with the matching
  * learner message, plus a collapsible conversation history that releases all
  * width when closed. Optional onboarding stays available and every existing
- * onboard action is preserved. Submission identity, drafts and admission
- * fencing are unchanged from E and keyed per conversation, surviving route
- * changes; only view state is fenced by the current route visit.
+ * onboard action is preserved. Admission and drafts belong to the shared
+ * conversation workspace; navigation effects belong to a route visit.
  */
 export function AgentPage({
   conversationId,
@@ -64,20 +59,13 @@ export function AgentPage({
   );
   const detail =
     loadedDetail?.conversation.id === conversationId ? loadedDetail : null;
-  const { workspace, isLive, onUnauthorized } = useAgentTurnWorkspace();
-  const question = conversationId
-    ? (workspace.drafts.get(conversationId) ?? "")
-    : "";
-  const unresolved = conversationId
-    ? workspace.submissions.get(conversationId)
-    : undefined;
-  const admitting =
-    conversationId !== null && workspace.admitting.has(conversationId);
-  /** The just-admitted turn, shown immediately until detail carries it. */
-  const [pendingTurn, setPendingTurn] = useState<{
-    runId: string;
-    question: string;
-  } | null>(null);
+  const { workspace, paused } = useAgentTurnWorkspace();
+  const work = conversationId ? workspace.get(conversationId) : undefined;
+  const question = work?.draft ?? "";
+  const unresolved = work?.submission;
+  const admitting = !!work?.admitting;
+  const observed = work?.observed;
+  const historyVersion = workspace.historyVersion();
   const [pollFailures, setPollFailures] = useState(0);
   const [pollTick, setPollTick] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -86,11 +74,6 @@ export function AgentPage({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [detailRetry, setDetailRetry] = useState(0);
   const [listRetry, setListRetry] = useState(0);
-  const [observed, setObserved] = useState<{
-    runId: string;
-    status: RunStatus;
-    errorCode: string | null;
-  }>();
   const [statusError, setStatusError] = useState<{
     runId: string;
     action: "cancel" | "detail";
@@ -107,88 +90,79 @@ export function AgentPage({
   const routeIdRef = useRef<string | null>(conversationId);
   routeIdRef.current = conversationId;
 
-  const refreshConversations = useCallback(async () => {
-    const list = await askApi.globalConversations();
-    setConversations(list);
-    return list;
-  }, []);
+  const detailVersion = useRef(0);
 
   // R6 + route visit: a detail read applies view state only while still on the
   // conversation and the route visit that started it.
   const refreshDetail = useCallback(
     async (id: string) => {
       const visit = getRouteVisit();
+      const version = ++detailVersion.current;
       const value = await askApi.conversationDetail(id);
       if (
-        isLive?.() === false ||
+        !workspace.isLive() ||
         routeIdRef.current !== id ||
-        getRouteVisit() !== visit
+        getRouteVisit() !== visit ||
+        detailVersion.current !== version
       )
-        return;
+        return false;
+      workspace.reconcile(value);
       setDetail(value);
+      return true;
     },
-    [isLive],
+    [workspace],
   );
 
-  // R6: switching the route conversation resets all route-scoped view state and
-  // restores that conversation's own draft. R2b: the unresolved submission of
-  // the conversation being left is deliberately kept, so returning and
-  // retrying reuses its idempotency key.
   useEffect(() => {
     setDetail(null);
-    setPendingTurn(null);
     setError("");
     setPollFailures(0);
     setAbandonConfirm(null);
-    setObserved(undefined);
     setStatusError(undefined);
     if (!conversationId) return;
-    let cancelled = false;
     const visit = getRouteVisit();
-    askApi
-      .conversationDetail(conversationId)
+    void refreshDetail(conversationId).catch((err: unknown) => {
+      if (workspace.isLive() && getRouteVisit() === visit)
+        setError(
+          err instanceof Error ? err.message : "Failed to load conversation",
+        );
+    });
+    return () => {
+      detailVersion.current++;
+    };
+  }, [conversationId, detailRetry, refreshDetail, workspace]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void onboardingApi
+      .get()
       .then((value) => {
-        if (
-          !cancelled &&
-          routeIdRef.current === conversationId &&
-          getRouteVisit() === visit
-        )
-          setDetail(value);
+        if (!cancelled && workspace.isLive()) setState(value);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadError("");
+    void askApi
+      .globalConversations()
+      .then((list) => {
+        if (!cancelled && workspace.isLive()) setConversations(list);
       })
       .catch((err: unknown) => {
-        if (
-          !cancelled &&
-          routeIdRef.current === conversationId &&
-          getRouteVisit() === visit
-        )
-          setError(
-            err instanceof Error ? err.message : "Failed to load conversation",
+        if (!cancelled && workspace.isLive())
+          setLoadError(
+            err instanceof Error ? err.message : "Failed to load conversations",
           );
       });
     return () => {
       cancelled = true;
     };
-  }, [conversationId, detailRetry, isLive]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoadError("");
-    onboardingApi
-      .get()
-      .then((s) => {
-        if (!cancelled) setState(s);
-      })
-      .catch(() => undefined);
-    refreshConversations().catch((err: unknown) => {
-      if (!cancelled)
-        setLoadError(
-          err instanceof Error ? err.message : "Failed to load conversations",
-        );
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshConversations, listRetry]);
+  }, [historyVersion, listRetry, workspace]);
 
   useEffect(() => {
     const layout = newConversationLayout.current;
@@ -202,59 +176,57 @@ export function AgentPage({
     return () => viewport.removeEventListener("resize", resize);
   }, [conversationId]);
 
-  // The just-admitted first turn (from a NewLearningComposer send) is shown
-  // immediately while the authoritative detail loads; never its model answer.
-  const admittedFirstTurn = useAdmittedFirstTurn(conversationId);
+  // Receipts are scoped to this conversation, not the visit that sent them.
+  // Detail acknowledges receipts by run ID and remains the only answer source.
+  const turns: DisplayTurn[] = [];
+  for (const t of detail?.turns ?? []) {
+    const receipt = work?.receipts.get(t.runId);
+    const latest = isTerminal(t.status)
+      ? t
+      : receipt && isTerminal(receipt.status)
+        ? receipt
+        : observed?.runId === t.runId
+          ? observed
+          : (receipt ?? t);
+    turns.push({
+      key: t.runId,
+      runId: t.runId,
+      question: t.question,
+      answer: t.status === "succeeded" ? (t.answer?.text ?? null) : null,
+      status: latest.status,
+      errorCode: latest.errorCode,
+    });
+  }
+  let terminalReceipt: string | undefined;
+  for (const receipt of work?.receipts.values() ?? []) {
+    if (
+      detail &&
+      isTerminal(receipt.status) &&
+      receipt.runId !== observed?.runId
+    )
+      terminalReceipt = receipt.runId;
+    if (!turns.some((turn) => turn.runId === receipt.runId))
+      turns.push({ ...receipt, key: receipt.runId, answer: null });
+  }
 
-  const turns = useMemo<DisplayTurn[]>(() => {
-    const out: DisplayTurn[] = [];
-    const seen = new Set<string>();
-    for (const t of detail?.turns ?? []) {
-      const latest =
-        observed?.runId === t.runId && !isTerminal(t.status) ? observed : t;
-      out.push({
-        key: t.runId,
-        runId: t.runId,
-        question: t.question,
-        answer: t.status === "succeeded" ? (t.answer?.text ?? null) : null,
-        status: latest.status,
-        errorCode: latest.errorCode,
-      });
-      seen.add(t.runId);
-    }
-    if (admittedFirstTurn && !seen.has(admittedFirstTurn.id)) {
-      const latest =
-        observed?.runId === admittedFirstTurn.id ? observed : admittedFirstTurn;
-      out.push({
-        key: admittedFirstTurn.id,
-        runId: admittedFirstTurn.id,
-        question: admittedFirstTurn.question,
-        answer: null,
-        status: latest.status,
-        errorCode: latest.errorCode,
-      });
-      seen.add(admittedFirstTurn.id);
-    }
-    if (pendingTurn && !seen.has(pendingTurn.runId)) {
-      const latest =
-        observed?.runId === pendingTurn.runId ? observed : undefined;
-      out.push({
-        key: pendingTurn.runId,
-        runId: pendingTurn.runId,
-        question: pendingTurn.question,
-        answer: null,
-        status: latest?.status ?? "queued",
-        errorCode: latest?.errorCode ?? null,
-      });
-    }
-    return out;
-  }, [detail, admittedFirstTurn, pendingTurn, observed]);
+  // A replay can already be terminal, so polling won't reconcile its receipt.
+  useEffect(() => {
+    const runId = terminalReceipt;
+    if (!conversationId || !runId) return;
+    const visit = getRouteVisit();
+    void refreshDetail(conversationId).catch(() => {
+      if (workspace.isLive() && getRouteVisit() === visit)
+        setStatusError({ runId, action: "detail" });
+    });
+  }, [conversationId, terminalReceipt, refreshDetail, workspace]);
 
   // Bounded polling of the in-flight turn until it reaches a terminal state.
-  const watchId =
-    turns.find((t) => t.runId && !isTerminal(t.status))?.runId ?? null;
+  const watchId = work?.activeRunId ?? null;
   useEffect(() => {
-    if (!watchId) return;
+    setPollFailures(0);
+  }, [watchId]);
+  useEffect(() => {
+    if (!conversationId || !watchId || paused) return;
     if (pollFailures >= MAX_CONSECUTIVE_POLL_ERRORS) return;
     let cancelled = false;
     const visit = getRouteVisit();
@@ -266,14 +238,14 @@ export function AgentPage({
           // R6: ignore results that landed after the route conversation changed.
           if (
             cancelled ||
-            isLive?.() === false ||
+            !workspace.isLive() ||
             cancellationAtRead !== cancellationVersion.current ||
             routeIdRef.current !== conversationId ||
             getRouteVisit() !== visit
           )
             return;
           setPollFailures(0);
-          setObserved({
+          workspace.observe(conversationId, {
             runId: watchId,
             status: run.status,
             errorCode: run.errorCode ?? null,
@@ -282,7 +254,7 @@ export function AgentPage({
             setPollTick((t) => t + 1);
           } else if (conversationId) {
             void refreshDetail(conversationId).catch(() => {
-              if (isLive?.() !== false && getRouteVisit() === visit)
+              if (workspace.isLive() && getRouteVisit() === visit)
                 setStatusError({ runId: watchId, action: "detail" });
             });
           }
@@ -290,14 +262,14 @@ export function AgentPage({
         .catch((failure: unknown) => {
           if (
             cancelled ||
-            isLive?.() === false ||
+            !workspace.isLive() ||
             routeIdRef.current !== conversationId ||
             getRouteVisit() !== visit
           )
             return;
           if (failure instanceof ApiError && failure.status === 401)
-            onUnauthorized?.();
-          else setPollFailures((f) => f + 1);
+            workspace.onUnauthorized();
+          setPollFailures((f) => f + 1);
         });
     }, POLL_INTERVAL_MS);
     return () => {
@@ -310,17 +282,17 @@ export function AgentPage({
     pollTick,
     conversationId,
     refreshDetail,
-    isLive,
-    onUnauthorized,
+    workspace,
+    paused,
   ]);
 
   async function changeOnboarding(
     action: "start" | "skip" | "complete" | "restart",
   ) {
-    if (onboardingLatch.current || isLive?.() === false) return;
+    if (onboardingLatch.current || !workspace.canMutate()) return;
     onboardingLatch.current = true;
     const visit = getRouteVisit();
-    const visible = () => isLive?.() !== false && getRouteVisit() === visit;
+    const visible = () => workspace.isLive() && getRouteVisit() === visit;
     setBusy(true);
     setError("");
     try {
@@ -336,7 +308,8 @@ export function AgentPage({
       }
     } catch (err) {
       if (!visible()) return;
-      if (err instanceof ApiError && err.status === 401) onUnauthorized?.();
+      if (err instanceof ApiError && err.status === 401)
+        workspace.onUnauthorized();
       else
         setError(
           err instanceof Error ? err.message : `Failed to ${action} onboarding`,
@@ -347,131 +320,41 @@ export function AgentPage({
     }
   }
 
-  function changeQuestion(value: string) {
-    // The unresolved submission is NOT dropped on an edit: a retry of the
-    // original question still replays it, and an edited send first requires an
-    // explicit abandon warning before it takes a new idempotency key.
-    if (conversationId && !workspace.admitting.has(conversationId)) {
-      workspace.drafts.set(conversationId, value);
-      workspace.changed();
-    }
-  }
+  const activeIntent = detail?.conversation.intent ?? null;
+  const canContinue = detail?.conversation.state === "active";
+  const retrying =
+    unresolved?.failure !== undefined &&
+    unresolved.question === question.trim();
+  const canSend =
+    canContinue &&
+    !paused &&
+    (!work?.activeRunId || (retrying && unresolved?.failure === "unconfirmed"));
+  const canResend =
+    canContinue && !paused && !admitting && !unresolved && !work?.activeRunId;
 
-  // R6b/R2b: the admission itself. Owned per-conversation records (draft,
-  // submission identity, admission) update even when the route has moved on;
-  // view state applies only while the route still shows this conversation on
-  // the same route visit that started the attempt.
-  async function admitTurn(
-    conversation: string,
-    trimmed: string,
-    key?: string,
+  function admitTurn(
+    text: string,
+    mode: "send" | "retry" | "replace" = "send",
   ) {
-    const intent = detail?.conversation.intent;
     if (
-      isLive?.() === false ||
-      !navigator.onLine ||
-      workspace.admitting.has(conversation) ||
-      detail?.conversation.state !== "active" ||
-      (intent !== "onboarding" && intent !== "learning")
+      !conversationId ||
+      !canContinue ||
+      busy ||
+      (activeIntent !== "learning" && activeIntent !== "onboarding")
     )
       return;
-    const submission = {
-      question: trimmed,
-      key: key ?? crypto.randomUUID(),
-      error: undefined as string | undefined,
-    };
-    workspace.admitting.add(conversation);
-    workspace.submissions.set(conversation, submission);
-    workspace.changed();
-    const visit = getRouteVisit();
-    const isVisible = () =>
-      routeIdRef.current === conversation && getRouteVisit() === visit;
-    try {
-      const turn = await askApi.submitGlobalTurn(
-        {
-          idempotencyKey: submission.key,
-          conversationId: conversation,
-          intent,
-          question: trimmed,
-        },
-        AbortSignal.timeout(30_000),
-      );
-      if (
-        !turn.id ||
-        turn.conversationId !== conversation ||
-        turn.intent !== intent ||
-        turn.question !== trimmed
-      )
-        throw new Error("The admission response could not be verified.");
-      if (isLive?.() === false) return;
-      workspace.submissions.delete(conversation);
-      if (workspace.drafts.get(conversation)?.trim() === trimmed)
-        workspace.drafts.delete(conversation);
-      if (!isVisible()) return;
-      setPendingTurn({ runId: turn.id, question: trimmed });
-      setPollFailures(0);
-      void refreshDetail(conversation).catch(() => {
-        if (isLive?.() !== false && isVisible())
-          setStatusError({ runId: turn.id, action: "detail" });
-      });
-    } catch (err) {
-      if (isLive?.() === false) return;
-      if (err instanceof ApiError && err.status === 401) onUnauthorized?.();
-      else
-        submission.error =
-          err instanceof Error
-            ? err.message
-            : "The server did not confirm the message.";
-    } finally {
-      workspace.admitting.delete(conversation);
-      if (isLive?.() !== false) workspace.changed();
-    }
+    void workspace.admit(conversationId, activeIntent, text, mode);
   }
 
-  async function submitTurn() {
-    const conversation = conversationId;
+  function submitTurn() {
+    if (!canSend || !workspace.canMutate() || admitting) return;
     const trimmed = question.trim();
-    if (conversation === null || trimmed.length === 0 || busy || admitting)
-      return;
-    const intent = detail?.conversation.intent;
-    if (intent !== "onboarding" && intent !== "learning") return;
-    if (unresolved !== undefined && unresolved.question !== trimmed) {
-      // An intentional edit of an ambiguous submission needs an explicit
-      // abandon before it becomes a new logical submission.
-      setAbandonConfirm(trimmed);
-      return;
-    }
-    const key =
-      unresolved !== undefined && unresolved.question === trimmed
-        ? unresolved.key
-        : undefined;
-    await admitTurn(conversation, trimmed, key);
-  }
-
-  async function confirmAbandon() {
-    const conversation = conversationId;
     if (
-      conversation === null ||
-      abandonConfirm === null ||
-      workspace.admitting.has(conversation)
+      unresolved?.failure === "unconfirmed" &&
+      unresolved.question !== trimmed
     )
-      return;
-    const q = abandonConfirm;
-    setAbandonConfirm(null);
-    // Explicit abandon: the original may already have been admitted; drop its
-    // identity so the edited message takes a fresh key.
-    await admitTurn(conversation, q);
-  }
-
-  // Explicit resend after a confirmed terminal failure or cancellation is a
-  // new submission in the same conversation, only if its state permits it.
-  async function resendTurn(questionText: string) {
-    const conversation = conversationId;
-    if (conversation === null || busy || admitting || unresolved) return;
-    if (detail?.conversation.state === "inconsistent") return;
-    const intent = detail?.conversation.intent;
-    if (intent !== "onboarding" && intent !== "learning") return;
-    await admitTurn(conversation, questionText);
+      setAbandonConfirm(trimmed);
+    else admitTurn(trimmed, retrying ? "retry" : "send");
   }
 
   // Confirm cancellation through the existing runs API, only for a known run;
@@ -480,12 +363,12 @@ export function AgentPage({
     if (
       !conversationId ||
       cancelLatch.current === runId ||
-      isLive?.() === false
+      !workspace.canMutate()
     )
       return;
     const visit = getRouteVisit();
     const visible = () =>
-      isLive?.() !== false &&
+      workspace.isLive() &&
       getRouteVisit() === visit &&
       routeIdRef.current === conversationId;
     cancelLatch.current = runId;
@@ -493,7 +376,7 @@ export function AgentPage({
     try {
       const run = await runsApi.cancel(runId);
       if (!visible()) return;
-      setObserved({
+      workspace.observe(conversationId, {
         runId,
         status: run.status,
         errorCode: run.errorCode ?? null,
@@ -506,8 +389,8 @@ export function AgentPage({
     } catch (failure) {
       if (!visible()) return;
       if (failure instanceof ApiError && failure.status === 401)
-        onUnauthorized?.();
-      else setStatusError({ runId, action: "cancel" });
+        workspace.onUnauthorized();
+      setStatusError({ runId, action: "cancel" });
     } finally {
       if (cancelLatch.current === runId) cancelLatch.current = null;
     }
@@ -518,32 +401,32 @@ export function AgentPage({
     state.status !== "completed" &&
     state.status !== "skipped";
 
-  const activeIntent = detail?.conversation.intent ?? null;
-  const canContinue = detail?.conversation.state === "active";
   const title = conversationId
     ? activeIntent
       ? `${INTENT_LABELS[activeIntent] ?? ""} conversation`
       : "Conversation"
     : "Agent";
-  const canResend = canContinue && !admitting && !unresolved && !watchId;
 
   return (
     <div className="agent editorial-page" data-testid="agent">
       <div className="agent-head">
-        {conversationId ? (
-          <h1 className="editorial-title">{title}</h1>
-        ) : (
-          <span>Agent</span>
-        )}
-        <button
-          className="agent-history-toggle"
-          onClick={() => setHistoryOpen((open) => !open)}
-          aria-expanded={historyOpen}
-          data-testid="history-toggle"
-        >
-          <span aria-hidden="true">{historyOpen ? "▾" : "▸"} </span>Conversation
-          history
-        </button>
+        {conversationId && <h1 className="editorial-title">{title}</h1>}
+        <div className="agent-actions">
+          {conversationId && (
+            <a className="agent-new-link" href="#/agent">
+              New conversation
+            </a>
+          )}
+          <button
+            className="agent-history-toggle"
+            onClick={() => setHistoryOpen((open) => !open)}
+            aria-expanded={historyOpen}
+            data-testid="history-toggle"
+          >
+            <span aria-hidden="true">{historyOpen ? "▾" : "▸"} </span>
+            Conversation history
+          </button>
+        </div>
       </div>
 
       <div className="agent-body">
@@ -627,7 +510,7 @@ export function AgentPage({
                 <div className="actions">
                   <button
                     onClick={() => void changeOnboarding("start")}
-                    disabled={busy}
+                    disabled={busy || paused}
                     data-testid="onboarding-start"
                   >
                     {state.status === "active"
@@ -637,7 +520,7 @@ export function AgentPage({
                   <button
                     className="secondary"
                     onClick={() => void changeOnboarding("skip")}
-                    disabled={busy}
+                    disabled={busy || paused}
                     data-testid="onboarding-skip"
                   >
                     Skip for now
@@ -646,7 +529,7 @@ export function AgentPage({
                     <button
                       className="secondary"
                       onClick={() => void changeOnboarding("complete")}
-                      disabled={busy}
+                      disabled={busy || paused}
                       data-testid="onboarding-complete"
                     >
                       Done for now
@@ -672,7 +555,7 @@ export function AgentPage({
                     <button
                       className="secondary"
                       onClick={() => void changeOnboarding("restart")}
-                      disabled={busy}
+                      disabled={busy || paused}
                       data-testid="onboarding-restart"
                     >
                       Start a fresh onboarding conversation
@@ -717,7 +600,8 @@ export function AgentPage({
                           turn={t}
                           canResend={canResend}
                           onCancel={cancelTurn}
-                          onResend={resendTurn}
+                          onResend={admitTurn}
+                          cancelDisabled={paused}
                         />
                         {watchId === t.runId &&
                           pollFailures >= MAX_CONSECUTIVE_POLL_ERRORS && (
@@ -756,12 +640,17 @@ export function AgentPage({
                             />
                             <button
                               className="secondary"
+                              disabled={
+                                paused && statusError.action === "cancel"
+                              }
                               onClick={() => {
                                 if (statusError.action === "cancel")
                                   void cancelTurn(t.runId);
                                 else
                                   void refreshDetail(conversationId)
-                                    .then(() => setStatusError(undefined))
+                                    .then((applied) => {
+                                      if (applied) setStatusError(undefined);
+                                    })
                                     .catch(() => undefined);
                               }}
                             >
@@ -778,7 +667,7 @@ export function AgentPage({
               )}
               {detail && (
                 <>
-                  {unresolved && (
+                  {unresolved && (admitting || unresolved.failure) && (
                     <div className="turn" data-testid="local-submission">
                       <p className="turn-question" id="local-question">
                         {unresolved.question}
@@ -793,18 +682,20 @@ export function AgentPage({
                         ) : (
                           <>
                             <ErrorBox
-                              message={`Message admission is unconfirmed. ${unresolved.error ?? ""}`}
+                              message={`${unresolved.failure === "rejected" ? "The message was not admitted." : "Message admission is unconfirmed."} ${unresolved.error ?? ""}`}
                             />
                             {unresolved.question !== question.trim() && (
                               <button
                                 className="secondary"
-                                disabled={busy}
+                                disabled={
+                                  busy ||
+                                  paused ||
+                                  !canContinue ||
+                                  (!!work?.activeRunId &&
+                                    unresolved.failure !== "unconfirmed")
+                                }
                                 onClick={() =>
-                                  void admitTurn(
-                                    conversationId,
-                                    unresolved.question,
-                                    unresolved.key,
-                                  )
+                                  admitTurn(unresolved.question, "retry")
                                 }
                               >
                                 Retry original message
@@ -828,7 +719,11 @@ export function AgentPage({
                       <div className="actions">
                         <button
                           data-testid="abandon-confirm"
-                          onClick={() => void confirmAbandon()}
+                          disabled={paused || admitting || !!work?.activeRunId}
+                          onClick={() => {
+                            admitTurn(abandonConfirm, "replace");
+                            if (workspace.canMutate()) setAbandonConfirm(null);
+                          }}
                         >
                           Send new turn
                         </button>
@@ -844,16 +739,12 @@ export function AgentPage({
                   )}
                   <Composer
                     value={question}
-                    onChange={changeQuestion}
-                    onSend={() => void submitTurn()}
+                    onChange={(value) => workspace.edit(conversationId, value)}
+                    onSend={submitTurn}
                     disabled={busy || admitting}
-                    sendDisabled={!canContinue}
+                    sendDisabled={!canSend}
                     label="Your message"
-                    action={
-                      unresolved?.question === question.trim() && !admitting
-                        ? "Retry send"
-                        : "Send"
-                    }
+                    action={retrying && !admitting ? "Retry send" : "Send"}
                   />
                 </>
               )}
@@ -873,7 +764,7 @@ export function AgentPage({
                   <button
                     className="secondary"
                     onClick={() => void changeOnboarding("start")}
-                    disabled={busy}
+                    disabled={busy || paused}
                     data-testid="onboarding-reopen"
                   >
                     Reopen onboarding
@@ -892,9 +783,11 @@ function TurnStatus({
   canResend,
   onCancel,
   onResend,
+  cancelDisabled,
 }: {
   turn: DisplayTurn;
   canResend: boolean;
+  cancelDisabled: boolean;
   onCancel: (runId: string) => void;
   onResend: (question: string) => void;
 }) {
@@ -990,6 +883,7 @@ function TurnStatus({
         <button
           className="small"
           onClick={() => onCancel(turn.runId)}
+          disabled={cancelDisabled}
           data-testid="turn-cancel"
         >
           Cancel turn

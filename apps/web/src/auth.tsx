@@ -71,6 +71,8 @@ interface AuthContextValue {
   /** In-memory identity of this authenticated visit, not the account ID. */
   sessionEpoch: number;
   isCurrentSession: (epoch: number) => boolean;
+  verifyingIdentity: boolean;
+  canMutateSession: (epoch: number) => boolean;
   verifySession: () => void;
   revalidateLostSession: () => void;
   /** Sign in via Better Auth email provider, then load the profile. */
@@ -89,12 +91,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const epochRef = useRef(0);
   const endingSession = useRef(false);
+  const [verifyingIdentity, setVerifyingIdentity] = useState(false);
+  const identityUnresolved = useRef(false);
+  const finishVerification = useCallback(() => {
+    identityUnresolved.current = false;
+    setVerifyingIdentity(false);
+  }, []);
   const invalidateSession = useCallback(() => {
     setSessionEpoch(++epochRef.current);
   }, []);
   const isCurrentSession = useCallback(
     (epoch: number) => !endingSession.current && epoch === epochRef.current,
     [],
+  );
+  const canMutateSession = useCallback(
+    (epoch: number) =>
+      isCurrentSession(epoch) &&
+      !identityUnresolved.current &&
+      navigator.onLine,
+    [isCurrentSession],
   );
   const meRef = useRef<Me | null>(null);
   // Monotonic sequence so a stale concurrent loadMe response can never
@@ -115,6 +130,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Explicit local logout persists until a voluntary sign-in, even if
         // the server cookie is still valid.
         setMe(null);
+        finishVerification();
         return null;
       }
       // Compare the persisted identity before replacing it: switching
@@ -131,6 +147,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setOffline(false);
       setSessionError("");
       writeLastAccount(profile);
+      finishVerification();
       return profile;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -147,10 +164,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         writeLastAccount(null);
         setMe(null);
         setSessionError("");
+        finishVerification();
         return null;
       }
       if (err instanceof ApiError && err.status === 0) {
         if (stale()) return meRef.current;
+        if (identityUnresolved.current) {
+          setSessionError("Could not verify your session.");
+          return meRef.current;
+        }
         // Network unreachable: restore the last authenticated account so
         // downloaded lessons remain readable offline — unless the user
         // explicitly logged out locally. A disconnected device cannot know
@@ -182,13 +204,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // state; the next reconnect/resume revalidates again.
       return meRef.current;
     }
-  }, [invalidateSession]);
+  }, [finishVerification, invalidateSession]);
 
   const revalidateLostSession = useCallback(() => {
-    invalidateSession();
-    setMe(null);
+    if (endingSession.current || identityUnresolved.current) return;
+    // An operation's 401 does not identify which account /api/me will report.
+    // Pause dispatch synchronously without discarding in-memory recovery data.
+    identityUnresolved.current = true;
+    setVerifyingIdentity(true);
     void loadMe();
-  }, [invalidateSession, loadMe]);
+  }, [loadMe]);
 
   useEffect(() => {
     let cancelled = false;
@@ -256,6 +281,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     endingSession.current = true;
     ++loadSeq.current;
     invalidateSession();
+    finishVerification();
     setLoading(true);
     setSessionError("");
     try {
@@ -293,7 +319,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       endingSession.current = false;
       setLoading(false);
     }
-  }, [invalidateSession]);
+  }, [finishVerification, invalidateSession]);
 
   const value = useMemo(
     () => ({
@@ -304,6 +330,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionError,
       sessionEpoch,
       isCurrentSession,
+      verifyingIdentity,
+      canMutateSession,
       verifySession,
       revalidateLostSession,
       signIn,
@@ -317,6 +345,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionError,
       sessionEpoch,
       isCurrentSession,
+      verifyingIdentity,
+      canMutateSession,
       verifySession,
       revalidateLostSession,
       signIn,

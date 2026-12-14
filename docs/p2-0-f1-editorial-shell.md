@@ -15,11 +15,27 @@
 
 A collection read returning 401 does not itself revoke the shell session. It shows a collection retry and requests revalidation; `/api/me` controls revocation and cleanup. The browser test holds `/api/me` successful while domains return 401, then recovers domains without rewriting the session. This reproduces the initial hosted onboarding test's repeated shell remount and verifies the fix without changing that test's assertions.
 
+## Maintainer review remediation (PR #47)
+
+Reviewed head: `31ee43b0b0cd0f7d599e0944c1d5dde6fe383f83`. The earlier readiness declaration is superseded; qualification of the remediated head is recorded on the PR.
+
+| Finding | Regression evidence |
+| --- | --- |
+| R1 — A → B → A | `review R1` holds admission until the second visit's empty detail has rendered. The accepted question appears once, run polling starts, and the committed reply arrives without reload. The receipt belongs to the conversation; redirects and stale detail/poll effects remain fenced by route visit. |
+| R2 — Unconfirmed 401 | Six `review R2` cases hold `/api/me` after a creation, admission or polling 401. F1 mutation dispatch is paused without dropping the workspace. Same-identity verification retains the draft and known conversation, replays the original key on explicit retry, or resumes polling. A confirmed revocation discards the workspace even on same-account sign-in. A 401 on keyless creation still requires explicit reconciliation, not a second create. The existing account-switch, logout and Home collection-401 cases remain in place. |
+| R3 — One submission authority | `review R3` loses the Home admission response, reopens the conversation in Agent and retries the identical request. Returning to Home during the delayed response cannot dispatch a second request. The accepted result clears the shared submitted draft, does not redirect Home, and appears on reopen. |
+| R4 — Active turn | `review R4` starts with an authoritative running turn. Editing works while Send and the keyboard shortcut cannot dispatch a new turn; a terminal status re-enables Send. The Agent unit test also covers this gate after a same-key replay. Server `CONVERSATION_BUSY` protection is unchanged. |
+| R5–R6 — New conversation and history | `review R5/R6` opens **New conversation** by keyboard, verifies no creation until Send, and checks for one history refresh after confirmation without per-row detail reads or remount. |
+| R7 — Keyboard viewport | `short and narrow viewports…` reaches the first and last exchanges, fits the entire composer and Send after ordinary scrolling at **992 × 510**, and sends the 24-line draft via keyboard. The textarea scrolls internally; the form remains in document flow. |
+| R8 — Chrome | Refreshed captures show the simplified mast, replies and Settings; the account name, Settings and Sign out remain accessible. The offline account-switch scenario still checks the displayed account and removal of the prior learner's downloads and resume link. |
+
+The eight blocking regression cases were added before the fixes: on the reviewed code R1 timed out waiting for the accepted turn, all six R2 cases lost the mounted navigation while verification was held, and R3 reopened Agent with an empty draft.
+
 ## Local verification
 
-- `pnpm --filter @lemma/contracts build` and `pnpm --filter @lemma/web build`: passed. Vite emitted its entry-size warning; F1 did not introduce a lazy chunk or an external dependency.
-- `pnpm --filter @lemma/web test src/AgentPage.test.tsx src/router.test.tsx src/AtlasPage.test.tsx src/MemoryPage.test.tsx src/offline.test.ts`: **65 passed**. Scoped ESLint, Prettier and `pnpm check:eol` passed.
-- Playwright **1.65.2**, built app served with Vite preview on loopback. `pnpm --filter @lemma/web test:e2e f1-editorial.spec.ts offline.spec.ts onboarding.spec.ts reader.spec.ts ask.spec.ts stt.spec.ts multimodal.spec.ts --workers=4 --timeout=35000`: **49 passed**. The production-tab fixtures use synthetic HTTP data; they are not real-provider evidence. The Windows workspace command shim used Node 24.13.0 for pnpm script subprocesses; Platform CI uses the pinned Node 24.23.0.
+- Web `tsc --noEmit` and production `vite build`: passed. Vite emitted its existing entry-size warning; no lazy chunk or external dependency was added.
+- `vitest run src/AgentPage.test.tsx src/router.test.tsx src/AtlasPage.test.tsx src/MemoryPage.test.tsx src/offline.test.ts`: **65 passed**. Scoped ESLint, Prettier and `scripts/check-eol.mjs` passed.
+- Playwright **1.65.2**, production Vite preview on loopback: `playwright test f1-editorial.spec.ts offline.spec.ts onboarding.spec.ts reader.spec.ts ask.spec.ts stt.spec.ts multimodal.spec.ts --workers=4 --timeout=35000`: **59 passed**. The Windows workspace ran the installed CLI entry points with Node 24.13.0; Platform CI pins Node 24.23.0 and pnpm 12.26.0. Synthetic HTTP fixtures are not real-provider evidence.
 
 ## Playwright captures
 
@@ -36,7 +52,7 @@ The PNGs show production rendering with synthetic Latin, Japanese and mixed-scri
 | Agent — active transcript | [BOOX target](screenshots/p2-0-f1/agent-active-boox.png) | [Desktop](screenshots/p2-0-f1/agent-active-desktop.png) |
 | Agent — admission and cancellation | [Retry](screenshots/p2-0-f1/agent-retry-boox.png), [admitted](screenshots/p2-0-f1/agent-pending-boox.png), [cancelled](screenshots/p2-0-f1/agent-cancelled-boox.png) | — |
 
-Reduced-height (992 × 510): [bounded composer and focused Send](screenshots/p2-0-f1/agent-composer-keyboard.png), [open history](screenshots/p2-0-f1/agent-history-short.png). Narrow (320 × 510): [composer and visible Send](screenshots/p2-0-f1/agent-composer-narrow.png).
+Reduced-height (992 × 510): [complete composer and focused Send after keyboard scrolling](screenshots/p2-0-f1/agent-composer-keyboard.png), [open history and New conversation](screenshots/p2-0-f1/agent-history-short.png). Narrow (320 × 510): [composer and visible Send](screenshots/p2-0-f1/agent-composer-narrow.png).
 
 ## Separate gates
 

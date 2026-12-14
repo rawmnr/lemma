@@ -280,7 +280,9 @@ test("revalidated account switch removes the previous account's downloads and re
     }),
   );
   await page.evaluate(() => dispatchEvent(new Event("online")));
-  await expect(page.getByText("Another learner · learner")).toBeVisible();
+  await expect(
+    page.getByText("Another learner", { exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("link", { name: /La conservation de l'énergie/ }),
   ).toHaveCount(0);

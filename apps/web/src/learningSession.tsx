@@ -9,13 +9,13 @@ import {
   type ReactNode,
 } from "react";
 import {
-  globalConversationTurnSchema,
   tutorConversationSchema,
   tutorConversationListSchema,
-  type GlobalConversationTurn,
+  type RunStatus,
   type TutorConversation,
+  type TutorConversationDetail,
 } from "@lemma/contracts";
-import { ApiError, askApi, onboardingApi } from "./api";
+import { ApiError, askApi, isTerminal, onboardingApi } from "./api";
 import { useAuth } from "./auth";
 import { Composer, MAX_MESSAGE_LENGTH } from "./Composer";
 import { formatDate } from "./format";
@@ -23,78 +23,245 @@ import { getRouteVisit, navigate } from "./router";
 import { ErrorBox } from "./ui";
 
 type Origin = "home" | "agent";
-type Phase =
-  | "ready"
-  | "creating"
-  | "admitting"
-  | "createRejected"
-  | "createUnconfirmed"
-  | "admitRejected"
-  | "admitUnconfirmed";
+type Intent = "learning" | "onboarding";
+type SendMode = "send" | "retry" | "replace";
+
 interface Submission {
-  draft: string;
   question: string;
   key: string;
+  failure?: "rejected" | "unconfirmed" | undefined;
+  error?: string | undefined;
 }
 interface Attempt {
   visit: number;
   stopped: boolean;
 }
-interface FirstSend {
+interface Creation {
   draft: string;
-  phase: Phase;
-  conversationId?: string | undefined;
+  phase: "ready" | "creating" | "createRejected" | "createUnconfirmed";
   submission?: Submission | undefined;
   attempt?: Attempt | undefined;
   error?: string | undefined;
 }
-const EMPTY: FirstSend = { draft: "", phase: "ready" };
+type Entry = Creation | { conversationId: string };
+const EMPTY: Creation = { draft: "", phase: "ready" };
 const REQUEST_DEADLINE_MS = 30_000;
 
-interface ActiveSubmission {
-  question: string;
-  key: string;
-  error?: string | undefined;
+interface RunObservation {
+  runId: string;
+  status: RunStatus;
+  errorCode: string | null;
 }
+interface ConversationWork {
+  draft: string;
+  submission?: Submission | undefined;
+  admitting: boolean;
+  receipts: Map<string, RunObservation & { question: string }>;
+  activeRunId?: string | undefined;
+  observed?: RunObservation | undefined;
+  state?: TutorConversation["state"] | undefined;
+}
+
 interface TurnWorkspace {
-  drafts: Map<string, string>;
-  submissions: Map<string, ActiveSubmission>;
-  admitting: Set<string>;
+  isLive(): boolean;
+  canMutate(): boolean;
+  onUnauthorized(): void;
+  get(id: string): ConversationWork | undefined;
   subscribe(listener: () => void): () => void;
   snapshot(): number;
-  changed(): void;
+  historyVersion(): number;
+  created(): void;
+  attach(id: string, creation: Creation): boolean;
+  edit(id: string, draft: string): void;
+  abandon(id: string): void;
+  reconcile(detail: TutorConversationDetail): void;
+  observe(id: string, run: RunObservation): void;
+  admit(
+    id: string,
+    intent: Intent,
+    question: string,
+    mode?: SendMode,
+  ): Promise<boolean>;
 }
-function createTurnWorkspace(): TurnWorkspace {
+
+/** One transient admission authority per authenticated workspace. */
+function createTurnWorkspace({
+  isLive = () => true,
+  canMutate = () => navigator.onLine,
+  onUnauthorized = () => undefined,
+  onAdmitted,
+}: {
+  isLive?: () => boolean;
+  canMutate?: () => boolean;
+  onUnauthorized?: () => void;
+  onAdmitted?: (id: string) => void;
+} = {}): TurnWorkspace {
+  const conversations = new Map<string, ConversationWork>();
   const listeners = new Set<() => void>();
   let version = 0;
+  let historyVersion = 0;
+  function changed() {
+    version++;
+    for (const listener of listeners) listener();
+  }
+  function entry(id: string) {
+    let value = conversations.get(id);
+    if (!value) {
+      value = { draft: "", admitting: false, receipts: new Map() };
+      conversations.set(id, value);
+    }
+    return value;
+  }
   return {
-    drafts: new Map(),
-    submissions: new Map(),
-    admitting: new Set(),
-    subscribe(listener) {
+    isLive,
+    canMutate,
+    onUnauthorized,
+    get: (id: string) => conversations.get(id),
+    subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
     snapshot: () => version,
-    changed() {
-      version++;
-      for (const listener of listeners) listener();
+    historyVersion: () => historyVersion,
+    created() {
+      historyVersion++;
+      changed();
+    },
+    attach(id: string, creation: Creation) {
+      const work = entry(id);
+      // A learner-selected recovery conversation may already be in use.
+      if (work.draft || work.submission || work.admitting) return false;
+      work.draft = creation.draft;
+      work.submission = creation.submission;
+      return true;
+    },
+    edit(id: string, draft: string) {
+      const work = entry(id);
+      if (work.admitting) return;
+      work.draft = draft;
+      changed();
+    },
+    abandon(id: string) {
+      const work = entry(id);
+      if (work.admitting || work.submission?.failure !== "unconfirmed") return;
+      work.submission = undefined;
+      changed();
+    },
+    reconcile({ conversation, turns }: TutorConversationDetail) {
+      const work = entry(conversation.id);
+      work.state = conversation.state;
+      let activeRunId: string | undefined;
+      for (const turn of turns) {
+        const status = isTerminal(turn.status)
+          ? turn.status
+          : work.observed?.runId === turn.runId
+            ? work.observed.status
+            : (work.receipts.get(turn.runId)?.status ?? turn.status);
+        if (!isTerminal(status)) activeRunId = turn.runId;
+        if (isTerminal(turn.status) || !isTerminal(status))
+          work.receipts.delete(turn.runId);
+        if (work.activeRunId === turn.runId) work.activeRunId = undefined;
+      }
+      // A receipt absent from the detail may have committed after that read.
+      work.activeRunId ??= activeRunId;
+      changed();
+    },
+    observe(id: string, run: RunObservation) {
+      const work = entry(id);
+      work.observed = run;
+      if (work.activeRunId === run.runId && isTerminal(run.status))
+        work.activeRunId = undefined;
+      const receipt = work.receipts.get(run.runId);
+      if (receipt) Object.assign(receipt, run);
+      changed();
+    },
+    async admit(
+      id: string,
+      intent: Intent,
+      question: string,
+      mode: SendMode = "send",
+    ) {
+      if (!canMutate()) return false;
+      const work = entry(id);
+      if (work.admitting || work.state === "inconsistent") return false;
+      const previous = work.submission;
+      const retrying = mode === "retry";
+      if (
+        (retrying && previous?.question !== question) ||
+        (work.activeRunId &&
+          !(retrying && previous?.failure === "unconfirmed")) ||
+        (mode === "send" &&
+          previous?.failure === "unconfirmed" &&
+          previous.question !== question)
+      )
+        return false;
+      if (!question || question.length > MAX_MESSAGE_LENGTH) return false;
+      const submission: Submission = {
+        question,
+        key:
+          mode !== "replace" && previous?.question === question
+            ? previous.key
+            : crypto.randomUUID(),
+      };
+      work.submission = submission;
+      work.admitting = true;
+      changed();
+      try {
+        const turn = await askApi.submitGlobalTurn(
+          {
+            conversationId: id,
+            intent,
+            question,
+            idempotencyKey: submission.key,
+          },
+          AbortSignal.timeout(REQUEST_DEADLINE_MS),
+        );
+        if (
+          !turn.id ||
+          turn.conversationId !== id ||
+          turn.intent !== intent ||
+          turn.question !== question ||
+          turn.attachments.length !== 0
+        )
+          throw new Error("The admission response could not be verified.");
+        if (!isLive()) return false;
+        work.submission = undefined;
+        if (work.draft.trim() === question) work.draft = "";
+        work.receipts.set(turn.id, {
+          runId: turn.id,
+          question,
+          status: turn.status,
+          errorCode: turn.errorCode ?? null,
+        });
+        if (!isTerminal(turn.status)) work.activeRunId = turn.id;
+        else if (work.activeRunId === turn.id) work.activeRunId = undefined;
+        if (!work.draft) onAdmitted?.(id);
+        return true;
+      } catch (error) {
+        if (!isLive()) return false;
+        submission.failure = admitRejected(error) ? "rejected" : "unconfirmed";
+        if (error instanceof ApiError && error.status === 401) onUnauthorized();
+        else
+          submission.error = error instanceof Error ? error.message : undefined;
+        return false;
+      } finally {
+        work.admitting = false;
+        if (isLive()) changed();
+      }
     },
   };
 }
+
 interface LearningSession {
   turns: TurnWorkspace;
-  isLive: () => boolean;
-  onUnauthorized: () => void;
-  records: Record<Origin, FirstSend>;
-  handoff: GlobalConversationTurn | undefined;
+  paused: boolean;
+  records: Record<Origin, Entry>;
   edit: (origin: Origin, draft: string) => void;
   send: (origin: Origin, retry: boolean) => Promise<void>;
   stop: (origin: Origin) => void;
   resolveCreation: (origin: Origin, conversation?: TutorConversation) => void;
-  abandonAdmission: (origin: Origin) => void;
 }
 const Context = createContext<LearningSession | null>(null);
 
@@ -138,181 +305,174 @@ export function LearningSessionProvider({
 }) {
   const {
     isCurrentSession,
+    canMutateSession,
+    verifyingIdentity,
     revalidateLostSession,
     workspaceOffline: offline,
   } = useAuth();
-  const ref = useRef<Record<Origin, FirstSend>>({ home: EMPTY, agent: EMPTY });
+  const ref = useRef<Record<Origin, Entry>>({ home: EMPTY, agent: EMPTY });
   const online = useRef(!offline);
   online.current = !offline;
   const [records, setRecords] = useState(ref.current);
-  const [handoff, setHandoff] = useState<GlobalConversationTurn>();
-  const [turns] = useState(createTurnWorkspace);
   const isLive = useCallback(
     () => isCurrentSession(sessionEpoch),
     [isCurrentSession, sessionEpoch],
   );
-
-  function update(origin: Origin, patch: Partial<FirstSend>) {
-    ref.current = {
-      ...ref.current,
-      [origin]: { ...ref.current[origin], ...patch },
-    };
+  function update(origin: Origin, record: Entry) {
+    ref.current = { ...ref.current, [origin]: record };
     setRecords(ref.current);
   }
+  const [turns] = useState(() =>
+    createTurnWorkspace({
+      isLive,
+      canMutate: () => online.current && canMutateSession(sessionEpoch),
+      onUnauthorized: revalidateLostSession,
+      onAdmitted(id) {
+        for (const origin of ["home", "agent"] as const) {
+          const record = ref.current[origin];
+          if ("conversationId" in record && record.conversationId === id)
+            update(origin, EMPTY);
+        }
+      },
+    }),
+  );
 
   async function send(origin: Origin, retry: boolean) {
+    if (!turns.canMutate()) return;
     const record = ref.current[origin];
-    if (
-      !isLive() ||
-      !online.current ||
-      !navigator.onLine ||
-      record.attempt ||
-      record.phase === "createUnconfirmed"
-    )
+    const visit = getRouteVisit();
+    async function admit(id: string, question: string, mode: SendMode) {
+      if (
+        (await turns.admit(id, "learning", question, mode)) &&
+        isLive() &&
+        getRouteVisit() === visit &&
+        !turns.get(id)?.draft
+      )
+        navigate(`/agent/${encodeURIComponent(id)}`);
+    }
+
+    if ("conversationId" in record) {
+      const work = turns.get(record.conversationId);
+      const question = retry ? work?.submission?.question : work?.draft.trim();
+      if (question)
+        await admit(record.conversationId, question, retry ? "retry" : "send");
       return;
+    }
     const question = record.draft.trim();
     if (
-      !retry &&
-      (record.phase === "admitUnconfirmed" ||
-        !question ||
-        question.length > MAX_MESSAGE_LENGTH)
+      record.attempt ||
+      record.phase === "createUnconfirmed" ||
+      !question ||
+      question.length > MAX_MESSAGE_LENGTH
     )
       return;
-    const submission = retry
-      ? record.submission
-      : record.submission?.question === question
-        ? { ...record.submission, draft: record.draft }
-        : { draft: record.draft, question, key: crypto.randomUUID() };
-    if (!submission) return;
 
-    const attempt: Attempt = { visit: getRouteVisit(), stopped: false };
-    let conversationId = record.conversationId;
-    let phase: Phase = conversationId ? "admitting" : "creating";
-    update(origin, { attempt, submission, phase, error: undefined });
-    const ownsAttempt = () =>
-      isLive() && ref.current[origin].attempt === attempt;
-    const stillHere = () => getRouteVisit() === attempt.visit;
+    const attempt: Attempt = { visit, stopped: false };
+    const submission =
+      record.submission?.question === question
+        ? record.submission
+        : { question, key: crypto.randomUUID() };
+    const creating: Creation = {
+      ...record,
+      attempt,
+      submission,
+      phase: "creating",
+    };
+    update(origin, creating);
+    const ownsAttempt = () => {
+      const current = ref.current[origin];
+      return (
+        isLive() &&
+        !("conversationId" in current) &&
+        current.attempt === attempt
+      );
+    };
 
+    let created: TutorConversation;
     try {
-      if (!conversationId) {
-        const created = activeLearningConversation(
-          await onboardingApi.startLearningConversation(
-            AbortSignal.timeout(REQUEST_DEADLINE_MS),
-          ),
-        );
-        if (!created)
-          throw new Error("The creation response could not be verified.");
-        if (!ownsAttempt()) return;
-        conversationId = created.id;
-        // Remember the confirmed ID even if the learner stopped or left.
-        update(origin, { conversationId });
-        if (
-          attempt.stopped ||
-          !stillHere() ||
-          !online.current ||
-          !navigator.onLine
-        ) {
-          update(origin, { phase: "ready", attempt: undefined });
-          return;
-        }
-        phase = "admitting";
-        update(origin, { phase });
-      }
-
-      const result = globalConversationTurnSchema.safeParse(
-        await askApi.submitGlobalTurn(
-          {
-            conversationId,
-            intent: "learning",
-            question: submission.question,
-            idempotencyKey: submission.key,
-          },
+      const value = activeLearningConversation(
+        await onboardingApi.startLearningConversation(
           AbortSignal.timeout(REQUEST_DEADLINE_MS),
         ),
       );
-      if (
-        !result.success ||
-        result.data.conversationId !== conversationId ||
-        result.data.intent !== "learning" ||
-        result.data.question !== submission.question ||
-        result.data.attachments.length !== 0
-      ) {
-        throw new Error("The admission response could not be verified.");
-      }
-      if (!ownsAttempt()) return;
-      const newerDraft = ref.current[origin].draft !== submission.draft;
-      update(origin, {
-        attempt: undefined,
-        phase: "ready",
-        submission: undefined,
-        conversationId: newerDraft ? conversationId : undefined,
-        ...(newerDraft ? {} : { draft: "" }),
-      });
-      if (stillHere() && !newerDraft) {
-        // Only the authorized detail read supplies answers.
-        setHandoff({ ...result.data, answer: null });
-        navigate(`/agent/${encodeURIComponent(conversationId)}`);
-      }
+      if (!value)
+        throw new Error("The creation response could not be verified.");
+      created = value;
     } catch (error) {
       if (!ownsAttempt()) return;
-      if (error instanceof ApiError && error.status === 401) {
-        revalidateLostSession();
-        return;
-      }
+      const rejected = createRejected(error);
       update(origin, {
-        attempt: undefined,
-        phase:
-          phase === "creating"
-            ? createRejected(error)
-              ? "createRejected"
-              : "createUnconfirmed"
-            : admitRejected(error)
-              ? "admitRejected"
-              : "admitUnconfirmed",
-        error: error instanceof Error ? error.message : undefined,
+        draft: record.draft,
+        submission,
+        phase: rejected ? "createRejected" : "createUnconfirmed",
+        error: rejected && error instanceof Error ? error.message : undefined,
       });
+      if (error instanceof ApiError && error.status === 401)
+        revalidateLostSession();
+      return;
     }
+    if (!ownsAttempt()) return;
+    // Transfer the frozen identity even if stage two must wait for another Send.
+    const attached = turns.attach(created.id, creating);
+    update(
+      origin,
+      attached
+        ? { conversationId: created.id }
+        : {
+            draft: record.draft,
+            phase: "ready",
+            error:
+              "That conversation already has a draft or pending send. Your draft is kept here.",
+          },
+    );
+    turns.created();
+    if (attached && !attempt.stopped && getRouteVisit() === attempt.visit)
+      await admit(created.id, question, "send");
   }
 
   return (
     <Context.Provider
       value={{
         records,
-        handoff,
         send,
         turns,
-        isLive,
-        onUnauthorized: revalidateLostSession,
+        paused: offline || verifyingIdentity,
         edit(origin, draft) {
-          if (!ref.current[origin].attempt) update(origin, { draft });
+          const record = ref.current[origin];
+          if ("conversationId" in record)
+            turns.edit(record.conversationId, draft);
+          else if (!record.attempt) update(origin, { ...record, draft });
         },
         stop(origin) {
           const record = ref.current[origin];
           if (
-            record.phase !== "creating" ||
+            "conversationId" in record ||
             !record.attempt ||
             record.attempt.stopped
           )
             return;
           record.attempt.stopped = true;
-          update(origin, {});
+          update(origin, { ...record });
         },
         resolveCreation(origin, conversation) {
-          if (!isLive() || ref.current[origin].phase !== "createUnconfirmed")
+          const record = ref.current[origin];
+          if (
+            !isLive() ||
+            "conversationId" in record ||
+            record.phase !== "createUnconfirmed"
+          )
             return;
-          update(origin, {
-            phase: "ready",
-            conversationId: conversation?.id,
-            error: undefined,
-          });
-        },
-        abandonAdmission(origin) {
-          if (ref.current[origin].phase !== "admitUnconfirmed") return;
-          update(origin, {
-            phase: "ready",
-            submission: undefined,
-            error: undefined,
-          });
+          if (!conversation) {
+            update(origin, { ...record, phase: "ready", error: undefined });
+          } else if (turns.attach(conversation.id, record)) {
+            update(origin, { conversationId: conversation.id });
+          } else {
+            update(origin, {
+              ...record,
+              error:
+                "That conversation already has a draft or pending send. Open it separately or choose another.",
+            });
+          }
         },
       }}
     >
@@ -323,38 +483,31 @@ export function LearningSessionProvider({
 
 export function useAgentTurnWorkspace() {
   const session = useContext(Context);
+  // Standalone Agent rendering still owns exactly one workspace.
   const [workspace] = useState(() => session?.turns ?? createTurnWorkspace());
   useSyncExternalStore(workspace.subscribe, workspace.snapshot);
-  return {
-    workspace,
-    isLive: session?.isLive,
-    onUnauthorized: session?.onUnauthorized,
-  };
-}
-
-export function useAdmittedFirstTurn(
-  conversationId: string | null,
-): GlobalConversationTurn | undefined {
-  const turn = useContext(Context)?.handoff;
-  return turn?.conversationId === conversationId ? turn : undefined;
+  return { workspace, paused: session?.paused ?? false };
 }
 
 function ReconcileCreation({
   choose,
+  conflict,
 }: {
   choose: (value?: TutorConversation) => void;
+  conflict?: string | undefined;
 }) {
   const {
     workspaceOffline: offline,
+    verifyingIdentity,
     sessionEpoch,
     isCurrentSession,
-    revalidateLostSession,
+    verifySession,
   } = useAuth();
   const [choices, setChoices] = useState<TutorConversation[]>();
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (offline) return;
+    if (offline || verifyingIdentity) return;
     let live = true;
     const visit = getRouteVisit();
     const current = () =>
@@ -377,21 +530,28 @@ function ReconcileCreation({
       .catch((failure: unknown) => {
         if (!current()) return;
         if (failure instanceof ApiError && failure.status === 401)
-          revalidateLostSession();
-        else setError("Could not check your learning conversations.");
+          verifySession();
+        setError("Could not check your learning conversations.");
       });
     return () => {
       live = false;
     };
-  }, [offline, retry, sessionEpoch, isCurrentSession, revalidateLostSession]);
+  }, [
+    offline,
+    retry,
+    sessionEpoch,
+    isCurrentSession,
+    verifySession,
+    verifyingIdentity,
+  ]);
 
   return (
     <div className="first-send-recovery">
       <p role="alert">
         Conversation creation is unconfirmed. Nothing has been sent.
       </p>
-      <ErrorBox message={error} />
-      {choices === undefined && !error && (
+      <ErrorBox message={error || conflict || ""} />
+      {choices === undefined && !error && !verifyingIdentity && (
         <p role="status">Checking your learning conversations…</p>
       )}
       {error && (
@@ -445,35 +605,42 @@ function ReconcileCreation({
 
 export function NewLearningComposer({ origin }: { origin: Origin }) {
   const session = useContext(Context);
+  const { workspace } = useAgentTurnWorkspace();
   if (!session) return null;
   const record = session.records[origin];
-  const { phase, submission, error, attempt } = record;
-  const retryOffer = phase === "admitRejected" || phase === "admitUnconfirmed";
-  const edited = record.draft.trim() !== submission?.question;
+  const id = "conversationId" in record ? record.conversationId : undefined;
+  const creation = "conversationId" in record ? undefined : record;
+  const work = id ? workspace.get(id) : undefined;
+  const draft = creation?.draft ?? work?.draft ?? "";
+  const submission = work?.submission;
+  const failure = submission?.failure;
+  const edited = draft.trim() !== submission?.question;
+  const retry = !!failure && !edited;
   return (
     <div>
       <Composer
-        value={record.draft}
+        value={draft}
         onChange={(value) => session.edit(origin, value)}
-        onSend={() => {
-          void session.send(origin, retryOffer && !edited);
-        }}
-        disabled={attempt !== undefined}
+        onSend={() => void session.send(origin, retry)}
+        disabled={!!creation?.attempt || !!work?.admitting}
         sendDisabled={
-          phase === "createUnconfirmed" ||
-          (phase === "admitUnconfirmed" && edited)
+          session.paused ||
+          creation?.phase === "createUnconfirmed" ||
+          work?.state === "inconsistent" ||
+          (!!work?.activeRunId && !(retry && failure === "unconfirmed")) ||
+          (failure === "unconfirmed" && edited)
         }
-        action={retryOffer && !edited ? "Retry send" : "Send"}
+        action={retry ? "Retry send" : "Send"}
         testId={origin === "home" ? "home-send" : "turn-submit"}
       />
-      {phase === "creating" && (
+      {creation?.phase === "creating" && (
         <div className="first-send-recovery actions">
           <p role="status">
-            {attempt?.stopped
+            {creation.attempt?.stopped
               ? "Send stopped. Checking whether the conversation was created…"
               : "Creating a conversation…"}
           </p>
-          {!attempt?.stopped && (
+          {!creation.attempt?.stopped && (
             <button
               type="button"
               className="secondary"
@@ -484,34 +651,42 @@ export function NewLearningComposer({ origin }: { origin: Origin }) {
           )}
         </div>
       )}
-      {phase === "admitting" && <p role="status">Sending your message…</p>}
-      {phase === "createRejected" && (
+      {work?.admitting && <p role="status">Sending your message…</p>}
+      {creation?.error && creation.phase === "ready" && (
+        <ErrorBox message={creation.error} />
+      )}
+      {creation?.phase === "createRejected" && (
         <ErrorBox
-          message={`Conversation creation rejected. Your draft is kept. ${error ?? ""}`}
+          message={`Conversation creation rejected. Your draft is kept. ${creation.error ?? ""}`}
         />
       )}
-      {phase === "createUnconfirmed" && (
+      {creation?.phase === "createUnconfirmed" && (
         <ReconcileCreation
           choose={(value) => session.resolveCreation(origin, value)}
+          conflict={creation.error}
         />
       )}
-      {record.conversationId && phase === "ready" && (
-        <p role="status">
-          Conversation ready. Send when you’re ready, or{" "}
-          <a href={`#/agent/${encodeURIComponent(record.conversationId)}`}>
+      {id && !work?.admitting && (
+        <p>
+          {work?.activeRunId
+            ? "A turn is in progress. You can "
+            : failure
+              ? "You can "
+              : "Conversation ready. You can "}
+          <a href={`#/agent/${encodeURIComponent(id)}`}>
             open the conversation
           </a>
           .
         </p>
       )}
-      {retryOffer && (
+      {failure && (
         <div className="first-send-recovery">
           <p role="alert">
-            {phase === "admitUnconfirmed"
+            {failure === "unconfirmed"
               ? "Message admission is unconfirmed. Retry sends the same message to the same conversation."
-              : `The message was not admitted. ${error ?? ""}`}
+              : `The message was not admitted. ${submission.error ?? ""}`}
           </p>
-          {edited && phase === "admitUnconfirmed" && (
+          {edited && failure === "unconfirmed" && (
             <>
               <blockquote>{submission?.question}</blockquote>
               <p>
@@ -521,16 +696,18 @@ export function NewLearningComposer({ origin }: { origin: Origin }) {
               <div className="actions">
                 <button
                   type="button"
-                  onClick={() => {
-                    void session.send(origin, true);
-                  }}
+                  onClick={() => void session.send(origin, true)}
+                  disabled={session.paused}
                 >
                   Retry original message
                 </button>
                 <button
                   type="button"
                   className="secondary"
-                  onClick={() => session.abandonAdmission(origin)}
+                  onClick={() => {
+                    if (id) workspace.abandon(id);
+                  }}
+                  disabled={session.paused}
                 >
                   Abandon previous send
                 </button>

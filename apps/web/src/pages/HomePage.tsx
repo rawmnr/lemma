@@ -69,6 +69,8 @@ export function HomePage() {
     isCurrentSession,
     sessionEpoch,
     revalidateLostSession,
+    canMutateSession,
+    verifyingIdentity,
   } = useAuth();
   const ownerId = me?.id ?? "";
   const loadDownloads = useCallback(() => listDownloads(ownerId), [ownerId]);
@@ -96,12 +98,7 @@ export function HomePage() {
     state?.status === "not_started" || state?.status === "active";
 
   async function changeOnboarding(action: "start" | "skip") {
-    if (
-      offline ||
-      !navigator.onLine ||
-      onboardingLatch.current ||
-      !isCurrentSession(sessionEpoch)
-    )
+    if (offline || onboardingLatch.current || !canMutateSession(sessionEpoch))
       return;
     onboardingLatch.current = true;
     setOnboardingBusy(true);
@@ -256,7 +253,7 @@ export function HomePage() {
                   type="button"
                   className="secondary"
                   data-testid="home-onboarding"
-                  disabled={onboardingBusy}
+                  disabled={onboardingBusy || verifyingIdentity}
                   onClick={() => void changeOnboarding("start")}
                 >
                   {state.status === "active"
@@ -266,7 +263,7 @@ export function HomePage() {
                 <button
                   type="button"
                   className="secondary"
-                  disabled={onboardingBusy}
+                  disabled={onboardingBusy || verifyingIdentity}
                   onClick={() => void changeOnboarding("skip")}
                 >
                   Skip onboarding

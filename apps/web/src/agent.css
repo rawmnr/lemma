@@ -20,6 +20,23 @@
   border-bottom: 1px solid var(--rule);
 }
 
+.agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 16px;
+  margin-inline-start: auto;
+  font-size: 16px;
+}
+
+.agent-new-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 48px;
+  color: var(--ink);
+  text-underline-offset: 4px;
+}
+
 .agent-history-toggle {
   min-width: 48px;
   min-height: 48px;
@@ -115,7 +132,7 @@
   overflow-wrap: anywhere;
 }
 
-/* Editorial replies: left-aligned, unboxed, labeled. */
+/* Editorial replies: left-aligned and unboxed. */
 .turn-answer {
   align-self: flex-start;
   max-width: 92%;
@@ -123,15 +140,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.55;
-}
-
-.turn-answer::before {
-  content: "LEMMA";
-  display: block;
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  color: var(--ink-muted);
-  margin-bottom: 4px;
 }
 
 /* Status/actions sit with the matching learner message, grouped by a leading
@@ -178,6 +186,9 @@
   }
   .agent-main {
     width: 100%;
+  }
+  .agent-actions {
+    margin-inline-start: 0;
   }
   .turn-status {
     flex-wrap: wrap;

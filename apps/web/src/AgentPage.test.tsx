@@ -233,6 +233,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   container.remove();
   state.onboarding = { status: "not_started", conversationId: null };
   state.submitted = [];
@@ -349,7 +350,8 @@ describe("P2.0-E/F1 AgentPage", () => {
     });
   }
 
-  it("R2: a lost response reuses its key; a new turn after confirmed admission gets a fresh key", async () => {
+  it("R2: a lost response reuses its key; a new turn after terminal confirmation gets a fresh key", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     state.onboarding = {
       status: "active",
       conversationId: state.conversationId,
@@ -388,8 +390,14 @@ describe("P2.0-E/F1 AgentPage", () => {
       state.submitted[0]!["idempotencyKey"],
     );
 
-    // The replay was confirmed: the next message does not abandon anything.
+    // A replay confirms admission, not completion. The next draft is editable
+    // but cannot be sent before polling confirms the run is terminal.
     await typeMessage("And an integral?");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
     await clickSubmit();
     expect(byTestId("abandon-warning")).toBeNull();
     expect(state.submitted).toHaveLength(3);
