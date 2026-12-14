@@ -1376,23 +1376,30 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
       attempt: 0,
     };
     const control = createWorkspaceReadControl(identity);
-    const accepted = await Promise.all(
-      Array.from({ length: 20 }, (_, index) =>
-        control.reserveCall(`parallel-${index}`, "list_domains"),
-      ),
-    );
-    expect(accepted.filter(Boolean)).toHaveLength(16);
+    // Concurrent transactions can acquire the budget lock in any order.
+    const accepted = (
+      await Promise.all(
+        Array.from({ length: 20 }, async (_, index) => {
+          const taskId = `parallel-${index}`;
+          return (await control.reserveCall(taskId, "list_domains"))
+            ? taskId
+            : null;
+        }),
+      )
+    ).filter((taskId) => taskId !== null);
+    expect(accepted).toHaveLength(16);
+    const replayTask = accepted[0]!;
     const restartedControl = createWorkspaceReadControl(identity);
-    expect(
-      await restartedControl.reserveCall("parallel-0", "list_domains"),
-    ).toBe(true);
+    expect(await restartedControl.reserveCall(replayTask, "list_domains")).toBe(
+      true,
+    );
     expect(
       await restartedControl.reserveCall("over-budget", "list_domains"),
     ).toBe(false);
-    for (let index = 0; index < 4; index += 1) {
+    for (const taskId of accepted.slice(0, 4)) {
       expect(
         await restartedControl.recordResult(
-          `parallel-${index}`,
+          taskId,
           "list_domains",
           MAX_AGENT_READ_RESULT_BYTES,
         ),
@@ -1400,14 +1407,14 @@ describe.skipIf(!superUrl)("personal memory (real PostgreSQL)", () => {
     }
     expect(
       await restartedControl.recordResult(
-        "parallel-4",
+        accepted[4]!,
         "list_domains",
         MAX_AGENT_READ_RESULT_BYTES,
       ),
     ).toBe(false);
     expect(
       await restartedControl.recordResult(
-        "parallel-0",
+        replayTask,
         "list_domains",
         MAX_AGENT_READ_RESULT_BYTES,
       ),
