@@ -109,8 +109,8 @@ Conclusion: the 0013 owner/relation/name indexes already cover every F2a query p
 
 ## 9. CI evidence
 
-- Exact-head Platform CI run: _(recorded after push — see PR #43 reference below)_.
-- Local full-suite run: `pnpm -r build && pnpm -r test` with `TEST_DATABASE_URL` against PostgreSQL 18.6-bookworm (same image digest as CI) — result recorded in the PR.
+- **Exact-head Platform CI run `49261554811` on code HEAD `5da64840f03bdc6c08acf26334459b0bd4800613` (PR #48): both jobs green** — `checks` (EOL, prettier, eslint, typecheck, full `pnpm test` with real PostgreSQL 18.6 service) success in 2m51s (job 151556547922); `deployment-and-browser` (Compose stack, Playwright e2e, backup/restore) success in 4m1s (job 151556547461).
+- Local full-suite run: `pnpm -r build && pnpm -r test` with `TEST_DATABASE_URL` against `postgres:18.6-bookworm@sha256:f1ea2a1a…` (the CI image digest): exit 0 — contracts 175/175, web 173/173, server 649 tests / 41 files (648 passed, 1 skipped), including the new F2a suites.
 
 ## 10. Out of scope (unchanged)
 
