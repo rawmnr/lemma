@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool, PoolClient } from "pg";
+import {
+  MAX_GRAPH_CURSOR_LENGTH,
+  MAX_GRAPH_SCOPED_CURSOR_LENGTH,
+} from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
@@ -13,7 +17,7 @@ import {
   listDomains,
   searchGraph,
 } from "./graph-service.js";
-import type { GraphRepo } from "./store.js";
+import { cursorScopeDigest, decodeCursor, type GraphRepo } from "./store.js";
 import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
 
@@ -1153,6 +1157,229 @@ describe.skipIf(!superUrl)(
       );
       expect(httpBig.status).toBe(200);
       expect((httpBig.body["items"] as JsonBody[]).length).toBe(100);
+    });
+
+    it("R5: scoped HTTP cursors longer than the native 4088 bound round-trip on their own surface only", async () => {
+      const repo: GraphRepo = { db: createDb(appPool) };
+      const principal = { id: ownerId, role: "learner" as const };
+
+      // Seed one concept with three skills whose capability_norm is a
+      // 500-code-point control-character string: every code point escapes to
+      // six JSON bytes, so the encoded scoped cursor exceeds the native
+      // MAX_GRAPH_CURSOR_LENGTH (4088) while staying within
+      // MAX_GRAPH_SCOPED_CURSOR_LENGTH (4188).
+      const longSkillIds: string[] = [];
+      for (const g of [1, 2, 3]) {
+        const norm = "\u0001".repeat(500 - String(g).length) + String(g);
+        const row = await superDb.query(
+          `INSERT INTO app.graph_skills (owner_id, capability, capability_norm, criterion, criterion_norm, depth)
+           VALUES ($1, $2, $3, 'Criterion.', 'criterion.', 'foundational')
+           RETURNING id`,
+          [ownerId, `Long cursor skill ${g}`, norm],
+        );
+        longSkillIds.push(String(row.rows[0]!["id"]));
+      }
+      const conceptRow = await superDb.query(
+        `INSERT INTO app.graph_concepts (owner_id, name, name_norm, definition, aliases, aliases_norm)
+         VALUES ($1, 'LongCursorConcept', 'longcursorconcept', 'Long cursor concept.', '{}', '{}')
+         RETURNING id`,
+        [ownerId],
+      );
+      const longConceptId = String(conceptRow.rows[0]!["id"]);
+      await superDb.query(
+        `INSERT INTO app.graph_concept_skills (owner_id, concept_id, skill_id)
+         SELECT $1, $2, s.id FROM app.graph_skills s
+         WHERE s.owner_id = $1 AND s.capability_norm LIKE $3`,
+        [ownerId, longConceptId, `${"\u0001".repeat(10)}%`],
+      );
+      const neighborScope = cursorScopeDigest(
+        `lemma:graph:neighbors:v1:concept_skills:${longConceptId}`,
+      );
+      const searchScope = cursorScopeDigest(
+        "lemma:graph:search:v1:skill:\u0001",
+      );
+
+      // concept_skills pagination over HTTP: every issued cursor is longer
+      // than 4088 and must continue pagination (the R5 regression — before
+      // the surface-selected bound, this replay was rejected with 400).
+      const first = await get(
+        `/api/graph/neighbors/concept_skills/${longConceptId}?limit=1`,
+      );
+      expect(first.status).toBe(200);
+      const firstCursor = String(first.body["nextAfter"]);
+      expect(firstCursor.length).toBeGreaterThan(MAX_GRAPH_CURSOR_LENGTH);
+      expect(firstCursor.length).toBeLessThanOrEqual(
+        MAX_GRAPH_SCOPED_CURSOR_LENGTH,
+      );
+      const firstDecoded = JSON.parse(
+        Buffer.from(firstCursor, "base64url").toString("utf8"),
+      ) as Record<string, unknown>;
+      expect(firstDecoded["scope"]).toBe(neighborScope);
+
+      const neighborIds: string[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const res = await get(
+          `/api/graph/neighbors/concept_skills/${longConceptId}?limit=1${
+            after === null ? "" : `&after=${encodeURIComponent(after)}`
+          }`,
+        );
+        expect(res.status).toBe(200);
+        for (const item of res.body["items"] as JsonBody[]) {
+          neighborIds.push(String(item["id"]));
+        }
+        after =
+          res.body["nextAfter"] === null ? null : String(res.body["nextAfter"]);
+        if (after !== null) {
+          // Every issued scoped cursor stays beyond the native bound and
+          // within the scoped bound.
+          expect(after.length).toBeGreaterThan(MAX_GRAPH_CURSOR_LENGTH);
+          expect(after.length).toBeLessThanOrEqual(
+            MAX_GRAPH_SCOPED_CURSOR_LENGTH,
+          );
+        }
+        if (after === null) break;
+      }
+      expect(neighborIds.length).toBe(3);
+      expect(new Set(neighborIds).size).toBe(3);
+      expect([...neighborIds].sort()).toEqual([...longSkillIds].sort());
+
+      // Skill search over HTTP: the same long scoped cursors round-trip.
+      const q = encodeURIComponent("\u0001");
+      const s1 = await get(`/api/graph/search?kind=skill&q=${q}&limit=1`);
+      expect(s1.status).toBe(200);
+      const sCursor = String(s1.body["nextAfter"]);
+      expect(sCursor.length).toBeGreaterThan(MAX_GRAPH_CURSOR_LENGTH);
+      expect(sCursor.length).toBeLessThanOrEqual(
+        MAX_GRAPH_SCOPED_CURSOR_LENGTH,
+      );
+      const sDecoded = JSON.parse(
+        Buffer.from(sCursor, "base64url").toString("utf8"),
+      ) as Record<string, unknown>;
+      expect(sDecoded["scope"]).toBe(searchScope);
+      expect(sDecoded).toHaveProperty("rank");
+
+      const searchIds: string[] = [];
+      let sAfter: string | null = null;
+      for (;;) {
+        const res = await get(
+          `/api/graph/search?kind=skill&q=${q}&limit=1${
+            sAfter === null ? "" : `&after=${encodeURIComponent(sAfter)}`
+          }`,
+        );
+        expect(res.status).toBe(200);
+        for (const candidate of res.body["candidates"] as JsonBody[]) {
+          searchIds.push(String((candidate["skill"] as JsonBody)["id"]));
+        }
+        sAfter =
+          res.body["nextAfter"] === null ? null : String(res.body["nextAfter"]);
+        if (sAfter === null) break;
+      }
+      expect(searchIds.length).toBe(3);
+      expect(new Set(searchIds).size).toBe(3);
+      expect([...searchIds].sort()).toEqual([...longSkillIds].sort());
+
+      // Over-bound and wrong-scope cursors stay rejected on the scoped HTTP
+      // surface (400 before any SQL).
+      const overBound = encode({
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+        scope: neighborScope,
+        pad: "p".repeat(64),
+      });
+      expect(overBound.length).toBeGreaterThan(MAX_GRAPH_SCOPED_CURSOR_LENGTH);
+      let res = await get(
+        `/api/graph/neighbors/concept_skills/${longConceptId}?limit=1&after=${encodeURIComponent(overBound)}`,
+      );
+      expect(res.status).toBe(400);
+      const longWrongScope = encode({
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+        scope: "ab".repeat(32),
+      });
+      expect(longWrongScope.length).toBeGreaterThan(MAX_GRAPH_CURSOR_LENGTH);
+      res = await get(
+        `/api/graph/neighbors/concept_skills/${longConceptId}?limit=1&after=${encodeURIComponent(longWrongScope)}`,
+      );
+      expect(res.status).toBe(400);
+      // A scope-less long cursor is rejected on the new neighbor read (it
+      // has no legacy cursors).
+      const longScopeLess = encode({
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+      });
+      res = await get(
+        `/api/graph/neighbors/concept_skills/${longConceptId}?limit=1&after=${encodeURIComponent(longScopeLess)}`,
+      );
+      expect(res.status).toBe(400);
+      // An over-bound search cursor is rejected on /search too.
+      const overBoundSearch = encode({
+        rank: 1,
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+        scope: searchScope,
+        pad: "p".repeat(64),
+      });
+      res = await get(
+        `/api/graph/search?kind=skill&q=${q}&limit=1&after=${encodeURIComponent(overBoundSearch)}`,
+      );
+      expect(res.status).toBe(400);
+      // A maximum-length legacy scope-less cursor (within the native 4088
+      // bound) remains valid on the legacy-tolerant /search endpoint.
+      const legacySearch = encode({
+        rank: 1,
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+      });
+      expect(legacySearch.length).toBeLessThanOrEqual(MAX_GRAPH_CURSOR_LENGTH);
+      res = await get(
+        `/api/graph/search?kind=skill&q=${q}&limit=1&after=${encodeURIComponent(legacySearch)}`,
+      );
+      expect(res.status).toBe(200);
+
+      // The native agent/Pi surface keeps the 4088 bound: the same long
+      // scoped cursors are rejected there before any SQL, and decodeCursor
+      // selects the encoded-size bound per decoding surface.
+      await expect(
+        getGraphNeighborPage(repo, principal, {
+          kind: "concept_skills",
+          id: longConceptId,
+          limit: 8,
+          after: firstCursor,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        searchGraph(repo, principal, {
+          kind: "skill",
+          q: "\u0001",
+          limit: 5,
+          after: sCursor,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      const scopedListing = {
+        mode: "listing",
+        maxNorm: 500,
+        scope: neighborScope,
+        allowLegacyScope: false,
+      } as const;
+      const decoded = decodeCursor(firstCursor, scopedListing);
+      expect(decoded).not.toBeNull();
+      expect(decoded!.scope).toBe(neighborScope);
+      expect(
+        decodeCursor(firstCursor, { mode: "listing", maxNorm: 500 }),
+      ).toBeNull();
+      expect(decodeCursor(overBound, scopedListing)).toBeNull();
+      expect(decodeCursor(longWrongScope, scopedListing)).toBeNull();
+      const scopedSearch = {
+        mode: "search",
+        maxRank: 3,
+        maxNorm: 500,
+        scope: searchScope,
+      } as const;
+      expect(decodeCursor(sCursor, scopedSearch)).not.toBeNull();
+      expect(
+        decodeCursor(sCursor, { mode: "search", maxRank: 3, maxNorm: 500 }),
+      ).toBeNull();
     });
 
     it("keeps mutation and search behavior unchanged (regression spot-check)", async () => {

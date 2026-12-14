@@ -8,6 +8,7 @@ import {
   isValidGraphText,
   MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NEIGHBORHOOD_SIZE,
+  MAX_GRAPH_SCOPED_CURSOR_LENGTH,
   type GraphConcept,
   type GraphDomain,
   type GraphSkill,
@@ -449,7 +450,10 @@ export type CursorExpectation =
        * carrying a scope must match this digest, and a scope-less cursor is
        * accepted only when `allowLegacyScope` is true (pre-F2a HTTP clients).
        * When unset (the native agent/Pi path), any scope field is ignored,
-       * exactly as pre-F2a decodeCursor ignored unknown fields.
+       * exactly as pre-F2a decodeCursor ignored unknown fields. Setting it
+       * also selects the decoding surface's encoded-size bound in
+       * decodeCursor: MAX_GRAPH_SCOPED_CURSOR_LENGTH here,
+       * MAX_GRAPH_CURSOR_LENGTH when unset.
        */
       scope?: string | undefined;
       allowLegacyScope?: boolean | undefined;
@@ -460,6 +464,7 @@ export type CursorExpectation =
       maxRank: number;
       /** The largest normalized sort key the kind can store, in code points. */
       maxNorm: number;
+      /** Same surface rule as the listing variant above. */
       scope?: string | undefined;
       allowLegacyScope?: boolean | undefined;
     };
@@ -472,8 +477,9 @@ const SCOPE_DIGEST_RE = /^[0-9a-f]{64}$/;
 
 /**
  * Deterministic scope digest for one cursor: sha256 over the canonical scope
- * string, so the encoded cursor stays within MAX_GRAPH_CURSOR_LENGTH no
- * matter how long the scope (search text, source id) is.
+ * string, so the encoded scoped cursor stays within
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH no matter how long the scope (search text,
+ * source id) is.
  */
 export function cursorScopeDigest(scope: string): string {
   return createHash("sha256").update(scope, "utf8").digest("hex");
@@ -488,18 +494,30 @@ export function encodeCursor(cursor: GraphCursor, scope?: string): string {
 
 /**
  * Decodes and validates one incoming cursor against the calling operation's
- * expectation, before any SQL runs: encoded size within the published
- * contract bound, decodable structure, canonical-able uuid id, norm within
- * the kind's storage bound, and the expected pagination mode (rank present
- * for search and within the kind's rank range, absent for listing). Any
- * deviation returns null so the caller rejects with a controlled 400 — a
- * malformed cursor must never reach the database.
+ * expectation, before any SQL runs: encoded size within the decoding
+ * surface's published contract bound, decodable structure, canonical-able
+ * uuid id, norm within the kind's storage bound, and the expected pagination
+ * mode (rank present for search and within the kind's rank range, absent for
+ * listing). Any deviation returns null so the caller rejects with a
+ * controlled 400 — a malformed cursor must never reach the database.
  */
 export function decodeCursor(
   after: string,
   expectation: CursorExpectation,
 ): GraphCursor | null {
-  if (after.length === 0 || after.length > MAX_GRAPH_CURSOR_LENGTH) {
+  // P2.0-F2a R5: the encoded-size bound follows the decoding surface, so the
+  // server accepts every cursor it generates for that surface. The native
+  // agent/Pi path (no expected scope) keeps the pre-F2a
+  // MAX_GRAPH_CURSOR_LENGTH bound; the scoped Atlas HTTP surface (an expected
+  // scope digest is set) accepts scoped cursors up to
+  // MAX_GRAPH_SCOPED_CURSOR_LENGTH, which additionally covers the 64-hex
+  // scope digest in the envelope. A legacy scope-less HTTP cursor is always
+  // shorter and stays valid where legacy cursors are allowed.
+  const maxCursorLength =
+    expectation.scope === undefined
+      ? MAX_GRAPH_CURSOR_LENGTH
+      : MAX_GRAPH_SCOPED_CURSOR_LENGTH;
+  if (after.length === 0 || after.length > maxCursorLength) {
     return null;
   }
   let parsed: unknown;
