@@ -1,11 +1,22 @@
-import { useCallback, useContext, useRef, type ReactNode } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   GraphSkill,
   MasteryProjection,
   MasteryState,
 } from "@lemma/contracts";
 import { ApiError } from "../../api";
-import type { AtlasContext, AtlasSection } from "../../router";
+import {
+  getRouteVisit,
+  type AtlasContext,
+  type AtlasSection,
+} from "../../router";
 import { AtlasRefresh, type PagedCollection } from "./data";
 
 export const DEPTHS: Record<GraphSkill["depth"], string> = {
@@ -228,6 +239,28 @@ export function CollectionTitle({
   label: string;
   page: PagedCollection<unknown>;
 }) {
+  const [restoreHere] = useState(
+    () => window.history.state?.atlasSection === id,
+  );
+  const restored = useRef(false);
+  const { pending } = page;
+  useEffect(() => {
+    if (!restoreHere || pending || restored.current) return;
+    const visit = getRouteVisit();
+    // Traversal can reset focus and scroll while the new detail mounts. Use
+    // the first settled collection layout, without replaying old cursors.
+    const frame = window.requestAnimationFrame(() => {
+      restored.current = true;
+      if (
+        getRouteVisit() === visit &&
+        document.activeElement === document.body
+      ) {
+        focusAtlasHeading(id);
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [id, pending, restoreHere]);
+
   return (
     <>
       <h2 id={id} tabIndex={-1}>

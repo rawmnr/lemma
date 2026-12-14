@@ -832,6 +832,17 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
   context,
 }) => {
   const api = await installAtlasApi(context);
+  const resumed = Promise.withResolvers<void>();
+  let returning = false;
+  api.intercept = async (url, next) => {
+    if (
+      returning &&
+      url.pathname === `/api/graph/neighbors/concept_domains/${C.verbs}`
+    ) {
+      await resumed.promise;
+    }
+    return next();
+  };
   await page.setViewportSize(DESKTOP);
   await page.goto(concept(C.verbs));
   await expect(heading(page, "動詞の活用")).toBeVisible();
@@ -846,13 +857,29 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
   ).length;
   await lookup(page, /^Linguistics & languages/).click();
   await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+  returning = true;
   await page.goBack();
-  await expect(heading(page, "動詞の活用")).toBeVisible();
+  try {
+    await expect(page.getByText("Loading domains…")).toBeVisible();
+    expect(
+      await heading(page, "Domains").evaluate(
+        (h) => h === document.activeElement,
+      ),
+    ).toBe(false);
+  } finally {
+    resumed.resolve();
+  }
   await expect(heading(page, "Domains")).toBeFocused();
   await expect(heading(page, "Domains")).toBeInViewport();
   await expect(
     page.getByRole("region", { name: "Domains" }).getByRole("link"),
   ).toHaveCount(20);
+  returning = false;
+  await lookup(page, /^Linguistics & languages/).click();
+  await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+  await page.goBack();
+  await expect(heading(page, "Domains")).toBeFocused();
+  await expect(heading(page, "Domains")).toBeInViewport();
   expect(api.reads.filter((url) => url.searchParams.has("after"))).toHaveLength(
     cursorsBefore,
   );

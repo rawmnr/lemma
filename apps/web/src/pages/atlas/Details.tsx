@@ -1,4 +1,4 @@
-import { useLayoutEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import type { GraphDomain, GraphNeighborKind } from "@lemma/contracts";
 import { graphApi } from "../../api";
 import type { AtlasContext, CanonicalRoute } from "../../router";
@@ -90,12 +90,6 @@ function ContextualDetail({
 }) {
   const crumbs = useBreadcrumbs(route, parent);
   const sections = SECTIONS[route.section];
-  useLayoutEffect(() => {
-    const target: unknown = window.history.state?.atlasSection;
-    if (typeof target === "string" && sections.some(([id]) => id === target)) {
-      focusAtlasHeading(target);
-    }
-  }, [sections]);
   return (
     <>
       <Breadcrumbs
