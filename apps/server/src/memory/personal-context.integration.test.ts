@@ -106,7 +106,7 @@ interface FakeScriptRound {
     name: string;
     arguments: Record<string, unknown>;
   }[];
-  text?: string;
+  text?: string | ((payload: Record<string, unknown>) => string);
 }
 
 /**
@@ -185,11 +185,15 @@ function startFakeProvider(): Promise<{
             }
             res.write(`data: ${JSON.stringify(chunk({}, "tool_calls"))}\n\n`);
           } else if (round.text !== undefined) {
+            const text =
+              typeof round.text === "function"
+                ? round.text(payload)
+                : round.text;
             res.write(
               `data: ${JSON.stringify(chunk({ content: "" }, null))}\n\n`,
             );
             res.write(
-              `data: ${JSON.stringify(chunk({ content: round.text }, null))}\n\n`,
+              `data: ${JSON.stringify(chunk({ content: text }, null))}\n\n`,
             );
             res.write(
               `data: ${JSON.stringify(
@@ -3826,18 +3830,10 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const blockB = docB.ast.blocks.find((b) => b.type === "paragraph")!;
 
     const bodiesBefore = fake.bodies().length;
-    const runA = await askTurn(
-      ownerA,
-      docA,
-      blockA.id,
-      "A concurrent question",
-    );
-    const runB = await askTurn(
-      ownerB,
-      docB,
-      blockB.id,
-      "B concurrent question",
-    );
+    const questionA = "A concurrent question";
+    const questionB = "B concurrent question";
+    const runA = await askTurn(ownerA, docA, blockA.id, questionA);
+    const runB = await askTurn(ownerB, docB, blockB.id, questionB);
     const bindingA = await bindingOf(runA.run.id, ownerA);
     const bindingB = await bindingOf(runB.run.id, ownerB);
     expect(workspaceReadShaOf(bindingA)).toBe(workspaceReadCapabilitySha256);
@@ -3848,6 +3844,15 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       name: "get_personal_memory",
       arguments: args,
     });
+    const answerRound = {
+      text(payload: Record<string, unknown>) {
+        // Either owner can reach the provider first after both tool calls finish.
+        const question = userMessagesOf(payload).at(-1);
+        if (question?.includes(questionA)) return "A concurrent answer.";
+        if (question?.includes(questionB)) return "B concurrent answer.";
+        throw new Error("Unrecognized question in concurrent provider fixture");
+      },
+    };
     fake.setScript([
       {
         hang: true,
@@ -3869,8 +3874,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
           }),
         ],
       },
-      { text: "A concurrent answer." },
-      { text: "B concurrent answer." },
+      answerRound,
+      answerRound,
     ]);
     const first = handleOwn(runA.run.id);
     await waitFor(() => fake.bodies().length >= bodiesBefore + 1);
@@ -3885,13 +3890,13 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(requests).toHaveLength(4);
     for (const { question, ownMarker, foreignMarker, errorCode } of [
       {
-        question: "A concurrent question",
+        question: questionA,
         ownMarker: markerA,
         foreignMarker: markerB,
         errorCode: "INVALID_INPUT",
       },
       {
-        question: "B concurrent question",
+        question: questionB,
         ownMarker: markerB,
         foreignMarker: markerA,
         errorCode: "NOT_FOUND",
