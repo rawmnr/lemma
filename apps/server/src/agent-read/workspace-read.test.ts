@@ -21,6 +21,17 @@ import {
 const PRE_P2_0_E_FINGERPRINT =
   "d589bdbc9555503053ea02c4d22ebd79843404e32963f8696f1565493815941a";
 
+/**
+ * The exact pre-P2.0-F2a capability fingerprint, computed from merged main
+ * (origin/main @ a444f72, PR #47) before F2a changed any shared contract.
+ * P2.0-F2a R1: F2a adds HTTP-only Atlas schemas and a separate scoped cursor
+ * bound, so the native agent read input/result JSON schemas — and therefore
+ * this fingerprint — must be byte-identical to pre-F2a main. Pinned as a data
+ * literal so any accidental change to the admitted native contract fails here.
+ */
+const PRE_F2A_FINGERPRINT =
+  "6f52cdb2e40f800dadff393e431d8585f836553001afe2e19e822765f919c63b";
+
 function strictObjectSchemas(value: unknown): {
   found: boolean;
   strict: boolean;
@@ -108,4 +119,14 @@ it("P2.0-E R1b: only the current read fingerprint is executable — a superseded
   );
   expect(isCurrentWorkspaceReadSha256(PRE_P2_0_E_FINGERPRINT)).toBe(false);
   expect(isCurrentWorkspaceReadSha256("0".repeat(64))).toBe(false);
+});
+
+it("P2.0-F2a R1: the admitted native read capability fingerprint is unchanged from pre-F2a main", () => {
+  // F2a scopes cursors only on the learner-facing HTTP Atlas surface with a
+  // separate MAX_GRAPH_SCOPED_CURSOR_LENGTH; the native agent input/result
+  // schemas keep MAX_GRAPH_CURSOR_LENGTH = 4088, so the fingerprint pinned
+  // from merged main must still be the executable one. Any drift fails closed
+  // here, exactly like a superseded fingerprint at the run gate.
+  expect(workspaceReadCapabilitySha256).toBe(PRE_F2A_FINGERPRINT);
+  expect(isCurrentWorkspaceReadSha256(PRE_F2A_FINGERPRINT)).toBe(true);
 });

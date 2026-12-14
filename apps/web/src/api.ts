@@ -8,6 +8,9 @@ import type {
   GraphConceptDetail,
   GraphDomainDetail,
   GraphDomainPage,
+  GraphMembershipResult,
+  GraphNeighborKind,
+  GraphNeighborPage,
   GraphSearchKind,
   GraphSearchPage,
   GraphSkillDetail,
@@ -293,6 +296,34 @@ export const graphApi = {
     request<GraphSearchPage>(
       `/api/graph/search?kind=${kind}&q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
+  /** P2.0-F2a: one bounded page of one relation collection of one entity. */
+  neighbors: (
+    kind: GraphNeighborKind,
+    id: string,
+    query?: { after?: string | null; limit?: number },
+  ) => {
+    const params = new URLSearchParams();
+    if (query?.after) params.set("after", query.after);
+    if (query?.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return request<GraphNeighborPage>(
+      `/api/graph/neighbors/${kind}/${id}${qs ? `?${qs}` : ""}`,
+    );
+  },
+  /** P2.0-F2a: verify one direct relationship for a contextual breadcrumb. */
+  membership: (
+    query:
+      | { kind: "domain_parent"; domainId: string; parentId: string }
+      | { kind: "domain_concept"; domainId: string; conceptId: string }
+      | { kind: "concept_skill"; conceptId: string; skillId: string },
+  ) => {
+    const params = new URLSearchParams();
+    params.set("kind", query.kind);
+    for (const [key, value] of Object.entries(query)) {
+      if (key !== "kind") params.set(key, value);
+    }
+    return request<GraphMembershipResult>(`/api/graph/membership?${params}`);
+  },
 };
 
 /** P2.0-B mastery read surface + the learner's explicit correction route. */

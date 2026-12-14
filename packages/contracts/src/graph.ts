@@ -83,10 +83,30 @@ export const MAX_GRAPH_ALIASES_BYTES = 4_000;
  * A 500-character ASCII capability_norm encodes to a 752-character cursor;
  * the reachable worst case (a 500-code-point norm of control characters) is
  * 4088, exactly the bound.
+ *
+ * P2.0-F2a R1: this is the native (agent/Pi) cursor contract bound and is
+ * deliberately unchanged from pre-F2a main — the agent read input/result
+ * schemas embed it, and therefore the admitted workspaceReadCapabilitySha256.
+ * The learner-facing Atlas HTTP surface uses scoped cursors bounded by
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH instead.
  */
 const CURSOR_ENVELOPE_BYTES = 64;
 export const MAX_GRAPH_CURSOR_LENGTH =
   4 * Math.ceil((CURSOR_ENVELOPE_BYTES + 6 * MAX_GRAPH_CAPABILITY_LENGTH) / 3);
+
+/**
+ * P2.0-F2a: bound on one encoded *scoped* cursor on the learner-facing Atlas
+ * HTTP surface only. Same derivation as MAX_GRAPH_CURSOR_LENGTH, but the
+ * envelope additionally carries the 64-character lowercase-hex scope digest
+ * ({"rank":3,"norm":"","id":"","scope":""} = 140 ASCII bytes), so the
+ * reachable worst case is 4188. Never used by the native agent schemas.
+ */
+const SCOPED_CURSOR_ENVELOPE_BYTES = 140;
+export const MAX_GRAPH_SCOPED_CURSOR_LENGTH =
+  4 *
+  Math.ceil(
+    (SCOPED_CURSOR_ENVELOPE_BYTES + 6 * MAX_GRAPH_CAPABILITY_LENGTH) / 3,
+  );
 
 export const graphDepthSchema = z.enum([
   "foundational",
@@ -649,6 +669,20 @@ export const graphDomainPageSchema = z
   .strict();
 export type GraphDomainPage = z.infer<typeof graphDomainPageSchema>;
 
+/**
+ * P2.0-F2a: the learner-facing Atlas HTTP variant of the domain page. Identical
+ * shape, but `nextAfter` may be a scoped cursor bounded by
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH. The native agent result schema keeps
+ * graphDomainPageSchema (and its pre-F2a fingerprint) untouched.
+ */
+export const atlasDomainPageSchema = z
+  .object({
+    domains: z.array(graphDomainSchema).max(MAX_GRAPH_PAGE_SIZE),
+    nextAfter: z.string().max(MAX_GRAPH_SCOPED_CURSOR_LENGTH).nullable(),
+  })
+  .strict();
+export type AtlasDomainPage = z.infer<typeof atlasDomainPageSchema>;
+
 export const graphSearchCandidateSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -681,6 +715,19 @@ export const graphSearchPageSchema = z
   })
   .strict();
 export type GraphSearchPage = z.infer<typeof graphSearchPageSchema>;
+
+/**
+ * P2.0-F2a: the learner-facing Atlas HTTP variant of the search page; see
+ * atlasDomainPageSchema. The native agent result schema keeps
+ * graphSearchPageSchema untouched.
+ */
+export const atlasSearchPageSchema = z
+  .object({
+    candidates: z.array(graphSearchCandidateSchema).max(MAX_GRAPH_PAGE_SIZE),
+    nextAfter: z.string().max(MAX_GRAPH_SCOPED_CURSOR_LENGTH).nullable(),
+  })
+  .strict();
+export type AtlasSearchPage = z.infer<typeof atlasSearchPageSchema>;
 
 export const graphDomainDetailSchema = z
   .object({
@@ -733,3 +780,140 @@ export const graphSkillDetailSchema = z
   })
   .strict();
 export type GraphSkillDetail = z.infer<typeof graphSkillDetailSchema>;
+
+// ---------------------------------------------------------------------------
+// P2.0-F2a: bounded collection reads and direct membership verification
+// ---------------------------------------------------------------------------
+
+/**
+ * The eight collection-scoped one-hop relation pages of the Atlas read
+ * foundation. Each kind names one relation and one direction; a page request
+ * also names the source node, so every page is scoped to exactly one
+ * collection of one owned entity.
+ */
+export const graphNeighborKindSchema = z.enum([
+  "domain_children",
+  "domain_concepts",
+  "concept_domains",
+  "concept_skills",
+  "concept_associations",
+  "skill_concepts",
+  "skill_prerequisites",
+  "skill_dependents",
+]);
+export type GraphNeighborKind = z.infer<typeof graphNeighborKindSchema>;
+
+/** Default page size for the learner-facing neighbor collections. */
+export const DEFAULT_GRAPH_NEIGHBOR_PAGE_SIZE = 25;
+
+/** One associated concept reference (the other end of an association). */
+export const graphConceptAssociationSchema = z
+  .object({ conceptId: uuid, name: z.string() })
+  .strict();
+export type GraphConceptAssociation = z.infer<
+  typeof graphConceptAssociationSchema
+>;
+
+const neighborNextAfter = z
+  .string()
+  .max(MAX_GRAPH_SCOPED_CURSOR_LENGTH)
+  .nullable();
+
+/**
+ * One bounded page of one relation collection of one owned source node
+ * (P2.0-F2a Atlas read foundation). Items are the full neighbor records,
+ * ordered by the canonical (name_norm | capability_norm, id) keyset with a
+ * unique id tie-breaker; `nextAfter` is null exactly on the last page. The
+ * SQL LIMIT bounds the rows the statement returns to `limit + 1`; the rows
+ * the planner examines are bounded by this source's own adjacency fanout,
+ * never by another source's. The cursor is scoped to (kind, sourceId)
+ * (MAX_GRAPH_SCOPED_CURSOR_LENGTH) and rejected when replayed against any
+ * other collection. This schema is HTTP-only: the native agent neighbor
+ * result schema keeps the pre-F2a MAX_GRAPH_CURSOR_LENGTH bound.
+ */
+export const graphNeighborPageSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("domain_children"),
+      items: z.array(graphDomainSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("domain_concepts"),
+      items: z.array(graphConceptSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("concept_domains"),
+      items: z.array(graphDomainSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("concept_skills"),
+      items: z.array(graphSkillSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("concept_associations"),
+      items: z.array(graphConceptAssociationSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("skill_concepts"),
+      items: z.array(graphConceptSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("skill_prerequisites"),
+      items: z.array(graphSkillNeighborSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("skill_dependents"),
+      items: z.array(graphSkillNeighborSchema).max(MAX_GRAPH_PAGE_SIZE),
+      nextAfter: neighborNextAfter,
+    })
+    .strict(),
+]);
+export type GraphNeighborPage = z.infer<typeof graphNeighborPageSchema>;
+
+/**
+ * The direct relationship kinds a contextual breadcrumb must verify before
+ * it is shown: a domain's direct parent, a domain↔concept membership, or a
+ * concept↔skill membership. These are the only membership questions the
+ * Atlas asks; each maps to one indexed row lookup, never a page scan and never
+ * a foreign-identifier existence probe.
+ */
+export const graphMembershipKindSchema = z.enum([
+  "domain_parent",
+  "domain_concept",
+  "concept_skill",
+]);
+export type GraphMembershipKind = z.infer<typeof graphMembershipKindSchema>;
+
+/**
+ * Answer of one direct membership verification. `exists` is always computed
+ * under the caller's principal and RLS, so a foreign or nonexistent target id
+ * simply yields false and never reveals whether the id exists elsewhere.
+ */
+export const graphMembershipResultSchema = z
+  .object({
+    kind: graphMembershipKindSchema,
+    exists: z.boolean(),
+  })
+  .strict();
+export type GraphMembershipResult = z.infer<typeof graphMembershipResultSchema>;

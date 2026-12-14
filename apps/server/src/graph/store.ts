@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
   graphCharLength,
@@ -7,6 +8,7 @@ import {
   isValidGraphText,
   MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NEIGHBORHOOD_SIZE,
+  MAX_GRAPH_SCOPED_CURSOR_LENGTH,
   type GraphConcept,
   type GraphDomain,
   type GraphSkill,
@@ -421,11 +423,19 @@ export async function settleGraphOperation(
 // Listing, search and neighborhoods
 // ---------------------------------------------------------------------------
 
-/** Opaque keyset cursor: (rank, norm, id) where rank is absent for listing. */
+/**
+ * Opaque keyset cursor: (rank, norm, id) where rank is absent for listing, plus
+ * an optional scope digest binding the cursor to the exact relation and source
+ * it was issued for (P2.0-F2a). The scope never authorizes anything — the
+ * owner still comes from the session principal and RLS — it only makes a
+ * cursor replayed against a different collection a controlled rejection
+ * instead of a silently wrong page.
+ */
 export interface GraphCursor {
   rank?: number;
   norm: string;
   id: string;
+  scope?: string | undefined;
 }
 
 /** What the calling operation expects a cursor to look like. */
@@ -435,6 +445,18 @@ export type CursorExpectation =
       mode: "listing";
       /** The largest normalized sort key the kind can store, in code points. */
       maxNorm: number;
+      /**
+       * P2.0-F2a: when set (learner-facing Atlas HTTP surface only), a cursor
+       * carrying a scope must match this digest, and a scope-less cursor is
+       * accepted only when `allowLegacyScope` is true (pre-F2a HTTP clients).
+       * When unset (the native agent/Pi path), any scope field is ignored,
+       * exactly as pre-F2a decodeCursor ignored unknown fields. Setting it
+       * also selects the decoding surface's encoded-size bound in
+       * decodeCursor: MAX_GRAPH_SCOPED_CURSOR_LENGTH here,
+       * MAX_GRAPH_CURSOR_LENGTH when unset.
+       */
+      scope?: string | undefined;
+      allowLegacyScope?: boolean | undefined;
     }
   | {
       /** Search cursors must carry a rank within the kind's range. */
@@ -442,30 +464,60 @@ export type CursorExpectation =
       maxRank: number;
       /** The largest normalized sort key the kind can store, in code points. */
       maxNorm: number;
+      /** Same surface rule as the listing variant above. */
+      scope?: string | undefined;
+      allowLegacyScope?: boolean | undefined;
     };
 
 /** Matches the canonical (lowercase) uuid text form; inputs are lowercased first. */
 const CANONICAL_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export function encodeCursor(cursor: GraphCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+const SCOPE_DIGEST_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Deterministic scope digest for one cursor: sha256 over the canonical scope
+ * string, so the encoded scoped cursor stays within
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH no matter how long the scope (search text,
+ * source id) is.
+ */
+export function cursorScopeDigest(scope: string): string {
+  return createHash("sha256").update(scope, "utf8").digest("hex");
+}
+
+export function encodeCursor(cursor: GraphCursor, scope?: string): string {
+  return Buffer.from(
+    JSON.stringify(scope === undefined ? cursor : { ...cursor, scope }),
+    "utf8",
+  ).toString("base64url");
 }
 
 /**
  * Decodes and validates one incoming cursor against the calling operation's
- * expectation, before any SQL runs: encoded size within the published
- * contract bound, decodable structure, canonical-able uuid id, norm within
- * the kind's storage bound, and the expected pagination mode (rank present
- * for search and within the kind's rank range, absent for listing). Any
- * deviation returns null so the caller rejects with a controlled 400 — a
- * malformed cursor must never reach the database.
+ * expectation, before any SQL runs: encoded size within the decoding
+ * surface's published contract bound, decodable structure, canonical-able
+ * uuid id, norm within the kind's storage bound, and the expected pagination
+ * mode (rank present for search and within the kind's rank range, absent for
+ * listing). Any deviation returns null so the caller rejects with a
+ * controlled 400 — a malformed cursor must never reach the database.
  */
 export function decodeCursor(
   after: string,
   expectation: CursorExpectation,
 ): GraphCursor | null {
-  if (after.length === 0 || after.length > MAX_GRAPH_CURSOR_LENGTH) {
+  // P2.0-F2a R5: the encoded-size bound follows the decoding surface, so the
+  // server accepts every cursor it generates for that surface. The native
+  // agent/Pi path (no expected scope) keeps the pre-F2a
+  // MAX_GRAPH_CURSOR_LENGTH bound; the scoped Atlas HTTP surface (an expected
+  // scope digest is set) accepts scoped cursors up to
+  // MAX_GRAPH_SCOPED_CURSOR_LENGTH, which additionally covers the 64-hex
+  // scope digest in the envelope. A legacy scope-less HTTP cursor is always
+  // shorter and stays valid where legacy cursors are allowed.
+  const maxCursorLength =
+    expectation.scope === undefined
+      ? MAX_GRAPH_CURSOR_LENGTH
+      : MAX_GRAPH_SCOPED_CURSOR_LENGTH;
+  if (after.length === 0 || after.length > maxCursorLength) {
     return null;
   }
   let parsed: unknown;
@@ -502,11 +554,36 @@ export function decodeCursor(
   if (graphCharLength(value["norm"]) > expectation.maxNorm) return null;
   if (!isValidGraphText(value["norm"])) return null;
   if (!CANONICAL_UUID_RE.test(value["id"].toLowerCase())) return null;
-  return {
+  // P2.0-F2a scope check. When the calling operation sets an expected scope
+  // (the learner-facing Atlas HTTP surface), a cursor carrying a scope
+  // digest must match it (wrong-scope rejection), and a scope-less cursor is
+  // a legacy pre-F2a artifact accepted only when `allowLegacyScope` is true.
+  // When no scope is expected (the native agent/Pi path), a scope field is
+  // ignored exactly as pre-F2a decodeCursor ignored unknown fields, so native
+  // cursor encoding, decoding and continuation are unchanged.
+  const rawScope = value["scope"];
+  let scope: string | undefined;
+  if (expectation.scope === undefined) {
+    // Native agent/Pi path: the scope field is unknown and ignored, exactly
+    // as pre-F2a decodeCursor ignored unknown fields.
+  } else if (rawScope === undefined) {
+    // Atlas HTTP path: a scope-less cursor is a legacy pre-F2a artifact,
+    // accepted only when the mode allows legacy cursors.
+    if (expectation.allowLegacyScope !== true) return null;
+  } else {
+    if (typeof rawScope !== "string" || !SCOPE_DIGEST_RE.test(rawScope)) {
+      return null;
+    }
+    if (rawScope !== expectation.scope) return null;
+    scope = rawScope;
+  }
+  const cursor: GraphCursor = {
     ...(value["rank"] === undefined ? {} : { rank: value["rank"] as number }),
     norm: value["norm"],
     id: value["id"].toLowerCase(),
   };
+  if (scope !== undefined) cursor.scope = scope;
+  return cursor;
 }
 
 /** Escapes LIKE wildcards so query text is matched literally. */
@@ -536,6 +613,10 @@ export async function listDomainPage(
     parentId: string | null;
     after: GraphCursor | null;
     limit: number;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ domains: GraphDomain[]; nextAfter: string | null }> {
   const afterNorm = query.after?.norm ?? null;
@@ -560,10 +641,13 @@ export async function listDomainPage(
   const page = rows.slice(0, query.limit);
   const nextAfter =
     rows.length > query.limit && page.length > 0
-      ? encodeCursor({
-          norm: String(page[page.length - 1]!["name_norm"]),
-          id: String(page[page.length - 1]!["id"]),
-        })
+      ? encodeCursor(
+          {
+            norm: String(page[page.length - 1]!["name_norm"]),
+            id: String(page[page.length - 1]!["id"]),
+          },
+          query.scope,
+        )
       : null;
   return { domains: page.map(mapDomain), nextAfter };
 }
@@ -571,16 +655,20 @@ export async function listDomainPage(
 async function rankedPage(
   result: { rows: DomainRow[] },
   limit: number,
+  scope: string | undefined,
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const rows = result.rows;
   const page = rows.slice(0, limit);
   const nextAfter =
     rows.length > limit && page.length > 0
-      ? encodeCursor({
-          rank: Number(page[page.length - 1]!["rank"]),
-          norm: String(page[page.length - 1]!["norm_key"]),
-          id: String(page[page.length - 1]!["id"]),
-        })
+      ? encodeCursor(
+          {
+            rank: Number(page[page.length - 1]!["rank"]),
+            norm: String(page[page.length - 1]!["norm_key"]),
+            id: String(page[page.length - 1]!["id"]),
+          },
+          scope,
+        )
       : null;
   return { rows: page, nextAfter };
 }
@@ -593,7 +681,15 @@ async function rankedPage(
 export async function searchDomains(
   tx: DbExecutor,
   ownerId: string,
-  query: { q: string; after: GraphCursor | null; limit: number },
+  query: {
+    q: string;
+    after: GraphCursor | null;
+    limit: number;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
+  },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
   const prefix = `${like}%`;
@@ -619,13 +715,21 @@ export async function searchDomains(
     ORDER BY rank, norm_key, id
     LIMIT ${query.limit + 1}
   `);
-  return rankedPage(result, query.limit);
+  return rankedPage(result, query.limit, query.scope);
 }
 
 export async function searchConcepts(
   tx: DbExecutor,
   ownerId: string,
-  query: { q: string; after: GraphCursor | null; limit: number },
+  query: {
+    q: string;
+    after: GraphCursor | null;
+    limit: number;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
+  },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
   const prefix = `${like}%`;
@@ -654,13 +758,21 @@ export async function searchConcepts(
     ORDER BY rank, norm_key, id
     LIMIT ${query.limit + 1}
   `);
-  return rankedPage(result, query.limit);
+  return rankedPage(result, query.limit, query.scope);
 }
 
 export async function searchSkills(
   tx: DbExecutor,
   ownerId: string,
-  query: { q: string; after: GraphCursor | null; limit: number },
+  query: {
+    q: string;
+    after: GraphCursor | null;
+    limit: number;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
+  },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
   const prefix = `${like}%`;
@@ -687,7 +799,7 @@ export async function searchSkills(
     ORDER BY rank, norm_key, id
     LIMIT ${query.limit + 1}
   `);
-  return rankedPage(result, query.limit);
+  return rankedPage(result, query.limit, query.scope);
 }
 
 // ---------------------------------------------------------------------------
@@ -849,11 +961,13 @@ export type GraphNeighborRelation =
  * One deterministic page of one-hop neighbors of one owned node, ordered by
  * the canonical (name_norm | capability_norm, id) key with a keyset cursor.
  * The page is scoped by the source node (`sourceId`): every statement
- * filters on it, so no page ever scans another node's adjacency, and it
- * reads at most limit + 1 rows. `sourceId` must be one of this owner's
- * existing nodes (validated by the caller, so a stale or foreign source is
- * rejected before any page SQL runs). Rows carry a `norm_key` alias that
- * encodes the next cursor.
+ * filters on it, so no page ever scans another node's adjacency. The SQL
+ * LIMIT bounds the rows the statement RETURNS to limit + 1; the rows the
+ * planner examines are bounded by this source's own adjacency fanout (the
+ * join starts from the relation rows keyed by sourceId), never by another
+ * source's. `sourceId` must be one of this owner's existing nodes (validated
+ * by the caller, so a stale or foreign source is rejected before any page
+ * SQL runs). Rows carry a `norm_key` alias that encodes the next cursor.
  */
 export async function listNeighborPage(
   tx: DbExecutor,
@@ -863,6 +977,10 @@ export async function listNeighborPage(
     sourceId: string;
     after: GraphCursor | null;
     limit: number;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const afterNorm = query.after?.norm ?? null;
@@ -879,7 +997,7 @@ export async function listNeighborPage(
         ORDER BY name_norm, id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "domain_concepts": {
       const result = await tx.execute(sql`
@@ -893,7 +1011,7 @@ export async function listNeighborPage(
         ORDER BY c.name_norm, c.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "concept_domains": {
       const result = await tx.execute(sql`
@@ -907,7 +1025,7 @@ export async function listNeighborPage(
         ORDER BY d.name_norm, d.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "concept_skills": {
       const result = await tx.execute(sql`
@@ -921,7 +1039,7 @@ export async function listNeighborPage(
         ORDER BY s.capability_norm, s.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "skill_concepts": {
       const result = await tx.execute(sql`
@@ -935,7 +1053,7 @@ export async function listNeighborPage(
         ORDER BY c.name_norm, c.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "concept_associations": {
       const result = await tx.execute(sql`
@@ -953,7 +1071,7 @@ export async function listNeighborPage(
         ORDER BY other.name_norm, other.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "skill_prerequisites": {
       const result = await tx.execute(sql`
@@ -967,7 +1085,7 @@ export async function listNeighborPage(
         ORDER BY s.capability_norm, s.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
     case "skill_dependents": {
       const result = await tx.execute(sql`
@@ -981,7 +1099,7 @@ export async function listNeighborPage(
         ORDER BY s.capability_norm, s.id
         LIMIT ${query.limit + 1}
       `);
-      return keysetPage(result, query.limit);
+      return keysetPage(result, query.limit, query.scope);
     }
   }
 }
@@ -994,14 +1112,76 @@ export async function listNeighborPage(
 async function keysetPage(
   result: { rows: DomainRow[] },
   limit: number,
+  scope: string | undefined,
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const page = result.rows.slice(0, limit);
   const nextAfter =
     result.rows.length > limit && page.length > 0
-      ? encodeCursor({
-          norm: String(page[page.length - 1]!["norm_key"]),
-          id: String(page[page.length - 1]!["id"]),
-        })
+      ? encodeCursor(
+          {
+            norm: String(page[page.length - 1]!["norm_key"]),
+            id: String(page[page.length - 1]!["id"]),
+          },
+          scope,
+        )
       : null;
   return { rows: page, nextAfter };
+}
+
+// ---------------------------------------------------------------------------
+// Direct membership verification (P2.0-F2a contextual breadcrumbs)
+// ---------------------------------------------------------------------------
+
+/**
+ * P2.0-F2a: one indexed EXISTS probe per direct relationship, used to verify a
+ * contextual breadcrumb before it is shown. Each probe hits the relation
+ * table's primary key (or the node primary key for the parent check), so it
+ * is a single-row index lookup — never a page scan — and it runs under the
+ * caller's owner filter plus FORCE RLS, so a foreign or nonexistent target id
+ * simply yields false without revealing whether that id exists for another
+ * learner.
+ */
+export async function domainHasParent(
+  tx: DbExecutor,
+  ownerId: string,
+  domainId: string,
+  parentId: string,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM app.graph_domains
+      WHERE owner_id = ${ownerId} AND id = ${domainId} AND parent_id = ${parentId}
+    ) AS present
+  `);
+  return result.rows[0]?.["present"] === true;
+}
+
+export async function domainHasConcept(
+  tx: DbExecutor,
+  ownerId: string,
+  domainId: string,
+  conceptId: string,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM app.graph_domain_concepts
+      WHERE owner_id = ${ownerId} AND domain_id = ${domainId} AND concept_id = ${conceptId}
+    ) AS present
+  `);
+  return result.rows[0]?.["present"] === true;
+}
+
+export async function conceptHasSkill(
+  tx: DbExecutor,
+  ownerId: string,
+  conceptId: string,
+  skillId: string,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM app.graph_concept_skills
+      WHERE owner_id = ${ownerId} AND concept_id = ${conceptId} AND skill_id = ${skillId}
+    ) AS present
+  `);
+  return result.rows[0]?.["present"] === true;
 }
