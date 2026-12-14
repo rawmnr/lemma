@@ -37,7 +37,8 @@ const state = vi.hoisted(() => ({
   calls: [] as { method: string; path: string; body?: unknown }[],
   submitted: [] as Record<string, unknown>[],
   cancelled: [] as string[],
-  conversationId: "conv-onboarding-1",
+  conversationId: "60000000-0000-4000-8000-000000000003",
+  runId: "70000000-0000-4000-8000-000000000003",
   // R2/R6 seams: per-conversation detail impl, conversation list, submit impl.
   conversationList: null as unknown[] | null,
   detailImpl: null as ((id: string) => Promise<unknown>) | null,
@@ -173,7 +174,7 @@ vi.mock("./api", async (importOriginal) => ({
       state.submitted.push(body);
       if (state.submitImpl) return state.submitImpl(body) as never;
       return {
-        id: "run-1",
+        id: state.runId,
         conversationId: body["conversationId"],
         intent: body["intent"],
         question: body["question"],
@@ -188,7 +189,7 @@ vi.mock("./api", async (importOriginal) => ({
   },
   runsApi: {
     detail: async () => ({
-      id: "run-1",
+      id: state.runId,
       status: "succeeded",
       runType: "contextual_ask",
       createdAt: "2026-12-10T10:00:01.000Z",
@@ -220,6 +221,9 @@ vi.mock("./api", async (importOriginal) => ({
 }));
 
 import { AgentPage, AgentRoutePage } from "./pages/AgentPage";
+
+const A = "60000000-0000-4000-8000-000000000001";
+const B = "60000000-0000-4000-8000-000000000002";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -361,7 +365,7 @@ describe("P2.0-E/F1 AgentPage", () => {
       calls += 1;
       if (calls === 1) throw new TypeError("fetch failed"); // response lost after server accepted
       return {
-        id: "run-1",
+        id: state.runId,
         conversationId: body["conversationId"],
         intent: body["intent"],
         question: body["question"],
@@ -501,45 +505,39 @@ describe("P2.0-E/F1 AgentPage", () => {
   }
 
   it("R6: a real route transition (no remount) ignores out-of-order detail responses", async () => {
-    state.conversationList = [
-      conv("conv-a", "learning"),
-      conv("conv-b", "learning"),
-    ];
+    state.conversationList = [conv(A, "learning"), conv(B, "learning")];
     const detailA = deferred<unknown>();
     const detailB = deferred<unknown>();
     state.detailImpl = (id: string) =>
-      id === "conv-a" ? detailA.promise : detailB.promise;
+      id === A ? detailA.promise : detailB.promise;
 
     // One mounted route component; transitions happen via the hash only.
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${A}`);
+    await goHash(`#/agent/${B}`);
     // B resolves first, A resolves late (out of order).
     await act(async () => {
-      detailB.resolve(detailOf("conv-b", "question-B"));
+      detailB.resolve(detailOf(B, "question-B"));
     });
     await act(async () => {
-      detailA.resolve(detailOf("conv-a", "question-A"));
+      detailA.resolve(detailOf(A, "question-A"));
     });
     const turns = byTestId("conversation-turns");
     expect(turns).not.toBeNull();
-    expect(turns!.textContent).toContain("answer-for-conv-b");
-    expect(turns!.textContent).not.toContain("answer-for-conv-a");
+    expect(turns!.textContent).toContain(`answer-for-${B}`);
+    expect(turns!.textContent).not.toContain(`answer-for-${A}`);
     expect(turns!.textContent).not.toContain("question-A");
   });
 
   it("R6: navigating away during an active run clears pending state and drafts are per conversation", async () => {
-    state.onboarding = { status: "active", conversationId: "conv-a" };
-    state.conversationList = [
-      conv("conv-a", "onboarding"),
-      conv("conv-b", "learning"),
-    ];
+    state.onboarding = { status: "active", conversationId: A };
+    state.conversationList = [conv(A, "onboarding"), conv(B, "learning")];
     state.detailImpl = (id: string) =>
       Promise.resolve(detailOf(id, `question-of-${id}`));
     state.submitImpl = async (body) => ({
-      id: "run-pending",
+      id: state.runId,
       conversationId: body["conversationId"],
       intent: body["intent"],
       question: body["question"],
@@ -554,11 +552,11 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("unsent draft in A");
     // An unsubmitted draft survives navigation scoped to its conversation.
-    await goHash("#/agent/conv-b");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${B}`);
+    await goHash(`#/agent/${A}`);
     const draftA = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
@@ -568,7 +566,7 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Navigate to B while the run is still active: pending state must not
     // survive the route change, and B gets its own (empty) draft.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(byTestId("turn-pending")).toBeNull();
     let textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
@@ -578,12 +576,12 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Back to A: the submitted draft was consumed; navigating again keeps B's
     // draft scoped to B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
     expect(textarea.value).toBe("");
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
@@ -633,7 +631,7 @@ describe("P2.0-E/F1 AgentPage", () => {
   // ---- R2b / R6b: submission identity and effect fencing across navigation ----
 
   const turnOf = (body: Record<string, unknown>) => ({
-    id: `run-${String(body["conversationId"])}`,
+    id: String(body["conversationId"]).replace(/^60000000-/, "70000000-"),
     conversationId: body["conversationId"],
     intent: body["intent"],
     question: body["question"],
@@ -666,10 +664,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     container.querySelector('p.error[role="alert"]')?.textContent ?? null;
 
   const twoConversations = () => {
-    state.conversationList = [
-      conv("conv-a", "learning"),
-      conv("conv-b", "learning"),
-    ];
+    state.conversationList = [conv(A, "learning"), conv(B, "learning")];
     state.detailImpl = (id) => Promise.resolve(detailOf(id, `question-${id}`));
   };
 
@@ -677,7 +672,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     twoConversations();
     let aSubmits = 0;
     state.submitImpl = async (body) => {
-      if (body["conversationId"] === "conv-a") {
+      if (body["conversationId"] === A) {
         aSubmits += 1;
         // Accepted by the server, response lost on the way back.
         if (aSubmits === 1) throw new TypeError("fetch failed");
@@ -688,7 +683,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("one logical run");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
@@ -696,14 +691,14 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Leave the conversation and come back: the draft is restored AND the
     // unresolved submission identity survives the round trip.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("draft in B");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().value).toBe("one logical run");
 
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
-    expect(state.submitted[1]!["conversationId"]).toBe("conv-a");
+    expect(state.submitted[1]!["conversationId"]).toBe(A);
     expect(state.submitted[1]!["question"]).toBe("one logical run");
     expect(state.submitted[1]!["idempotencyKey"]).toBe(keyA);
   });
@@ -715,7 +710,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("slow A question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
@@ -723,7 +718,7 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Navigate to B while A's admission is still in flight. B is not blocked
     // by A's admission and keeps its own draft.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("draft in B");
     expect(textareaOf().disabled).toBe(false);
 
@@ -740,7 +735,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     // B's own submission keeps its own identity.
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
-    expect(state.submitted[1]!["conversationId"]).toBe("conv-b");
+    expect(state.submitted[1]!["conversationId"]).toBe(B);
     expect(state.submitted[1]!["question"]).toBe("draft in B");
     expect(state.submitted[1]!["idempotencyKey"]).not.toBe(keyA);
   });
@@ -752,11 +747,11 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A question");
     await clickSubmit();
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
@@ -787,11 +782,11 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A slow question");
     await clickSubmit();
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B draft");
     // A's own admission is still in flight; B is neither blocked nor touched.
     expect(textareaOf().disabled).toBe(false);
@@ -806,18 +801,18 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Returning to A shows A's own conversation and its consumed draft — the
     // result never migrated to B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(byTestId("conversation-turns")!.textContent).toContain(
-      "answer-for-conv-a",
+      `answer-for-${A}`,
     );
     expect(textareaOf().value).toBe("");
 
     // And B still owns its draft and no pending run.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().value).toBe("B draft");
     expect(byTestId("turn-pending")).toBeNull();
     expect(byTestId("conversation-turns")!.textContent).not.toContain(
-      "answer-for-conv-a",
+      `answer-for-${A}`,
     );
   });
 
@@ -829,10 +824,10 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A question");
     await clickSubmit();
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B question");
     await clickSubmit();
     expect(queued).toHaveLength(2);
@@ -849,12 +844,12 @@ describe("P2.0-E/F1 AgentPage", () => {
 
     // Back on A, A's own unresolved admission keeps A locked too. The bug made
     // A editable here because the singleton admission state pointed at B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().value).toBe("A question");
     expect(textareaOf().disabled).toBe(true);
     expect(submitButton().disabled).toBe(true);
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(true);
   });
 
@@ -863,13 +858,13 @@ describe("P2.0-E/F1 AgentPage", () => {
     await admitBothQueued();
 
     // Navigate back and forth without settling anything.
-    await goHash("#/agent/conv-a");
-    await goHash("#/agent/conv-b");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
+    await goHash(`#/agent/${B}`);
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(true);
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(true);
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(true);
     expect(state.submitted).toHaveLength(2);
   });
@@ -879,7 +874,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     const queued = await admitBothQueued();
 
     // B's admission completes first, while A is on screen.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await act(async () => {
       queued[1]!.d.resolve(turnOf(queued[1]!.body));
     });
@@ -888,7 +883,7 @@ describe("P2.0-E/F1 AgentPage", () => {
     expect(textareaOf().value).toBe("A question");
 
     // B released its own entry: editable, its accepted draft consumed.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(false);
     expect(textareaOf().value).toBe("");
 
@@ -896,11 +891,11 @@ describe("P2.0-E/F1 AgentPage", () => {
     await act(async () => {
       queued[0]!.d.resolve(turnOf(queued[0]!.body));
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(false);
     expect(textareaOf().value).toBe("");
     // B was not re-opened or re-locked by A's completion.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(false);
   });
 
@@ -937,7 +932,7 @@ describe("P2.0-E/F1 AgentPage", () => {
   }
 
   it("F1: a committed queued turn associates its status and Cancel with the learner message, with no committed answer", async () => {
-    await renderTurn("conv-a", {
+    await renderTurn(A, {
       status: "queued",
       question: "queued question",
       runId: "run-queued",
@@ -1009,8 +1004,34 @@ describe("P2.0-E/F1 AgentPage", () => {
     expect(state.cancelled).toEqual(["run-known"]);
   });
 
+  it("review R10: the workspace rejects a malformed receipt and retries the original key", async () => {
+    await renderTurn(A, {
+      status: "succeeded",
+      question: "earlier question",
+      answer: { text: "earlier reply" },
+    });
+    state.submitImpl = async (body) => ({
+      ...turnOf(body),
+      status: state.submitted.length === 1 ? "unrecognized" : "queued",
+    });
+    await typeMessage("keep this question");
+    await clickSubmit();
+
+    expect(textareaOf().value).toBe("keep this question");
+    expect(alertText()).toContain("Message admission is unconfirmed");
+    expect(byTestId("turn-pending")).toBeNull();
+
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]).toEqual(state.submitted[0]);
+    expect(textareaOf().value).toBe("");
+    expect(byTestId("turn-pending")?.textContent).toContain(
+      "keep this question",
+    );
+  });
+
   it("F1: an explicit resend after a terminal failure is a new submission with the same question and a fresh key", async () => {
-    await renderTurn("conv-resend", {
+    await renderTurn(A, {
       status: "failed",
       question: "retry this",
       runId: "run-failed",
@@ -1020,25 +1041,25 @@ describe("P2.0-E/F1 AgentPage", () => {
       (byTestId("turn-resend") as HTMLButtonElement).click();
     });
     expect(state.submitted).toHaveLength(1);
-    expect(state.submitted[0]!["conversationId"]).toBe("conv-resend");
+    expect(state.submitted[0]!["conversationId"]).toBe(A);
     expect(state.submitted[0]!["question"]).toBe("retry this");
     expect(state.submitted[0]!["intent"]).toBe("learning");
   });
 
   it("F1: the active conversation takes identity and intent from the authorized detail, not the truncated list", async () => {
     // The truncated list says "learning"; the authorized detail says onboarding.
-    state.conversationList = [conv("conv-mixed", "learning")];
+    state.conversationList = [conv(A, "learning")];
     state.detailImpl = () =>
       Promise.resolve({
-        conversation: conv("conv-mixed", "onboarding"),
+        conversation: conv(A, "onboarding"),
         turns: [],
       });
-    await renderPage("conv-mixed");
+    await renderPage(A);
     expect(byTestId("agent")!.textContent).toContain("Onboarding conversation");
     await typeMessage("direct detail question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
-    expect(state.submitted[0]!["conversationId"]).toBe("conv-mixed");
+    expect(state.submitted[0]!["conversationId"]).toBe(A);
     expect(state.submitted[0]!["intent"]).toBe("onboarding");
   });
 });

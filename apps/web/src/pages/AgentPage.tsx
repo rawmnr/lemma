@@ -542,6 +542,14 @@ export function AgentPage({
           {conversationId && (
             <div className="agent-active" data-testid="agent-active">
               <ErrorBox message={error} />
+              {!detail && error && (
+                <button
+                  className="secondary"
+                  onClick={() => setDetailRetry((n) => n + 1)}
+                >
+                  Retry conversation
+                </button>
+              )}
               {detail?.conversation.state === "inconsistent" &&
                 detail.conversation.intent === "onboarding" && (
                   <div className="actions">
@@ -563,16 +571,7 @@ export function AgentPage({
                   </div>
                 )}
               {!detail && turns.length === 0 ? (
-                error ? (
-                  <button
-                    className="secondary"
-                    onClick={() => setDetailRetry((n) => n + 1)}
-                  >
-                    Retry conversation
-                  </button>
-                ) : (
-                  <EmptyState message="Loading conversation…" />
-                )
+                !error && <EmptyState message="Loading conversation…" />
               ) : (
                 <div
                   className="agent-transcript"

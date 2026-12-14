@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  globalConversationTurnSchema,
   tutorConversationSchema,
   tutorConversationListSchema,
   type RunStatus,
@@ -209,24 +210,27 @@ function createTurnWorkspace({
       work.admitting = true;
       changed();
       try {
-        const turn = await askApi.submitGlobalTurn(
-          {
-            conversationId: id,
-            intent,
-            question,
-            idempotencyKey: submission.key,
-          },
-          AbortSignal.timeout(REQUEST_DEADLINE_MS),
+        const result = globalConversationTurnSchema.safeParse(
+          await askApi.submitGlobalTurn(
+            {
+              conversationId: id,
+              intent,
+              question,
+              idempotencyKey: submission.key,
+            },
+            AbortSignal.timeout(REQUEST_DEADLINE_MS),
+          ),
         );
         if (
-          !turn.id ||
-          turn.conversationId !== id ||
-          turn.intent !== intent ||
-          turn.question !== question ||
-          turn.attachments.length !== 0
+          !result.success ||
+          result.data.conversationId !== id ||
+          result.data.intent !== intent ||
+          result.data.question !== question ||
+          result.data.attachments.length !== 0
         )
           throw new Error("The admission response could not be verified.");
         if (!isLive()) return false;
+        const turn = result.data;
         work.submission = undefined;
         if (work.draft.trim() === question) work.draft = "";
         work.receipts.set(turn.id, {

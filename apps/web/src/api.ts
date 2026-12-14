@@ -1,4 +1,3 @@
-import { globalConversationTurnSchema } from "@lemma/contracts";
 import type {
   AccountCreateInput,
   AskInteraction,
@@ -6,7 +5,6 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
-  GlobalConversationTurn,
   GraphConceptDetail,
   GraphDomainDetail,
   GraphDomainPage,
@@ -223,15 +221,10 @@ export const askApi = {
     },
     signal?: AbortSignal,
   ) =>
-    request<GlobalConversationTurn>("/api/ask", {
+    request<unknown>("/api/ask", {
       method: "POST",
       body: JSON.stringify(body),
       signal: signal ?? null,
-    }).then((value) => {
-      const parsed = globalConversationTurnSchema.safeParse(value);
-      if (!parsed.success)
-        throw new Error("The admission response could not be verified.");
-      return parsed.data;
     }),
   interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(

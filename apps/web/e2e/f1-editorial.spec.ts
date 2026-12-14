@@ -422,6 +422,97 @@ test("admission rejection and lost replay stay in the confirmed conversation", a
   expect(api.asks[1]?.question).toBe(LATEST);
 });
 
+test("review R9: terminal replay can retry a failed initial detail read", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  const committed = committedTurn(1, QUESTION);
+  const { runId, ...turn } = committed;
+  api.admit((route, body, n) => {
+    if (n === 1) {
+      api.turns([committed]);
+      return route.abort("failed");
+    }
+    return route.fulfill({
+      status: 200,
+      json: {
+        ...turn,
+        id: runId,
+        conversationId: body.conversationId,
+        intent: body.intent,
+        answer: { text: "Receipt only; do not render this reply." },
+      },
+    });
+  });
+  const detailPath = `/api/ask/conversations/${A}`;
+  let detailAvailable = false;
+  await context.route(`**${detailPath}`, (route) =>
+    detailAvailable
+      ? route.fallback()
+      : route.fulfill({
+          status: 503,
+          json: { message: "Conversation temporarily unavailable" },
+        }),
+  );
+  await page.goto("/");
+  await input(page).fill(QUESTION);
+  await homeSend(page).click();
+  await expect(homeSend(page)).toHaveText("Retry send");
+  await homeSend(page).click();
+  const question = page.getByTestId("turn-question");
+  await expect(question).toHaveText(QUESTION);
+  await expect(question).toHaveAttribute("id", `turn-${runId}`);
+  await expect(page.getByRole("alert")).toHaveText(
+    "Conversation temporarily unavailable",
+  );
+  await expect(page.getByTestId("turn-answer")).toHaveCount(0);
+  detailAvailable = true;
+  await page
+    .getByRole("button", { name: "Retry conversation" })
+    .click({ timeout: 2_500 });
+  await expect(page.getByTestId("turn-answer")).toHaveText(REPLY);
+  await expect(question).toHaveCount(1);
+  await expect(question).toHaveAttribute("id", `turn-${runId}`);
+  expect(api.reads.filter((path) => path === detailPath)).toHaveLength(1);
+  expect(api.reads).not.toContain(`/api/runs/${runId}`);
+  expect(api.creates()).toBe(1);
+  expect(api.asks).toHaveLength(2);
+  expect(api.asks[1]).toEqual(api.asks[0]);
+});
+
+test("review R10: a successful HTTP response with malformed status preserves the first send", async ({
+  page,
+  context,
+}) => {
+  const api = await installApi(context);
+  api.admit((route, body, n) => {
+    if (n !== 1) return accepted(route, body, 200);
+    const { runId, ...turn } = committedTurn(1, body.question);
+    return route.fulfill({
+      status: 201,
+      json: {
+        ...turn,
+        id: runId,
+        conversationId: body.conversationId,
+        intent: body.intent,
+        status: "unrecognized",
+      },
+    });
+  });
+  await page.goto("/");
+  await input(page).fill(QUESTION);
+  await homeSend(page).click();
+  await expect(homeSend(page)).toHaveText("Retry send");
+  await expect(input(page)).toHaveValue(QUESTION);
+  await expect(page).toHaveURL(/#\/$/);
+  await homeSend(page).click();
+  await expect(page.getByTestId("turn-pending")).toContainText(QUESTION);
+  expect(api.creates()).toBe(1);
+  expect(api.asks).toHaveLength(2);
+  expect(api.asks[1]).toEqual(api.asks[0]);
+});
+
 test("editing unresolved admission requires an explicit abandon", async ({
   page,
   context,

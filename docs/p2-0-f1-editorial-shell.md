@@ -31,9 +31,21 @@ Reviewed head: `31ee43b0b0cd0f7d599e0944c1d5dde6fe383f83`. The earlier readiness
 
 The eight blocking regression cases were added before the fixes: on the reviewed code R1 timed out waiting for the accepted turn, all six R2 cases lost the mounted navigation while verification was held, and R3 reopened Agent with an empty draft.
 
+### Final targeted review
+
+Reviewed head: `176687b8c093d8a59d987ffb6e8b6c5a79d07313`. R1–R8 and the shared TurnWorkspace are accepted; the follow-up is limited to these two findings.
+
+| Finding | Regression evidence |
+| --- | --- |
+| R9 — Terminal replay, detail unavailable | `review R9` loses the first admission response, replays the same key and receives a terminal receipt. The initial detail read fails; **Retry conversation** remains available alongside the provisional question. A successful detail retry renders the committed answer and one question, without polling, re-admitting or using the receipt's answer. |
+| R10 — Malformed admission response | `review R10` rejects an unrecognized status both over HTTP and at the shared admission boundary. The draft stays editable, no run is tracked, and Retry reuses the original request and key. TurnWorkspace validates `globalConversationTurnSchema` and still checks the conversation, intent, question and empty attachments before consuming the draft. |
+
+Before the fixes, the R9 browser regression could not find **Retry conversation**, and the R10 workspace regression found the draft cleared. The R10 HTTP case already passed with transport-only validation and guards behavior after moving the validation. The existing captures are unchanged.
+
 ## Local verification
 
-- Web `tsc --noEmit` and production `vite build`: passed. Vite emitted its existing entry-size warning; no lazy chunk or external dependency was added.
+- Final targeted follow-up: **31** production-preview browser tests (`f1-editorial.spec.ts`, `onboarding.spec.ts`) and **23** Agent unit tests passed. Web typecheck, production build, and scoped ESLint, Prettier and LF checks passed.
+- Initial remediation: web `tsc --noEmit` and production `vite build` passed. Vite emitted its existing entry-size warning; no lazy chunk or external dependency was added.
 - `vitest run src/AgentPage.test.tsx src/router.test.tsx src/AtlasPage.test.tsx src/MemoryPage.test.tsx src/offline.test.ts`: **65 passed**. Scoped ESLint, Prettier and `scripts/check-eol.mjs` passed.
 - Playwright **1.65.2**, production Vite preview on loopback: `playwright test f1-editorial.spec.ts offline.spec.ts onboarding.spec.ts reader.spec.ts ask.spec.ts stt.spec.ts multimodal.spec.ts --workers=4 --timeout=35000`: **59 passed**. The Windows workspace ran the installed CLI entry points with Node 24.13.0; Platform CI pins Node 24.23.0 and pnpm 12.26.0. Synthetic HTTP fixtures are not real-provider evidence.
 
