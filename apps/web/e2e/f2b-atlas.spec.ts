@@ -2,11 +2,6 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import {
-  atlasDomainPageSchema,
-  graphConceptDetailSchema,
-  masteryBatchResultSchema,
-} from "@lemma/contracts";
-import {
   C,
   D,
   EVIDENCE,
@@ -164,8 +159,7 @@ test("root continuation deduplicates an overlapping cursor page and retries only
       await fail.promise;
       return rejected(503, "UNAVAILABLE");
     }
-    const p = atlasDomainPageSchema.parse(next().json);
-    return ok({ ...p, domains: [api.roots[0], ...p.domains] });
+    return ok({ domains: [api.roots[0], ...extra.slice(15)], nextAfter: null });
   };
   await button(page, "Load more domains").click();
   await expect(section.getByRole("link")).toHaveCount(20);
@@ -414,11 +408,13 @@ test("failed and partial mastery reads keep skills usable and only retry missing
     if (url.pathname !== batchPath) return next();
     if (phase === 0) return rejected(503, "UNAVAILABLE");
     if (phase === 2) return next();
-    const result = masteryBatchResultSchema.parse(next().json);
+    const ids = url.searchParams.get("ids")!.split(",");
     return ok({
-      entries: result.entries.filter(
-        ({ mastery }) => mastery.skillId !== S.identify,
-      ),
+      entries: ids
+        .filter((id) => id !== S.identify)
+        .map((id) => ({
+          mastery: api.projections.get(id) ?? estimate(id),
+        })),
     });
   };
   await page.goto(concept(C.kigo));
@@ -616,14 +612,20 @@ test("rapid route and search changes discard delayed responses", async ({
     started.resolve();
     await stale.promise;
     settled.resolve();
-    const detail = graphConceptDetailSchema.parse(reply.json);
-    return {
-      ...reply,
-      json: {
-        ...detail,
-        concept: { ...detail.concept, name: "A stale concept name" },
-      },
-    };
+    const detail = reply.json;
+    if (
+      !detail ||
+      typeof detail !== "object" ||
+      !("concept" in detail) ||
+      !detail.concept ||
+      typeof detail.concept !== "object"
+    ) {
+      throw new Error("Missing synthetic concept detail");
+    }
+    return ok({
+      ...detail,
+      concept: { ...detail.concept, name: "A stale concept name" },
+    });
   };
   await page.goto(concept(C.kigo));
   await started.promise;
