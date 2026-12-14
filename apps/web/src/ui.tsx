@@ -2,6 +2,22 @@ import type { ReactNode } from "react";
 import { runStatusKind, runStatusLabel } from "./api";
 import type { RunStatus } from "./types";
 
+export function Breadcrumb({
+  parent,
+  current,
+}: {
+  parent: { href: string; label: string };
+  current: string;
+}) {
+  return (
+    <nav className="editorial-breadcrumb" aria-label="Breadcrumb">
+      <a href={parent.href}>{parent.label}</a>
+      <span aria-hidden="true"> / </span>
+      <span aria-current="page">{current}</span>
+    </nav>
+  );
+}
+
 export function Card({
   title,
   children,

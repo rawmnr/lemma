@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
 /**
- * P2.0-E Agent surface unit tests: the onboarding card reflects the explicit
- * state (never inferred), start/skip/complete drive the onboarding API, and a
- * global conversation turn submits with its intent (no document anchors).
+ * P2.0-E/F1 Agent surface unit tests: the onboarding card reflects the
+ * explicit state (never inferred), start/skip/complete drive the onboarding
+ * API, a global conversation turn submits with its intent (no document
+ * anchors), the active transcript associates each run status and action with
+ * its learner message, cancellation goes through the existing runs API for a
+ * known run, an explicit resend after terminal failure/cancellation is a new
+ * submission, and an intentional edit of an ambiguous send requires an
+ * explicit abandon warning. Standalone tests render without the auth or
+ * learning-session providers, so the shared new-state composer is absent here.
  */
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,12 +24,21 @@ if (
 }
 // jsdom does not implement scrollIntoView.
 Element.prototype.scrollIntoView = () => undefined;
+// The shared Composer grows its field with CSS.supports; make it inert in jsdom.
+if (typeof globalThis.CSS === "undefined") {
+  (globalThis as Record<string, unknown>)["CSS"] = { supports: () => false };
+} else {
+  const css = globalThis.CSS as { supports?: unknown };
+  if (typeof css.supports !== "function") css.supports = () => false;
+}
 
 const state = vi.hoisted(() => ({
   onboarding: { status: "not_started", conversationId: null as string | null },
   calls: [] as { method: string; path: string; body?: unknown }[],
   submitted: [] as Record<string, unknown>[],
-  conversationId: "conv-onboarding-1",
+  cancelled: [] as string[],
+  conversationId: "60000000-0000-4000-8000-000000000003",
+  runId: "70000000-0000-4000-8000-000000000003",
   // R2/R6 seams: per-conversation detail impl, conversation list, submit impl.
   conversationList: null as unknown[] | null,
   detailImpl: null as ((id: string) => Promise<unknown>) | null,
@@ -32,9 +47,11 @@ const state = vi.hoisted(() => ({
   restartCalls: 0,
 }));
 
-vi.mock("./api", () => ({
+vi.mock("./api", async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import("./api")>()).ApiError,
   isTerminal: (status: string) =>
     status === "succeeded" || status === "failed" || status === "cancelled",
+  isCancelable: (status: string) => status === "queued" || status === "running",
   onboardingApi: {
     get: async () => ({
       status: state.onboarding.status,
@@ -157,7 +174,7 @@ vi.mock("./api", () => ({
       state.submitted.push(body);
       if (state.submitImpl) return state.submitImpl(body) as never;
       return {
-        id: "run-1",
+        id: state.runId,
         conversationId: body["conversationId"],
         intent: body["intent"],
         question: body["question"],
@@ -172,7 +189,7 @@ vi.mock("./api", () => ({
   },
   runsApi: {
     detail: async () => ({
-      id: "run-1",
+      id: state.runId,
       status: "succeeded",
       runType: "contextual_ask",
       createdAt: "2026-12-10T10:00:01.000Z",
@@ -184,10 +201,29 @@ vi.mock("./api", () => ({
       errorCode: null,
       usage: null,
     }),
+    cancel: async (id: string) => {
+      state.cancelled.push(id);
+      return {
+        id,
+        status: "cancellation_requested",
+        runType: "contextual_ask",
+        createdAt: "2026-12-10T10:00:01.000Z",
+        providerName: null,
+        modelName: null,
+        startedAt: null,
+        completedAt: null,
+        result: null,
+        errorCode: null,
+        usage: null,
+      };
+    },
   },
 }));
 
 import { AgentPage, AgentRoutePage } from "./pages/AgentPage";
+
+const A = "60000000-0000-4000-8000-000000000001";
+const B = "60000000-0000-4000-8000-000000000002";
 
 let container: HTMLDivElement;
 let root: Root;
@@ -201,9 +237,11 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   container.remove();
   state.onboarding = { status: "not_started", conversationId: null };
   state.submitted = [];
+  state.cancelled = [];
   state.conversationList = null;
   state.detailImpl = null;
   state.submitImpl = null;
@@ -228,7 +266,7 @@ function byTestId(id: string): HTMLElement | null {
   return container.querySelector(`[data-testid="${id}"]`);
 }
 
-describe("P2.0-E AgentPage", () => {
+describe("P2.0-E/F1 AgentPage", () => {
   it("shows the onboarding card only while onboarding is unfinished", async () => {
     await renderPage(null);
     expect(byTestId("onboarding-start")).not.toBeNull();
@@ -316,7 +354,8 @@ describe("P2.0-E AgentPage", () => {
     });
   }
 
-  it("R2: a retry after a lost response reuses the same idempotency key; a new message gets a new one", async () => {
+  it("R2: a lost response reuses its key; a new turn after terminal confirmation gets a fresh key", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     state.onboarding = {
       status: "active",
       conversationId: state.conversationId,
@@ -326,7 +365,7 @@ describe("P2.0-E AgentPage", () => {
       calls += 1;
       if (calls === 1) throw new TypeError("fetch failed"); // response lost after server accepted
       return {
-        id: "run-1",
+        id: state.runId,
         conversationId: body["conversationId"],
         intent: body["intent"],
         question: body["question"],
@@ -355,9 +394,16 @@ describe("P2.0-E AgentPage", () => {
       state.submitted[0]!["idempotencyKey"],
     );
 
-    // An intentional new message gets a fresh identity.
+    // A replay confirms admission, not completion. The next draft is editable
+    // but cannot be sent before polling confirms the run is terminal.
     await typeMessage("And an integral?");
     await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    await clickSubmit();
+    expect(byTestId("abandon-warning")).toBeNull();
     expect(state.submitted).toHaveLength(3);
     expect(state.submitted[2]!["idempotencyKey"]).not.toBe(
       state.submitted[0]!["idempotencyKey"],
@@ -365,9 +411,58 @@ describe("P2.0-E AgentPage", () => {
     expect(state.submitted[2]!["question"]).toBe("And an integral?");
   });
 
-  function deferred<T>() {
-    let resolve!: (v: T) => void;
-    let reject!: (e: unknown) => void;
+  it("F1: an intentional edit keeps the ambiguous send until abandoned; cancelling the warning sends nothing", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    state.submitImpl = async () => {
+      throw new TypeError("fetch failed");
+    };
+    await renderPage(state.conversationId);
+    await typeMessage("original");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+
+    await typeMessage("edited");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1); // gated by the abandon warning
+    expect(byTestId("abandon-warning")).not.toBeNull();
+
+    await act(async () => {
+      (byTestId("abandon-cancel") as HTMLButtonElement).click();
+    });
+    expect(byTestId("abandon-warning")).toBeNull();
+    expect(state.submitted).toHaveLength(1); // nothing was sent
+    // The edited draft is preserved for the learner to retry or abandon later.
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    expect(textarea.value).toBe("edited");
+
+    await clickSubmit();
+    await act(async () => {
+      (byTestId("abandon-confirm") as HTMLButtonElement).click();
+    });
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]).toMatchObject({ question: "edited" });
+    expect(state.submitted[1]!["idempotencyKey"]).not.toBe(
+      state.submitted[0]!["idempotencyKey"],
+    );
+  });
+
+  interface Deferred<T> {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
+    reject: (reason: unknown) => void;
+  }
+
+  // Executor form: Promise.withResolvers is ES2024, but this app's tsconfig
+  // targets ES2023, so the executor is the only type-correct stored-resolver
+  // form available here.
+  function deferred<T>(): Deferred<T> {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
     const promise = new Promise<T>((res, rej) => {
       resolve = res;
       reject = rej;
@@ -410,45 +505,39 @@ describe("P2.0-E AgentPage", () => {
   }
 
   it("R6: a real route transition (no remount) ignores out-of-order detail responses", async () => {
-    state.conversationList = [
-      conv("conv-a", "learning"),
-      conv("conv-b", "learning"),
-    ];
+    state.conversationList = [conv(A, "learning"), conv(B, "learning")];
     const detailA = deferred<unknown>();
     const detailB = deferred<unknown>();
     state.detailImpl = (id: string) =>
-      id === "conv-a" ? detailA.promise : detailB.promise;
+      id === A ? detailA.promise : detailB.promise;
 
     // One mounted route component; transitions happen via the hash only.
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${A}`);
+    await goHash(`#/agent/${B}`);
     // B resolves first, A resolves late (out of order).
     await act(async () => {
-      detailB.resolve(detailOf("conv-b", "question-B"));
+      detailB.resolve(detailOf(B, "question-B"));
     });
     await act(async () => {
-      detailA.resolve(detailOf("conv-a", "question-A"));
+      detailA.resolve(detailOf(A, "question-A"));
     });
     const turns = byTestId("conversation-turns");
     expect(turns).not.toBeNull();
-    expect(turns!.textContent).toContain("answer-for-conv-b");
-    expect(turns!.textContent).not.toContain("answer-for-conv-a");
+    expect(turns!.textContent).toContain(`answer-for-${B}`);
+    expect(turns!.textContent).not.toContain(`answer-for-${A}`);
     expect(turns!.textContent).not.toContain("question-A");
   });
 
   it("R6: navigating away during an active run clears pending state and drafts are per conversation", async () => {
-    state.onboarding = { status: "active", conversationId: "conv-a" };
-    state.conversationList = [
-      conv("conv-a", "onboarding"),
-      conv("conv-b", "learning"),
-    ];
+    state.onboarding = { status: "active", conversationId: A };
+    state.conversationList = [conv(A, "onboarding"), conv(B, "learning")];
     state.detailImpl = (id: string) =>
       Promise.resolve(detailOf(id, `question-of-${id}`));
     state.submitImpl = async (body) => ({
-      id: "run-pending",
+      id: state.runId,
       conversationId: body["conversationId"],
       intent: body["intent"],
       question: body["question"],
@@ -463,11 +552,11 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("unsent draft in A");
     // An unsubmitted draft survives navigation scoped to its conversation.
-    await goHash("#/agent/conv-b");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${B}`);
+    await goHash(`#/agent/${A}`);
     const draftA = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
@@ -477,7 +566,7 @@ describe("P2.0-E AgentPage", () => {
 
     // Navigate to B while the run is still active: pending state must not
     // survive the route change, and B gets its own (empty) draft.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(byTestId("turn-pending")).toBeNull();
     let textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
@@ -487,12 +576,12 @@ describe("P2.0-E AgentPage", () => {
 
     // Back to A: the submitted draft was consumed; navigating again keeps B's
     // draft scoped to B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
     expect(textarea.value).toBe("");
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
     ) as HTMLTextAreaElement;
@@ -515,7 +604,20 @@ describe("P2.0-E AgentPage", () => {
     state.onboarding = { status: "active", conversationId: "conv-old" };
     state.conversationList = [conv("conv-old", "onboarding", "inconsistent")];
     state.detailImpl = () =>
-      Promise.resolve(detailOf("conv-old", "old question"));
+      Promise.resolve({
+        conversation: conv("conv-old", "onboarding", "inconsistent"),
+        turns: [
+          {
+            runId: "run-old",
+            question: "old question",
+            answer: { text: "old answer" },
+            status: "succeeded",
+            errorCode: null,
+            createdAt: "2026-12-10T10:00:02.000Z",
+            completedAt: "2026-12-10T10:00:03.000Z",
+          },
+        ],
+      });
     await renderPage("conv-old");
     const restart = byTestId("onboarding-restart") as HTMLButtonElement;
     expect(restart).not.toBeNull();
@@ -529,7 +631,7 @@ describe("P2.0-E AgentPage", () => {
   // ---- R2b / R6b: submission identity and effect fencing across navigation ----
 
   const turnOf = (body: Record<string, unknown>) => ({
-    id: `run-${String(body["conversationId"])}`,
+    id: String(body["conversationId"]).replace(/^60000000-/, "70000000-"),
     conversationId: body["conversationId"],
     intent: body["intent"],
     question: body["question"],
@@ -543,10 +645,8 @@ describe("P2.0-E AgentPage", () => {
 
   /** An admission the test resolves by hand, in submission order. */
   const admissionQueue = () => {
-    const queued: {
-      body: Record<string, unknown>;
-      d: ReturnType<typeof deferred<unknown>>;
-    }[] = [];
+    const queued: { body: Record<string, unknown>; d: Deferred<unknown> }[] =
+      [];
     state.submitImpl = (body) => {
       const d = deferred<unknown>();
       queued.push({ body, d });
@@ -564,10 +664,7 @@ describe("P2.0-E AgentPage", () => {
     container.querySelector('p.error[role="alert"]')?.textContent ?? null;
 
   const twoConversations = () => {
-    state.conversationList = [
-      conv("conv-a", "learning"),
-      conv("conv-b", "learning"),
-    ];
+    state.conversationList = [conv(A, "learning"), conv(B, "learning")];
     state.detailImpl = (id) => Promise.resolve(detailOf(id, `question-${id}`));
   };
 
@@ -575,7 +672,7 @@ describe("P2.0-E AgentPage", () => {
     twoConversations();
     let aSubmits = 0;
     state.submitImpl = async (body) => {
-      if (body["conversationId"] === "conv-a") {
+      if (body["conversationId"] === A) {
         aSubmits += 1;
         // Accepted by the server, response lost on the way back.
         if (aSubmits === 1) throw new TypeError("fetch failed");
@@ -586,7 +683,7 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("one logical run");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
@@ -594,14 +691,14 @@ describe("P2.0-E AgentPage", () => {
 
     // Leave the conversation and come back: the draft is restored AND the
     // unresolved submission identity survives the round trip.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("draft in B");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().value).toBe("one logical run");
 
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
-    expect(state.submitted[1]!["conversationId"]).toBe("conv-a");
+    expect(state.submitted[1]!["conversationId"]).toBe(A);
     expect(state.submitted[1]!["question"]).toBe("one logical run");
     expect(state.submitted[1]!["idempotencyKey"]).toBe(keyA);
   });
@@ -613,7 +710,7 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("slow A question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
@@ -621,7 +718,7 @@ describe("P2.0-E AgentPage", () => {
 
     // Navigate to B while A's admission is still in flight. B is not blocked
     // by A's admission and keeps its own draft.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("draft in B");
     expect(textareaOf().disabled).toBe(false);
 
@@ -638,7 +735,7 @@ describe("P2.0-E AgentPage", () => {
     // B's own submission keeps its own identity.
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
-    expect(state.submitted[1]!["conversationId"]).toBe("conv-b");
+    expect(state.submitted[1]!["conversationId"]).toBe(B);
     expect(state.submitted[1]!["question"]).toBe("draft in B");
     expect(state.submitted[1]!["idempotencyKey"]).not.toBe(keyA);
   });
@@ -650,11 +747,11 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A question");
     await clickSubmit();
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(2);
@@ -685,11 +782,11 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A slow question");
     await clickSubmit();
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B draft");
     // A's own admission is still in flight; B is neither blocked nor touched.
     expect(textareaOf().disabled).toBe(false);
@@ -704,18 +801,18 @@ describe("P2.0-E AgentPage", () => {
 
     // Returning to A shows A's own conversation and its consumed draft — the
     // result never migrated to B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(byTestId("conversation-turns")!.textContent).toContain(
-      "answer-for-conv-a",
+      `answer-for-${A}`,
     );
     expect(textareaOf().value).toBe("");
 
     // And B still owns its draft and no pending run.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().value).toBe("B draft");
     expect(byTestId("turn-pending")).toBeNull();
     expect(byTestId("conversation-turns")!.textContent).not.toContain(
-      "answer-for-conv-a",
+      `answer-for-${A}`,
     );
   });
 
@@ -727,10 +824,10 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       root.render(<AgentRoutePage />);
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await typeMessage("A question");
     await clickSubmit();
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     await typeMessage("B question");
     await clickSubmit();
     expect(queued).toHaveLength(2);
@@ -747,12 +844,12 @@ describe("P2.0-E AgentPage", () => {
 
     // Back on A, A's own unresolved admission keeps A locked too. The bug made
     // A editable here because the singleton admission state pointed at B.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().value).toBe("A question");
     expect(textareaOf().disabled).toBe(true);
     expect(submitButton().disabled).toBe(true);
 
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(true);
   });
 
@@ -761,13 +858,13 @@ describe("P2.0-E AgentPage", () => {
     await admitBothQueued();
 
     // Navigate back and forth without settling anything.
-    await goHash("#/agent/conv-a");
-    await goHash("#/agent/conv-b");
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
+    await goHash(`#/agent/${B}`);
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(true);
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(true);
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(true);
     expect(state.submitted).toHaveLength(2);
   });
@@ -777,7 +874,7 @@ describe("P2.0-E AgentPage", () => {
     const queued = await admitBothQueued();
 
     // B's admission completes first, while A is on screen.
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     await act(async () => {
       queued[1]!.d.resolve(turnOf(queued[1]!.body));
     });
@@ -786,7 +883,7 @@ describe("P2.0-E AgentPage", () => {
     expect(textareaOf().value).toBe("A question");
 
     // B released its own entry: editable, its accepted draft consumed.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(false);
     expect(textareaOf().value).toBe("");
 
@@ -794,11 +891,175 @@ describe("P2.0-E AgentPage", () => {
     await act(async () => {
       queued[0]!.d.resolve(turnOf(queued[0]!.body));
     });
-    await goHash("#/agent/conv-a");
+    await goHash(`#/agent/${A}`);
     expect(textareaOf().disabled).toBe(false);
     expect(textareaOf().value).toBe("");
     // B was not re-opened or re-locked by A's completion.
-    await goHash("#/agent/conv-b");
+    await goHash(`#/agent/${B}`);
     expect(textareaOf().disabled).toBe(false);
+  });
+
+  // ---- F1: status association, cancel, explicit resend, direct detail ----
+
+  /** Renders a single committed turn for one active conversation. */
+  async function renderTurn(
+    conversationId: string,
+    turn: {
+      status: string;
+      question: string;
+      answer?: { text: string } | null;
+      errorCode?: string | null;
+      runId?: string;
+    },
+  ) {
+    state.conversationList = [conv(conversationId, "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv(conversationId, "learning"),
+        turns: [
+          {
+            runId: turn.runId ?? `run-${conversationId}`,
+            question: turn.question,
+            answer: turn.answer ?? null,
+            status: turn.status,
+            errorCode: turn.errorCode ?? null,
+            createdAt: "2026-12-10T10:00:02.000Z",
+            completedAt: "2026-12-10T10:00:03.000Z",
+          },
+        ],
+      });
+    await renderPage(conversationId);
+  }
+
+  it("F1: a committed queued turn associates its status and Cancel with the learner message, with no committed answer", async () => {
+    await renderTurn(A, {
+      status: "queued",
+      question: "queued question",
+      runId: "run-queued",
+    });
+    expect(byTestId("turn-question")?.textContent).toBe("queued question");
+    expect(byTestId("turn-status")?.textContent).toContain("Queued");
+    expect(byTestId("turn-cancel")).not.toBeNull();
+    expect(byTestId("turn-answer")).toBeNull();
+  });
+
+  it("F1: running, cancellation-requested, failed and cancelled each attach the right status to the learner message", async () => {
+    await renderTurn("conv-run", {
+      status: "running",
+      question: "running question",
+      runId: "run-running",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Running");
+    expect(byTestId("turn-cancel")).not.toBeNull();
+
+    await renderTurn("conv-cancelling", {
+      status: "cancellation_requested",
+      question: "cancelling question",
+      runId: "run-cancelling",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain(
+      "Cancellation requested",
+    );
+    expect(byTestId("turn-cancel")).toBeNull();
+
+    await renderTurn("conv-failed", {
+      status: "failed",
+      question: "failed question",
+      errorCode: "MODEL_UNAVAILABLE",
+      runId: "run-failed",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Failed");
+    expect(byTestId("turn-status")?.textContent).toContain("MODEL_UNAVAILABLE");
+    expect(byTestId("turn-resend")).not.toBeNull();
+
+    await renderTurn("conv-cancelled", {
+      status: "cancelled",
+      question: "cancelled question",
+      runId: "run-cancelled",
+    });
+    expect(byTestId("turn-status")?.textContent).toContain("Cancelled");
+    expect(byTestId("turn-resend")).not.toBeNull();
+  });
+
+  it("F1: a committed succeeded turn renders its answer text, and only then", async () => {
+    await renderTurn("conv-ok", {
+      status: "succeeded",
+      question: "answerable question",
+      answer: { text: "the committed answer" },
+      runId: "run-ok",
+    });
+    expect(byTestId("turn-answer")?.textContent).toBe("the committed answer");
+    expect(byTestId("turn-status")).toBeNull();
+  });
+
+  it("F1: cancellation is confirmed through the existing runs API for a known run", async () => {
+    await renderTurn("conv-cancel", {
+      status: "queued",
+      question: "cancel me",
+      runId: "run-known",
+    });
+    await act(async () => {
+      (byTestId("turn-cancel") as HTMLButtonElement).click();
+    });
+    expect(state.cancelled).toEqual(["run-known"]);
+  });
+
+  it("review R10: the workspace rejects a malformed receipt and retries the original key", async () => {
+    await renderTurn(A, {
+      status: "succeeded",
+      question: "earlier question",
+      answer: { text: "earlier reply" },
+    });
+    state.submitImpl = async (body) => ({
+      ...turnOf(body),
+      status: state.submitted.length === 1 ? "unrecognized" : "queued",
+    });
+    await typeMessage("keep this question");
+    await clickSubmit();
+
+    expect(textareaOf().value).toBe("keep this question");
+    expect(alertText()).toContain("Message admission is unconfirmed");
+    expect(byTestId("turn-pending")).toBeNull();
+
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(2);
+    expect(state.submitted[1]).toEqual(state.submitted[0]);
+    expect(textareaOf().value).toBe("");
+    expect(byTestId("turn-pending")?.textContent).toContain(
+      "keep this question",
+    );
+  });
+
+  it("F1: an explicit resend after a terminal failure is a new submission with the same question and a fresh key", async () => {
+    await renderTurn(A, {
+      status: "failed",
+      question: "retry this",
+      runId: "run-failed",
+    });
+    expect(state.submitted).toHaveLength(0);
+    await act(async () => {
+      (byTestId("turn-resend") as HTMLButtonElement).click();
+    });
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["conversationId"]).toBe(A);
+    expect(state.submitted[0]!["question"]).toBe("retry this");
+    expect(state.submitted[0]!["intent"]).toBe("learning");
+  });
+
+  it("F1: the active conversation takes identity and intent from the authorized detail, not the truncated list", async () => {
+    // The truncated list says "learning"; the authorized detail says onboarding.
+    state.conversationList = [conv(A, "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv(A, "onboarding"),
+        turns: [],
+      });
+    await renderPage(A);
+    expect(byTestId("agent")!.textContent).toContain("Onboarding conversation");
+    await typeMessage("direct detail question");
+    await clickSubmit();
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["conversationId"]).toBe(A);
+    expect(state.submitted[0]!["intent"]).toBe("onboarding");
   });
 });

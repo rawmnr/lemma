@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { scientificLesson } from "./fixtures/scientific-lesson";
 
@@ -133,7 +134,9 @@ test("cold offline launch at / with Android UA reaches downloaded lessons", asyn
     "data-lemma-shell",
     "android",
   );
-  await expect(page.getByRole("button", { name: "Library" })).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Library", exact: true }),
+  ).toBeVisible();
   await page.goto(`/#/documents/${documentId}`);
   await page.getByRole("button", { name: "Download for offline" }).click();
   await expect(
@@ -150,7 +153,8 @@ test("cold offline launch at / with Android UA reaches downloaded lessons", asyn
     page.getByRole("status").filter({ hasText: "Offline" }).first(),
   ).toBeVisible();
   await page
-    .getByRole("button", { name: /La conservation de l'énergie/ })
+    .getByRole("region", { name: "Downloaded lessons" })
+    .getByRole("link", { name: /La conservation de l'énergie/ })
     .click();
   await expect(
     page.getByRole("heading", { name: "La conservation de l'énergie" }),
@@ -160,6 +164,131 @@ test("cold offline launch at / with Android UA reaches downloaded lessons", asyn
     page.getByRole("status").filter({ hasText: "downloaded copy" }).first(),
   ).toBeVisible();
   await androidContext.close();
+});
+
+test("public shell upgrade keeps the private download and saved reading position", async ({
+  page,
+  context,
+}) => {
+  mockApi(context);
+  await page.setViewportSize({ width: 992, height: 1225 });
+  await page.goto(`/#/documents/${documentId}`);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.getByRole("button", { name: "Download for offline" }).click();
+  await expect(
+    page.getByRole("button", { name: "Downloaded for offline" }),
+  ).toBeVisible();
+  const counter = page
+    .getByRole("navigation", { name: "Page navigation" })
+    .locator("span");
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(counter).toHaveText(/^Page 2 of \d+$/);
+
+  // Seed the previous public cache beside a real private download, then
+  // activate a fresh instance of the production worker (new script URL).
+  const before = await storageState(page);
+  await page.evaluate(async () => {
+    const old = await caches.open("lemma-shell-v1");
+    await old.put("/", new Response("Old public index"));
+    await navigator.serviceWorker.register("/lemma-sw.js?upgrade=f1");
+  });
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const worker = navigator.serviceWorker.controller;
+        return worker?.state === "activated" ? worker.scriptURL : "";
+      }),
+    )
+    .toMatch(/lemma-sw\.js\?upgrade=f1$/);
+  const keys = await page.evaluate(async () => {
+    const shell = await caches.open("lemma-shell-v2");
+    return {
+      names: await caches.keys(),
+      public: (await shell.keys()).map((key) => new URL(key.url).pathname),
+    };
+  });
+  expect(keys.names).not.toContain("lemma-shell-v1");
+  expect(keys.public).toEqual(
+    expect.arrayContaining([
+      "/",
+      expect.stringMatching(/^\/assets\/.+\.js$/),
+      expect.stringMatching(/^\/assets\/.+\.css$/),
+    ]),
+  );
+  expect(
+    keys.public.some(
+      (key) => key.startsWith("/api/") || key.startsWith("/__lemma_offline__/"),
+    ),
+  ).toBe(false);
+  expect(await storageState(page)).toEqual(before);
+
+  const privateReads: string[] = [];
+  page.on("request", (request) => {
+    const pathname = new URL(request.url()).pathname;
+    if (pathname.startsWith("/api/")) privateReads.push(pathname);
+  });
+  await disconnect(context);
+  await page.goto("/");
+  const resume = page
+    .getByRole("link", { name: /La conservation de l'énergie/ })
+    .first();
+  await expect(resume).toBeVisible();
+  await expect(page.getByTestId("home-send")).toHaveCount(0);
+  expect(privateReads.every((path) => path === "/api/me")).toBe(true);
+  const dir = process.env["LEMMA_F1_CAPTURE_DIR"];
+  if (dir) await page.screenshot({ path: join(dir, "home-offline-boox.png") });
+  await page.getByRole("link", { name: "Atlas", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Unavailable offline" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Agent", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Unavailable offline" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Library", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Downloaded on this device" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Generate lesson" }),
+  ).toHaveCount(0);
+  expect(privateReads.every((path) => path === "/api/me")).toBe(true);
+  await page.getByRole("link", { name: "Home", exact: true }).click();
+  await resume.click();
+  await expect(counter).toHaveText(/^Page 2 of \d+$/);
+});
+
+test("revalidated account switch removes the previous account's downloads and resume link", async ({
+  page,
+  context,
+}) => {
+  mockApi(context);
+  await page.goto(`/#/documents/${documentId}`);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.getByRole("button", { name: "Download for offline" }).click();
+  await expect(
+    page.getByRole("button", { name: "Downloaded for offline" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Home", exact: true }).click();
+  await expect(
+    page.getByRole("region", { name: "Downloaded lessons" }),
+  ).toBeVisible();
+  await context.unroute("**/api/me");
+  await context.route("**/api/me", (route) =>
+    route.fulfill({
+      json: { ...meLearner, id: "another-learner", name: "Another learner" },
+    }),
+  );
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect(
+    page.getByText("Another learner", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: /La conservation de l'énergie/ }),
+  ).toHaveCount(0);
+  const state = await storageState(page);
+  expect(state.manifest).toBeNull();
+  expect(state.caches).toEqual([]);
 });
 
 test("revoked session on reconnect clears private cache and shows sign-in", async ({

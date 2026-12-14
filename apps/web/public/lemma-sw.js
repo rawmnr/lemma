@@ -1,4 +1,4 @@
-/* global self, caches, fetch, URL, console */
+/* global self, caches, fetch, URL */
 /* LEMMA offline service worker.
  *
  * Scope is the server origin and it is responsible for PUBLIC shell and
@@ -11,34 +11,31 @@
  * Only same-origin GET requests with basic (same-origin) responses are
  * cached; redirects and cross-origin responses are passed through untouched.
  */
-const SHELL_CACHE = "lemma-shell-v1";
+const SHELL_CACHE = "lemma-shell-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      const cache = await caches.open(SHELL_CACHE);
-      // Precache the shell so the first offline reopen works: index.html plus
-      // the script/style URLs it references.
-      try {
-        const index = await fetch("/", { cache: "no-cache" });
-        if (index.ok) {
-          await cache.put("/", index.clone());
-          const html = await index.text();
-          const urls = new Set(["/"]);
-          for (const match of html.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
-            urls.add(match[1]);
-          }
-          await Promise.all(
-            [...urls].map((url) =>
-              cache.add(url).catch((err) => {
-                console.warn("[sw] asset precache failed:", url, err);
-              }),
-            ),
-          );
-        }
-      } catch (err) {
-        console.warn("[sw] install precache aborted:", err);
+      // Do not activate (and retire the working shell) until the new shell's
+      // entry script and stylesheet are cached. Reader assets are separate.
+      const index = await fetch("/", { cache: "no-cache" });
+      if (!index.ok || index.type !== "basic" || index.redirected) {
+        throw new Error("Could not install the LEMMA shell.");
       }
+      const html = await index.clone().text();
+      const urls = new Set();
+      for (const match of html.matchAll(/(?:src|href)="(\/[^/"][^"]*)"/g)) {
+        const url = new URL(match[1], self.location.origin);
+        if (
+          url.origin === self.location.origin &&
+          !url.pathname.startsWith("/api/") &&
+          !url.pathname.startsWith("/__lemma_offline__/")
+        )
+          urls.add(url.href);
+      }
+      const cache = await caches.open(SHELL_CACHE);
+      await cache.addAll([...urls]);
+      await cache.put("/", index);
       await self.skipWaiting();
     })(),
   );
@@ -68,7 +65,12 @@ self.addEventListener("fetch", (event) => {
   // Private API traffic and cross-origin requests are never intercepted.
   if (event.request.method !== "GET") return;
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/")) return;
+  if (
+    url.pathname === "/api" ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/__lemma_offline__/")
+  )
+    return;
 
   // Public shell/assets: network first, then cache, then cached index for
   // navigations.

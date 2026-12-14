@@ -3,15 +3,29 @@ import type { DocumentSummary, RunSummary } from "@lemma/contracts";
 import { documentsApi, runsApi } from "../api";
 import { useAuth } from "../auth";
 import { listDownloads, type OfflineEntry } from "../offline";
-import { formatDate, plural, shortId } from "../format";
-import { navigate } from "../router";
-import { Card, EmptyState, ErrorBox, RunStatusBadge, Spinner } from "../ui";
+import { formatDate, shortId } from "../format";
+import { getRouteVisit, navigate } from "../router";
+import { EmptyState, ErrorBox, RunStatusBadge, Spinner } from "../ui";
 
 /** Cap on how many recent lesson runs are listed for reopening a draft. */
 const MAX_DRAFT_RUNS = 10;
 
+/**
+ * P2.0-F Library: the entry into immersive reading. Published lessons,
+ * this device's downloads and resumable drafts are distinct sections with
+ * full-row links into the preserved reader/draft routes; Generate lesson
+ * keeps the existing `POST /api/runs/document-generation` submission and
+ * stays explicitly unavailable offline. Loading, empty-success and failed
+ * collections stay distinct: a failed request names the collection and
+ * offers retry, never an empty list.
+ */
 export function LibraryPage() {
-  const { me, offline } = useAuth();
+  const {
+    me,
+    workspaceOffline: offline,
+    isCurrentSession,
+    sessionEpoch,
+  } = useAuth();
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
@@ -44,24 +58,28 @@ export function LibraryPage() {
     }
   }, []);
 
-  useEffect(() => {
-    void loadLibrary();
-    void loadRuns();
-    if (me) {
-      setDownloadsError("");
-      listDownloads(me.id)
-        .then(setDownloads)
-        .catch((err: unknown) => {
-          setDownloads([]);
-          setDownloadsError(
-            err instanceof Error ? err.message : "Failed to load downloads",
-          );
-        });
+  const loadDownloads = useCallback(async () => {
+    if (!me) return;
+    setDownloadsError("");
+    try {
+      setDownloads(await listDownloads(me.id));
+    } catch (err) {
+      setDownloadsError(
+        err instanceof Error ? err.message : "Failed to load downloads",
+      );
     }
-  }, [loadLibrary, loadRuns, me]);
+  }, [me]);
+
+  useEffect(() => {
+    if (!offline) {
+      void loadLibrary();
+      void loadRuns();
+    }
+    void loadDownloads();
+  }, [offline, loadLibrary, loadRuns, loadDownloads]);
 
   async function generate() {
-    if (submitting) return;
+    if (offline || !navigator.onLine || submitting) return;
     const trimmed = prompt.trim();
     if (!trimmed) {
       setSubmitError("Enter a learning prompt first.");
@@ -69,12 +87,15 @@ export function LibraryPage() {
     }
     setSubmitting(true);
     setSubmitError("");
+    const visit = getRouteVisit();
     try {
       const created = await runsApi.submitDocumentGeneration(
         crypto.randomUUID(),
         trimmed,
       );
-      navigate(`/documents/drafts/${created.id}`);
+      if (isCurrentSession(sessionEpoch) && getRouteVisit() === visit) {
+        navigate(`/documents/drafts/${encodeURIComponent(created.id)}`);
+      }
     } catch (err) {
       setSubmitError(
         err instanceof Error ? err.message : "Failed to start lesson",
@@ -85,151 +106,166 @@ export function LibraryPage() {
   }
 
   const downloadedIds = new Set((downloads ?? []).map((entry) => entry.docId));
+  const drafts = (runs ?? []).slice(0, MAX_DRAFT_RUNS);
 
   return (
-    <div className="stack">
-      <Card title="New lesson">
+    <div className="editorial-page">
+      <div className="intro">
+        <div className="kicker">Personal materials</div>
+        <h1 className="editorial-title">Library</h1>
         <p className="lede">
-          Describe a learning goal and Lemma will draft a lesson with a
-          configured writing model. Publishing adds the lesson to your private
-          library.
+          Open a published lesson, return to a download, or make a new draft.
         </p>
-        <label htmlFor="learning-prompt">Learning prompt</label>
-        <textarea
-          id="learning-prompt"
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          placeholder="e.g. Explain the product rule for derivatives, with worked examples and an exercise."
-        />
-        <div className="actions">
-          <button onClick={generate} disabled={submitting || offline}>
-            {submitting ? "Starting…" : "Generate lesson"}
-          </button>
-        </div>
-        {offline && (
-          <p className="muted small">
-            Offline — lesson generation needs a connection.
-          </p>
-        )}
-        <ErrorBox message={submitError} />
-      </Card>
+      </div>
 
-      <Card
-        title="Library"
-        actions={
-          <span className="muted small">
-            {documents ? plural(documents.length, "lesson") : ""}
-          </span>
-        }
-      >
-        <ErrorBox message={documentsError} />
-        {documents === null && !documentsError ? (
-          <Spinner label="Loading library…" />
-        ) : documents === null || documents.length === 0 ? (
-          <EmptyState message="No published lessons yet — publish a draft above." />
-        ) : (
-          <ul className="list">
-            {documents.map((doc) => (
-              <li key={doc.id}>
-                <button
-                  className="row-link"
-                  onClick={() => navigate(`/documents/${doc.id}`)}
-                >
-                  <span className="row-main">
-                    <span>{doc.title}</span>
-                    <span className="muted small">
-                      Published {formatDate(doc.publishedAt)}
-                    </span>
+      {offline && (
+        <p className="notice" role="status">
+          Offline — published lessons, drafts, and generation need a connection.
+          Downloaded lessons are available below.
+        </p>
+      )}
+      {!offline && (
+        <section className="editorial-section">
+          <h2>Published lessons</h2>
+          <ErrorBox message={documentsError} />
+          {documents === null && !documentsError && (
+            <Spinner label="Loading published lessons…" />
+          )}
+          {documents === null && documentsError && (
+            <div className="controls">
+              <button onClick={() => void loadLibrary()}>
+                Retry loading lessons
+              </button>
+            </div>
+          )}
+          {documents !== null && documents.length === 0 && !documentsError && (
+            <EmptyState message="No published lessons yet — generate a draft below." />
+          )}
+          {documents !== null &&
+            documents.length > 0 &&
+            documents.map((doc) => (
+              <a
+                key={doc.id}
+                className="row-link editorial-row"
+                href={`#/documents/${doc.id}`}
+              >
+                <span className="row-main">
+                  <span>{doc.title}</span>
+                  <span className="muted small">
+                    Published {formatDate(doc.publishedAt)}
                   </span>
-                  {downloadedIds.has(doc.id) && (
-                    <span className="badge">Offline</span>
-                  )}
-                </button>
-              </li>
+                </span>
+                {downloadedIds.has(doc.id) && (
+                  <span className="badge">Offline</span>
+                )}
+              </a>
             ))}
-          </ul>
-        )}
-      </Card>
+        </section>
+      )}
 
-      <Card
-        title="Downloaded for offline"
-        actions={
-          <span className="muted small">
-            {downloads ? plural(downloads.length, "lesson") : ""}
-          </span>
-        }
-      >
+      <section className="editorial-section">
+        <h2>Downloaded on this device</h2>
         <p className="muted small">
-          Lessons stored on this device for offline reading. Cleared on sign out
-          or account switch.
+          Lessons stored here for offline reading; cleared on sign out or
+          account switch.
         </p>
         <ErrorBox message={downloadsError} />
-        {downloads === null ? (
+        {downloads === null && !downloadsError && (
           <Spinner label="Checking downloads…" />
-        ) : downloads.length === 0 ? (
-          <EmptyState message="No downloads yet — open a lesson and choose “Download for offline”." />
-        ) : (
-          <ul className="list">
-            {downloads.map((entry) => (
-              <li key={entry.docId}>
-                <button
-                  className="row-link"
-                  onClick={() => navigate(`/documents/${entry.docId}`)}
-                >
-                  <span className="row-main">
-                    <span>{entry.title}</span>
-                    <span className="muted small">
-                      Downloaded {formatDate(entry.downloadedAt)}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
         )}
-      </Card>
+        {downloads === null && downloadsError && (
+          <div className="controls">
+            <button onClick={() => void loadDownloads()}>
+              Retry loading downloads
+            </button>
+          </div>
+        )}
+        {downloads !== null && downloads.length === 0 && !downloadsError && (
+          <EmptyState message="Nothing downloaded yet — open a lesson and choose “Download for offline”." />
+        )}
+        {downloads !== null &&
+          downloads.length > 0 &&
+          downloads.map((entry) => (
+            <a
+              key={entry.docId}
+              className="row-link editorial-row"
+              href={`#/documents/${entry.docId}`}
+            >
+              <span className="row-main">
+                <span>{entry.title}</span>
+                <span className="muted small">
+                  Downloaded {formatDate(entry.downloadedAt)} · Available
+                  offline
+                </span>
+              </span>
+            </a>
+          ))}
+      </section>
 
-      <Card
-        title="Draft runs"
-        actions={
-          <span className="muted small">
-            {runs
-              ? plural(Math.min(runs.length, MAX_DRAFT_RUNS), "recent run")
-              : ""}
-          </span>
-        }
-      >
-        <p className="muted small">
-          Recent lesson runs. Reopen a finished run to review, publish or
-          discard its draft after a reload.
-        </p>
-        <ErrorBox message={runsError} />
-        {runs === null && !runsError ? (
-          <Spinner label="Loading draft runs…" />
-        ) : runs === null || runs.length === 0 ? (
-          <EmptyState message="Nothing here yet — generate a lesson above." />
-        ) : (
-          <ul className="list">
-            {runs.slice(0, MAX_DRAFT_RUNS).map((run) => (
-              <li key={run.id}>
-                <button
-                  className="row-link"
-                  onClick={() => navigate(`/documents/drafts/${run.id}`)}
-                >
+      {!offline && (
+        <section className="editorial-section">
+          <h2>Drafts</h2>
+          <ErrorBox message={runsError} />
+          {runs === null && !runsError && (
+            <Spinner label="Loading draft runs…" />
+          )}
+          {runs === null && runsError && (
+            <div className="controls">
+              <button onClick={() => void loadRuns()}>
+                Retry loading drafts
+              </button>
+            </div>
+          )}
+          {runs !== null && runs.length === 0 && !runsError && (
+            <EmptyState message="Nothing here yet — generate a lesson below." />
+          )}
+          {runs !== null &&
+            drafts.map((run) => (
+              <a
+                key={run.id}
+                className="row-link editorial-row"
+                href={`#/documents/drafts/${run.id}`}
+              >
+                <span className="row-main">
                   <span className="mono">{shortId(run.id)}</span>
                   <span className="muted small">
-                    {formatDate(run.createdAt)}
+                    {formatDate(run.createdAt)} · {run.providerName ?? "—"} /{" "}
+                    {run.modelName ?? "—"}
                   </span>
-                  <span className="muted small">
-                    {run.providerName ?? "—"} / {run.modelName ?? "—"}
-                  </span>
-                  <RunStatusBadge status={run.status} />
-                </button>
-              </li>
+                </span>
+                <RunStatusBadge status={run.status} />
+              </a>
             ))}
-          </ul>
-        )}
-      </Card>
+        </section>
+      )}
+
+      {!offline && (
+        <section className="editorial-section">
+          <h2>New lesson</h2>
+          <p className="muted small">
+            Describe a learning goal and Lemma will draft a lesson with a
+            configured writing model. Publishing adds the lesson to your private
+            library.
+          </p>
+          <label htmlFor="learning-prompt">Learning prompt</label>
+          <textarea
+            id="learning-prompt"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="Describe the lesson you want to create"
+          />
+          <div className="controls">
+            <button
+              className="primary"
+              onClick={generate}
+              disabled={submitting || offline}
+            >
+              {submitting ? "Starting…" : "Generate lesson"}
+            </button>
+          </div>
+          <ErrorBox message={submitError} />
+        </section>
+      )}
     </div>
   );
 }

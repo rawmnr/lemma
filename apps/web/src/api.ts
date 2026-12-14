@@ -5,7 +5,6 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
-  GlobalConversationTurn,
   GraphConceptDetail,
   GraphDomainDetail,
   GraphDomainPage,
@@ -54,7 +53,11 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    readonly code?: string,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -82,13 +85,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (!res.ok) {
     let message = `Request failed (${res.status} ${res.statusText})`;
+    let code: string | undefined;
     try {
       const body = (await res.json()) as { error?: string; message?: string };
-      message = body?.message ?? body?.error ?? message;
+      code = body?.error;
+      message = body?.message ?? code ?? message;
     } catch {
       /* non-JSON error body */
     }
-    throw new ApiError(res.status, message);
+    throw new ApiError(res.status, message, code);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -207,15 +212,19 @@ export const askApi = {
    * P2.0-E: submits a turn of a global conversation (onboarding/learning).
    * The server returns the global turn shape for anchor-less requests.
    */
-  submitGlobalTurn: (body: {
-    idempotencyKey: string;
-    conversationId: string;
-    intent: "onboarding" | "learning";
-    question: string;
-  }) =>
-    request<GlobalConversationTurn>("/api/ask", {
+  submitGlobalTurn: (
+    body: {
+      idempotencyKey: string;
+      conversationId: string;
+      intent: "onboarding" | "learning";
+      question: string;
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<unknown>("/api/ask", {
       method: "POST",
       body: JSON.stringify(body),
+      signal: signal ?? null,
     }),
   interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(
@@ -231,8 +240,10 @@ export const askApi = {
       `/api/ask/conversations?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,
     ),
   /** P2.0-E: the owner's global conversations (onboarding + learning). */
-  globalConversations: () =>
-    request<TutorConversation[]>("/api/ask/conversations?kind=global"),
+  globalConversations: (signal?: AbortSignal) =>
+    request<TutorConversation[]>("/api/ask/conversations?kind=global", {
+      signal: signal ?? null,
+    }),
   conversationDetail: (id: string) =>
     request<TutorConversationDetail>(`/api/ask/conversations/${id}`),
 };
@@ -256,9 +267,10 @@ export const onboardingApi = {
     request<OnboardingState>("/api/onboarding/skip", { method: "POST" }),
   complete: () =>
     request<OnboardingState>("/api/onboarding/complete", { method: "POST" }),
-  startLearningConversation: () =>
+  startLearningConversation: (signal?: AbortSignal) =>
     request<TutorConversation>("/api/onboarding/learning-conversation", {
       method: "POST",
+      signal: signal ?? null,
     }),
 };
 
