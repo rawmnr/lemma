@@ -855,8 +855,13 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
   const cursorsBefore = api.reads.filter((url) =>
     url.searchParams.has("after"),
   ).length;
-  await lookup(page, /^Linguistics & languages/).click();
-  await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+  async function visitDomain() {
+    await lookup(page, /^Linguistics & languages/).click();
+    await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+    // A changed hash does not mean React has observed the new route yet.
+    await expect(heading(page, "Linguistics & languages")).toBeVisible();
+  }
+  await visitDomain();
   returning = true;
   await page.goBack();
   try {
@@ -875,8 +880,7 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
     page.getByRole("region", { name: "Domains" }).getByRole("link"),
   ).toHaveCount(20);
   returning = false;
-  await lookup(page, /^Linguistics & languages/).click();
-  await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+  await visitDomain();
   await page.goBack();
   await expect(heading(page, "Domains")).toBeFocused();
   await expect(heading(page, "Domains")).toBeInViewport();
