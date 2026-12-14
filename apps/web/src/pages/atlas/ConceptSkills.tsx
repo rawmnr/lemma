@@ -1,4 +1,5 @@
 import {
+  useContext,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -8,7 +9,12 @@ import {
 import type { GraphSkill, MasteryProjection } from "@lemma/contracts";
 import { masteryApi } from "../../api";
 import { useAuth } from "../../auth";
-import { ATLAS_PAGE_SIZE, useAtlasScope, useNeighbors } from "./data";
+import {
+  ATLAS_PAGE_SIZE,
+  AtlasRefresh,
+  useAtlasScope,
+  useNeighbors,
+} from "./data";
 import {
   atlasLink,
   AtlasRow,
@@ -37,16 +43,30 @@ function VisibleSkills({
 }) {
   const scope = useAtlasScope();
   const { verifyingIdentity } = useAuth();
+  const refreshCtx = useContext(AtlasRefresh);
   const flights = useRef(new Map<string, symbol>());
+  const initialFlight = useRef<(() => void) | null>(null);
+  const initialTracked = useRef(false);
   const [estimates, setEstimates] = useState(new Map<string, Estimate>());
   const [initiallyOpen] = useState(!limited);
-  useLayoutEffect(() => () => flights.current.clear(), []);
+  useLayoutEffect(
+    () => () => {
+      flights.current.clear();
+      initialFlight.current?.();
+      initialFlight.current = null;
+    },
+    [],
+  );
 
-  function load(ids: string[]) {
+  function load(ids: string[], trackInitial = false) {
     if (!scope.canStart()) return;
     const pending = ids.filter((id) => !flights.current.has(id));
     if (!pending.length) return;
     const token = Symbol();
+    if (trackInitial && !initialTracked.current) {
+      initialTracked.current = true;
+      initialFlight.current = refreshCtx?.track?.() ?? null;
+    }
     for (const id of pending) flights.current.set(id, token);
     setEstimates((old) => {
       const next = new Map(old);
@@ -54,11 +74,12 @@ function VisibleSkills({
       return next;
     });
     function apply(batch: string[], projections: Map<string, Estimate>) {
-      if (
-        !scope.isLive() ||
-        !batch.every((id) => flights.current.get(id) === token)
-      )
-        return;
+      const current = batch.every((id) => flights.current.get(id) === token);
+      if (trackInitial && current) {
+        initialFlight.current?.();
+        initialFlight.current = null;
+      }
+      if (!scope.isLive() || !current) return;
       for (const id of batch) flights.current.delete(id);
       setEstimates((old) => {
         const next = new Map(old);
@@ -92,7 +113,10 @@ function VisibleSkills({
     }
   }
   const loadNew = useEffectEvent(() =>
-    load(skills.filter(({ id }) => !estimates.has(id)).map(({ id }) => id)),
+    load(
+      skills.filter(({ id }) => !estimates.has(id)).map(({ id }) => id),
+      !initialTracked.current,
+    ),
   );
   useEffect(() => {
     if (!verifyingIdentity) loadNew();

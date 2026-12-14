@@ -941,6 +941,8 @@ test("search drafts stay local; submitted searches show descriptions and one rea
 }) => {
   const api = await installAtlasApi(context);
   await page.goto(root);
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  const initialReads = api.reads.length;
   const searchReads = () =>
     api.reads.filter(({ pathname }) => pathname === "/api/graph/search");
   const box = page.getByRole("searchbox", { name: "Search Atlas" });
@@ -961,7 +963,7 @@ test("search drafts stay local; submitted searches show descriptions and one rea
   ).toBeVisible();
   await expect(lookup(page, /^Explain why a pencil/)).toBeVisible();
   await expect(
-    page.getByText(/^Criterion: Distinguish the path of light/),
+    page.getByText(/^Foundational · Criterion: Distinguish the path of light/),
   ).toBeVisible();
   expect(searchReads()).toHaveLength(3);
   expect(searchReads().map((url) => url.searchParams.get("kind"))).toEqual(
@@ -973,7 +975,80 @@ test("search drafts stay local; submitted searches show descriptions and one rea
   await button(page, "Search").click();
   await expect(submitted).toHaveText("Results for “season”");
   await expect(lookup(page, /^季語/)).toBeVisible();
+  await expect(
+    lookup(page, /^Identify a kigo/).getByText(
+      /^Foundational · Criterion: Point to the season word/,
+    ),
+  ).toBeVisible();
+  await expect(
+    lookup(page, /^Compare season words/).getByText(
+      /^Intermediate · Criterion: Explain one difference/,
+    ),
+  ).toBeVisible();
+  await expect(
+    lookup(page, /^Compose a haiku/).getByText(
+      /^Advanced · Criterion: Write a haiku/,
+    ),
+  ).toBeVisible();
   expect(searchReads()).toHaveLength(6);
+  expect(
+    graphReads(api.reads.slice(initialReads)).every(
+      ({ pathname }) => pathname === "/api/graph/search",
+    ),
+  ).toBe(true);
+
+  await page.setViewportSize({ width: 320, height: 510 });
+  const longCriterion =
+    "Demonstrate full command of the technique across varied unseen contexts without hints, explaining each step and boundary condition clearly in your own words. ".repeat(
+      2,
+    );
+  api.intercept = (url, next) => {
+    if (
+      url.pathname === "/api/graph/search" &&
+      url.searchParams.get("kind") === "skill" &&
+      url.searchParams.get("q") === "long"
+    ) {
+      return ok({
+        candidates: [
+          {
+            kind: "skill",
+            match: "contains",
+            skill: {
+              id: S.refract,
+              capability: "Long criterion skill",
+              criterion: longCriterion,
+              depth: "advanced",
+              lifecycle: "active",
+              createdAt: "2026-12-10T10:00:00.000Z",
+              updatedAt: "2026-12-10T10:00:00.000Z",
+            },
+          },
+        ],
+        nextAfter: null,
+      });
+    }
+    return next();
+  };
+  await search(page, "long");
+  await expect(
+    lookup(page, /^Long criterion skill/).getByText(/^Advanced · Criterion: /),
+  ).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  const clamped = await lookup(page, /^Long criterion skill/)
+    .locator("small")
+    .evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        lineClamp: style.webkitLineClamp,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
+    });
+  expect(clamped.lineClamp).toBe("2");
+  expect(clamped.scrollHeight).toBeGreaterThan(clamped.clientHeight);
+  expect(searchReads()).toHaveLength(9);
 });
 
 test("one Refresh page restarts the page; failed sections retry only themselves", async ({
@@ -1015,6 +1090,242 @@ test("one Refresh page restarts the page; failed sections retry only themselves"
   await expect(prereqs()).toHaveLength(3);
   expect(related()).toHaveLength(2);
   await expect(lookup(page, /^余白/)).toBeVisible();
+});
+
+test("Refresh page revalidates breadcrumbs for removed membership, renamed parent, and transient failure", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  let literatureName = "近代日本文学";
+  let kigoName = "季語";
+  let hasDomainConcept = true;
+  let hasConceptSkill = true;
+  let failMembership = false;
+
+  api.intercept = (url, next) => {
+    if (url.pathname === "/api/graph/membership") {
+      if (failMembership) return rejected(503, "UNAVAILABLE");
+      const kind = url.searchParams.get("kind");
+      if (kind === "domain_concept")
+        return ok({ kind, exists: hasDomainConcept });
+      if (kind === "concept_skill")
+        return ok({ kind, exists: hasConceptSkill });
+    }
+    const reply = next();
+    if (
+      url.pathname === `/api/graph/domains/${D.verse}` &&
+      reply.status === 200 &&
+      reply.json &&
+      typeof reply.json === "object"
+    ) {
+      const detail = reply.json as { parent: { name: string } | null };
+      if (detail.parent) {
+        return ok({
+          ...detail,
+          parent: { ...detail.parent, name: literatureName },
+        });
+      }
+    }
+    if (
+      url.pathname === `/api/graph/domains/${D.literature}` &&
+      reply.status === 200 &&
+      reply.json &&
+      typeof reply.json === "object"
+    ) {
+      const detail = reply.json as { domain: { name: string } };
+      return ok({
+        ...detail,
+        domain: { ...detail.domain, name: literatureName },
+      });
+    }
+    if (
+      url.pathname === `/api/graph/concepts/${C.kigo}` &&
+      reply.status === 200 &&
+      reply.json &&
+      typeof reply.json === "object"
+    ) {
+      const detail = reply.json as { concept: { name: string } };
+      return ok({
+        ...detail,
+        concept: { ...detail.concept, name: kigoName },
+      });
+    }
+    return reply;
+  };
+
+  // Domain parent rename revalidates via Refresh page.
+  await page.goto(`${domain(D.verse)}?domain=${D.literature}`);
+  await expect(
+    breadcrumbs(page).getByRole("link", { name: "近代日本文学", exact: true }),
+  ).toBeVisible();
+  literatureName = "Modern Japanese Literature";
+  await button(page, "Refresh page").click();
+  await expect(
+    breadcrumbs(page).getByRole("link", {
+      name: "Modern Japanese Literature",
+      exact: true,
+    }),
+  ).toBeVisible();
+
+  // Skill context: transient failure preserves context and retries breadcrumbs only.
+  literatureName = "近代日本文学";
+  await page.goto(`${skill(S.translate)}?concept=${C.kigo}&domain=${D.verse}`);
+  await expect(
+    breadcrumbs(page).getByRole("link", { name: "俳句と短歌", exact: true }),
+  ).toBeVisible();
+  await expect(
+    breadcrumbs(page).getByRole("link", { name: "季語", exact: true }),
+  ).toBeVisible();
+
+  const entriesBefore = await page.evaluate(() => window.history.length);
+  failMembership = true;
+  await button(page, "Refresh page").click();
+  await expect(
+    page.getByText(
+      /Could not load breadcrumb context\. Showing the last loaded data \(stale\)\./,
+    ),
+  ).toBeVisible();
+  await expect(page).toHaveURL(
+    new RegExp(`${S.translate}\\?concept=${C.kigo}&domain=${D.verse}$`),
+  );
+  await expect(
+    breadcrumbs(page).getByRole("link", { name: "季語", exact: true }),
+  ).toBeVisible();
+
+  failMembership = false;
+  kigoName = "Season words (季語)";
+  const skillReadsBeforeRetry = api.reads.filter(
+    (u) => u.pathname === `/api/graph/skills/${S.translate}`,
+  ).length;
+  await button(page, "Retry breadcrumb context").click();
+  await expect(
+    breadcrumbs(page).getByRole("link", {
+      name: "Season words (季語)",
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(
+    api.reads.filter((u) => u.pathname === `/api/graph/skills/${S.translate}`),
+  ).toHaveLength(skillReadsBeforeRetry);
+
+  // Removed domain_concept strips only domain via replace-only normalization.
+  hasDomainConcept = false;
+  await button(page, "Refresh page").click();
+  await expect(page).toHaveURL(
+    new RegExp(`${S.translate}\\?concept=${C.kigo}$`),
+  );
+  expect(await page.evaluate(() => window.history.length)).toBe(entriesBefore);
+  await expect(
+    breadcrumbs(page).getByRole("link", { name: "俳句と短歌", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    breadcrumbs(page).getByRole("link", {
+      name: "Season words (季語)",
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(
+    api.reads.filter((u) => u.pathname === `/api/graph/skills/${S.translate}`),
+  ).toHaveLength(skillReadsBeforeRetry + 1);
+
+  // Removed concept_skill strips concept without reading domain or concept labels.
+  hasConceptSkill = false;
+  const readsBeforeDrop = api.reads.length;
+  await button(page, "Refresh page").click();
+  await expect(page).toHaveURL(new RegExp(`${S.translate}$`));
+  expect(await page.evaluate(() => window.history.length)).toBe(entriesBefore);
+  await expect(breadcrumbs(page).getByRole("link")).toHaveCount(1);
+  expect(
+    api.reads
+      .slice(readsBeforeDrop)
+      .filter((u) => u.pathname === "/api/graph/membership"),
+  ).toHaveLength(1);
+  expect(
+    api.reads
+      .slice(readsBeforeDrop)
+      .filter((u) => u.pathname === `/api/graph/concepts/${C.kigo}`),
+  ).toHaveLength(0);
+});
+
+test("rapid Refresh page activations coalesce with pending status while independent retries stay scoped", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(skill(S.synthesize));
+  await expect(
+    heading(
+      page,
+      "Explain the relationship between 余白 and silence in a poem, a painting and a score",
+    ),
+  ).toBeVisible();
+  await expect(button(page, "Refresh page")).toBeEnabled();
+
+  const skillGate = Promise.withResolvers<void>();
+  const depGate = Promise.withResolvers<void>();
+  const prereqGate = Promise.withResolvers<void>();
+  let holdNext = true;
+  let failPrereqs = true;
+  api.intercept = async (url, next) => {
+    if (!holdNext) return next();
+    if (url.pathname === `/api/graph/skills/${S.synthesize}`) {
+      await skillGate.promise;
+    } else if (
+      url.pathname === `/api/graph/neighbors/skill_dependents/${S.synthesize}`
+    ) {
+      await depGate.promise;
+    } else if (
+      url.pathname ===
+      `/api/graph/neighbors/skill_prerequisites/${S.synthesize}`
+    ) {
+      if (failPrereqs) return rejected(503, "UNAVAILABLE");
+      await prereqGate.promise;
+    }
+    return next();
+  };
+
+  const refresh = button(page, "Refresh page");
+  const skillReads = () =>
+    api.reads.filter((u) => u.pathname === `/api/graph/skills/${S.synthesize}`)
+      .length;
+  const prereqReads = () =>
+    api.reads.filter((u) =>
+      u.pathname.endsWith(`/neighbors/skill_prerequisites/${S.synthesize}`),
+    ).length;
+  const beforeSkill = skillReads();
+  const beforePrereq = prereqReads();
+
+  // Synchronous double activation followed by forced/keyboard activations while held.
+  await refresh.evaluate((el) => {
+    (el as HTMLButtonElement).click();
+    (el as HTMLButtonElement).click();
+  });
+  await expect(refresh).toBeDisabled();
+  await expect(page.getByText("Refreshing skill…")).toBeVisible();
+  await refresh.click({ force: true });
+  await refresh.focus();
+  await page.keyboard.press("Enter");
+
+  await expect.poll(skillReads).toBe(beforeSkill + 1);
+  await expect.poll(prereqReads).toBe(beforePrereq + 1);
+
+  // Independent retry works while the rest of the refresh is still pending.
+  await expect(button(page, "Retry prerequisites")).toBeVisible();
+  failPrereqs = false;
+  await button(page, "Retry prerequisites").click();
+  await expect.poll(prereqReads).toBe(beforePrereq + 2);
+  expect(skillReads()).toBe(beforeSkill + 1);
+  await expect(refresh).toBeDisabled();
+
+  skillGate.resolve();
+  prereqGate.resolve();
+  depGate.resolve();
+  await expect(refresh).toBeEnabled();
+
+  holdNext = false;
+  await refresh.click();
+  await expect.poll(skillReads).toBe(beforeSkill + 2);
 });
 
 test("degraded states link Home, Agent and the Library without horizontal overflow", async ({

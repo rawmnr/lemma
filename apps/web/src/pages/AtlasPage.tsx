@@ -1,5 +1,8 @@
 import {
+  useCallback,
+  useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   type FormEvent,
   type MouseEvent,
@@ -10,6 +13,7 @@ import {
   type GraphSearchKind,
 } from "@lemma/contracts";
 import { graphApi } from "../api";
+import { useAuth } from "../auth";
 import { getRouteVisit, useRoute, type CanonicalRoute } from "../router";
 import { AtlasDetails } from "./atlas/Details";
 import { ATLAS_PAGE_SIZE, AtlasRefresh, useAtlasPage } from "./atlas/data";
@@ -20,6 +24,7 @@ import {
   Breadcrumbs,
   CollectionStatus,
   CollectionTitle,
+  DEPTHS,
 } from "./atlas/ui";
 import "./atlas/atlas.css";
 
@@ -155,7 +160,8 @@ function SearchResults({
                     title={item.skill.capability}
                     href={atlasLink("skills", item.skill.id)}
                   >
-                    Criterion: {item.skill.criterion}
+                    {DEPTHS[item.skill.depth]} · Criterion:{" "}
+                    {item.skill.criterion}
                   </AtlasRow>
                 );
             }
@@ -240,10 +246,48 @@ function AtlasIndex() {
 }
 
 function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
+  const { verifyingIdentity } = useAuth();
   const [generation, setGeneration] = useState(0);
+  const [active, setActive] = useState(0);
+  const [primed, setPrimed] = useState(false);
+  const flights = useRef(new Set<symbol>());
+  const primedRef = useRef(false);
+
   useLayoutEffect(() => {
     if (!window.history.state?.atlasSection) window.scrollTo(0, 0);
   }, []);
+
+  const track = useCallback(() => {
+    const token = Symbol();
+    flights.current.add(token);
+    setActive(flights.current.size);
+    return () => {
+      if (flights.current.delete(token)) setActive(flights.current.size);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (primedRef.current) {
+      primedRef.current = false;
+      setPrimed(false);
+    }
+  }, [generation]);
+
+  const pending = primed || active > 0;
+
+  const refresh = useCallback(() => {
+    if (
+      primedRef.current ||
+      flights.current.size > 0 ||
+      verifyingIdentity ||
+      !navigator.onLine
+    ) {
+      return;
+    }
+    primedRef.current = true;
+    setPrimed(true);
+    setGeneration((value) => value + 1);
+  }, [verifyingIdentity]);
 
   function rememberSection(event: MouseEvent<HTMLDivElement>) {
     if (
@@ -270,9 +314,7 @@ function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
   }
 
   return (
-    <AtlasRefresh
-      value={{ generation, refresh: () => setGeneration((value) => value + 1) }}
-    >
+    <AtlasRefresh value={{ generation, pending, refresh, track }}>
       <div
         className={`editorial-page atlas-page${canonical ? "" : " atlas-index"}`}
         onClickCapture={rememberSection}

@@ -247,7 +247,7 @@
   margin-inline-end: 12px;
 }
 
-.atlas-page .controls button[aria-disabled="true"] {
+.atlas-page button[aria-disabled="true"] {
   cursor: default;
   opacity: 0.65;
 }

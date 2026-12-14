@@ -130,7 +130,11 @@ export function AtlasIntro({
           <button
             type="button"
             className="atlas-text-action"
-            onClick={page.refresh}
+            aria-disabled={page.pending}
+            aria-busy={page.pending || undefined}
+            onClick={() => {
+              if (!page.pending) page.refresh();
+            }}
           >
             Refresh page
           </button>
@@ -205,6 +209,7 @@ export function ReadStatus({
     pending: boolean;
     error?: unknown;
     refresh: () => void;
+    retry?: () => void;
   };
   label: string;
 }) {
@@ -221,7 +226,11 @@ export function ReadStatus({
         {failure(label, read.error)}
         {read.value !== undefined && " Showing the last loaded data (stale)."}
       </p>
-      <button type="button" className="secondary" onClick={read.refresh}>
+      <button
+        type="button"
+        className="secondary"
+        onClick={() => (read.retry ?? read.refresh)()}
+      >
         Retry {label}
       </button>
     </div>

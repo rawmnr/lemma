@@ -16,7 +16,9 @@ export const ATLAS_PAGE_SIZE = 20;
 
 export const AtlasRefresh = createContext<{
   generation: number;
+  pending: boolean;
   refresh: () => void;
+  track?: () => () => void;
 } | null>(null);
 
 export function useAtlasScope() {
@@ -51,13 +53,19 @@ export function useAtlasScope() {
 
 function useRequest() {
   const scope = useAtlasScope();
-  const request = useRef({ sequence: 0, pending: false });
+  const request = useRef({
+    sequence: 0,
+    pending: false,
+    end: null as (() => void) | null,
+  });
   useLayoutEffect(
     () => () => {
       // StrictMode can remount effects without changing the route or session.
+      request.current.end?.();
       request.current = {
         sequence: request.current.sequence + 1,
         pending: false,
+        end: null,
       };
     },
     [],
@@ -68,9 +76,12 @@ function useRequest() {
     onSuccess: (value: T) => void,
     onFailure: (error: unknown) => void,
     replace: boolean,
+    track?: () => () => void,
   ) {
     if (!scope.canStart() || (request.current.pending && !replace)) return;
     const sequence = ++request.current.sequence;
+    request.current.end?.();
+    request.current.end = track ? track() : null;
     request.current.pending = true;
     const isCurrent = () =>
       scope.isLive() && request.current.sequence === sequence;
@@ -84,8 +95,11 @@ function useRequest() {
         scope.onError(error);
       }
     } finally {
-      if (request.current.sequence === sequence)
+      if (request.current.sequence === sequence) {
         request.current.pending = false;
+        request.current.end?.();
+        request.current.end = null;
+      }
     }
   };
 }
@@ -123,7 +137,9 @@ export function useAtlasRead<T>(load: () => Promise<T>, coordinated = true) {
     error?: unknown;
   }>({ value: undefined, pending: true });
   const run = useRequest();
-  const refresh = () =>
+  const refreshCtx = useContext(AtlasRefresh);
+  const track = coordinated ? refreshCtx?.track : undefined;
+  const start = (replace: boolean, trackFlight?: () => () => void) =>
     void run(
       load,
       () => setState((old) => ({ value: old.value, pending: true })),
@@ -134,10 +150,15 @@ export function useAtlasRead<T>(load: () => Promise<T>, coordinated = true) {
           error,
           pending: false,
         })),
-      true,
+      replace,
+      trackFlight,
     );
-  usePageRead(refresh, coordinated);
-  return { ...state, refresh };
+  usePageRead(() => start(true, track), coordinated);
+  return {
+    ...state,
+    refresh: () => start(true),
+    retry: () => start(false),
+  };
 }
 
 type Slice<T> = { items: T[]; nextAfter: string | null };
@@ -170,7 +191,12 @@ export function useAtlasPage<T>(
     generation: 0,
   });
   const run = useRequest();
-  function read(after: string | null) {
+  const refreshCtx = useContext(AtlasRefresh);
+  function read(
+    after: string | null,
+    replace: boolean,
+    trackFlight?: () => () => void,
+  ) {
     void run(
       async () => {
         const page = await load(after);
@@ -214,17 +240,18 @@ export function useAtlasPage<T>(
           error,
           failedContinuation: after !== null && !denied(error),
         })),
-      after === null,
+      replace,
+      trackFlight,
     );
   }
-  usePageRead(() => read(null));
+  usePageRead(() => read(null, true, refreshCtx?.track));
   return {
     ...state,
     more: () => {
-      if (state.nextAfter !== null) read(state.nextAfter);
+      if (state.nextAfter !== null) read(state.nextAfter, false);
     },
-    retry: () => read(state.failedContinuation ? state.nextAfter : null),
-    refresh: () => read(null),
+    retry: () => read(state.failedContinuation ? state.nextAfter : null, false),
+    refresh: () => read(null, true),
   };
 }
 

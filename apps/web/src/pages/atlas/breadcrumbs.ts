@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { GraphDomain } from "@lemma/contracts";
 import { ApiError, graphApi } from "../../api";
 import {
@@ -31,6 +31,8 @@ export function useBreadcrumbs(
   const scope = useAtlasScope();
   const domain = context.domain?.toLowerCase();
   const concept = context.concept?.toLowerCase();
+  const parentRef = useRef(parent);
+  parentRef.current = parent;
   const read = useAtlasRead<{ trail: Crumb[]; context: AtlasContext }>(
     async () => {
       const trail: Crumb[] = [];
@@ -48,10 +50,14 @@ export function useBreadcrumbs(
           parentId: domain,
         }))
       ) {
-        if (parent?.id !== domain)
+        const currentParent = parentRef.current;
+        if (currentParent?.id !== domain)
           throw new Error("Unexpected parent response");
         verified.domain = domain;
-        trail.push({ href: atlasLink("domains", domain), label: parent.name });
+        trail.push({
+          href: atlasLink("domains", domain),
+          label: currentParent.name,
+        });
       }
       if (
         section === "skills" &&
@@ -99,7 +105,6 @@ export function useBreadcrumbs(
       }
       return { trail, context: verified };
     },
-    false, // Page refresh revisits content; breadcrumb verification has its own retry.
   );
   useEffect(() => {
     if (!read.value || !scope.isLive()) return;
@@ -108,5 +113,16 @@ export function useBreadcrumbs(
       replaceRoute(atlasLink(section, id, verified));
     }
   }, [read.value, section, id, domain, concept, scope]);
-  return read;
+  const value =
+    section === "domains" &&
+    read.value?.context.domain &&
+    parent?.id === read.value.context.domain
+      ? {
+          ...read.value,
+          trail: [
+            { href: atlasLink("domains", parent.id), label: parent.name },
+          ],
+        }
+      : read.value;
+  return { ...read, value };
 }
