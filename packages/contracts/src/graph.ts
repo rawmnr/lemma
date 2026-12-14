@@ -77,19 +77,36 @@ export const MAX_GRAPH_ALIASES_BYTES = 4_000;
  *  - one code point costs at most six JSON bytes: a BMP control character
  *    escapes to \u00XX (six ASCII bytes), while a raw astral code point costs
  *    four bytes and a quote or backslash two;
- *  - the fixed envelope {"rank":3,"norm":"","id":"","scope":""} (36-character
- *    uuid, 64-character lowercase-hex scope digest) is 140 ASCII bytes, the
- *    larger of the listing and search forms;
+ *  - the fixed envelope {"rank":3,"norm":"","id":""} (36-character uuid) is
+ *    64 ASCII bytes, the larger of the listing and search forms;
  *  - base64url emits four characters per three bytes.
  * A 500-character ASCII capability_norm encodes to a 752-character cursor;
- * the reachable worst case (a 500-code-point norm of control characters plus
- * the scoped envelope) is 4188, exactly the bound. The scope digest binds a
- * cursor to the relation and source it was issued for (P2.0-F2a); legacy
- * scope-less cursors remain shorter and stay within this bound.
+ * the reachable worst case (a 500-code-point norm of control characters) is
+ * 4088, exactly the bound.
+ *
+ * P2.0-F2a R1: this is the native (agent/Pi) cursor contract bound and is
+ * deliberately unchanged from pre-F2a main — the agent read input/result
+ * schemas embed it, and therefore the admitted workspaceReadCapabilitySha256.
+ * The learner-facing Atlas HTTP surface uses scoped cursors bounded by
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH instead.
  */
-const CURSOR_ENVELOPE_BYTES = 140;
+const CURSOR_ENVELOPE_BYTES = 64;
 export const MAX_GRAPH_CURSOR_LENGTH =
   4 * Math.ceil((CURSOR_ENVELOPE_BYTES + 6 * MAX_GRAPH_CAPABILITY_LENGTH) / 3);
+
+/**
+ * P2.0-F2a: bound on one encoded *scoped* cursor on the learner-facing Atlas
+ * HTTP surface only. Same derivation as MAX_GRAPH_CURSOR_LENGTH, but the
+ * envelope additionally carries the 64-character lowercase-hex scope digest
+ * ({"rank":3,"norm":"","id":"","scope":""} = 140 ASCII bytes), so the
+ * reachable worst case is 4188. Never used by the native agent schemas.
+ */
+const SCOPED_CURSOR_ENVELOPE_BYTES = 140;
+export const MAX_GRAPH_SCOPED_CURSOR_LENGTH =
+  4 *
+  Math.ceil(
+    (SCOPED_CURSOR_ENVELOPE_BYTES + 6 * MAX_GRAPH_CAPABILITY_LENGTH) / 3,
+  );
 
 export const graphDepthSchema = z.enum([
   "foundational",
@@ -652,6 +669,20 @@ export const graphDomainPageSchema = z
   .strict();
 export type GraphDomainPage = z.infer<typeof graphDomainPageSchema>;
 
+/**
+ * P2.0-F2a: the learner-facing Atlas HTTP variant of the domain page. Identical
+ * shape, but `nextAfter` may be a scoped cursor bounded by
+ * MAX_GRAPH_SCOPED_CURSOR_LENGTH. The native agent result schema keeps
+ * graphDomainPageSchema (and its pre-F2a fingerprint) untouched.
+ */
+export const atlasDomainPageSchema = z
+  .object({
+    domains: z.array(graphDomainSchema).max(MAX_GRAPH_PAGE_SIZE),
+    nextAfter: z.string().max(MAX_GRAPH_SCOPED_CURSOR_LENGTH).nullable(),
+  })
+  .strict();
+export type AtlasDomainPage = z.infer<typeof atlasDomainPageSchema>;
+
 export const graphSearchCandidateSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -684,6 +715,19 @@ export const graphSearchPageSchema = z
   })
   .strict();
 export type GraphSearchPage = z.infer<typeof graphSearchPageSchema>;
+
+/**
+ * P2.0-F2a: the learner-facing Atlas HTTP variant of the search page; see
+ * atlasDomainPageSchema. The native agent result schema keeps
+ * graphSearchPageSchema untouched.
+ */
+export const atlasSearchPageSchema = z
+  .object({
+    candidates: z.array(graphSearchCandidateSchema).max(MAX_GRAPH_PAGE_SIZE),
+    nextAfter: z.string().max(MAX_GRAPH_SCOPED_CURSOR_LENGTH).nullable(),
+  })
+  .strict();
+export type AtlasSearchPage = z.infer<typeof atlasSearchPageSchema>;
 
 export const graphDomainDetailSchema = z
   .object({
@@ -770,15 +814,22 @@ export type GraphConceptAssociation = z.infer<
   typeof graphConceptAssociationSchema
 >;
 
-const neighborNextAfter = z.string().max(MAX_GRAPH_CURSOR_LENGTH).nullable();
+const neighborNextAfter = z
+  .string()
+  .max(MAX_GRAPH_SCOPED_CURSOR_LENGTH)
+  .nullable();
 
 /**
  * One bounded page of one relation collection of one owned source node
  * (P2.0-F2a Atlas read foundation). Items are the full neighbor records,
  * ordered by the canonical (name_norm | capability_norm, id) keyset with a
  * unique id tie-breaker; `nextAfter` is null exactly on the last page. The
- * cursor is scoped to (kind, sourceId) and rejected when replayed against any
- * other collection.
+ * SQL LIMIT bounds the rows the statement returns to `limit + 1`; the rows
+ * the planner examines are bounded by this source's own adjacency fanout,
+ * never by another source's. The cursor is scoped to (kind, sourceId)
+ * (MAX_GRAPH_SCOPED_CURSOR_LENGTH) and rejected when replayed against any
+ * other collection. This schema is HTTP-only: the native agent neighbor
+ * result schema keeps the pre-F2a MAX_GRAPH_CURSOR_LENGTH bound.
  */
 export const graphNeighborPageSchema = z.discriminatedUnion("kind", [
   z

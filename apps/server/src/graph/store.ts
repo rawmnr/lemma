@@ -434,7 +434,7 @@ export interface GraphCursor {
   rank?: number;
   norm: string;
   id: string;
-  scope?: string;
+  scope?: string | undefined;
 }
 
 /** What the calling operation expects a cursor to look like. */
@@ -445,13 +445,14 @@ export type CursorExpectation =
       /** The largest normalized sort key the kind can store, in code points. */
       maxNorm: number;
       /**
-       * P2.0-F2a: when set, a cursor carrying a scope must match this digest,
-       * and a scope-less cursor is accepted only when `allowLegacyScope` is
-       * true (pre-F2a clients). The neighbor collection reads set
-       * `allowLegacyScope: false`: they have no legacy cursors to honor.
+       * P2.0-F2a: when set (learner-facing Atlas HTTP surface only), a cursor
+       * carrying a scope must match this digest, and a scope-less cursor is
+       * accepted only when `allowLegacyScope` is true (pre-F2a HTTP clients).
+       * When unset (the native agent/Pi path), any scope field is ignored,
+       * exactly as pre-F2a decodeCursor ignored unknown fields.
        */
-      scope?: string;
-      allowLegacyScope?: boolean;
+      scope?: string | undefined;
+      allowLegacyScope?: boolean | undefined;
     }
   | {
       /** Search cursors must carry a rank within the kind's range. */
@@ -459,8 +460,8 @@ export type CursorExpectation =
       maxRank: number;
       /** The largest normalized sort key the kind can store, in code points. */
       maxNorm: number;
-      scope?: string;
-      allowLegacyScope?: boolean;
+      scope?: string | undefined;
+      allowLegacyScope?: boolean | undefined;
     };
 
 /** Matches the canonical (lowercase) uuid text form; inputs are lowercased first. */
@@ -535,28 +536,36 @@ export function decodeCursor(
   if (graphCharLength(value["norm"]) > expectation.maxNorm) return null;
   if (!isValidGraphText(value["norm"])) return null;
   if (!CANONICAL_UUID_RE.test(value["id"].toLowerCase())) return null;
-  // P2.0-F2a scope check: a cursor carrying a scope digest must match the
-  // calling collection's expected digest (wrong-scope rejection); a
-  // scope-less cursor is a legacy pre-F2a artifact and is accepted only
-  // where the expectation allows it.
-  const scope = value["scope"];
-  if (scope !== undefined) {
-    if (typeof scope !== "string" || !SCOPE_DIGEST_RE.test(scope)) return null;
-    if (expectation.scope === undefined || scope !== expectation.scope) {
+  // P2.0-F2a scope check. When the calling operation sets an expected scope
+  // (the learner-facing Atlas HTTP surface), a cursor carrying a scope
+  // digest must match it (wrong-scope rejection), and a scope-less cursor is
+  // a legacy pre-F2a artifact accepted only when `allowLegacyScope` is true.
+  // When no scope is expected (the native agent/Pi path), a scope field is
+  // ignored exactly as pre-F2a decodeCursor ignored unknown fields, so native
+  // cursor encoding, decoding and continuation are unchanged.
+  const rawScope = value["scope"];
+  let scope: string | undefined;
+  if (expectation.scope === undefined) {
+    // Native agent/Pi path: the scope field is unknown and ignored, exactly
+    // as pre-F2a decodeCursor ignored unknown fields.
+  } else if (rawScope === undefined) {
+    // Atlas HTTP path: a scope-less cursor is a legacy pre-F2a artifact,
+    // accepted only when the mode allows legacy cursors.
+    if (expectation.allowLegacyScope !== true) return null;
+  } else {
+    if (typeof rawScope !== "string" || !SCOPE_DIGEST_RE.test(rawScope)) {
       return null;
     }
-  } else if (
-    expectation.scope !== undefined &&
-    expectation.allowLegacyScope !== true
-  ) {
-    return null;
+    if (rawScope !== expectation.scope) return null;
+    scope = rawScope;
   }
-  return {
+  const cursor: GraphCursor = {
     ...(value["rank"] === undefined ? {} : { rank: value["rank"] as number }),
     norm: value["norm"],
     id: value["id"].toLowerCase(),
-    ...(scope === undefined ? {} : { scope }),
   };
+  if (scope !== undefined) cursor.scope = scope;
+  return cursor;
 }
 
 /** Escapes LIKE wildcards so query text is matched literally. */
@@ -586,8 +595,10 @@ export async function listDomainPage(
     parentId: string | null;
     after: GraphCursor | null;
     limit: number;
-    /** Scope digest bound into every issued cursor (P2.0-F2a). */
-    scope: string;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ domains: GraphDomain[]; nextAfter: string | null }> {
   const afterNorm = query.after?.norm ?? null;
@@ -626,7 +637,7 @@ export async function listDomainPage(
 async function rankedPage(
   result: { rows: DomainRow[] },
   limit: number,
-  scope: string,
+  scope: string | undefined,
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const rows = result.rows;
   const page = rows.slice(0, limit);
@@ -656,8 +667,10 @@ export async function searchDomains(
     q: string;
     after: GraphCursor | null;
     limit: number;
-    /** Scope digest bound into every issued cursor (P2.0-F2a). */
-    scope: string;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
@@ -694,8 +707,10 @@ export async function searchConcepts(
     q: string;
     after: GraphCursor | null;
     limit: number;
-    /** Scope digest bound into every issued cursor (P2.0-F2a). */
-    scope: string;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
@@ -735,8 +750,10 @@ export async function searchSkills(
     q: string;
     after: GraphCursor | null;
     limit: number;
-    /** Scope digest bound into every issued cursor (P2.0-F2a). */
-    scope: string;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const like = escapeLike(query.q);
@@ -926,11 +943,13 @@ export type GraphNeighborRelation =
  * One deterministic page of one-hop neighbors of one owned node, ordered by
  * the canonical (name_norm | capability_norm, id) key with a keyset cursor.
  * The page is scoped by the source node (`sourceId`): every statement
- * filters on it, so no page ever scans another node's adjacency, and it
- * reads at most limit + 1 rows. `sourceId` must be one of this owner's
- * existing nodes (validated by the caller, so a stale or foreign source is
- * rejected before any page SQL runs). Rows carry a `norm_key` alias that
- * encodes the next cursor.
+ * filters on it, so no page ever scans another node's adjacency. The SQL
+ * LIMIT bounds the rows the statement RETURNS to limit + 1; the rows the
+ * planner examines are bounded by this source's own adjacency fanout (the
+ * join starts from the relation rows keyed by sourceId), never by another
+ * source's. `sourceId` must be one of this owner's existing nodes (validated
+ * by the caller, so a stale or foreign source is rejected before any page
+ * SQL runs). Rows carry a `norm_key` alias that encodes the next cursor.
  */
 export async function listNeighborPage(
   tx: DbExecutor,
@@ -940,8 +959,10 @@ export async function listNeighborPage(
     sourceId: string;
     after: GraphCursor | null;
     limit: number;
-    /** Scope digest bound into every issued cursor (P2.0-F2a). */
-    scope: string;
+    /** P2.0-F2a: optional scope digest bound into every issued cursor.
+     * Absent on the native agent/Pi path, which keeps the legacy scope-less
+     * cursor encoding exactly as pre-F2a. */
+    scope?: string | undefined;
   },
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const afterNorm = query.after?.norm ?? null;
@@ -1073,7 +1094,7 @@ export async function listNeighborPage(
 async function keysetPage(
   result: { rows: DomainRow[] },
   limit: number,
-  scope: string,
+  scope: string | undefined,
 ): Promise<{ rows: DomainRow[]; nextAfter: string | null }> {
   const page = result.rows.slice(0, limit);
   const nextAfter =

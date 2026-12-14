@@ -86,6 +86,9 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
       ...(parentId === undefined ? {} : { parentId }),
       ...(after === undefined ? {} : { after }),
       ...(limit === undefined ? {} : { limit }),
+      // P2.0-F2a: the learner-facing Atlas surface issues scope-bound cursors;
+      // pre-F2a scope-less HTTP cursors remain valid (allowLegacy).
+      scopeMode: { allowLegacy: true },
     });
     return c.json(page);
   });
@@ -200,6 +203,9 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
         default: DEFAULT_GRAPH_NEIGHBOR_PAGE_SIZE,
         max: MAX_GRAPH_PAGE_SIZE,
       },
+      // P2.0-F2a: HTTP neighbor cursors are scope-bound; this endpoint is new
+      // in F2a, so there are no legacy HTTP cursors to accept.
+      scopeMode: { allowLegacy: false },
     });
     return c.json(graphNeighborPageSchema.parse(page));
   });
@@ -285,6 +291,9 @@ export function graphApi(ctx: AppContext): Hono<AppEnv> {
       q,
       ...(after === undefined ? {} : { after }),
       ...(limit === undefined ? {} : { limit }),
+      // P2.0-F2a: scoped cursors on the Atlas surface; pre-F2a scope-less
+      // HTTP cursors remain valid (allowLegacy).
+      scopeMode: { allowLegacy: true },
     });
     return c.json(page);
   });

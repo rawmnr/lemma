@@ -15,6 +15,7 @@ import {
   MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NAME_LENGTH,
   MAX_GRAPH_PAGE_SIZE,
+  MAX_GRAPH_SCOPED_CURSOR_LENGTH,
   normalizeGraphName,
   pgTextArrayBytes,
 } from "./graph.js";
@@ -697,9 +698,33 @@ describe("P2.0-F2a neighbor page contract", () => {
     ).toBe(false);
   });
 
-  it("keeps the scoped cursor envelope within the derived bound", () => {
-    // Worst case: 500-code-point control-character norm plus the full scoped
-    // envelope; the encoded cursor must stay within MAX_GRAPH_CURSOR_LENGTH.
-    expect(MAX_GRAPH_CURSOR_LENGTH).toBe(4188);
+  it("keeps the native bound at 4088 and the scoped HTTP bound at 4188", () => {
+    // R1: MAX_GRAPH_CURSOR_LENGTH is the native (agent/Pi) contract bound and
+    // must stay exactly at the pre-F2a value so the admitted capability
+    // fingerprint is unchanged. The scoped Atlas HTTP bound is separate.
+    expect(MAX_GRAPH_CURSOR_LENGTH).toBe(4088);
+    expect(MAX_GRAPH_SCOPED_CURSOR_LENGTH).toBe(4188);
+    // The neighbor page schema accepts the scoped bound but rejects beyond it.
+    expect(
+      graphNeighborPageSchema.safeParse({
+        kind: "domain_children",
+        items: [],
+        nextAfter: "A".repeat(MAX_GRAPH_SCOPED_CURSOR_LENGTH),
+      }).success,
+    ).toBe(true);
+    expect(
+      graphNeighborPageSchema.safeParse({
+        kind: "domain_children",
+        items: [],
+        nextAfter: "A".repeat(MAX_GRAPH_SCOPED_CURSOR_LENGTH + 1),
+      }).success,
+    ).toBe(false);
+    // The native page schemas keep the 4088 bound.
+    expect(
+      graphDomainPageSchema.safeParse({
+        domains: [],
+        nextAfter: "A".repeat(MAX_GRAPH_CURSOR_LENGTH + 1),
+      }).success,
+    ).toBe(false);
   });
 });

@@ -4,16 +4,16 @@
 
 ## 1. Audit of the existing read contracts (reused, not extended blindly)
 
-| Collection | Pre-existing read | F2a decision |
-|---|---|---|
-| Root domains | `GET /api/graph/domains` (no `parentId`) — keyset `(name_norm, id)`, limit ≤ 100 | Reused unchanged as the explicit root index (roots only, never all domains; no child previews/counts/aggregates — the response is the legacy `GraphDomainPage` shape, whose Atlas display fields are name/description) |
-| Child domains | `GET /api/graph/domains?parentId=…` | Reused unchanged; cursor now scope-bound (§3) |
-| Search (domain/concept/skill) | `GET /api/graph/search?kind&q=` keyset `(rank, norm, id)` | Reused unchanged; cursor now scope-bound to (kind, q) |
-| 8 one-hop relation collections | `getGraphNeighborPage` / `listNeighborPage` (D2-A agent surface, caps 8–50) | **Exposed to learners** as one new collection-scoped typed route with the graph contract's bounds (default 25, max 100) — the single page extension for all relation gaps |
-| Detail truncation flags | `GET /api/graph/{domains,concepts,skills}/:id` with 200-cap `*Truncated` flags | Preserved byte-for-byte; the flags now point at the neighbor continuation |
-| Batch mastery | `GET /api/mastery/skills?ids=…` (≤ 100, one statement) | Reused unchanged; measured, no N+1 |
-| Evidence history | `GET /api/mastery/skills/:id/observations` (seq cursor, max 100) | Reused unchanged; the skillId path scopes it |
-| Direct membership (breadcrumbs) | did not exist | **New** `GET /api/graph/membership` — one indexed EXISTS probe per kind |
+| Collection                      | Pre-existing read                                                                | F2a decision                                                                                                                                                                                                           |
+| ------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Root domains                    | `GET /api/graph/domains` (no `parentId`) — keyset `(name_norm, id)`, limit ≤ 100 | Reused unchanged as the explicit root index (roots only, never all domains; no child previews/counts/aggregates — the response is the legacy `GraphDomainPage` shape, whose Atlas display fields are name/description) |
+| Child domains                   | `GET /api/graph/domains?parentId=…`                                              | Reused unchanged; cursor now scope-bound (§3)                                                                                                                                                                          |
+| Search (domain/concept/skill)   | `GET /api/graph/search?kind&q=` keyset `(rank, norm, id)`                        | Reused unchanged; cursor now scope-bound to (kind, q)                                                                                                                                                                  |
+| 8 one-hop relation collections  | `getGraphNeighborPage` / `listNeighborPage` (D2-A agent surface, caps 8–50)      | **Exposed to learners** as one new collection-scoped typed route with the graph contract's bounds (default 25, max 100) — the single page extension for all relation gaps                                              |
+| Detail truncation flags         | `GET /api/graph/{domains,concepts,skills}/:id` with 200-cap `*Truncated` flags   | Preserved byte-for-byte; the flags now point at the neighbor continuation                                                                                                                                              |
+| Batch mastery                   | `GET /api/mastery/skills?ids=…` (≤ 100, one statement)                           | Reused unchanged; measured, no N+1                                                                                                                                                                                     |
+| Evidence history                | `GET /api/mastery/skills/:id/observations` (seq cursor, max 100)                 | Reused unchanged; the skillId path scopes it                                                                                                                                                                           |
+| Direct membership (breadcrumbs) | did not exist                                                                    | **New** `GET /api/graph/membership` — one indexed EXISTS probe per kind                                                                                                                                                |
 
 No migration was added: every new query shape runs on the migration-0013 indexes (§8 plans prove index-only access). No graph aggregate, descendant count, sibling preview, transitive edge, source-resolution service, mastery read path, per-skill request or cache was added.
 
@@ -26,9 +26,9 @@ Service layer: `getGraphNeighborPage` (extended with an optional `limits` overri
 
 ## 3. Cursor semantics: deterministic keysets, scope-bound, backward compatible
 
-- Ordering is the existing stable keyset `(name_norm | capability_norm, id)` (search: `(rank, norm, id)`) with the uuid as unique tie-breaker; each page reads at most `limit + 1` rows of one source's adjacency.
+- Ordering is the existing stable keyset `(name_norm | capability_norm, id)` (search: `(rank, norm, id)`) with the uuid as unique tie-breaker. Each page's SQL `LIMIT` bounds the rows the statement **returns** to `limit + 1`; the rows the planner **examines** are bounded by that one source's own adjacency fanout (the join starts from the relation rows keyed by the source id) — never by another source's adjacency and never by the whole graph. Measured plans (§7) confirm index-driven access: first pages and high-fanout continuation pages alike.
 - **Scope binding (new):** every server-issued graph cursor now carries `scope` = sha256 of a canonical scope string — `lemma:graph:domains:v1:<parentId|roots>`, `lemma:graph:search:v1:<kind>:<q>`, `lemma:graph:neighbors:v1:<kind>:<sourceId>`. A cursor carrying a scope that does not match the request's scope is rejected `400 INVALID_REQUEST` before any SQL (wrong-scope rejection). The neighbor read has no legacy cursors, so scope-less cursors are rejected there too. The legacy `/domains` and `/search` endpoints still accept scope-less cursors (`allowLegacyScope`) so pre-F2a clients keep working; every newly issued cursor on them is scope-checked. `MAX_GRAPH_CURSOR_LENGTH` was re-derived for the scoped envelope (140-byte envelope → 4188 chars); old cursors are shorter and remain valid.
-- A cursor is never authorization: ownership comes from the session principal and RLS only. A cursor issued to account A replays fine against account B's *same* scope (e.g. root listing) and returns only B's rows — covered by a two-account test.
+- A cursor is never authorization: ownership comes from the session principal and RLS only. A cursor issued to account A replays fine against account B's _same_ scope (e.g. root listing) and returns only B's rows — covered by a two-account test.
 - **No snapshot isolation across pages is claimed.** Under concurrent modification each page is still a correct keyset slice (rows sort strictly after the cursor), so clients deduplicate by canonical id while appending and restart from the first page on explicit refresh; the concurrency test documents this exact behavior.
 
 ## 4. What was deliberately not built
@@ -47,57 +47,59 @@ Fixture: `{"skills":10000,"domains":1301,"concepts":1201,"domain_concepts":1501,
 
 Complete pagination (limit 100 pages), wall time for the whole traversal:
 
-| Collection | Items | Pages | Total bytes | Wall |
-|---|---|---|---|---|
-| domain_children | 1,000 | 10 | 236,195 | 124 ms |
-| domain_concepts | 1,201 | 13 | 289,087 | 365 ms |
-| concept_domains | 301 | 4 | 60,657 | 57 ms |
-| concept_skills | 2,000 | 20 | 548,195 | 354 ms |
-| concept_associations | 800 | 8 | 69,201 | 181 ms |
-| skill_concepts | 801 | 9 | 192,950 | 158 ms |
-| skill_prerequisites | 1,000 | 10 | 130,130 | 125 ms |
-| skill_dependents | 1,000 | 10 | 131,233 | 134 ms |
-| roots (`/domains`) | 301 | 4 | — | — |
+| Collection           | Items | Pages | Total bytes | Wall   |
+| -------------------- | ----- | ----- | ----------- | ------ |
+| domain_children      | 1,000 | 10    | 236,195     | 124 ms |
+| domain_concepts      | 1,201 | 13    | 289,087     | 365 ms |
+| concept_domains      | 301   | 4     | 60,657      | 57 ms  |
+| concept_skills       | 2,000 | 20    | 548,195     | 354 ms |
+| concept_associations | 800   | 8     | 69,201      | 181 ms |
+| skill_concepts       | 801   | 9     | 192,950     | 158 ms |
+| skill_prerequisites  | 1,000 | 10    | 130,130     | 125 ms |
+| skill_dependents     | 1,000 | 10    | 131,233     | 134 ms |
+| roots (`/domains`)   | 301   | 4     | —           | —      |
 
 p50/p95 latency (ms, n=30, service path through the production pool):
 
-| Read | p50 | p95 | Page size (limit 100) |
-|---|---|---|---|
-| domain_concepts first/middle page | 15.0 / 25.4 | 36.7 / 30.1 | 24,196 B |
-| concept_skills first/middle page | 15.6 / 18.4 | 22.8 / 23.6 | 27,428 B |
-| skill_prerequisites first/middle page | 12.7 / 13.0 | 17.0 / 17.3 | 13,039 B |
-| domain_children first/middle page | 8.9 / 8.9 | 15.3 / 15.9 | 23,638 B |
-| roots first page | 8.3 | 11.6 | — |
-| skill search (prefix, 10k skills) | 12.7 | 16.5 | — |
-| concept search (contains) | 8.9 | 11.1 | — |
-| membership probes (domain_concept / concept_skill) | 6.3 / 5.8 | 10.6 / 8.9 | — |
-| batch mastery 100 ids (reused) | 8.8 | 14.7 | 20,813 B |
-| observation history page 100 (reused) | 13.0 | 63.1 | — |
+| Read                                               | p50         | p95         | Page size (limit 100) |
+| -------------------------------------------------- | ----------- | ----------- | --------------------- |
+| domain_concepts first/middle page                  | 15.0 / 25.4 | 36.7 / 30.1 | 24,196 B              |
+| concept_skills first/middle page                   | 15.6 / 18.4 | 22.8 / 23.6 | 27,428 B              |
+| skill_prerequisites first/middle page              | 12.7 / 13.0 | 17.0 / 17.3 | 13,039 B              |
+| domain_children first/middle page                  | 8.9 / 8.9   | 15.3 / 15.9 | 23,638 B              |
+| roots first page                                   | 8.3         | 11.6        | —                     |
+| skill search (prefix, 10k skills)                  | 12.7        | 16.5        | —                     |
+| concept search (contains)                          | 8.9         | 11.1        | —                     |
+| membership probes (domain_concept / concept_skill) | 6.3 / 5.8   | 10.6 / 8.9  | —                     |
+| batch mastery 100 ids (reused)                     | 8.8         | 14.7        | 20,813 B              |
+| observation history page 100 (reused)              | 13.0        | 63.1        | —                     |
 
 Statement counts per request (counting pool around the production `createDb`; constant regardless of page size — no N+1):
 
-| Request | Statements total | on `app.*` tables |
-|---|---|---|
-| neighbor page limit=1 / limit=100 / 2nd page | 7 / 7 / 7 | 4 (source check + one page SELECT + txn/GUC overhead) |
-| membership probe | 7 | 4 |
-| roots page | 6 | 3 |
-| search page | 6 | 3 |
-| batch mastery 100 ids (1 id identical) | 6 | 3 |
-| observations page 100 | 7 | 4 |
+| Request                                      | Statements total | on `app.*` tables                                     |
+| -------------------------------------------- | ---------------- | ----------------------------------------------------- |
+| neighbor page limit=1 / limit=100 / 2nd page | 7 / 7 / 7        | 4 (source check + one page SELECT + txn/GUC overhead) |
+| membership probe                             | 7                | 4                                                     |
+| roots page                                   | 6                | 3                                                     |
+| search page                                  | 6                | 3                                                     |
+| batch mastery 100 ids (1 id identical)       | 6                | 3                                                     |
+| observations page 100                        | 7                | 4                                                     |
 
 (HTTP layer adds only the auth/session lookup; the graph reads themselves are the 4 app-table statements above.)
 
-## 7. EXPLAIN ANALYZE (10k-skill fixture) — index justification: none added
+## 7. EXPLAIN ANALYZE (10k-skill fixture, app role + RLS principal) — index justification: none added
 
-All new read shapes use the existing migration-0013/0014 indexes; no `Seq Scan` on any graph or mastery table:
+Plans are produced by the **application database role** (`lemma_app`) with `app.principal_id`/`app.principal_role` bound transaction-locally, so FORCE RLS is active and the plans are exactly what production executes (the scale suite also runs each plan with `enable_seqscan=off` to prove an indexed path exists for every F2a query under RLS):
 
-- neighbor pages: `Index Only Scan` on the relation PK (`graph_domain_concepts_pkey`, `graph_concept_skills_pkey`, `graph_skill_prerequisites_pkey`) driving a nested loop with `Index Scan` on the node unique index; top-N sort of ≤ 101 rows (Execution Time 3.8–6.4 ms at 1,000–2,000 fanout).
-- membership probes: single `Index Scan`/`Index Only Scan`, `Index Searches: 1`, Execution Time 0.027–0.052 ms.
-- roots page: `Index Scan using graph_domains_parent_name_idx` with `parent_id IS NULL`, 0.513 ms.
-- skill search: bitmap heap scan filtered by owner over 10,000 rows (contains-rank LIKE) — the pre-existing search shape, unchanged, 4.5 ms.
-- batch mastery: `Bitmap Heap Scan on skill_mastery` via PK for 100 ids, 0.213 ms.
+- neighbor first page `domain_concepts` (1,201 fanout, limit 100): index-driven join (relation index + `graph_concepts_owner_name_idx`), 0.52 ms.
+- neighbor **continuation page** `concept_skills` (2,000 fanout, real cursor predicate): index scans, 0.78 ms.
+- neighbor page `skill_prerequisites` (1,000 fanout): relation PK index-only scan + `graph_skills_owner_capability_idx`, 1.9 ms.
+- membership probes (`domain_concept`, `concept_skill`, `domain_parent`): single-row existence checks, 0.03–0.17 ms. Under RLS the policy qual is a one-time filter, so on this fixture's small relation tables (1.5–2.8k rows) the planner legitimately prefers a sub-millisecond seq scan; with `enable_seqscan=off` every probe uses its PK/secondary index (`Index Searches: 1`) — the indexed path exists and is chosen as tables grow. **No new index is needed: the PKs and 0013 reverse-lookup indexes already cover every probe.**
+- roots first page (`parent_id IS NULL`): 0.54 ms; forced-index run uses `graph_domains_parent_name_idx`.
+- skill search continuation page (keyset rank/norm/id over 10,000 skills): the pre-existing P2.0-A contains-LIKE shape — scans the skill table by design, 4.5–4.8 ms, unchanged by F2a; forced-index run uses the owner index.
+- batch mastery 100 ids (reused read): bitmap index scan on `graph_skills_pkey` + `skill_mastery`, 2.1 ms.
 
-Conclusion: the 0013 owner/relation/name indexes already cover every F2a query plan; **no new index and no migration is justified**.
+Conclusion: the migration-0013/0014 indexes already cover every F2a query plan under the production role and RLS; **no new index and no migration is justified**.
 
 ## 8. Acceptance ledger (issue #43)
 
@@ -106,6 +108,13 @@ Conclusion: the 0013 owner/relation/name indexes already cover every F2a query p
 - [x] Existing APIs and truncation metadata remain compatible (detail flags test; legacy cursor acceptance; full pre-existing suites stay green); no unbounded retrieval, no N+1 (statement counts), no speculative aggregation.
 - [x] 10,000-skill representative fixture with high fanout; actual query counts, response sizes, p50/p95 and EXPLAIN plans recorded (§6–§7); new indexes justified: none needed.
 - [x] Concurrent page-modification test documents limits (dedup by canonical id + restart on refresh; no snapshot claim).
+
+## 8a. Maintainer review remediation (PR #48, reviewed HEAD 155c6c1)
+
+- **R1 — native Pi capability preserved.** `MAX_GRAPH_CURSOR_LENGTH` is back to the exact pre-F2a value 4088 and is used only by the native agent schemas; the Atlas HTTP surface uses the new `MAX_GRAPH_SCOPED_CURSOR_LENGTH` (4188) via HTTP-only schemas (`atlasDomainPageSchema`, `atlasSearchPageSchema`, `graphNeighborPageSchema`). `workspaceReadCapabilitySha256` on this branch equals the fingerprint computed from merged main (`origin/main` @ a444f72): `6f52cdb2e40f800dadff393e431d8585f836553001afe2e19e822765f919c63b`, pinned as `PRE_F2A_FINGERPRINT` in `workspace-read.test.ts` (fails closed on any drift, like the existing pre-P2.0-E pin). No capability validation weakened, no ADR 0007 change, no v5 binding, no historical fingerprints accepted.
+- **R2 — native cursor compatibility preserved.** The service cursor mode is now caller-selected: the agent/Pi path (`list_domains`, `search_graph`, `get_graph_neighbors` via `agent-read.ts`, unchanged call sites) issues and accepts exactly the pre-F2a scope-less cursors (unknown `scope` field ignored, as pre-F2a); the Atlas HTTP routes pass `scopeMode` and get scope-bound cursors. One shared SQL path — no duplicated services. Regression test covers: server-issued native cursors decode scope-less; full native traversals; hand-crafted pre-F2a cursors; maximum-length valid cursors (4086 chars after base64url padding strip, within the 4088 bound) round-tripping on `search_graph` and `get_graph_neighbors`, and over-bound cursors rejected with 400 before SQL; a scoped Atlas cursor replayed on the native path is ignored (pre-F2a tolerance); native page caps (8/50) and the 32 KiB result budget unchanged (limit 51 rejected natively, limit 100 accepted on HTTP only).
+- **R3 — production-representative plans.** The scale suite now runs EXPLAIN ANALYZE through the `lemma_app` role with the owner principal bound transaction-locally (FORCE RLS active), on the exact production SQL including a high-fanout continuation page, and additionally with `enable_seqscan=off` to prove an indexed path for every query. Returned-rows vs examined-rows wording corrected in this report (§3, §7) and in `store.ts`. No-new-index decision retained, supported by the actual plans (§7).
+- **R4 — PR metadata.** PR #48 body replaced with the actual F2a scope, compatibility decisions, qualification results, readiness and merge risks (the earlier body mistakenly carried a P2.0-D1 description).
 
 ## 9. CI evidence
 

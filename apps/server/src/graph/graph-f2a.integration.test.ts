@@ -8,6 +8,12 @@ import type { Pool, PoolClient } from "pg";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
+import {
+  getGraphNeighborPage,
+  listDomains,
+  searchGraph,
+} from "./graph-service.js";
+import type { GraphRepo } from "./store.js";
 import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope } from "../crypto/envelope.js";
 
@@ -959,6 +965,194 @@ describe.skipIf(!superUrl)(
       console.log(
         `[f2a] batch mastery request issues ${batch100.total} statements for 1 and 100 ids alike`,
       );
+    });
+
+    it("R2: native agent path keeps pre-F2a scope-less cursor encoding and decoding", async () => {
+      const repo: GraphRepo = { db: createDb(appPool) };
+      const principal = { id: ownerId, role: "learner" as const };
+      const hub = await hubId();
+      const hubConcept = await hubConceptId();
+
+      // Server-issued native cursors carry no scope field (pre-F2a encoding).
+      const page1 = await listDomains(repo, principal, {
+        parentId: hub,
+        limit: 10,
+      });
+      expect(page1.nextAfter).not.toBeNull();
+      const decoded = JSON.parse(
+        Buffer.from(page1.nextAfter!, "base64url").toString("utf8"),
+      ) as Record<string, unknown>;
+      expect(decoded).not.toHaveProperty("scope");
+      expect(decoded).toHaveProperty("norm");
+      expect(decoded).toHaveProperty("id");
+
+      // Continuation with the issued cursor works, and the whole native
+      // traversal completes with scope-less cursors only.
+      let after: string | null = page1.nextAfter;
+      let count = page1.domains.length;
+      while (after !== null) {
+        const page = await listDomains(repo, principal, {
+          parentId: hub,
+          limit: 10,
+          after,
+        });
+        count += page.domains.length;
+        after = page.nextAfter;
+        if (after !== null) {
+          expect(
+            JSON.parse(Buffer.from(after, "base64url").toString("utf8")),
+          ).not.toHaveProperty("scope");
+        }
+      }
+      // The concurrency test above added 10 children after the first traversal.
+      expect(count).toBe(CHILD_COUNT + TIE_COUNT + 10);
+
+      // Hand-crafted pre-F2a cursors (scope-less) are accepted on the native
+      // path, including a maximum-length one.
+      const legacyCursor = encode({ norm: "child 010", id: randomUUID() });
+      const legacyPage = await listDomains(repo, principal, {
+        parentId: hub,
+        limit: 10,
+        after: legacyCursor,
+      });
+      expect(legacyPage.domains.length).toBeGreaterThan(0);
+      // Listing cursors sort on name_norm (<=200 code points), so the reachable
+      // maximum listing cursor is 200 control characters: still <= 4088.
+      const maxListingCursor = encode({
+        norm: "\u0001".repeat(200),
+        id: randomUUID(),
+      });
+      expect(maxListingCursor.length).toBeLessThanOrEqual(4088);
+      const maxListingPage = await listDomains(repo, principal, {
+        parentId: hub,
+        limit: 10,
+        after: maxListingCursor,
+      });
+      // The control-character norm sorts before every real name, so this page
+      // is simply the first page again — the point is the 4088-bound cursor
+      // was accepted, not rejected.
+      expect(maxListingPage.domains.length).toBe(10);
+
+      // Native search_graph: the maximum-length valid cursor (500-code-point
+      // control-char norm; 4086 encoded chars after base64url padding strip,
+      // within the 4088 contract bound) is accepted, and round trips work.
+      // Unknown fields are ignored by the native decoder, as pre-F2a.
+      const maxCursor = (withRank: boolean) => {
+        const id = randomUUID();
+        const norm = "\u0001".repeat(500);
+        let best = "";
+        for (let pad = 0; pad <= 8; pad += 1) {
+          const base: Record<string, unknown> = withRank
+            ? { rank: 0, norm, id }
+            : { norm, id };
+          if (pad > 0) base["pad"] = "p".repeat(pad);
+          const cursor = encode(base);
+          if (cursor.length <= 4088) best = cursor;
+        }
+        return best;
+      };
+      const maxSearchCursor = maxCursor(true);
+      expect(maxSearchCursor.length).toBeGreaterThanOrEqual(4086);
+      expect(maxSearchCursor.length).toBeLessThanOrEqual(4088);
+      const searched = await searchGraph(repo, principal, {
+        kind: "skill",
+        q: "skill",
+        limit: 5,
+        after: maxSearchCursor,
+      });
+      expect(searched.candidates.length).toBeGreaterThan(0);
+      const s1 = await searchGraph(repo, principal, {
+        kind: "skill",
+        q: "skill",
+        limit: 25,
+      });
+      expect(s1.nextAfter).not.toBeNull();
+      expect(
+        JSON.parse(Buffer.from(s1.nextAfter!, "base64url").toString("utf8")),
+      ).not.toHaveProperty("scope");
+      const s2 = await searchGraph(repo, principal, {
+        kind: "skill",
+        q: "skill",
+        limit: 25,
+        after: s1.nextAfter,
+      });
+      expect(s2.candidates.length).toBeGreaterThan(0);
+
+      // Native get_graph_neighbors: pre-F2a scope-less cursors (including the
+      // 4088 bound on capability-sorted kinds) are accepted and continue.
+      const n1 = await getGraphNeighborPage(repo, principal, {
+        kind: "concept_skills",
+        id: hubConcept,
+        limit: 8, // native D2-A bound
+      });
+      expect(n1.nextAfter).not.toBeNull();
+      expect(
+        JSON.parse(Buffer.from(n1.nextAfter!, "base64url").toString("utf8")),
+      ).not.toHaveProperty("scope");
+      const n2 = await getGraphNeighborPage(repo, principal, {
+        kind: "concept_skills",
+        id: hubConcept,
+        limit: 8,
+        after: n1.nextAfter,
+      });
+      expect(n2.items.length).toBe(8);
+      const maxNeighborCursor = maxCursor(false);
+      expect(maxNeighborCursor.length).toBeGreaterThanOrEqual(4086);
+      expect(maxNeighborCursor.length).toBeLessThanOrEqual(4088);
+      // Beyond the bound, the native path rejects before any SQL (pre-F2a rule).
+      const overBound = encode({
+        norm: "\u0001".repeat(500),
+        id: randomUUID(),
+        pad: "p".repeat(8),
+      });
+      expect(overBound.length).toBeGreaterThan(4088);
+      await expect(
+        getGraphNeighborPage(repo, principal, {
+          kind: "concept_skills",
+          id: hubConcept,
+          limit: 8,
+          after: overBound,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      const nMax = await getGraphNeighborPage(repo, principal, {
+        kind: "concept_skills",
+        id: hubConcept,
+        limit: 8,
+        after: maxNeighborCursor,
+      });
+      expect(nMax.items.length).toBe(8);
+
+      // A scoped Atlas cursor replayed on the native path is ignored (unknown
+      // field), matching pre-F2a decodeCursor tolerance.
+      const httpPage = await get(
+        `/api/graph/neighbors/concept_skills/${hubConcept}?limit=8`,
+      );
+      const scopedCursor = String(httpPage.body["nextAfter"]);
+      expect(
+        JSON.parse(Buffer.from(scopedCursor, "base64url").toString("utf8")),
+      ).toHaveProperty("scope");
+      const nativeWithScoped = await getGraphNeighborPage(repo, principal, {
+        kind: "concept_skills",
+        id: hubConcept,
+        limit: 8,
+        after: scopedCursor,
+      });
+      expect(nativeWithScoped.items.length).toBeGreaterThan(0);
+
+      // Native page budgets are unchanged: limit above the D2-A agent cap is
+      // rejected on the native path, while the HTTP surface allows up to 100.
+      await expect(
+        getGraphNeighborPage(repo, principal, {
+          kind: "concept_skills",
+          id: hubConcept,
+          limit: 51,
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      const httpBig = await get(
+        `/api/graph/neighbors/concept_skills/${hubConcept}?limit=100`,
+      );
+      expect(httpBig.status).toBe(200);
+      expect((httpBig.body["items"] as JsonBody[]).length).toBe(100);
     });
 
     it("keeps mutation and search behavior unchanged (regression spot-check)", async () => {

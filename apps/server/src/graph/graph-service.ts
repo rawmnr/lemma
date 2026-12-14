@@ -10,6 +10,8 @@ import {
   graphConceptCreatedSchema,
   graphConceptCreateInputSchema,
   graphConceptDetailSchema,
+  atlasDomainPageSchema,
+  atlasSearchPageSchema,
   graphDomainCreatedSchema,
   graphDomainCreateInputSchema,
   graphDomainDetailSchema,
@@ -1016,6 +1018,17 @@ function parseLimit(limit: number | undefined, fallback: number): number {
   return limit;
 }
 
+/**
+ * P2.0-F2a cursor scoping modes. The learner-facing Atlas HTTP surface passes
+ * `scopeMode` and gets scope-bound cursors (wrong-scope replay rejected);
+ * the native agent/Pi path passes nothing and keeps the exact pre-F2a
+ * scope-less cursor encoding, decoding and continuation.
+ */
+export interface GraphCursorScopeMode {
+  /** Scope-less (pre-F2a) cursors are accepted alongside scoped ones. */
+  allowLegacy: boolean;
+}
+
 export async function listDomains(
   repo: GraphRepo,
   principal: Principal,
@@ -1023,23 +1036,27 @@ export async function listDomains(
     parentId?: string | null;
     after?: string | null;
     limit?: number;
+    scopeMode?: GraphCursorScopeMode;
   },
 ): Promise<GraphDomainPage> {
   const parentId =
     query.parentId === undefined || query.parentId === null
       ? null
       : requireUuid(query.parentId, "Parent domain id");
-  // P2.0-F2a: the cursor is bound to the listing scope (roots vs one parent),
-  // so a cursor issued for another parent is a wrong-scope request and is
-  // rejected. Scope-less cursors from before this read existed remain valid.
-  const scope = cursorScopeDigest(
-    `lemma:graph:domains:v1:${parentId ?? "roots"}`,
-  );
+  // P2.0-F2a: in Atlas HTTP mode the cursor is bound to the listing scope
+  // (roots vs one parent), so a cursor issued for another parent is a
+  // wrong-scope request and is rejected. Scope-less cursors from before this
+  // read existed remain valid when the mode allows legacy.
+  const scope =
+    query.scopeMode === undefined
+      ? undefined
+      : cursorScopeDigest(`lemma:graph:domains:v1:${parentId ?? "roots"}`);
   const after = parseCursor(query.after, {
     mode: "listing",
     maxNorm: MAX_GRAPH_NAME_LENGTH,
-    scope,
-    allowLegacyScope: true,
+    ...(scope === undefined
+      ? {}
+      : { scope, allowLegacyScope: query.scopeMode!.allowLegacy }),
   });
   const limit = parseLimit(query.limit, MAX_GRAPH_PAGE_SIZE);
   return withPrincipal(
@@ -1052,10 +1069,13 @@ export async function listDomains(
         limit,
         scope,
       });
-      return graphDomainPageSchema.parse({
-        domains: page.domains,
-        nextAfter: page.nextAfter,
-      });
+      const result = { domains: page.domains, nextAfter: page.nextAfter };
+      // The scoped Atlas response schema bounds nextAfter by
+      // MAX_GRAPH_SCOPED_CURSOR_LENGTH; the native schema keeps the pre-F2a
+      // MAX_GRAPH_CURSOR_LENGTH bound (and the admitted capability fingerprint).
+      return scope === undefined
+        ? graphDomainPageSchema.parse(result)
+        : atlasDomainPageSchema.parse(result);
     },
     { accessMode: "read only" },
   );
@@ -1075,6 +1095,7 @@ export async function searchGraph(
     q: string;
     after?: string | null;
     limit?: number;
+    scopeMode?: GraphCursorScopeMode;
   },
 ): Promise<GraphSearchPage> {
   if (query.q.length > MAX_GRAPH_QUERY_LENGTH) {
@@ -1100,10 +1121,15 @@ export async function searchGraph(
     );
   }
   const labels = MATCH_LABELS[query.kind];
-  // P2.0-F2a: a search cursor is bound to (kind, normalized query), so a
-  // cursor issued for another query or kind is rejected as wrong-scope.
-  // Scope-less cursors from before this read existed remain valid.
-  const scope = cursorScopeDigest(`lemma:graph:search:v1:${query.kind}:${q}`);
+  // P2.0-F2a: in Atlas HTTP mode a search cursor is bound to (kind, normalized
+  // query), so a cursor issued for another query or kind is rejected as
+  // wrong-scope. Scope-less cursors from before this read existed remain
+  // valid when the mode allows legacy. The native agent path (no scopeMode)
+  // keeps the exact pre-F2a behavior.
+  const scope =
+    query.scopeMode === undefined
+      ? undefined
+      : cursorScopeDigest(`lemma:graph:search:v1:${query.kind}:${q}`);
   const after = parseCursor(query.after, {
     mode: "search",
     maxRank: labels.length - 1,
@@ -1111,8 +1137,9 @@ export async function searchGraph(
       query.kind === "skill"
         ? MAX_GRAPH_CAPABILITY_LENGTH
         : MAX_GRAPH_NAME_LENGTH,
-    scope,
-    allowLegacyScope: true,
+    ...(scope === undefined
+      ? {}
+      : { scope, allowLegacyScope: query.scopeMode!.allowLegacy }),
   });
   const limit = parseLimit(query.limit, DEFAULT_SEARCH_LIMIT);
   return withPrincipal(
@@ -1135,10 +1162,10 @@ export async function searchGraph(
         }
         return { kind: "skill" as const, skill: mapSkill(row), match };
       });
-      return graphSearchPageSchema.parse({
-        candidates,
-        nextAfter: page.nextAfter,
-      });
+      const result = { candidates, nextAfter: page.nextAfter };
+      return scope === undefined
+        ? graphSearchPageSchema.parse(result)
+        : atlasSearchPageSchema.parse(result);
     },
     { accessMode: "read only" },
   );
@@ -1427,21 +1454,30 @@ export async function getGraphNeighborPage(
      * bounds; the agent tool surface keeps its smaller D2-A bounds.
      */
     limits?: { default: number; max: number };
+    /**
+     * P2.0-F2a R2: when set (learner-facing Atlas HTTP only), cursors are
+     * scope-bound to (relation, source). When absent — the native
+     * get_graph_neighbors tool path — cursors keep the exact pre-F2a
+     * scope-less encoding and decoding.
+     */
+    scopeMode?: GraphCursorScopeMode;
   },
 ): Promise<GraphNeighborPage> {
   const sourceId = requireUuid(query.id, neighborSourceLabel(query.kind));
-  // P2.0-F2a: every neighbor cursor is scoped to (relation, source), so a
-  // cursor issued for another collection or another node is rejected as a
-  // wrong-scope request. This read has no legacy cursors, so scope-less
-  // cursors are rejected too.
-  const scope = cursorScopeDigest(
-    `lemma:graph:neighbors:v1:${query.kind}:${sourceId}`,
-  );
+  // P2.0-F2a: in Atlas HTTP mode every neighbor cursor is scoped to
+  // (relation, source), so a cursor issued for another collection or another
+  // node is rejected as a wrong-scope request. The native agent path passes
+  // no scopeMode and keeps the pre-F2a behavior unchanged.
+  const scope =
+    query.scopeMode === undefined
+      ? undefined
+      : cursorScopeDigest(`lemma:graph:neighbors:v1:${query.kind}:${sourceId}`);
   const after = parseCursor(query.after, {
     mode: "listing",
     maxNorm: neighborCursorNormMax(query.kind),
-    scope,
-    allowLegacyScope: false,
+    ...(scope === undefined
+      ? {}
+      : { scope, allowLegacyScope: query.scopeMode!.allowLegacy }),
   });
   const limit = parseNeighborLimit(
     query.limit,
