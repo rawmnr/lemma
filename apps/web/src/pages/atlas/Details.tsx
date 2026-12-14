@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, type ReactNode } from "react";
 import type { GraphDomain, GraphNeighborKind } from "@lemma/contracts";
 import { graphApi } from "../../api";
 import type { AtlasContext, CanonicalRoute } from "../../router";
@@ -13,7 +13,9 @@ import {
   CollectionStatus,
   CollectionTitle,
   DEPTHS,
+  focusAtlasHeading,
   ReadStatus,
+  SectionReturn,
 } from "./ui";
 import { SkillMastery } from "./SkillMastery";
 
@@ -45,9 +47,29 @@ function Relation<K extends GraphNeighborKind>({
         <ul className="list">{page.items.map(row)}</ul>
       )}
       <CollectionStatus page={page} label={label} empty={empty} />
+      {(page.items?.length ?? 0) > 10 && <SectionReturn />}
     </section>
   );
 }
+
+const SECTIONS = {
+  domains: [
+    ["domain_concepts", "Concepts"],
+    ["domain_children", "Subdomains"],
+  ],
+  concepts: [
+    ["atlas-skills-heading", "Skills"],
+    ["concept_domains", "Domains"],
+    ["concept_associations", "Associated concepts"],
+  ],
+  skills: [
+    ["atlas-estimate-heading", "Current estimate"],
+    ["atlas-evidence-heading", "Evidence history"],
+    ["skill_concepts", "Related concepts"],
+    ["skill_prerequisites", "Prerequisites"],
+    ["skill_dependents", "Dependent skills"],
+  ],
+} as const;
 
 function ContextualDetail({
   route,
@@ -55,6 +77,7 @@ function ContextualDetail({
   kind,
   parent,
   intro,
+  readStatus,
   children,
 }: {
   route: CanonicalRoute;
@@ -62,9 +85,17 @@ function ContextualDetail({
   kind: string;
   parent?: GraphDomain | null;
   intro?: ReactNode;
+  readStatus: ReactNode;
   children: (context: AtlasContext) => ReactNode;
 }) {
   const crumbs = useBreadcrumbs(route, parent);
+  const sections = SECTIONS[route.section];
+  useLayoutEffect(() => {
+    const target: unknown = window.history.state?.atlasSection;
+    if (typeof target === "string" && sections.some(([id]) => id === target)) {
+      focusAtlasHeading(target);
+    }
+  }, [sections]);
   return (
     <>
       <Breadcrumbs
@@ -74,9 +105,27 @@ function ContextualDetail({
       <AtlasIntro kind={kind} title={title}>
         {intro}
       </AtlasIntro>
+      {readStatus}
       {(route.context.domain || route.context.concept) && (
         <ReadStatus read={crumbs} label="breadcrumb context" />
       )}
+      <nav
+        className="atlas-section-links"
+        aria-label="On this page"
+        id="atlas-sections"
+        tabIndex={-1}
+      >
+        {sections.map(([id, label]) => (
+          <button
+            type="button"
+            className="atlas-text-action"
+            key={id}
+            onClick={() => focusAtlasHeading(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
       {children(crumbs.value?.context ?? {})}
     </>
   );
@@ -112,12 +161,13 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
   });
   const canonical = { ...route, id };
   const record = read.value;
+  const readStatus = <ReadStatus read={read} label={kind.toLowerCase()} />;
   if (!record)
     return (
       <>
         <Breadcrumbs trail={[]} current={kind} />
         <AtlasIntro kind="Personal knowledge" title={kind} />
-        <ReadStatus read={read} label={kind.toLowerCase()} />
+        {readStatus}
       </>
     );
 
@@ -128,6 +178,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
         route={canonical}
         title={domain.name}
         kind={kind}
+        readStatus={readStatus}
         parent={parent}
         intro={
           domain.description && <p className="lede">{domain.description}</p>
@@ -181,6 +232,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
         route={canonical}
         title={concept.name}
         kind={kind}
+        readStatus={readStatus}
         intro={
           <>
             <p className="lede">{concept.definition}</p>
@@ -240,6 +292,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
       route={canonical}
       title={skill.capability}
       kind={`${kind} · ${DEPTHS[skill.depth]}`}
+      readStatus={readStatus}
       intro={
         <div className="atlas-criterion">
           <strong>Success criterion</strong>

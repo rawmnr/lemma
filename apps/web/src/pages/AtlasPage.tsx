@@ -1,13 +1,18 @@
-import { useState, type FormEvent } from "react";
+import {
+  useLayoutEffect,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
 import {
   MAX_GRAPH_QUERY_LENGTH,
   type GraphSearchCandidate,
   type GraphSearchKind,
 } from "@lemma/contracts";
 import { graphApi } from "../api";
-import { getRouteVisit, useRoute } from "../router";
+import { getRouteVisit, useRoute, type CanonicalRoute } from "../router";
 import { AtlasDetails } from "./atlas/Details";
-import { ATLAS_PAGE_SIZE, useAtlasPage } from "./atlas/data";
+import { ATLAS_PAGE_SIZE, AtlasRefresh, useAtlasPage } from "./atlas/data";
 import {
   atlasLink,
   AtlasIntro,
@@ -15,7 +20,6 @@ import {
   Breadcrumbs,
   CollectionStatus,
   CollectionTitle,
-  DEPTHS,
 } from "./atlas/ui";
 import "./atlas/atlas.css";
 
@@ -56,8 +60,16 @@ function Roots() {
       <CollectionStatus
         page={page}
         label="domains"
-        empty="No domains yet. This directory shows the subjects you have begun to map."
+        empty="No domains yet. Your Atlas grows as you map subjects in learning conversations."
       />
+      {!page.pending &&
+        page.error === undefined &&
+        page.items?.length === 0 && (
+          <p className="atlas-next">
+            <a href="#/">Start on Home</a>
+            <a href="#/agent">Open Agent</a>
+          </p>
+        )}
     </section>
   );
 }
@@ -103,7 +115,7 @@ function SearchResults({
   }, candidateId);
   return (
     <section
-      className="editorial-section"
+      className="editorial-section atlas-search-results"
       aria-labelledby={`atlas-result-${kind}`}
     >
       <CollectionTitle
@@ -123,7 +135,7 @@ function SearchResults({
                     title={item.domain.name}
                     href={atlasLink("domains", item.domain.id)}
                   >
-                    Domain
+                    {item.domain.description}
                   </AtlasRow>
                 );
               case "concept":
@@ -133,7 +145,7 @@ function SearchResults({
                     title={item.concept.name}
                     href={atlasLink("concepts", item.concept.id)}
                   >
-                    Concept
+                    {item.concept.definition}
                   </AtlasRow>
                 );
               case "skill":
@@ -143,7 +155,7 @@ function SearchResults({
                     title={item.skill.capability}
                     href={atlasLink("skills", item.skill.id)}
                   >
-                    Skill · {DEPTHS[item.skill.depth]}
+                    Criterion: {item.skill.criterion}
                   </AtlasRow>
                 );
             }
@@ -208,13 +220,18 @@ function AtlasIndex() {
         )}
       </form>
       {search ? (
-        (Object.keys(SEARCH_GROUPS) as GraphSearchKind[]).map((kind) => (
-          <SearchResults
-            key={`${search.visit}:${kind}`}
-            kind={kind}
-            query={search.query}
-          />
-        ))
+        <>
+          <p className="atlas-submitted-query" role="status">
+            Results for <strong>“{search.query}”</strong>
+          </p>
+          {(Object.keys(SEARCH_GROUPS) as GraphSearchKind[]).map((kind) => (
+            <SearchResults
+              key={`${search.visit}:${kind}`}
+              kind={kind}
+              query={search.query}
+            />
+          ))}
+        </>
       ) : (
         <Roots />
       )}
@@ -222,14 +239,51 @@ function AtlasIndex() {
   );
 }
 
+function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
+  const [generation, setGeneration] = useState(0);
+  useLayoutEffect(() => {
+    if (!window.history.state?.atlasSection) window.scrollTo(0, 0);
+  }, []);
+
+  function rememberSection(event: MouseEvent<HTMLDivElement>) {
+    if (
+      !canonical ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.shiftKey ||
+      !(event.target instanceof Element)
+    )
+      return;
+    const source = event.target
+      .closest("a.atlas-row")
+      ?.closest("section")
+      ?.getAttribute("aria-labelledby");
+    // Remember structure, not private records. Back reopens the first bounded
+    // slice and returns to this section instead of replaying old cursors.
+    if (source)
+      window.history.replaceState(
+        { ...window.history.state, atlasSection: source },
+        "",
+      );
+  }
+
+  return (
+    <AtlasRefresh
+      value={{ generation, refresh: () => setGeneration((value) => value + 1) }}
+    >
+      <div
+        className={`editorial-page atlas-page${canonical ? "" : " atlas-index"}`}
+        onClickCapture={rememberSection}
+      >
+        {canonical ? <AtlasDetails route={canonical} /> : <AtlasIndex />}
+      </div>
+    </AtlasRefresh>
+  );
+}
+
 export function AtlasPage() {
   const { canonical } = useRoute();
-  return (
-    <div
-      className={`editorial-page atlas-page${canonical ? "" : " atlas-index"}`}
-      key={getRouteVisit()}
-    >
-      {canonical ? <AtlasDetails route={canonical} /> : <AtlasIndex />}
-    </div>
-  );
+  return <AtlasVisit key={getRouteVisit()} canonical={canonical} />;
 }

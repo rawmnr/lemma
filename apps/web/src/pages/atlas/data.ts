@@ -1,4 +1,6 @@
 import {
+  createContext,
+  useContext,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -11,6 +13,11 @@ import { useAuth } from "../../auth";
 import { getRouteVisit } from "../../router";
 
 export const ATLAS_PAGE_SIZE = 20;
+
+export const AtlasRefresh = createContext<{
+  generation: number;
+  refresh: () => void;
+} | null>(null);
 
 export function useAtlasScope() {
   const {
@@ -89,25 +96,27 @@ function denied(error: unknown) {
   );
 }
 
-function useInitialRead(read: () => void) {
-  const initial = useEffectEvent(read);
+function usePageRead(read: () => void, coordinated = true) {
+  const run = useEffectEvent(read);
   const { verifyingIdentity } = useAuth();
-  const started = useRef(false);
+  const refresh = useContext(AtlasRefresh);
+  const generation = coordinated ? (refresh?.generation ?? 0) : 0;
+  const last = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!verifyingIdentity && !started.current) {
-      started.current = true;
-      initial();
+    if (!verifyingIdentity && last.current !== generation) {
+      last.current = generation;
+      run();
     }
-  }, [verifyingIdentity]);
+  }, [generation, verifyingIdentity]);
   useEffect(
     () => () => {
-      started.current = false;
+      last.current = undefined;
     },
     [],
   );
 }
 
-export function useAtlasRead<T>(load: () => Promise<T>) {
+export function useAtlasRead<T>(load: () => Promise<T>, coordinated = true) {
   const [state, setState] = useState<{
     value: T | undefined;
     pending: boolean;
@@ -127,7 +136,7 @@ export function useAtlasRead<T>(load: () => Promise<T>) {
         })),
       true,
     );
-  useInitialRead(refresh);
+  usePageRead(refresh, coordinated);
   return { ...state, refresh };
 }
 
@@ -208,7 +217,7 @@ export function useAtlasPage<T>(
       after === null,
     );
   }
-  useInitialRead(() => read(null));
+  usePageRead(() => read(null));
   return {
     ...state,
     more: () => {

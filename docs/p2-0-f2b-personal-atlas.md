@@ -2,6 +2,8 @@
 
 [#44](https://github.com/rawmnr/lemma/issues/44), against merged F2a [`cf84459`](https://github.com/rawmnr/lemma/commit/cf8445940d83ebceec4c11b11b17358b1a8a6238). Authority: [F0](p2-0-f-atlas-ux.md), [F1](p2-0-f1-editorial-shell.md), [F2a](p2-0-f2a-atlas-read-foundation.md), [P2-A](p2-0-a-knowledge-graph.md) and [P2-B](p2-0-b-evidence-mastery.md). Exact-head qualification and the readiness decision belong in the PR evidence.
 
+For the current PR head, see the [R1–R9 remediation ledger and matched captures](p2-0-f2b-remediation.md). The decisions and screenshots below describe the reviewed `da8ff0fe` baseline.
+
 ## Implementation decisions
 
 - The F1 hash paths and editorial shell remain. Directory, relationship and search rows use canonical IDs. Optional breadcrumbs use actual F2a direct-edge probes; detail arrays and paginated membership rows cannot validate a breadcrumb. Invalid or foreign context is removed by history replacement without remounting the canonical request scope. A failed probe is retryable, not proof of an invalid edge.

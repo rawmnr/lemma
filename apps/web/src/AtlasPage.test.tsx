@@ -2,21 +2,35 @@
 /**
  * P2.0-F2b SkillMastery regression migration (formerly P2.0-E skill
  * correction fencing in AtlasPage). The correction/evidence surface moved
- * from `AtlasPage` into `pages/atlas/SkillMastery.tsx`, so these tests now
- * drive SkillMastery directly with the shared `./data`/`./ui` helpers mocked
- * at their contracts. Every meaningful behaviour from the P2.0-E suite is
- * retained and extended:
+ * into `pages/atlas/SkillMastery.tsx`, so these tests drive SkillMastery
+ * directly with the shared `./data`/`./ui` helpers mocked at their
+ * contracts. Every meaningful behaviour from the P2.0-E suite is retained
+ * and extended, on top of the fixed correction UX (Edit estimate form,
+ * separate withdrawal confirmation) and the progressively disclosed
+ * evidence history:
  *
- *  - corrections are bound to the loaded projection's skillId AND revision,
- *    gated while the projection is unresolved or belongs to another skill
- *    (the identity, not the revision, provides the fence);
- *  - a correction completing/failing after navigating away changes nothing
- *    on the skill now shown (no note clobber, no re-read, no error);
+ *  - corrections are bound to the loaded projection's skillId AND a frozen
+ *    expected revision captured when the form opens; a coordinated refresh
+ *    that changes the projection while editing discards the draft and
+ *    requires a fresh explicit choice (Save/Withdrawal still send the
+ *    frozen revision, so a stale act receives STALE_REVISION, never a
+ *    silent rebase);
+ *  - a correction completing/failing after navigating away or after the
+ *    session is invalidated changes nothing on the skill now shown (no
+ *    note clobber, no re-read, no error);
  *  - synchronous duplicate latch, ambiguous retry with the identical frozen
  *    payload/key (owner+session journal, restored on remount, never
  *    auto-submitted, never leaked across logout/account switch), stale
  *    revision revalidate-and-choose-again, evidence history, and the
- *    authoritative re-read instead of trusting the mutation receipt.
+ *    authoritative re-read instead of trusting the mutation receipt (a
+ *    success message only appears once the re-read reflects the revision);
+ *  - the correction transport bounds the response head and body; timeout
+ *    is unconfirmed even if a status line has arrived;
+ *  - the supporting observation appears once on the page, with explicit
+ *    bounded continuation when it has not yet been loaded; history is
+ *    progressively disclosed and distinguishes declarations, withdrawals,
+ *    tutor observations and inference, deriving changes strictly from the
+ *    recorded from/to state and provenance (no invented transitions).
  */
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -50,6 +64,7 @@ const page = vi.hoisted(() => ({
   items: undefined as MasteryObservation[] | undefined,
   nextAfter: null as string | null,
   pending: false,
+  continuing: false,
   error: undefined as unknown,
   refreshCount: 0,
   moreCount: 0,
@@ -133,6 +148,7 @@ vi.mock("./pages/atlas/data", async (importOriginal) => ({
     items: page.items,
     nextAfter: page.nextAfter,
     pending: page.pending,
+    continuing: page.continuing,
     error: page.error,
     more: page.more,
     retry: page.retry,
@@ -157,6 +173,7 @@ vi.mock("./pages/atlas/ui", async (importOriginal) => ({
   ReadStatus: () => null,
   CollectionStatus: () => null,
   CollectionTitle: () => null,
+  SectionReturn: () => null,
 }));
 
 import { SkillMastery } from "./pages/atlas/SkillMastery";
@@ -226,6 +243,7 @@ beforeEach(() => {
   page.items = undefined;
   page.nextAfter = null;
   page.pending = true;
+  page.continuing = false;
   page.error = undefined;
   page.refreshCount = 0;
   page.moreCount = 0;
@@ -258,20 +276,62 @@ function byTestId(id: string): HTMLElement | null {
   return container.querySelector(`[data-testid="${id}"]`);
 }
 
-function noteInput(): HTMLInputElement {
+function editButton(): HTMLButtonElement | null {
+  return byTestId("correction-edit") as HTMLButtonElement | null;
+}
+
+function estimateSelect(): HTMLSelectElement {
   return container.querySelector(
-    'input[aria-label="Correction note"]',
-  ) as HTMLInputElement;
+    'select[aria-label="Estimate"]',
+  ) as HTMLSelectElement;
+}
+
+function noteInput(): HTMLTextAreaElement {
+  return container.querySelector(
+    'textarea[aria-label="Correction note"]',
+  ) as HTMLTextAreaElement;
+}
+
+async function openEditor() {
+  await act(async () => {
+    editButton()!.click();
+  });
+}
+
+async function selectEstimate(value: string) {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLSelectElement.prototype,
+      "value",
+    )!.set!;
+    setter.call(estimateSelect(), value);
+    estimateSelect().dispatchEvent(new Event("change", { bubbles: true }));
+  });
 }
 
 async function typeNote(value: string) {
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(
-      window.HTMLInputElement.prototype,
+      window.HTMLTextAreaElement.prototype,
       "value",
     )!.set!;
     setter.call(noteInput(), value);
     noteInput().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function saveEstimate(state: string, note?: string) {
+  await openEditor();
+  if (note !== undefined) await typeNote(note);
+  await selectEstimate(state);
+  await act(async () => {
+    (byTestId("correction-save") as HTMLButtonElement).click();
+  });
+}
+
+async function openHistory() {
+  await act(async () => {
+    (byTestId("observation-history-toggle") as HTMLButtonElement).click();
   });
 }
 
@@ -319,12 +379,9 @@ describe("P2.0-F2b SkillMastery", () => {
 
     await render();
     expect(byTestId("mastery-state")).not.toBeNull();
-    const btn = byTestId("correct-not_acquired") as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
+    expect(editButton()!.disabled).toBe(false);
 
-    await act(async () => {
-      btn.click();
-    });
+    await saveEstimate("not_acquired");
     expect(apiState.corrections).toHaveLength(1);
     expect(apiState.corrections[0]!.id).toBe(UUID_A);
     const body = apiState.corrections[0]!.body;
@@ -335,6 +392,9 @@ describe("P2.0-F2b SkillMastery", () => {
     // Success re-read both the projection and the history independently.
     expect(read.refreshCount).toBe(1);
     expect(page.refreshCount).toBe(1);
+    // The success message is released only after the authoritative re-read
+    // reflects the mutation (partial, revision 9), never by the receipt.
+    expect(container.textContent).toContain("Correction recorded.");
     await render();
     // The displayed estimate comes from the authoritative re-read (partial,
     // revision 9), not from the receipt (not acquired, revision 8).
@@ -347,21 +407,16 @@ describe("P2.0-F2b SkillMastery", () => {
     read.value = undefined;
     read.pending = true;
     await render(UUID_B);
-    const btnWhileUnresolved = byTestId(
-      "correct-not_acquired",
-    ) as HTMLButtonElement;
-    expect(btnWhileUnresolved.disabled).toBe(true);
+    expect(editButton()!.disabled).toBe(true);
 
     // A late response for A arrives while B is current; it must not authorize
     // a correction even with A and B sharing revision 7.
     read.value = projectionOf(UUID_A, { state: "partial", revision: 7 });
     read.pending = false;
     await render(UUID_B);
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(editButton()!.disabled).toBe(true);
     await act(async () => {
-      (byTestId("correct-partial") as HTMLButtonElement).click();
+      editButton()!.click();
     });
     expect(apiState.corrections).toHaveLength(0);
 
@@ -370,27 +425,26 @@ describe("P2.0-F2b SkillMastery", () => {
     read.value = projectionOf(UUID_B, { state: "not_acquired", revision: 7 });
     read.pending = false;
     await render(UUID_B);
-    const btnB = byTestId("correct-partial") as HTMLButtonElement;
-    expect(btnB.disabled).toBe(false);
-    await act(async () => {
-      btnB.click();
-    });
+    expect(editButton()!.disabled).toBe(false);
+    await saveEstimate("partial");
     expect(apiState.corrections).toHaveLength(1);
     expect(apiState.corrections[0]!.id).toBe(UUID_B);
     expect(apiState.corrections[0]!.body["expectedRevision"]).toBe(7);
     expect(apiState.corrections[0]!.body["estimate"]).toBe("partial");
   });
 
-  it("synchronous duplicate latch: a double click never submits twice", async () => {
+  it("synchronous duplicate latch: a double click on Save never submits twice", async () => {
     read.value = projectionOf(UUID_A);
     read.pending = false;
     const { promise: correction, resolve: settle } = deferred<unknown>();
     apiState.correct = () => correction;
     await render();
-    const btn = byTestId("correct-acquired") as HTMLButtonElement;
+    await openEditor();
+    await selectEstimate("acquired");
+    const save = byTestId("correction-save") as HTMLButtonElement;
     await act(async () => {
-      btn.click();
-      btn.click();
+      save.click();
+      save.click();
     });
     expect(apiState.corrections).toHaveLength(1);
     await act(async () => {
@@ -406,22 +460,20 @@ describe("P2.0-F2b SkillMastery", () => {
     read.value = projectionOf(UUID_A, { state: "partial", revision: 7 });
     read.pending = false;
     apiState.correct = async () => {
-      throw { status: 0, name: "ApiError", message: "Network error" };
+      throw new ApiError(
+        0,
+        "Correction acknowledgement timed out.",
+        "REQUEST_TIMEOUT",
+      );
     };
     await render();
-    await typeNote("note one");
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
-    await act(async () => {});
+    await saveEstimate("acquired", "note one");
     expect(apiState.corrections).toHaveLength(1);
     const first = apiState.corrections[0]!.body;
     expect(byTestId("correction-ambiguous")).not.toBeNull();
     expect(byTestId("correction-retry")).not.toBeNull();
-    // The main estimate buttons are disabled while an in-doubt op is pending.
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    // The editor stays closed while an in-doubt op is pending.
+    expect(editButton()!.disabled).toBe(true);
 
     const { promise: retryPromise, resolve: resolveRetry } =
       deferred<unknown>();
@@ -452,9 +504,7 @@ describe("P2.0-F2b SkillMastery", () => {
     });
     await render();
     expect(byTestId("correction-ambiguous")).toBeNull();
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
+    expect(editButton()!.disabled).toBe(false);
   });
 
   it("stale revision revalidates and requires a new explicit choice with the new revision", async () => {
@@ -473,14 +523,11 @@ describe("P2.0-F2b SkillMastery", () => {
       read.value = revalidated;
     };
     await render();
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
-    await act(async () => {});
+    await saveEstimate("acquired");
     expect(read.refreshCount).toBe(1);
     expect(container.textContent).toContain("choose again");
 
-    // The estimate buttons stay enabled: the learner must pick again.
+    // The editor is closed; the learner must open it and pick again.
     await render();
     apiState.correct = async () => ({
       mastery: projectionOf(UUID_A, { state: "partial", revision: 10 }),
@@ -488,11 +535,7 @@ describe("P2.0-F2b SkillMastery", () => {
       replayed: false,
     });
     revalidated = projectionOf(UUID_A, { state: "partial", revision: 9 });
-    const btn = byTestId("correct-partial") as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
-    await act(async () => {
-      btn.click();
-    });
+    await saveEstimate("partial");
     expect(apiState.corrections).toHaveLength(2);
     expect(apiState.corrections[1]!.body["expectedRevision"]).toBe(9);
     expect(apiState.corrections[1]!.body["idempotencyKey"]).not.toBe(
@@ -549,20 +592,29 @@ describe("P2.0-F2b SkillMastery", () => {
       read.value = withdrew;
     };
     await render();
+    await openEditor();
     await act(async () => {
-      (byTestId("correct-unknown") as HTMLButtonElement).click();
+      (byTestId("correction-withdraw") as HTMLButtonElement).click();
+    });
+    expect(byTestId("withdrawal-confirmation")).not.toBeNull();
+    await act(async () => {
+      (byTestId("correction-confirm-withdraw") as HTMLButtonElement).click();
     });
     expect(apiState.corrections).toHaveLength(1);
     expect(apiState.corrections[0]!.body["estimate"]).toBe("unknown");
     expect(apiState.corrections[0]!.body["expectedRevision"]).toBe(3);
     await act(async () => {});
+    expect(container.textContent).toContain(
+      "Estimate withdrawn. Evidence remains in the history.",
+    );
     await render();
     // Prior demonstrated evidence is preserved, not deleted, by withdrawal.
+    await openHistory();
     expect(byTestId("observation-history")).not.toBeNull();
     expect(container.textContent).toContain("Re-demonstrated the technique.");
   });
 
-  it("renders the supporting rationale only for a real change, and hints to load older evidence", async () => {
+  it("renders the supporting rationale only for a real change, and reveals older supporting evidence on demand", async () => {
     read.value = projectionOf(UUID_A, {
       supportingObservationId: "sup-change",
     });
@@ -580,7 +632,8 @@ describe("P2.0-F2b SkillMastery", () => {
     expect(byTestId("supporting-rationale")).not.toBeNull();
     expect(container.textContent).toContain("They solved it independently.");
 
-    // A no-change ("confirmed") observation is not supporting evidence.
+    // A no-change ("confirmed") observation is not supporting evidence and
+    // needs no further disclosure: it is already loaded.
     read.value = projectionOf(UUID_A, { supportingObservationId: "sup-nop" });
     page.items = [
       observationOf("sup-nop", {
@@ -595,16 +648,103 @@ describe("P2.0-F2b SkillMastery", () => {
     page.nextAfter = null;
     await render();
     expect(byTestId("supporting-rationale")).toBeNull();
+    expect(byTestId("reveal-supporting")).toBeNull();
 
-    // The supporting observation is older than the loaded pages.
+    // The supporting observation is older than the loaded pages: each
+    // explicit continuation may fetch only one more page.
     read.value = projectionOf(UUID_A, { supportingObservationId: "sup-old" });
     page.items = [observationOf("sup-other")];
     page.nextAfter = "cursor-1";
     await render();
     expect(byTestId("supporting-rationale")).toBeNull();
-    expect(container.textContent).toContain(
-      "Load more history to see the observation supporting this estimate.",
+    const reveal = byTestId("reveal-supporting") as HTMLButtonElement;
+    expect(reveal).not.toBeNull();
+    await act(async () => {
+      reveal.click();
+    });
+    // The disclosure opens and one bounded continuation page is requested.
+    expect(
+      byTestId("observation-history-toggle")!.getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(page.moreCount).toBe(1);
+    page.nextAfter = "cursor-2";
+    await render();
+    expect(page.moreCount).toBe(1);
+    await act(async () => reveal.click());
+    expect(page.moreCount).toBe(2);
+    page.items = [
+      observationOf("sup-other"),
+      observationOf("sup-old", {
+        fromState: "partial",
+        toState: "acquired",
+        rationale: "Revealed by continuation.",
+      }),
+    ];
+    page.nextAfter = null;
+    await render();
+    expect(byTestId("supporting-rationale")?.textContent).toBe(
+      "Revealed by continuation.",
     );
+    expect(byTestId("reveal-supporting")).toBeNull();
+  });
+
+  it("discloses observations without implying that each changed the estimate", async () => {
+    const learnerSource = {
+      kind: "learner_declaration",
+      runId: null,
+      assessmentRunId: null,
+    } as const;
+    read.value = projectionOf(UUID_A);
+    read.pending = false;
+    page.pending = false;
+    page.items = [
+      observationOf("withdrawal", {
+        source: learnerSource,
+        fromState: "acquired",
+        fromProvenance: "declared",
+        toState: "unknown",
+        toProvenance: null,
+      }),
+      observationOf("declaration", {
+        source: learnerSource,
+        fromState: "acquired",
+        fromProvenance: "demonstrated",
+        toState: "acquired",
+        toProvenance: "declared",
+      }),
+      observationOf("tutor", {
+        source: {
+          kind: "tutor_question",
+          runId: UUID_B,
+          assessmentRunId: null,
+        },
+        outcome: "correct",
+        autonomy: "independent",
+        fromState: "acquired",
+        fromProvenance: "demonstrated",
+        toState: "acquired",
+        toProvenance: "demonstrated",
+      }),
+    ];
+    await render();
+    expect(byTestId("observation-history")).toBeNull();
+    await openHistory();
+    const [withdrawal, declaration, tutor] = byTestId(
+      "observation-history",
+    )!.querySelectorAll("li");
+    expect(withdrawal!.textContent).toContain("Estimate withdrawn");
+    expect(withdrawal!.textContent).toContain(
+      "Estimate changed: acquired:declared → unknown",
+    );
+    expect(declaration!.textContent).toContain("Learner declaration");
+    expect(declaration!.textContent).toContain(
+      "Provenance updated: acquired:declared",
+    );
+    expect(tutor!.textContent).toContain("Tutor observation");
+    expect(tutor!.textContent).not.toMatch(
+      /Estimate changed|Provenance updated/,
+    );
+    expect(page.moreCount).toBe(0);
   });
 
   it("R6b: a correction settling after navigating away changes nothing on the skill now shown", async () => {
@@ -613,9 +753,7 @@ describe("P2.0-F2b SkillMastery", () => {
     const { promise: aCorrection, resolve: settle } = deferred<unknown>();
     apiState.correct = () => aCorrection;
     await render(UUID_A);
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
+    await saveEstimate("acquired");
     expect(apiState.corrections).toHaveLength(1);
     expect(apiState.corrections[0]!.id).toBe(UUID_A);
 
@@ -623,9 +761,11 @@ describe("P2.0-F2b SkillMastery", () => {
     read.value = projectionOf(UUID_B, { state: "partial" });
     read.pending = false;
     await render(UUID_B);
+    await openEditor();
     await typeNote("note typed on B");
+    await selectEstimate("partial");
     // B's own correction surface is live (A's in-flight does not disable it).
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
+    expect((byTestId("correction-save") as HTMLButtonElement).disabled).toBe(
       false,
     );
 
@@ -642,9 +782,6 @@ describe("P2.0-F2b SkillMastery", () => {
     expect(noteInput().value).toBe("note typed on B");
     expect(read.refreshCount).toBe(0);
     expect(page.refreshCount).toBe(0);
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
     expect(container.textContent).not.toContain(
       "Failed to record the correction",
     );
@@ -656,9 +793,7 @@ describe("P2.0-F2b SkillMastery", () => {
     const { promise: failing, reject } = deferred<unknown>();
     apiState.correct = () => failing;
     await render(UUID_A);
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
+    await saveEstimate("acquired");
     read.value = projectionOf(UUID_B, { state: "partial" });
     read.pending = false;
     await render(UUID_B);
@@ -666,7 +801,9 @@ describe("P2.0-F2b SkillMastery", () => {
       reject(new Error("correction lost"));
     });
     expect(container.textContent).not.toContain("correction lost");
-    expect((byTestId("correct-partial") as HTMLButtonElement).disabled).toBe(
+    await openEditor();
+    await selectEstimate("partial");
+    expect((byTestId("correction-save") as HTMLButtonElement).disabled).toBe(
       false,
     );
   });
@@ -678,10 +815,7 @@ describe("P2.0-F2b SkillMastery", () => {
       throw { status: 0, name: "ApiError", message: "Network error" };
     };
     await render(UUID_A);
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
-    await act(async () => {});
+    await saveEstimate("acquired");
     expect(byTestId("correction-ambiguous")).not.toBeNull();
     const key = apiState.corrections[0]!.body["idempotencyKey"];
 
@@ -691,9 +825,7 @@ describe("P2.0-F2b SkillMastery", () => {
     await render(UUID_B);
     expect(byTestId("correction-ambiguous")).toBeNull();
     expect(byTestId("correction-retry")).toBeNull();
-    expect((byTestId("correct-acquired") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
+    expect(editButton()!.disabled).toBe(false);
 
     // Return to A: the ambiguous op is restored from the journal, not resubmitted.
     read.value = projectionOf(UUID_A);
@@ -725,16 +857,12 @@ describe("P2.0-F2b SkillMastery", () => {
     const original = deferred<unknown>();
     apiState.correct = () => original.promise;
     await render();
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
+    await saveEstimate("acquired");
     read.value = projectionOf(UUID_B);
     await render(UUID_B);
     read.value = projectionOf(UUID_A);
     await render();
-    expect((byTestId("correct-acquired") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(editButton()!.disabled).toBe(true);
     await act(async () => {
       original.resolve({
         mastery: projectionOf(UUID_A, { revision: 8 }),
@@ -784,10 +912,7 @@ describe("P2.0-F2b SkillMastery", () => {
       throw { status: 0, name: "ApiError", message: "Network error" };
     };
     await render(UUID_A);
-    await act(async () => {
-      (byTestId("correct-acquired") as HTMLButtonElement).click();
-    });
-    await act(async () => {});
+    await saveEstimate("acquired");
     expect(byTestId("correction-ambiguous")).not.toBeNull();
 
     // A new sign-in after the App unmounts (logout) gets a different
@@ -803,14 +928,7 @@ describe("P2.0-F2b SkillMastery", () => {
     expect(byTestId("correction-retry")).toBeNull();
     expect(apiState.corrections).toHaveLength(1);
     // The fresh session can dispatch a brand-new correction.
-    apiState.correct = async () => ({
-      mastery: projectionOf(UUID_A, { state: "partial", revision: 8 }),
-      observation: null,
-      replayed: false,
-    });
-    await act(async () => {
-      (byTestId("correct-partial") as HTMLButtonElement).click();
-    });
+    await saveEstimate("partial");
     expect(apiState.corrections).toHaveLength(2);
     expect(apiState.corrections[1]!.body["idempotencyKey"]).not.toBe(
       apiState.corrections[0]!.body["idempotencyKey"],
@@ -823,8 +941,203 @@ describe("P2.0-F2b SkillMastery", () => {
     await render();
     // unknown carries null provenance — no provenance suffix renders.
     expect(byTestId("mastery-mark")!.textContent).toBe("unknown");
-    expect((byTestId("correct-unknown") as HTMLButtonElement).disabled).toBe(
-      false,
-    );
+    expect(editButton()!.disabled).toBe(false);
+    // There is no estimate to withdraw.
+    await openEditor();
+    expect(byTestId("correction-withdraw")).toBeNull();
+    await selectEstimate("not_acquired");
+    await act(async () => {
+      (byTestId("correction-save") as HTMLButtonElement).click();
+    });
+    expect(apiState.corrections).toHaveLength(1);
+    expect(apiState.corrections[0]!.body["expectedRevision"]).toBe(0);
+    expect(apiState.corrections[0]!.body["estimate"]).toBe("not_acquired");
   });
+
+  it("selecting an estimate and cancelling the editor never writes", async () => {
+    read.value = projectionOf(UUID_A);
+    read.pending = false;
+    await render();
+    await openEditor();
+    await selectEstimate("partial");
+    await typeNote("Draft to discard");
+    await act(async () => {
+      (byTestId("correction-cancel") as HTMLButtonElement).click();
+    });
+    expect(apiState.corrections).toHaveLength(0);
+    expect(byTestId("correction-ambiguous")).toBeNull();
+    // Reopening starts from a blank selection: no stale draft survives.
+    expect(editButton()!.disabled).toBe(false);
+    await openEditor();
+    expect(estimateSelect().value).toBe("");
+    expect(noteInput().value).toBe("");
+  });
+
+  it("cancelling a withdrawal confirmation never writes", async () => {
+    read.value = projectionOf(UUID_A, { state: "acquired", revision: 3 });
+    read.pending = false;
+    await render();
+    await openEditor();
+    await act(async () => {
+      (byTestId("correction-withdraw") as HTMLButtonElement).click();
+    });
+    expect(byTestId("withdrawal-confirmation")).not.toBeNull();
+    await act(async () => {
+      (byTestId("correction-withdraw-cancel") as HTMLButtonElement).click();
+    });
+    expect(apiState.corrections).toHaveLength(0);
+    // Back to the editor, with the withdrawal action available again.
+    expect(byTestId("withdrawal-confirmation")).toBeNull();
+    expect(byTestId("correction-withdraw")).not.toBeNull();
+  });
+
+  it("a delayed acknowledgement stays latched until the authoritative reread confirms it", async () => {
+    read.value = projectionOf(UUID_A, { state: "partial", revision: 7 });
+    read.pending = false;
+    const { promise, resolve } = deferred<unknown>();
+    apiState.correct = () => promise;
+    read.refresh = () => {
+      read.refreshCount += 1;
+      read.value = projectionOf(UUID_A, {
+        state: "acquired",
+        provenance: "declared",
+        revision: 8,
+      });
+    };
+    await render();
+    await saveEstimate("acquired");
+    expect(apiState.corrections).toHaveLength(1);
+    // While the acknowledgement is delayed the operation is latched: the
+    // editor stays closed, the buttons stay disabled, and no success or
+    // error claim is made.
+    expect(container.textContent).toContain("Saving correction…");
+    expect(editButton()!.disabled).toBe(true);
+    expect(container.textContent).not.toContain("Correction recorded.");
+    expect(byTestId("correction-ambiguous")).toBeNull();
+    await act(async () => {
+      resolve({
+        mastery: projectionOf(UUID_A, { state: "acquired", revision: 8 }),
+        observation: null,
+        replayed: false,
+      });
+    });
+    expect(read.refreshCount).toBe(1);
+    expect(container.textContent).toContain("Correction recorded.");
+    await render();
+    expect(byTestId("mastery-mark")!.textContent).toBe("acquired:declared");
+  });
+
+  it("a correction settling after the session is invalidated changes nothing", async () => {
+    read.value = projectionOf(UUID_A);
+    read.pending = false;
+    const { promise, resolve } = deferred<unknown>();
+    apiState.correct = () => promise;
+    await render();
+    await saveEstimate("acquired");
+    expect(apiState.corrections).toHaveLength(1);
+    // The app remounts the journal for a new epoch, even on the same skill.
+    authState.sessionEpoch += 1;
+    await render();
+    await act(async () => {
+      resolve({
+        mastery: projectionOf(UUID_A, { revision: 8 }),
+        observation: null,
+        replayed: false,
+      });
+    });
+    // No success claim, no reread, no stale message: nothing of the old
+    // session leaks into the new one.
+    expect(read.refreshCount).toBe(0);
+    expect(page.refreshCount).toBe(0);
+    expect(container.textContent).not.toContain("Correction recorded.");
+    expect(container.textContent).not.toContain("Saving correction…");
+  });
+
+  it("a coordinated refresh that changes the revision while editing requires a fresh choice", async () => {
+    read.value = projectionOf(UUID_A, { state: "partial", revision: 7 });
+    read.pending = false;
+    await render();
+    await openEditor();
+    await selectEstimate("acquired");
+    // Refresh page re-reads the projection while the form is open: the
+    // revision moves on, so the draft must not silently rebase onto it.
+    read.value = projectionOf(UUID_A, {
+      state: "acquired",
+      provenance: "declared",
+      revision: 8,
+    });
+    await render();
+    expect(estimateSelect().value).toBe("");
+    expect(container.textContent).toContain(
+      "The estimate changed while you were editing. Review it, then choose again.",
+    );
+    expect((byTestId("correction-save") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    // A fresh explicit choice binds to the new revision.
+    await selectEstimate("acquired");
+    await act(async () => {
+      (byTestId("correction-save") as HTMLButtonElement).click();
+    });
+    expect(apiState.corrections).toHaveLength(1);
+    expect(apiState.corrections[0]!.body["expectedRevision"]).toBe(8);
+    expect(apiState.corrections[0]!.body["estimate"]).toBe("acquired");
+  });
+});
+
+describe("correction request deadline", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([null, 200, 409])(
+    "stops waiting at 15s even when response status is %s",
+    async (status) => {
+      const { masteryApi } =
+        await vi.importActual<typeof import("./api")>("./api");
+      const head = deferred<Response>();
+      const body = deferred<unknown>();
+      const fetch = vi.fn<typeof globalThis.fetch>(() => head.promise);
+      vi.stubGlobal("fetch", fetch);
+
+      const request = masteryApi.correct(UUID_A, {
+        estimate: "partial",
+        expectedRevision: 7,
+        idempotencyKey: UUID_B,
+      });
+      const unconfirmed = expect(request).rejects.toMatchObject({
+        status: 0,
+        code: "REQUEST_TIMEOUT",
+      });
+      if (status !== null) {
+        head.resolve({
+          ok: status === 200,
+          status,
+          json: () => body.promise,
+        } as Response);
+      }
+      await vi.advanceTimersByTimeAsync(15_000);
+      await unconfirmed;
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      if (status === null)
+        head.resolve(
+          Response.json({
+            mastery: projectionOf(UUID_A, {
+              state: "partial",
+              provenance: "declared",
+              revision: 8,
+            }),
+            observation: null,
+            replayed: false,
+          }),
+        );
+      else body.resolve({ error: "STALE_REVISION" });
+    },
+  );
 });

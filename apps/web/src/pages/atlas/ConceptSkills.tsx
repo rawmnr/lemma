@@ -15,7 +15,9 @@ import {
   CollectionStatus,
   CollectionTitle,
   DEPTHS,
+  MasteryCircle,
   MasteryMark,
+  SectionReturn,
 } from "./ui";
 
 // A projection is never inferred from an omitted or failed batch member. The
@@ -26,15 +28,18 @@ function VisibleSkills({
   skills,
   concept,
   domain,
+  limited,
 }: {
   skills: GraphSkill[];
   concept: string;
   domain: string | undefined;
+  limited: boolean;
 }) {
   const scope = useAtlasScope();
   const { verifyingIdentity } = useAuth();
   const flights = useRef(new Map<string, symbol>());
   const [estimates, setEstimates] = useState(new Map<string, Estimate>());
+  const [initiallyOpen] = useState(!limited);
   useLayoutEffect(() => () => flights.current.clear(), []);
 
   function load(ids: string[]) {
@@ -98,45 +103,13 @@ function VisibleSkills({
     intermediate: [],
     advanced: [],
   };
-  for (const skill of skills) groups[skill.depth].push(skill);
-  const unavailable = skills.filter(
-    ({ id }) => estimates.get(id) === "unavailable",
-  );
+  const unavailable: string[] = [];
+  for (const skill of skills) {
+    groups[skill.depth].push(skill);
+    if (estimates.get(skill.id) === "unavailable") unavailable.push(skill.id);
+  }
   return (
     <>
-      {Object.entries(groups).map(
-        ([depth, items]) =>
-          items.length > 0 && (
-            <div className="atlas-depth" key={depth}>
-              <h3>{DEPTHS[depth as GraphSkill["depth"]]}</h3>
-              <ul className="list">
-                {items.map(({ id, capability }) => {
-                  const mastery = estimates.get(id);
-                  return (
-                    <AtlasRow
-                      href={atlasLink("skills", id, { concept, domain })}
-                      title={capability}
-                      key={id}
-                    >
-                      {typeof mastery === "object" ? (
-                        <span data-testid="mastery-state">
-                          <MasteryMark
-                            state={mastery.state}
-                            provenance={mastery.provenance}
-                          />
-                        </span>
-                      ) : mastery === "unavailable" ? (
-                        "Mastery unavailable"
-                      ) : (
-                        "Loading mastery…"
-                      )}
-                    </AtlasRow>
-                  );
-                })}
-              </ul>
-            </div>
-          ),
-      )}
       {unavailable.length > 0 && (
         <div className="notice" role="status">
           <p>
@@ -147,12 +120,57 @@ function VisibleSkills({
             type="button"
             className="secondary"
             disabled={verifyingIdentity}
-            onClick={() => load(unavailable.map(({ id }) => id))}
+            onClick={() => load(unavailable)}
           >
             Retry mastery
           </button>
         </div>
       )}
+      {(Object.keys(groups) as GraphSkill["depth"][]).map((depth) => {
+        const items = groups[depth];
+        if (!items.length) return null;
+        return (
+          <details className="atlas-depth" key={depth} open={initiallyOpen}>
+            <summary>{DEPTHS[depth]}</summary>
+            <ul className="list">
+              {items.map(({ id, capability }) => {
+                const mastery = estimates.get(id);
+                return (
+                  <AtlasRow
+                    href={atlasLink("skills", id, { concept, domain })}
+                    title={capability}
+                    key={id}
+                    marker={
+                      typeof mastery === "object" ? (
+                        <MasteryCircle state={mastery.state} />
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className="atlas-mastery-circle"
+                        />
+                      )
+                    }
+                  >
+                    {typeof mastery === "object" ? (
+                      <span data-testid="mastery-state">
+                        <MasteryMark
+                          state={mastery.state}
+                          provenance={mastery.provenance}
+                          leading={false}
+                        />
+                      </span>
+                    ) : mastery === "unavailable" ? (
+                      "Mastery unavailable"
+                    ) : (
+                      "Loading mastery…"
+                    )}
+                  </AtlasRow>
+                );
+              })}
+            </ul>
+          </details>
+        );
+      })}
     </>
   );
 }
@@ -182,6 +200,7 @@ export function ConceptSkills({
           skills={page.items}
           concept={id}
           domain={domain}
+          limited={page.nextAfter !== null}
         />
       )}
       <CollectionStatus
@@ -189,6 +208,7 @@ export function ConceptSkills({
         label="skills"
         empty="No skills are linked to this concept yet."
       />
+      {(page.items?.length ?? 0) > 10 && <SectionReturn />}
     </section>
   );
 }

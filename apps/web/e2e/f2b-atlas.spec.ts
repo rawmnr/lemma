@@ -72,7 +72,7 @@ for (const [profile, viewport] of [
     await expect(page.getByText(/^No domains yet/)).toBeVisible();
     await capture(page, `empty-${profile}`);
     api.roots = orig;
-    await button(page, "Refresh domains").click();
+    await button(page, "Refresh page").click();
     await expect(lookup(page, /^Physics/)).toBeVisible();
     for (const name of [
       /^Ancient Rome/,
@@ -106,7 +106,10 @@ for (const [profile, viewport] of [
       breadcrumbs(page).getByRole("link", { name: "季語", exact: true }),
     ).toBeVisible();
     await expect(current(page).getByText(EVIDENCE)).toBeVisible();
-    await expect(history(page).getByText(EVIDENCE)).toBeVisible();
+    await button(page, "Show observation history").click();
+    await expect(
+      history(page).getByText(/rationale shown above/i),
+    ).toBeVisible();
     await capture(page, `skill-${profile}`);
     await page.goto(root);
     await search(page, "season");
@@ -192,6 +195,9 @@ test("high fanout traverses the full 205-skill relation, still only one batch pe
   await expect(links).toHaveCount(40);
   api.reads.length = 0;
   await page.goto(concept(C.verbs));
+  const depths = page.locator("details.atlas-depth > summary");
+  await expect(depths).toHaveCount(3);
+  for (const summary of await depths.all()) await summary.click();
   const skills = lookup(page, /^Conjugate 動詞/);
   await expect(skills).toHaveCount(20);
   await expect(badge(page, /^Conjugate 動詞 020/)).toContainText("Unknown");
@@ -383,18 +389,19 @@ test("fixed depths and all mastery/provenance combinations are independent", asy
       ),
     );
   await page.goto(concept(C.verbs));
-  for (const depth of ["Foundational", "Intermediate", "Advanced"])
-    await expect(heading(page, depth)).toBeVisible();
+  const depths = page.locator("details.atlas-depth > summary");
+  await expect(depths).toHaveText(["Foundational", "Intermediate", "Advanced"]);
+  for (const summary of await depths.all()) await summary.click();
   for (let i = 0; i < 9; i++) {
-    const row = badge(page, new RegExp(`^Conjugate 動詞 00${i + 1}`));
-    await expect(row).toContainText(
+    const title = new RegExp(`^Conjugate 動詞 00${i + 1}`);
+    await expect(badge(page, title)).toContainText(
       `${labels[Math.floor(i / 3)]} · ${provenances[i % 3]}`,
     );
-    await expect(row.locator("[aria-hidden=true]")).toHaveText(
-      ["●", "◐", "○"][Math.floor(i / 3)]!,
-    );
+    await expect(
+      lookup(page, title).locator(":scope > svg.atlas-mastery-circle"),
+    ).toBeVisible();
   }
-  await expect(badge(page, /^Conjugate 動詞 010/)).toHaveText("◌Unknown");
+  await expect(badge(page, /^Conjugate 動詞 010/)).toHaveText("Unknown");
 });
 
 test("failed and partial mastery reads keep skills usable and only retry missing estimates", async ({
@@ -449,11 +456,17 @@ test("criteria and paginated evidence explain an estimate without per-observatio
   await page.goto(skill(S.identify));
   await expect(page.getByText(/Point to the season word/)).toBeVisible();
   await expect(page.getByText(/Prerequisites never block/)).toBeVisible();
-  await expect(page.getByTestId("correct-unknown")).toBeEnabled();
-  await expect(current(page).getByText(/Load more history/)).toBeVisible();
+  await expect(button(page, "Edit estimate")).toBeEnabled();
+  await expect(button(page, "Find supporting evidence")).toBeVisible();
   await expect(history(page).getByText(EVIDENCE)).toHaveCount(0);
+  await button(page, "Show observation history").click();
+  await expect(history(page).getByRole("listitem")).toHaveCount(5);
+  await expect(history(page).getByText(EVIDENCE)).toHaveCount(0);
+  await expect(current(page).getByText(EVIDENCE)).toHaveCount(0);
   await button(page, "Load more observations").click();
   await expect(history(page).getByRole("listitem")).toHaveCount(22);
+  await expect(history(page).getByText(EVIDENCE)).toHaveCount(0);
+  await expect(history(page).getByText(/rationale shown above/i)).toBeVisible();
   await expect(current(page).getByText(EVIDENCE)).toBeVisible();
   expect(
     api.reads
@@ -475,15 +488,31 @@ test("correction and withdrawal refresh authority and retain demonstration histo
   await page.goto(skill(S.identify));
   const estimateLabel = current(page).getByTestId("mastery-state");
   await expect(estimateLabel).toContainText("Acquired · demonstrated");
+  await button(page, "Edit estimate").click();
+  await expect(
+    page.getByRole("combobox", { name: "Estimate", exact: true }),
+  ).toHaveValue("");
+  await page
+    .getByRole("combobox", { name: "Estimate", exact: true })
+    .selectOption({ label: "Partial" });
   await page
     .getByLabel("Correction note")
     .fill("I can identify it but cannot yet explain its effect.");
-  await page.getByTestId("correct-partial").click();
+  await button(page, "Save").click();
+  await expect(
+    page.getByRole("combobox", { name: "Estimate", exact: true }),
+  ).toHaveCount(0);
   await expect(estimateLabel).toContainText("Partial · declared");
+  await button(page, "Show observation history").click();
   await expect(history(page).getByText(EVIDENCE)).toBeVisible();
   await capture(page, "correction-boox");
-  await page.getByTestId("correct-unknown").click();
-  await expect(estimateLabel).toHaveText("◌Unknown");
+  await button(page, "Edit estimate").click();
+  await button(page, "Withdraw estimate").click();
+  await button(page, "Confirm withdrawal").click();
+  await expect(
+    page.getByRole("combobox", { name: "Estimate", exact: true }),
+  ).toHaveCount(0);
+  await expect(estimateLabel).toHaveText("Unknown");
   await expect(history(page).getByText(EVIDENCE)).toBeVisible();
   await expect(
     page.getByText("Estimate withdrawn. Evidence remains in the history."),
@@ -512,11 +541,18 @@ test("stale revision asks again; malformed receipt is replayed with the same ope
     S.identify,
     estimate(S.identify, "partial", "inferred", 4),
   );
-  await page.getByTestId("correct-not_acquired").click();
+  await button(page, "Edit estimate").click();
+  await page
+    .getByRole("combobox", { name: "Estimate", exact: true })
+    .selectOption({ label: "Not acquired" });
+  await button(page, "Save").click();
   await expect(page.getByText(/review the refreshed estimate/i)).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Estimate", exact: true }),
+  ).toHaveCount(0);
   await expect(estimateLabel).toContainText("Partial · inferred");
   expect(api.writes).toHaveLength(1);
-  const gate = Promise.withResolvers<void>();
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
   let intercepted = false;
   api.intercept = async (url, next, method) => {
     if (
@@ -527,16 +563,25 @@ test("stale revision asks again; malformed receipt is replayed with the same ope
       return next();
     intercepted = true;
     next(); // The server committed; the transport response does not prove it.
-    await gate.promise;
+    await gate;
     return ok({ mastery: { state: "unknown-from-proxy" } });
   };
+  await button(page, "Edit estimate").click();
+  await page
+    .getByRole("combobox", { name: "Estimate", exact: true })
+    .selectOption({ label: "Not acquired" });
   await page.getByLabel("Correction note").fill("確信がありません");
-  await page.getByTestId("correct-not_acquired").click();
-  await expect(page.getByText("Saving correction…")).toBeVisible();
+  await button(page, "Save").click();
+  await expect(
+    page.getByText("Saving correction…", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Estimate", exact: true }),
+  ).toHaveCount(0);
   await expect(estimateLabel).toContainText("Partial · inferred");
-  gate.resolve();
+  release();
+  await expect(page.getByTestId("correction-ambiguous")).toBeVisible();
   await expect(button(page, "Retry correction")).toBeVisible();
-  await expect(page.getByTestId("correct-acquired")).toBeDisabled();
   await button(page, "Retry correction").click();
   await expect(estimateLabel).toContainText("Not acquired · declared");
   expect(api.writes).toHaveLength(3);
@@ -572,7 +617,7 @@ test("loading, stale, unauthorized and offline are distinct", async ({
     url.pathname === "/api/graph/domains"
       ? rejected(503, "UNAVAILABLE")
       : next();
-  await button(page, "Refresh domains").click();
+  await button(page, "Refresh page").click();
   await expect(page.getByText(/last loaded data \(stale\)/)).toBeVisible();
   await expect(lookup(page, /^Physics/)).toBeVisible();
   await capture(page, "stale-boox");
@@ -591,6 +636,9 @@ test("loading, stale, unauthorized and offline are distinct", async ({
   const reads = graphReads(api.reads).length;
   await context.setOffline(true);
   await expect(heading(page, "Unavailable offline")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Open Library", exact: true }),
+  ).toBeVisible();
   await expect(lookup(page, /^Physics/)).toHaveCount(0);
   expect(graphReads(api.reads)).toHaveLength(reads);
   await capture(page, "offline-boox");
@@ -704,7 +752,13 @@ test("initial request budgets hold across small and high-fanout concepts", async
       const api = await installAtlasApi(context, { size });
       const page = await context.newPage();
       await page.goto(concept(C.verbs));
-      await expect(badge(page, /^Conjugate 動詞 001/)).toHaveText("◌Unknown");
+      if (size === FANOUT) {
+        await page
+          .locator("details.atlas-depth summary")
+          .filter({ hasText: /^Foundational$/ })
+          .click();
+      }
+      await expect(badge(page, /^Conjugate 動詞 001/)).toHaveText("Unknown");
       const reads = graphReads(api.reads);
       expect(reads.map((u) => u.pathname).sort()).toEqual(
         [
@@ -736,7 +790,11 @@ test("narrow and reduced-height viewports keep long labels and controls reachabl
   page,
   context,
 }) => {
-  await installAtlasApi(context, { evidence: 25 });
+  const api = await installAtlasApi(context, { evidence: 25 });
+  api.projections.set(
+    S.synthesize,
+    estimate(S.synthesize, "partial", "declared", 1),
+  );
   await page.setViewportSize({ width: 320, height: 510 });
   await page.goto(`${skill(S.synthesize)}?concept=${C.space}&domain=${D.arts}`);
   await expect(
@@ -749,13 +807,212 @@ test("narrow and reduced-height viewports keep long labels and controls reachabl
     320,
   );
   await capture(page, "skill-narrow");
-  await expect(button(page, "Withdraw my estimate")).toBeEnabled();
-  await button(page, "Withdraw my estimate").focus();
-  await expect(button(page, "Withdraw my estimate")).toBeInViewport();
+  await button(page, "Edit estimate").click();
+  const withdraw = button(page, "Withdraw estimate");
+  await expect(withdraw).toBeEnabled();
+  await withdraw.focus();
+  await expect(withdraw).toBeInViewport();
+  await withdraw.press("Enter");
+  const confirm = button(page, "Confirm withdrawal");
+  await confirm.focus();
+  await expect(confirm).toBeInViewport();
   await capture(page, "correction-narrow");
+  await button(page, "Cancel").click();
+  expect(api.writes).toHaveLength(0);
   await page.setViewportSize({ width: 992, height: 510 });
   await page.goto(skill(S.identify));
-  await button(page, "Load more observations").focus();
-  await expect(button(page, "Load more observations")).toBeInViewport();
+  await button(page, "Show observation history").click();
+  const more = button(page, "Load more observations");
+  await more.focus();
+  await expect(more).toBeInViewport();
   await capture(page, "history-short");
+});
+test("section jump keeps URLs; Back restores focus to the section heading without continuing", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.setViewportSize(DESKTOP);
+  await page.goto(concept(C.verbs));
+  await expect(heading(page, "動詞の活用")).toBeVisible();
+  const onThisPage = page.getByRole("navigation", { name: "On this page" });
+  await onThisPage.getByRole("button", { name: "Skills" }).click();
+  await expect(heading(page, "Skills")).toBeFocused();
+  await expect(page).toHaveURL(new RegExp(`${C.verbs}$`));
+  await onThisPage.getByRole("button", { name: "Domains" }).click();
+  await expect(heading(page, "Domains")).toBeFocused();
+  const cursorsBefore = api.reads.filter((url) =>
+    url.searchParams.has("after"),
+  ).length;
+  await lookup(page, /^Linguistics & languages/).click();
+  await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
+  await page.goBack();
+  await expect(heading(page, "動詞の活用")).toBeVisible();
+  await expect(heading(page, "Domains")).toBeFocused();
+  await expect(heading(page, "Domains")).toBeInViewport();
+  await expect(
+    page.getByRole("region", { name: "Domains" }).getByRole("link"),
+  ).toHaveCount(20);
+  expect(api.reads.filter((url) => url.searchParams.has("after"))).toHaveLength(
+    cursorsBefore,
+  );
+  await page.goto(skill(S.identify));
+  await page
+    .getByRole("navigation", { name: "On this page" })
+    .getByRole("button", { name: "Evidence history" })
+    .click();
+  await expect(heading(page, "Evidence history")).toBeFocused();
+  await expect(page).toHaveURL(new RegExp(`${S.identify}$`));
+});
+
+test("high-fanout depth groups disclose natively without counts; small concepts stay open", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(concept(C.verbs));
+  const groups = page.locator("details.atlas-depth");
+  await expect(groups).toHaveCount(3);
+  await expect(groups.locator("summary")).toHaveText([
+    "Foundational",
+    "Intermediate",
+    "Advanced",
+  ]);
+  await expect(
+    page.getByText("More skills available.", { exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("details.atlas-depth[open]")).toHaveCount(0);
+  const reads = graphReads(api.reads).length;
+  const openGroup = async (name: string, links: number) => {
+    await groups.filter({ hasText: name }).locator("summary").click();
+    await expect(groups.filter({ hasText: name })).toHaveAttribute("open", "");
+    await expect(
+      groups.filter({ hasText: name }).getByRole("link"),
+    ).toHaveCount(links);
+  };
+  await openGroup("Intermediate", 7);
+  await openGroup("Advanced", 6);
+  await openGroup("Foundational", 7);
+  expect(graphReads(api.reads)).toHaveLength(reads);
+  await page.goto(concept(C.kigo));
+  await expect(page.locator("details.atlas-depth")).toHaveCount(3);
+  await expect(page.locator("details.atlas-depth[open]")).toHaveCount(3);
+  await expect(page.locator("details.atlas-depth summary")).toHaveText([
+    "Foundational",
+    "Intermediate",
+    "Advanced",
+  ]);
+});
+
+test("search drafts stay local; submitted searches show descriptions and one read per kind", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(root);
+  const searchReads = () =>
+    api.reads.filter(({ pathname }) => pathname === "/api/graph/search");
+  const box = page.getByRole("searchbox", { name: "Search Atlas" });
+  await box.fill("light");
+  await expect.poll(() => searchReads().length, { timeout: 1_500 }).toBe(0);
+  await button(page, "Search").click();
+  const submitted = page.getByText(/^Results for/);
+  await expect(submitted).toHaveText("Results for “light”");
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await expect(
+    page.getByText(/^Light, waves and the material world\.$/),
+  ).toBeVisible();
+  await expect(lookup(page, /^Refraction/)).toBeVisible();
+  await expect(
+    page.getByText(
+      /^A change in direction when light enters a different medium\.$/,
+    ),
+  ).toBeVisible();
+  await expect(lookup(page, /^Explain why a pencil/)).toBeVisible();
+  await expect(
+    page.getByText(/^Criterion: Distinguish the path of light/),
+  ).toBeVisible();
+  expect(searchReads()).toHaveLength(3);
+  expect(searchReads().map((url) => url.searchParams.get("kind"))).toEqual(
+    expect.arrayContaining(["domain", "concept", "skill"]),
+  );
+  await box.fill("season");
+  await expect(submitted).toHaveText("Results for “light”");
+  expect(searchReads()).toHaveLength(3);
+  await button(page, "Search").click();
+  await expect(submitted).toHaveText("Results for “season”");
+  await expect(lookup(page, /^季語/)).toBeVisible();
+  expect(searchReads()).toHaveLength(6);
+});
+
+test("one Refresh page restarts the page; failed sections retry only themselves", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  let failed = false;
+  api.intercept = (url, next) => {
+    if (
+      url.pathname ===
+        `/api/graph/neighbors/skill_prerequisites/${S.synthesize}` &&
+      !failed
+    ) {
+      failed = true;
+      return rejected(503, "UNAVAILABLE");
+    }
+    return next();
+  };
+  await page.goto(skill(S.synthesize));
+  await expect(page.getByRole("button", { name: "Refresh page" })).toHaveCount(
+    1,
+  );
+  await expect(page.getByText(/Could not load prerequisites/)).toBeVisible();
+  await expect(button(page, "Retry prerequisites")).toBeVisible();
+  await expect(lookup(page, /^余白/)).toBeVisible();
+  const prereqs = () =>
+    api.reads.filter((url) =>
+      url.pathname.endsWith(`/neighbors/skill_prerequisites/${S.synthesize}`),
+    );
+  const related = () =>
+    api.reads.filter((url) =>
+      url.pathname.endsWith(`/neighbors/skill_concepts/${S.synthesize}`),
+    );
+  await button(page, "Retry prerequisites").click();
+  await expect(prereqs()).toHaveLength(2);
+  expect(related()).toHaveLength(1);
+  await button(page, "Refresh page").click();
+  await expect(prereqs()).toHaveLength(3);
+  expect(related()).toHaveLength(2);
+  await expect(lookup(page, /^余白/)).toBeVisible();
+});
+
+test("degraded states link Home, Agent and the Library without horizontal overflow", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  api.roots = [];
+  await page.setViewportSize({ width: 320, height: 510 });
+  await page.goto(root);
+  await expect(page.getByText(/^No domains yet/)).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Start on Home" }),
+  ).toHaveAttribute("href", "#/");
+  await expect(page.getByRole("link", { name: "Open Agent" })).toHaveAttribute(
+    "href",
+    "#/agent",
+  );
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
+  await page.goto(skill(S.identify));
+  await expect(heading(page, "Identify a kigo in a haiku")).toBeVisible();
+  await context.setOffline(true);
+  await expect(heading(page, "Unavailable offline")).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Open Library", exact: true }),
+  ).toHaveAttribute("href", "#/documents");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    320,
+  );
 });

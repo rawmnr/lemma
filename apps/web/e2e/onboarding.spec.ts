@@ -593,8 +593,12 @@ test("atlas: inspect domain, skill mastery and provenance; record a declared cor
   await page.goto(`/#/atlas/skills/${skillId}`);
   await expect(page.getByTestId("mastery-state")).toContainText("Acquired");
   await expect(page.getByTestId("mastery-state")).toContainText("inferred");
+  await page.getByRole("button", { name: "Edit estimate" }).click();
+  await page
+    .getByRole("combobox", { name: "Estimate", exact: true })
+    .selectOption({ label: "Not acquired" });
   await page.getByLabel("Correction note").fill("I forgot Bernoulli");
-  await page.getByTestId("correct-not_acquired").click();
+  await page.getByRole("button", { name: "Save" }).click();
   await expect(page.getByTestId("mastery-state")).toContainText("Not acquired");
   await expect(page.getByTestId("mastery-state")).toContainText("declared");
 });

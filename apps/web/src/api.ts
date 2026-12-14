@@ -350,11 +350,38 @@ export const masteryApi = {
     request<unknown>(
       `/api/mastery/skills/${skillId}/observations${appendPage(new URLSearchParams(), query)}`,
     ).then(masteryObservationPageSchema.parse),
-  correct: (skillId: string, body: MasteryCorrectionInput) =>
-    request<unknown>(`/api/mastery/skills/${skillId}/corrections`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }).then(masteryMutationResultSchema.parse),
+  correct: async (skillId: string, body: MasteryCorrectionInput) => {
+    const controller = new AbortController();
+    let deadline: number | undefined;
+    // Bound the entire correction, including a stalled response body. Expire
+    // before aborting so any racing HTTP status cannot masquerade as proof
+    // that the server rejected the write. Older WebViews support this timer.
+    const expiry = new Promise<never>((_, reject) => {
+      deadline = window.setTimeout(() => {
+        reject(
+          new ApiError(
+            0,
+            "Correction acknowledgement timed out.",
+            "REQUEST_TIMEOUT",
+          ),
+        );
+        controller.abort();
+      }, 15_000);
+    });
+    try {
+      const result = await Promise.race([
+        request<unknown>(`/api/mastery/skills/${skillId}/corrections`, {
+          method: "POST",
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }),
+        expiry,
+      ]);
+      return masteryMutationResultSchema.parse(result);
+    } finally {
+      window.clearTimeout(deadline);
+    }
+  },
 };
 
 /** P2.0-C personal memory (USER.md / SOUL.md) read + learner edit surface. */

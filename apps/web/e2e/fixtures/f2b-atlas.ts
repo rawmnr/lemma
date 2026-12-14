@@ -43,6 +43,20 @@ export const S = {
 export const FANOUT = 205;
 export const EVIDENCE =
   "Named the season and pointed to the word that establishes it.";
+export const LONG_SKILL = ids(3, 900);
+export const LONG_CAPABILITY =
+  "「衛星の軌道と光の屈折」と「近代日本文学の季語」を横断する長大な能力記述: explain how a pencil appears bent across the air–water boundary, compare season words across poems, and translate kigo without losing imagery. "
+    .repeat(5)
+    .slice(0, 499);
+export const LONG_CONCEPT = ids(2, 950);
+export const LONG_NAME =
+  "衛星観測の記録と近代日本文学の季語を横断する長大な複合概念名、屈折と余白と季節の重なりを考える "
+    .repeat(5)
+    .slice(0, 199);
+export const LONG_RATIONALE =
+  "refraction と season word を横断する近接限界の観察記録、屈折率と季節語の重なりを考える "
+    .repeat(40)
+    .slice(0, 1999);
 const fields = {
   createdAt: STAMP,
   updatedAt: STAMP,
@@ -171,7 +185,7 @@ export function estimate(
   };
 }
 
-function demonstration(seq: number): MasteryObservation {
+function demonstration(seq: number, nearLimit = false): MasteryObservation {
   return {
     id: ids(4, seq),
     skillId: S.identify,
@@ -186,7 +200,12 @@ function demonstration(seq: number): MasteryObservation {
     autonomy: "independent",
     proposedEstimate: null,
     contraryTarget: null,
-    rationale: seq === 1 ? EVIDENCE : `Independent example ${ordinal(seq)}.`,
+    rationale:
+      seq === 1
+        ? nearLimit
+          ? LONG_RATIONALE
+          : EVIDENCE
+        : `Independent example ${ordinal(seq)}.`,
     policyVersion: "1",
     fromState: seq === 1 ? "unknown" : "acquired",
     fromProvenance: seq === 1 ? null : "demonstrated",
@@ -221,7 +240,16 @@ function page<T>(
 
 export async function installAtlasApi(
   context: BrowserContext,
-  { size = FANOUT, evidence = 3, limit = 20 } = {},
+  {
+    size = FANOUT,
+    evidence = 3,
+    limit = 20,
+    subdomains = 0,
+    mapped = 0,
+    longTitle = false,
+    longName = false,
+    longRationale = false,
+  } = {},
 ) {
   const extraDomains = Array.from({ length: size }, (_, i) =>
     domain(
@@ -245,6 +273,15 @@ export async function installAtlasApi(
       (["foundational", "intermediate", "advanced"] as const)[i % 3]!,
     ),
   );
+  if (longTitle)
+    extraSkills.push(
+      skill(
+        LONG_SKILL,
+        LONG_CAPABILITY,
+        "Produce the inflected form and explain when it is used.",
+        "advanced",
+      ),
+    );
   const allDomains = [
     ...roots,
     domain(
@@ -262,6 +299,15 @@ export async function installAtlasApi(
     ),
     ...extraDomains,
   ];
+  const extraChildren = Array.from({ length: subdomains }, (_, i) =>
+    domain(
+      ids(1, 500 + i),
+      `Mapped branch ${ordinal(i + 1)}`,
+      "A depth under the literature domain.",
+      D.literature,
+    ),
+  );
+  if (subdomains > 0) allDomains.push(...extraChildren);
   const other = domain(
     D.other,
     "Avery’s geometry notebook",
@@ -284,6 +330,20 @@ export async function installAtlasApi(
     [C.optics]: [refraction],
     [C.verbs]: extraSkills,
   };
+  if (mapped > 0)
+    domainMembers[D.literature] = [
+      ...(domainMembers[D.literature] ?? []),
+      ...extraConcepts.slice(0, mapped),
+    ];
+  if (longName)
+    domainMembers[D.literature] = [
+      ...(domainMembers[D.literature] ?? []),
+      concept(
+        LONG_CONCEPT,
+        LONG_NAME,
+        "A very long concept name inside a dense domain.",
+      ),
+    ];
   const associated: Record<string, GraphConcept[]> = {
     [C.kigo]: [mainConcepts[1]!, mainConcepts[2]!],
     [C.space]: [mainConcepts[0]!],
@@ -311,7 +371,9 @@ export async function installAtlasApi(
   const ledger = new Map<string, MasteryObservation[]>([
     [
       S.identify,
-      Array.from({ length: evidence }, (_, i) => demonstration(evidence - i)),
+      Array.from({ length: evidence }, (_, i) =>
+        demonstration(evidence - i, longRationale && evidence - i === 1),
+      ),
     ],
   ]);
   const projections = new Map([

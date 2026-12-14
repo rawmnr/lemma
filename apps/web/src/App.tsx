@@ -146,7 +146,13 @@ function NotFound() {
 }
 
 /** Cold-offline stand-in for pages that would run private requests. */
-function UnavailableNotice({ title }: { title: string }) {
+function UnavailableNotice({
+  title,
+  children,
+}: {
+  title: string;
+  children?: ReactNode;
+}) {
   return (
     <div className="editorial-page">
       <div className="intro">
@@ -157,6 +163,7 @@ function UnavailableNotice({ title }: { title: string }) {
             <strong>{title}</strong> needs a connection. Downloaded lessons and
             this device's library stay available.
           </p>
+          {children}
         </div>
       </div>
     </div>
@@ -229,7 +236,11 @@ export function App() {
     page = route.notFound ? (
       <NotFound />
     ) : offlineOnly ? (
-      <UnavailableNotice title="Atlas" />
+      <UnavailableNotice title="Atlas">
+        <a className="row-link editorial-row" href="#/documents">
+          Open Library
+        </a>
+      </UnavailableNotice>
     ) : (
       <AtlasPage />
     );

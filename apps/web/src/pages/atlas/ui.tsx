@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useCallback, useContext, useRef, type ReactNode } from "react";
 import type {
   GraphSkill,
   MasteryProjection,
@@ -6,7 +6,7 @@ import type {
 } from "@lemma/contracts";
 import { ApiError } from "../../api";
 import type { AtlasContext, AtlasSection } from "../../router";
-import type { PagedCollection } from "./data";
+import { AtlasRefresh, type PagedCollection } from "./data";
 
 export const DEPTHS: Record<GraphSkill["depth"], string> = {
   foundational: "Foundational",
@@ -20,27 +20,47 @@ export const MASTERY_LABELS: Record<MasteryState, string> = {
   not_acquired: "Not acquired",
   unknown: "Unknown",
 };
-const GLYPHS: Record<MasteryState, string> = {
-  acquired: "●",
-  partial: "◐",
-  not_acquired: "○",
-  unknown: "◌",
-};
-const PROVENANCE = {
-  inferred: "inferred",
-  declared: "declared",
-  demonstrated: "demonstrated",
-} as const;
+export function MasteryCircle({ state }: { state: MasteryState }) {
+  return (
+    <svg
+      className="atlas-mastery-circle"
+      viewBox="0 0 24 24"
+      width="24"
+      height="24"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle
+        cx="12"
+        cy="12"
+        r="9"
+        fill={state === "acquired" ? "currentColor" : "none"}
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeDasharray={state === "unknown" ? "0 3.5" : undefined}
+        strokeLinecap="round"
+      />
+      {state === "partial" && (
+        <path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" />
+      )}
+    </svg>
+  );
+}
 
 export function MasteryMark({
   state,
   provenance,
-}: Pick<MasteryProjection, "state" | "provenance">) {
+  leading = true,
+}: Pick<MasteryProjection, "state" | "provenance"> & { leading?: boolean }) {
   return (
     <span className="atlas-mastery">
-      <span aria-hidden="true">{GLYPHS[state]}</span>
-      {MASTERY_LABELS[state]}
-      {provenance && ` · ${PROVENANCE[provenance]}`}
+      {leading && <MasteryCircle state={state} />}
+      <span className="atlas-mastery-copy">
+        <span className="atlas-mastery-label">{MASTERY_LABELS[state]}</span>
+        {provenance && (
+          <span className="atlas-provenance">{` · ${provenance}`}</span>
+        )}
+      </span>
     </span>
   );
 }
@@ -90,9 +110,21 @@ export function AtlasIntro({
   title: string;
   children?: ReactNode;
 }) {
+  const page = useContext(AtlasRefresh);
   return (
     <div className="intro">
-      <p className="kicker">{kind}</p>
+      <div className="atlas-mastnote">
+        <p className="kicker">{kind}</p>
+        {page && (
+          <button
+            type="button"
+            className="atlas-text-action"
+            onClick={page.refresh}
+          >
+            Refresh page
+          </button>
+        )}
+      </div>
       <h1 className="editorial-title">{title}</h1>
       {children}
     </div>
@@ -102,15 +134,18 @@ export function AtlasIntro({
 export function AtlasRow({
   href,
   title,
+  marker,
   children,
 }: {
   href: string;
   title: string;
+  marker?: ReactNode;
   children?: ReactNode;
 }) {
   return (
     <li>
       <a className="row-link editorial-row atlas-row" href={href}>
+        {marker}
         <span className="row-main">
           <strong>{title}</strong>
           {children && <small>{children}</small>}
@@ -118,6 +153,24 @@ export function AtlasRow({
         <span aria-hidden="true">›</span>
       </a>
     </li>
+  );
+}
+
+export function focusAtlasHeading(id: string, scroll = true) {
+  const heading = document.getElementById(id);
+  heading?.focus({ preventScroll: true });
+  if (scroll) heading?.scrollIntoView({ block: "start" });
+}
+
+export function SectionReturn() {
+  return (
+    <button
+      type="button"
+      className="atlas-text-action atlas-section-return"
+      onClick={() => focusAtlasHeading("atlas-sections")}
+    >
+      Back to sections
+    </button>
   );
 }
 
@@ -176,35 +229,10 @@ export function CollectionTitle({
   page: PagedCollection<unknown>;
 }) {
   return (
-    <div className="atlas-collection-heading">
-      <h2 id={id}>{title}</h2>
-      {page.items !== undefined &&
-        !page.pending &&
-        page.error === undefined && (
-          <button
-            type="button"
-            className="atlas-text-action"
-            aria-label={`Refresh ${label}`}
-            onClick={page.refresh}
-          >
-            Refresh
-          </button>
-        )}
-    </div>
-  );
-}
-
-export function CollectionStatus({
-  page,
-  label,
-  empty,
-}: {
-  page: PagedCollection<unknown>;
-  label: string;
-  empty: string;
-}) {
-  return (
     <>
+      <h2 id={id} tabIndex={-1}>
+        {title}
+      </h2>
       {page.pending && (
         <p className="atlas-status" role="status">
           {page.continuing
@@ -222,24 +250,71 @@ export function CollectionStatus({
               ? `Could not load more ${label}. Showing the pages already loaded.`
               : `${failure(label, page.error)}${page.items ? " Showing the last loaded data (stale)." : ""}`}
           </p>
-          <button type="button" className="secondary" onClick={page.retry}>
-            Retry {label}
-          </button>
+          {!page.failedContinuation && (
+            <button type="button" className="secondary" onClick={page.retry}>
+              Retry {label}
+            </button>
+          )}
         </div>
       )}
+      {!page.pending && page.error === undefined && page.nextAfter !== null && (
+        <p className="atlas-status">More {label} available.</p>
+      )}
+    </>
+  );
+}
+
+export function CollectionStatus({
+  page,
+  label,
+  empty,
+}: {
+  page: PagedCollection<unknown>;
+  label: string;
+  empty: ReactNode;
+}) {
+  const control = useRef<HTMLButtonElement>(null);
+  const hasMore =
+    page.nextAfter !== null &&
+    (page.error === undefined || page.failedContinuation);
+  // Preserve focus through continuation. When the control disappears, keep
+  // focus at the footer if there's a way back to sections there.
+  const attach = useCallback((button: HTMLButtonElement | null) => {
+    const prior = control.current;
+    if (!button && prior && document.activeElement === prior) {
+      const back = prior.parentElement?.nextElementSibling;
+      if (
+        back instanceof HTMLButtonElement &&
+        back.matches(".atlas-section-return")
+      )
+        back.focus();
+      else prior.closest("section")?.querySelector("h2")?.focus();
+    }
+    control.current = button;
+  }, []);
+
+  return (
+    <>
       {!page.pending &&
         page.error === undefined &&
         page.items?.length === 0 && <p className="atlas-status">{empty}</p>}
-      {page.items &&
-        page.error === undefined &&
-        !page.pending &&
-        page.nextAfter !== null && (
-          <div className="controls">
-            <button className="secondary" type="button" onClick={page.more}>
-              Load more {label}
-            </button>
-          </div>
-        )}
+      {hasMore && (
+        <div className="controls">
+          <button
+            ref={attach}
+            className="secondary"
+            type="button"
+            aria-disabled={page.pending}
+            onClick={() => {
+              if (page.pending) return;
+              if (page.failedContinuation) page.retry();
+              else page.more();
+            }}
+          >
+            {page.failedContinuation ? "Retry" : "Load more"} {label}
+          </button>
+        </div>
+      )}
     </>
   );
 }

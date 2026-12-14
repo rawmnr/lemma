@@ -99,6 +99,7 @@ export function useBreadcrumbs(
       }
       return { trail, context: verified };
     },
+    false, // Page refresh revisits content; breadcrumb verification has its own retry.
   );
   useEffect(() => {
     if (!read.value || !scope.isLive()) return;
