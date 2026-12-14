@@ -12,6 +12,7 @@ import { DocumentPage } from "./pages/DocumentPage";
 import { AdminPanel } from "./pages/AdminPanel";
 import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasPage } from "./pages/AtlasPage";
+import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
 import { MemoryPage } from "./pages/MemoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { replaceRoute, useRoute } from "./router";
@@ -145,7 +146,13 @@ function NotFound() {
 }
 
 /** Cold-offline stand-in for pages that would run private requests. */
-function UnavailableNotice({ title }: { title: string }) {
+function UnavailableNotice({
+  title,
+  children,
+}: {
+  title: string;
+  children?: ReactNode;
+}) {
   return (
     <div className="editorial-page">
       <div className="intro">
@@ -156,6 +163,7 @@ function UnavailableNotice({ title }: { title: string }) {
             <strong>{title}</strong> needs a connection. Downloaded lessons and
             this device's library stay available.
           </p>
+          {children}
         </div>
       </div>
     </div>
@@ -228,21 +236,13 @@ export function App() {
     page = route.notFound ? (
       <NotFound />
     ) : offlineOnly ? (
-      <UnavailableNotice title="Atlas" />
+      <UnavailableNotice title="Atlas">
+        <a className="row-link editorial-row" href="#/documents">
+          Open Library
+        </a>
+      </UnavailableNotice>
     ) : (
-      <div className="editorial-page">
-        {route.canonical && (
-          <Breadcrumb
-            parent={{ href: "#/atlas", label: "Atlas" }}
-            current={
-              { domains: "Domain", concepts: "Concept", skills: "Skill" }[
-                route.canonical.section
-              ]
-            }
-          />
-        )}
-        <AtlasPage />
-      </div>
+      <AtlasPage />
     );
   } else if (first === "memory") {
     page = offlineOnly ? (
@@ -298,7 +298,9 @@ export function App() {
       key={`${me.id}:${sessionEpoch}`}
       sessionEpoch={sessionEpoch}
     >
-      <Shell>{page}</Shell>
+      <AtlasCorrectionSession>
+        <Shell>{page}</Shell>
+      </AtlasCorrectionSession>
     </LearningSessionProvider>
   );
 }

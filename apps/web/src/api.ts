@@ -1,3 +1,16 @@
+import {
+  atlasDomainPageSchema,
+  atlasSearchPageSchema,
+  graphConceptDetailSchema,
+  graphDomainDetailSchema,
+  graphMembershipResultSchema,
+  graphNeighborPageSchema,
+  graphSkillDetailSchema,
+  masteryBatchResultSchema,
+  masteryMutationResultSchema,
+  masteryObservationPageSchema,
+  masteryProjectionSchema,
+} from "@lemma/contracts";
 import type {
   AccountCreateInput,
   AskInteraction,
@@ -5,22 +18,12 @@ import type {
   ContextualAskRequest,
   DocumentDraft,
   DocumentSummary,
-  GraphConceptDetail,
-  GraphDomainDetail,
-  GraphDomainPage,
-  GraphMembershipResult,
   GraphNeighborKind,
-  GraphNeighborPage,
   GraphSearchKind,
-  GraphSearchPage,
-  GraphSkillDetail,
   InkAnnotationAckResponse,
   InkAnnotationOpRequest,
   InkAnnotationPage,
   MasteryCorrectionInput,
-  MasteryMutationResult,
-  MasteryObservationPage,
-  MasteryProjection,
   MemoryDocument,
   MemoryDocumentKind,
   MemoryMutationResult,
@@ -277,39 +280,44 @@ export const onboardingApi = {
     }),
 };
 
-/** P2.0-A read surface used by the minimal Atlas views. */
+type PageQuery = { after?: string | null; limit?: number };
+
+function appendPage(params: URLSearchParams, query?: PageQuery) {
+  if (query?.after) params.set("after", query.after);
+  if (query?.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
 export const graphApi = {
-  listDomains: (query?: { parentId?: string | null; limit?: number }) => {
+  listDomains: (query?: PageQuery & { parentId?: string | null }) => {
     const params = new URLSearchParams();
     if (query?.parentId) params.set("parentId", query.parentId);
-    if (query?.limit !== undefined) params.set("limit", String(query.limit));
-    const qs = params.toString();
-    return request<GraphDomainPage>(`/api/graph/domains${qs ? `?${qs}` : ""}`);
+    return request<unknown>(
+      `/api/graph/domains${appendPage(params, query)}`,
+    ).then(atlasDomainPageSchema.parse);
   },
   getDomain: (id: string) =>
-    request<GraphDomainDetail>(`/api/graph/domains/${id}`),
-  getConcept: (id: string) =>
-    request<GraphConceptDetail>(`/api/graph/concepts/${id}`),
-  getSkill: (id: string) =>
-    request<GraphSkillDetail>(`/api/graph/skills/${id}`),
-  search: (kind: GraphSearchKind, q: string, limit = 20) =>
-    request<GraphSearchPage>(
-      `/api/graph/search?kind=${kind}&q=${encodeURIComponent(q)}&limit=${limit}`,
+    request<unknown>(`/api/graph/domains/${id}`).then(
+      graphDomainDetailSchema.parse,
     ),
+  getConcept: (id: string) =>
+    request<unknown>(`/api/graph/concepts/${id}`).then(
+      graphConceptDetailSchema.parse,
+    ),
+  getSkill: (id: string) =>
+    request<unknown>(`/api/graph/skills/${id}`).then(
+      graphSkillDetailSchema.parse,
+    ),
+  search: (kind: GraphSearchKind, q: string, query: PageQuery) =>
+    request<unknown>(
+      `/api/graph/search${appendPage(new URLSearchParams({ kind, q }), query)}`,
+    ).then(atlasSearchPageSchema.parse),
   /** P2.0-F2a: one bounded page of one relation collection of one entity. */
-  neighbors: (
-    kind: GraphNeighborKind,
-    id: string,
-    query?: { after?: string | null; limit?: number },
-  ) => {
-    const params = new URLSearchParams();
-    if (query?.after) params.set("after", query.after);
-    if (query?.limit !== undefined) params.set("limit", String(query.limit));
-    const qs = params.toString();
-    return request<GraphNeighborPage>(
-      `/api/graph/neighbors/${kind}/${id}${qs ? `?${qs}` : ""}`,
-    );
-  },
+  neighbors: (kind: GraphNeighborKind, id: string, query?: PageQuery) =>
+    request<unknown>(
+      `/api/graph/neighbors/${kind}/${id}${appendPage(new URLSearchParams(), query)}`,
+    ).then(graphNeighborPageSchema.parse),
   /** P2.0-F2a: verify one direct relationship for a contextual breadcrumb. */
   membership: (
     query:
@@ -322,23 +330,58 @@ export const graphApi = {
     for (const [key, value] of Object.entries(query)) {
       if (key !== "kind") params.set(key, value);
     }
-    return request<GraphMembershipResult>(`/api/graph/membership?${params}`);
+    return request<unknown>(`/api/graph/membership?${params}`).then(
+      graphMembershipResultSchema.parse,
+    );
   },
 };
 
 /** P2.0-B mastery read surface + the learner's explicit correction route. */
 export const masteryApi = {
   get: (skillId: string) =>
-    request<MasteryProjection>(`/api/mastery/skills/${skillId}`),
-  observations: (skillId: string, limit = 25) =>
-    request<MasteryObservationPage>(
-      `/api/mastery/skills/${skillId}/observations?limit=${limit}`,
+    request<unknown>(`/api/mastery/skills/${skillId}`).then(
+      masteryProjectionSchema.parse,
     ),
-  correct: (skillId: string, body: MasteryCorrectionInput) =>
-    request<MasteryMutationResult>(
-      `/api/mastery/skills/${skillId}/corrections`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
+  batch: (ids: readonly string[]) =>
+    request<unknown>(
+      `/api/mastery/skills?${new URLSearchParams({ ids: ids.join(",") })}`,
+    ).then(masteryBatchResultSchema.parse),
+  observations: (skillId: string, query: PageQuery) =>
+    request<unknown>(
+      `/api/mastery/skills/${skillId}/observations${appendPage(new URLSearchParams(), query)}`,
+    ).then(masteryObservationPageSchema.parse),
+  correct: async (skillId: string, body: MasteryCorrectionInput) => {
+    const controller = new AbortController();
+    let deadline: number | undefined;
+    // Bound the entire correction, including a stalled response body. Expire
+    // before aborting so any racing HTTP status cannot masquerade as proof
+    // that the server rejected the write. Older WebViews support this timer.
+    const expiry = new Promise<never>((_, reject) => {
+      deadline = window.setTimeout(() => {
+        reject(
+          new ApiError(
+            0,
+            "Correction acknowledgement timed out.",
+            "REQUEST_TIMEOUT",
+          ),
+        );
+        controller.abort();
+      }, 15_000);
+    });
+    try {
+      const result = await Promise.race([
+        request<unknown>(`/api/mastery/skills/${skillId}/corrections`, {
+          method: "POST",
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }),
+        expiry,
+      ]);
+      return masteryMutationResultSchema.parse(result);
+    } finally {
+      window.clearTimeout(deadline);
+    }
+  },
 };
 
 /** P2.0-C personal memory (USER.md / SOUL.md) read + learner edit surface. */
