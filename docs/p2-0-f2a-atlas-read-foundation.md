@@ -1,0 +1,117 @@
+# P2.0-F2a — Atlas read foundation: bounded pagination, scoped cursors, membership probes
+
+**Status:** implemented on branch `p2/f2a-atlas-read-foundation` for issue [#43](https://github.com/rawmnr/lemma/issues/43) (parent epic #40, F0 design `docs/p2-0-f-atlas-ux.md`). Gate `P2_0_F2A_SOFTWARE_READY` is claimed only with the exact-head CI evidence recorded in §9. Backend/read contracts only — no Atlas visual redesign, no F2b/F3 work, no mastery-policy, mutation, Pi Durable or conversation change.
+
+## 1. Audit of the existing read contracts (reused, not extended blindly)
+
+| Collection | Pre-existing read | F2a decision |
+|---|---|---|
+| Root domains | `GET /api/graph/domains` (no `parentId`) — keyset `(name_norm, id)`, limit ≤ 100 | Reused unchanged as the explicit root index (roots only, never all domains; no child previews/counts/aggregates — the response is the legacy `GraphDomainPage` shape, whose Atlas display fields are name/description) |
+| Child domains | `GET /api/graph/domains?parentId=…` | Reused unchanged; cursor now scope-bound (§3) |
+| Search (domain/concept/skill) | `GET /api/graph/search?kind&q=` keyset `(rank, norm, id)` | Reused unchanged; cursor now scope-bound to (kind, q) |
+| 8 one-hop relation collections | `getGraphNeighborPage` / `listNeighborPage` (D2-A agent surface, caps 8–50) | **Exposed to learners** as one new collection-scoped typed route with the graph contract's bounds (default 25, max 100) — the single page extension for all relation gaps |
+| Detail truncation flags | `GET /api/graph/{domains,concepts,skills}/:id` with 200-cap `*Truncated` flags | Preserved byte-for-byte; the flags now point at the neighbor continuation |
+| Batch mastery | `GET /api/mastery/skills?ids=…` (≤ 100, one statement) | Reused unchanged; measured, no N+1 |
+| Evidence history | `GET /api/mastery/skills/:id/observations` (seq cursor, max 100) | Reused unchanged; the skillId path scopes it |
+| Direct membership (breadcrumbs) | did not exist | **New** `GET /api/graph/membership` — one indexed EXISTS probe per kind |
+
+No migration was added: every new query shape runs on the migration-0013 indexes (§8 plans prove index-only access). No graph aggregate, descendant count, sibling preview, transitive edge, source-resolution service, mastery read path, per-skill request or cache was added.
+
+## 2. New HTTP surface (authenticated, session principal + FORCE RLS, read-only transactions)
+
+- `GET /api/graph/neighbors/:kind/:id?after=&limit=` — one bounded page of one relation collection of one owned source node. `kind` ∈ `domain_children | domain_concepts | concept_domains | concept_skills | concept_associations | skill_concepts | skill_prerequisites | skill_dependents`. Response: `graphNeighborPageSchema` (discriminated by `kind`, `items` ≤ `MAX_GRAPH_PAGE_SIZE` = 100, `nextAfter` cursor or null). `limit` default 25, 1..100; malformed kind/id/limit → 400; unknown or foreign source → 404 (same safe not-found as the detail reads).
+- `GET /api/graph/membership?kind=…` — `kind=domain_parent&domainId&parentId`, `kind=domain_concept&domainId&conceptId`, `kind=concept_skill&conceptId&skillId`. Response `{ kind, exists }`. Malformed params → 400; source node not owned/nonexistent → 404; the target id only needs UUID shape — a foreign or nonexistent target answers `exists: false` and never reveals whether the id exists for another learner (RLS makes foreign rows invisible). One indexed EXISTS probe + one source lookup: no page scan, no foreign-ID existence leak.
+
+Service layer: `getGraphNeighborPage` (extended with an optional `limits` override and a mandatory scope) and new `checkGraphMembership`; store: `listNeighborPage` (now scope-encoding) plus `domainHasParent`, `domainHasConcept`, `conceptHasSkill`. All run inside `withPrincipal(…, { accessMode: "read only" })` with the owner from the session principal.
+
+## 3. Cursor semantics: deterministic keysets, scope-bound, backward compatible
+
+- Ordering is the existing stable keyset `(name_norm | capability_norm, id)` (search: `(rank, norm, id)`) with the uuid as unique tie-breaker; each page reads at most `limit + 1` rows of one source's adjacency.
+- **Scope binding (new):** every server-issued graph cursor now carries `scope` = sha256 of a canonical scope string — `lemma:graph:domains:v1:<parentId|roots>`, `lemma:graph:search:v1:<kind>:<q>`, `lemma:graph:neighbors:v1:<kind>:<sourceId>`. A cursor carrying a scope that does not match the request's scope is rejected `400 INVALID_REQUEST` before any SQL (wrong-scope rejection). The neighbor read has no legacy cursors, so scope-less cursors are rejected there too. The legacy `/domains` and `/search` endpoints still accept scope-less cursors (`allowLegacyScope`) so pre-F2a clients keep working; every newly issued cursor on them is scope-checked. `MAX_GRAPH_CURSOR_LENGTH` was re-derived for the scoped envelope (140-byte envelope → 4188 chars); old cursors are shorter and remain valid.
+- A cursor is never authorization: ownership comes from the session principal and RLS only. A cursor issued to account A replays fine against account B's *same* scope (e.g. root listing) and returns only B's rows — covered by a two-account test.
+- **No snapshot isolation across pages is claimed.** Under concurrent modification each page is still a correct keyset slice (rows sort strictly after the cursor), so clients deduplicate by canonical id while appending and restart from the first page on explicit refresh; the concurrency test documents this exact behavior.
+
+## 4. What was deliberately not built
+
+No new mastery read paths or source resolution; no per-skill requests (batch of ≤100 reused); no recursive/transitive traversal (the only recursive CTE remains the mutation-side cycle check); no speculative aggregates or counts; no migrations (plans in §8 show the 0013 indexes suffice — no new index is justified); no change to mastery policy, mutation pipeline, idempotency, Pi Durable bindings, run lifecycle or conversation infrastructure; no frontend redesign (only typed client helpers added to `apps/web/src/api.ts`).
+
+## 5. Tests (all against real PostgreSQL 18.6)
+
+- **Contracts** (`packages/contracts/src/graph.contract.test.ts`): neighbor-page union schema (all 8 kinds, bounds, strictness), membership result schema, cursor bound 4188. 175/175 contracts tests pass.
+- **Integration** (`apps/server/src/graph/graph-f2a.integration.test.ts`, 11 tests): full traversal to completion of every collection with fanout > 200 (260 roots, 255 children, 251 domain-concepts, 250/250/250 concept-domain/skill/association/prereq/dependent edges) — exact counts, no duplicates, exact page counts; `(norm, id)` ordering incl. identical-name uuid tie-break; legacy detail truncation flags still 200/true while continuation passes 200; malformed/legacy/cross-scope cursor rejection on neighbors, `/domains`, `/search` (wrong kind, wrong source, wrong parent, wrong query, wrong digest, scope-less on the new read) plus legacy acceptance on legacy endpoints; limit bounds 0/101/2.5 → 400, 1/100 → 200, bad kind/id → 400/404; membership true/false/foreign-target-`false`/foreign-source-404/malformed-400; two-account isolation on every new read (404/empty/`exists:false`, B's roots only, A's cursor replays only B's rows in the same scope); concurrent-modification semantics (insert between pages: per-page keyset holds, no duplicates across pages, fresh traversal sees all rows); per-request statement counts via a counting pool (below); mutation/search regression spot-check.
+- **Scale** (`apps/server/src/graph/graph-f2a.scale.integration.test.ts`, 4 tests): 10,000-skill fixture with high-fanout collections (1,000 child domains, 1,201 domain-concepts, 2,000 concept-skills, 1,000 prerequisites, 1,000 dependents, 800 associations, 301 roots, 5,000 mastery rows, 150 observations) — full traversals, p50/p95 latency (n=30), response sizes, statement counts, EXPLAIN ANALYZE.
+
+## 6. Measured evidence (local PostgreSQL 18.6 — the CI image's exact version — Node 24.13.0; authoritative exact-head run in CI, §9)
+
+Fixture: `{"skills":10000,"domains":1301,"concepts":1201,"domain_concepts":1501,"concept_skills":2800,"prerequisites":2000,"associations":800,"mastery":5000,"observations":150}`, seeded in ~1.6 s.
+
+Complete pagination (limit 100 pages), wall time for the whole traversal:
+
+| Collection | Items | Pages | Total bytes | Wall |
+|---|---|---|---|---|
+| domain_children | 1,000 | 10 | 236,195 | 124 ms |
+| domain_concepts | 1,201 | 13 | 289,087 | 365 ms |
+| concept_domains | 301 | 4 | 60,657 | 57 ms |
+| concept_skills | 2,000 | 20 | 548,195 | 354 ms |
+| concept_associations | 800 | 8 | 69,201 | 181 ms |
+| skill_concepts | 801 | 9 | 192,950 | 158 ms |
+| skill_prerequisites | 1,000 | 10 | 130,130 | 125 ms |
+| skill_dependents | 1,000 | 10 | 131,233 | 134 ms |
+| roots (`/domains`) | 301 | 4 | — | — |
+
+p50/p95 latency (ms, n=30, service path through the production pool):
+
+| Read | p50 | p95 | Page size (limit 100) |
+|---|---|---|---|
+| domain_concepts first/middle page | 15.0 / 25.4 | 36.7 / 30.1 | 24,196 B |
+| concept_skills first/middle page | 15.6 / 18.4 | 22.8 / 23.6 | 27,428 B |
+| skill_prerequisites first/middle page | 12.7 / 13.0 | 17.0 / 17.3 | 13,039 B |
+| domain_children first/middle page | 8.9 / 8.9 | 15.3 / 15.9 | 23,638 B |
+| roots first page | 8.3 | 11.6 | — |
+| skill search (prefix, 10k skills) | 12.7 | 16.5 | — |
+| concept search (contains) | 8.9 | 11.1 | — |
+| membership probes (domain_concept / concept_skill) | 6.3 / 5.8 | 10.6 / 8.9 | — |
+| batch mastery 100 ids (reused) | 8.8 | 14.7 | 20,813 B |
+| observation history page 100 (reused) | 13.0 | 63.1 | — |
+
+Statement counts per request (counting pool around the production `createDb`; constant regardless of page size — no N+1):
+
+| Request | Statements total | on `app.*` tables |
+|---|---|---|
+| neighbor page limit=1 / limit=100 / 2nd page | 7 / 7 / 7 | 4 (source check + one page SELECT + txn/GUC overhead) |
+| membership probe | 7 | 4 |
+| roots page | 6 | 3 |
+| search page | 6 | 3 |
+| batch mastery 100 ids (1 id identical) | 6 | 3 |
+| observations page 100 | 7 | 4 |
+
+(HTTP layer adds only the auth/session lookup; the graph reads themselves are the 4 app-table statements above.)
+
+## 7. EXPLAIN ANALYZE (10k-skill fixture) — index justification: none added
+
+All new read shapes use the existing migration-0013/0014 indexes; no `Seq Scan` on any graph or mastery table:
+
+- neighbor pages: `Index Only Scan` on the relation PK (`graph_domain_concepts_pkey`, `graph_concept_skills_pkey`, `graph_skill_prerequisites_pkey`) driving a nested loop with `Index Scan` on the node unique index; top-N sort of ≤ 101 rows (Execution Time 3.8–6.4 ms at 1,000–2,000 fanout).
+- membership probes: single `Index Scan`/`Index Only Scan`, `Index Searches: 1`, Execution Time 0.027–0.052 ms.
+- roots page: `Index Scan using graph_domains_parent_name_idx` with `parent_id IS NULL`, 0.513 ms.
+- skill search: bitmap heap scan filtered by owner over 10,000 rows (contains-rank LIKE) — the pre-existing search shape, unchanged, 4.5 ms.
+- batch mastery: `Bitmap Heap Scan on skill_mastery` via PK for 100 ids, 0.213 ms.
+
+Conclusion: the 0013 owner/relation/name indexes already cover every F2a query plan; **no new index and no migration is justified**.
+
+## 8. Acceptance ledger (issue #43)
+
+- [x] Contract and real-PostgreSQL tests: every required collection traversed to completion on static fixtures, including fanout > 200 (integration test §5; scale §6).
+- [x] Stable ordering, cursor validation/scoping, root filter, direct membership checks, foreign and nonexistent IDs safe, two accounts (integration tests).
+- [x] Existing APIs and truncation metadata remain compatible (detail flags test; legacy cursor acceptance; full pre-existing suites stay green); no unbounded retrieval, no N+1 (statement counts), no speculative aggregation.
+- [x] 10,000-skill representative fixture with high fanout; actual query counts, response sizes, p50/p95 and EXPLAIN plans recorded (§6–§7); new indexes justified: none needed.
+- [x] Concurrent page-modification test documents limits (dedup by canonical id + restart on refresh; no snapshot claim).
+
+## 9. CI evidence
+
+- Exact-head Platform CI run: _(recorded after push — see PR #43 reference below)_.
+- Local full-suite run: `pnpm -r build && pnpm -r test` with `TEST_DATABASE_URL` against PostgreSQL 18.6-bookworm (same image digest as CI) — result recorded in the PR.
+
+## 10. Out of scope (unchanged)
+
+Mastery policy and mutation semantics, the D3 mutation pipeline, Pi Durable and all conversation/run infrastructure, reader/offline/ink, the F1 shell, and any Atlas visual redesign (F2b) or conversation-creation integration (F3).

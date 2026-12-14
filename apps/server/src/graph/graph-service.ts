@@ -14,6 +14,7 @@ import {
   graphDomainCreateInputSchema,
   graphDomainDetailSchema,
   graphDomainPageSchema,
+  graphMembershipResultSchema,
   graphRelationCreatedSchema,
   graphRelationInputSchema,
   graphSearchPageSchema,
@@ -36,6 +37,8 @@ import {
   type GraphDomainCreated,
   type GraphDomainDetail,
   type GraphDomainPage,
+  type GraphMembershipKind,
+  type GraphMembershipResult,
   type GraphRelation,
   type GraphRelationCreated,
   type GraphSearchKind,
@@ -59,8 +62,12 @@ import {
   childDomainsOf,
   conceptsOfDomain,
   conceptsOfSkill,
+  conceptHasSkill,
+  cursorScopeDigest,
   decodeCursor,
   dependentSkillsOf,
+  domainHasConcept,
+  domainHasParent,
   domainsOfConcept,
   findConcept,
   findDomain,
@@ -1022,9 +1029,17 @@ export async function listDomains(
     query.parentId === undefined || query.parentId === null
       ? null
       : requireUuid(query.parentId, "Parent domain id");
+  // P2.0-F2a: the cursor is bound to the listing scope (roots vs one parent),
+  // so a cursor issued for another parent is a wrong-scope request and is
+  // rejected. Scope-less cursors from before this read existed remain valid.
+  const scope = cursorScopeDigest(
+    `lemma:graph:domains:v1:${parentId ?? "roots"}`,
+  );
   const after = parseCursor(query.after, {
     mode: "listing",
     maxNorm: MAX_GRAPH_NAME_LENGTH,
+    scope,
+    allowLegacyScope: true,
   });
   const limit = parseLimit(query.limit, MAX_GRAPH_PAGE_SIZE);
   return withPrincipal(
@@ -1035,6 +1050,7 @@ export async function listDomains(
         parentId,
         after,
         limit,
+        scope,
       });
       return graphDomainPageSchema.parse({
         domains: page.domains,
@@ -1084,6 +1100,10 @@ export async function searchGraph(
     );
   }
   const labels = MATCH_LABELS[query.kind];
+  // P2.0-F2a: a search cursor is bound to (kind, normalized query), so a
+  // cursor issued for another query or kind is rejected as wrong-scope.
+  // Scope-less cursors from before this read existed remain valid.
+  const scope = cursorScopeDigest(`lemma:graph:search:v1:${query.kind}:${q}`);
   const after = parseCursor(query.after, {
     mode: "search",
     maxRank: labels.length - 1,
@@ -1091,6 +1111,8 @@ export async function searchGraph(
       query.kind === "skill"
         ? MAX_GRAPH_CAPABILITY_LENGTH
         : MAX_GRAPH_NAME_LENGTH,
+    scope,
+    allowLegacyScope: true,
   });
   const limit = parseLimit(query.limit, DEFAULT_SEARCH_LIMIT);
   return withPrincipal(
@@ -1099,10 +1121,10 @@ export async function searchGraph(
     async (tx) => {
       const page =
         query.kind === "domain"
-          ? await searchDomains(tx, principal.id, { q, after, limit })
+          ? await searchDomains(tx, principal.id, { q, after, limit, scope })
           : query.kind === "concept"
-            ? await searchConcepts(tx, principal.id, { q, after, limit })
-            : await searchSkills(tx, principal.id, { q, after, limit });
+            ? await searchConcepts(tx, principal.id, { q, after, limit, scope })
+            : await searchSkills(tx, principal.id, { q, after, limit, scope });
       const candidates = page.rows.map((row) => {
         const match = labels[Number(row["rank"])]!;
         if (query.kind === "domain") {
@@ -1317,17 +1339,16 @@ async function requireNeighborSource(
   }
 }
 
-function parseNeighborLimit(limit: number | undefined): number {
-  if (limit === undefined) return DEFAULT_AGENT_READ_PAGE_SIZE;
-  if (
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_AGENT_READ_PAGE_SIZE
-  ) {
+function parseNeighborLimit(
+  limit: number | undefined,
+  bounds: { default: number; max: number },
+): number {
+  if (limit === undefined) return bounds.default;
+  if (!Number.isInteger(limit) || limit < 1 || limit > bounds.max) {
     throw new ApiError(
       400,
       "INVALID_REQUEST",
-      `Limit must be an integer between 1 and ${MAX_AGENT_READ_PAGE_SIZE}.`,
+      `Limit must be an integer between 1 and ${bounds.max}.`,
     );
   }
   return limit;
@@ -1401,14 +1422,34 @@ export async function getGraphNeighborPage(
     id: string;
     after?: string | null;
     limit?: number;
+    /**
+     * P2.0-F2a: the learner-facing HTTP surface pages with the graph contract's
+     * bounds; the agent tool surface keeps its smaller D2-A bounds.
+     */
+    limits?: { default: number; max: number };
   },
 ): Promise<GraphNeighborPage> {
   const sourceId = requireUuid(query.id, neighborSourceLabel(query.kind));
+  // P2.0-F2a: every neighbor cursor is scoped to (relation, source), so a
+  // cursor issued for another collection or another node is rejected as a
+  // wrong-scope request. This read has no legacy cursors, so scope-less
+  // cursors are rejected too.
+  const scope = cursorScopeDigest(
+    `lemma:graph:neighbors:v1:${query.kind}:${sourceId}`,
+  );
   const after = parseCursor(query.after, {
     mode: "listing",
     maxNorm: neighborCursorNormMax(query.kind),
+    scope,
+    allowLegacyScope: false,
   });
-  const limit = parseNeighborLimit(query.limit);
+  const limit = parseNeighborLimit(
+    query.limit,
+    query.limits ?? {
+      default: DEFAULT_AGENT_READ_PAGE_SIZE,
+      max: MAX_AGENT_READ_PAGE_SIZE,
+    },
+  );
   return withPrincipal(
     repo.db,
     principal,
@@ -1419,9 +1460,101 @@ export async function getGraphNeighborPage(
         sourceId,
         after,
         limit,
+        scope,
       });
       return neighborPageResult(query.kind, page.rows, page.nextAfter);
     },
     { accessMode: "read only" },
   );
+}
+
+// ---------------------------------------------------------------------------
+// P2.0-F2a: direct membership verification for contextual breadcrumbs
+// ---------------------------------------------------------------------------
+
+export type GraphMembershipQuery =
+  | { kind: "domain_parent"; domainId: string; parentId: string }
+  | { kind: "domain_concept"; domainId: string; conceptId: string }
+  | { kind: "concept_skill"; conceptId: string; skillId: string };
+
+/**
+ * Verifies one direct relationship of one owned source node — the exact edge
+ * a contextual breadcrumb needs — with a single indexed existence probe. The
+ * source node must exist under the caller's principal (404 otherwise, the
+ * same safe not-found as the detail read); the target id is only required to
+ * be a well-formed uuid, and a foreign or nonexistent target yields
+ * `exists: false` without ever revealing whether that id exists for another
+ * learner. No page is scanned and no other relation is read.
+ */
+export async function checkGraphMembership(
+  repo: GraphRepo,
+  principal: Principal,
+  query: GraphMembershipQuery,
+): Promise<GraphMembershipResult> {
+  const kind = query.kind satisfies GraphMembershipKind;
+  switch (query.kind) {
+    case "domain_parent": {
+      const domainId = requireUuid(query.domainId, "Domain id");
+      const parentId = requireUuid(query.parentId, "Parent domain id");
+      return withPrincipal(
+        repo.db,
+        principal,
+        async (tx) => {
+          if (!(await findDomain(tx, principal.id, domainId))) {
+            throw new ApiError(404, "NOT_FOUND", "Domain not found.");
+          }
+          const exists = await domainHasParent(
+            tx,
+            principal.id,
+            domainId,
+            parentId,
+          );
+          return graphMembershipResultSchema.parse({ kind, exists });
+        },
+        { accessMode: "read only" },
+      );
+    }
+    case "domain_concept": {
+      const domainId = requireUuid(query.domainId, "Domain id");
+      const conceptId = requireUuid(query.conceptId, "Concept id");
+      return withPrincipal(
+        repo.db,
+        principal,
+        async (tx) => {
+          if (!(await findDomain(tx, principal.id, domainId))) {
+            throw new ApiError(404, "NOT_FOUND", "Domain not found.");
+          }
+          const exists = await domainHasConcept(
+            tx,
+            principal.id,
+            domainId,
+            conceptId,
+          );
+          return graphMembershipResultSchema.parse({ kind, exists });
+        },
+        { accessMode: "read only" },
+      );
+    }
+    case "concept_skill": {
+      const conceptId = requireUuid(query.conceptId, "Concept id");
+      const skillId = requireUuid(query.skillId, "Skill id");
+      return withPrincipal(
+        repo.db,
+        principal,
+        async (tx) => {
+          if (!(await findConcept(tx, principal.id, conceptId))) {
+            throw new ApiError(404, "NOT_FOUND", "Concept not found.");
+          }
+          const exists = await conceptHasSkill(
+            tx,
+            principal.id,
+            conceptId,
+            skillId,
+          );
+          return graphMembershipResultSchema.parse({ kind, exists });
+        },
+        { accessMode: "read only" },
+      );
+    }
+  }
 }

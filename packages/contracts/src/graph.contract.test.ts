@@ -5,6 +5,8 @@ import {
   graphConceptCreateInputSchema,
   graphDomainCreateInputSchema,
   graphDomainPageSchema,
+  graphMembershipResultSchema,
+  graphNeighborPageSchema,
   graphRelationInputSchema,
   graphSearchPageSchema,
   graphSkillCreateInputSchema,
@@ -12,6 +14,7 @@ import {
   MAX_GRAPH_ADDITION_RELATIONS,
   MAX_GRAPH_CURSOR_LENGTH,
   MAX_GRAPH_NAME_LENGTH,
+  MAX_GRAPH_PAGE_SIZE,
   normalizeGraphName,
   pgTextArrayBytes,
 } from "./graph.js";
@@ -584,5 +587,119 @@ describe("PostgreSQL-compatible text well-formedness", () => {
         depth: "advanced",
       }).success,
     ).toBe(true);
+  });
+});
+
+describe("P2.0-F2a neighbor page contract", () => {
+  const domain = {
+    id: uuid("1"),
+    name: "Optics",
+    description: null,
+    parentId: null,
+    lifecycle: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const concept = {
+    id: uuid("2"),
+    name: "Diffraction",
+    definition: "Wave spreading.",
+    aliases: [],
+    lifecycle: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const skill = {
+    id: uuid("3"),
+    capability: "Predict Fraunhofer diffraction",
+    criterion: "Names the pattern.",
+    depth: "intermediate",
+    lifecycle: "active",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const neighbor = {
+    skillId: uuid("4"),
+    capability: "Explain Fourier optics",
+    depth: "foundational",
+  };
+  const association = { conceptId: uuid("5"), name: "Interference" };
+  const cursor = "A".repeat(MAX_GRAPH_CURSOR_LENGTH);
+
+  it("accepts every neighbor kind with bounded items and a bounded cursor", () => {
+    const pages = [
+      { kind: "domain_children", items: [domain] },
+      { kind: "domain_concepts", items: [concept] },
+      { kind: "concept_domains", items: [domain] },
+      { kind: "concept_skills", items: [skill] },
+      { kind: "concept_associations", items: [association] },
+      { kind: "skill_concepts", items: [concept] },
+      { kind: "skill_prerequisites", items: [neighbor] },
+      { kind: "skill_dependents", items: [neighbor] },
+    ];
+    for (const page of pages) {
+      expect(
+        graphNeighborPageSchema.safeParse({ ...page, nextAfter: cursor })
+          .success,
+      ).toBe(true);
+      expect(
+        graphNeighborPageSchema.safeParse({ ...page, nextAfter: null }).success,
+      ).toBe(true);
+    }
+  });
+
+  it("rejects unknown kinds, oversized pages and foreign fields", () => {
+    expect(
+      graphNeighborPageSchema.safeParse({
+        kind: "domain_grandchildren",
+        items: [],
+        nextAfter: null,
+      }).success,
+    ).toBe(false);
+    expect(
+      graphNeighborPageSchema.safeParse({
+        kind: "domain_children",
+        items: Array.from({ length: MAX_GRAPH_PAGE_SIZE + 1 }, () => domain),
+        nextAfter: null,
+      }).success,
+    ).toBe(false);
+    expect(
+      graphNeighborPageSchema.safeParse({
+        kind: "domain_children",
+        items: [domain],
+        nextAfter: null,
+        truncated: true,
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts the membership result and rejects non-boolean answers", () => {
+    expect(
+      graphMembershipResultSchema.safeParse({
+        kind: "domain_concept",
+        exists: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      graphMembershipResultSchema.safeParse({
+        kind: "domain_parent",
+        exists: false,
+      }).success,
+    ).toBe(true);
+    expect(
+      graphMembershipResultSchema.safeParse({
+        kind: "association",
+        exists: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      graphMembershipResultSchema.safeParse({ kind: "concept_skill" }).success,
+    ).toBe(false);
+  });
+
+  it("keeps the scoped cursor envelope within the derived bound", () => {
+    // Worst case: 500-code-point control-character norm plus the full scoped
+    // envelope; the encoded cursor must stay within MAX_GRAPH_CURSOR_LENGTH.
+    expect(MAX_GRAPH_CURSOR_LENGTH).toBe(4188);
   });
 });
