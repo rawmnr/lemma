@@ -990,8 +990,11 @@ test("short and narrow viewports retain transcript endpoints and a bounded named
   const send = page.getByTestId("turn-submit");
   await expect(send).toBeFocused();
   await expect(send).toBeInViewport();
+  const composer = page.locator(".learning-composer");
   await page.keyboard.press("End");
-  await inViewport(page, page.locator(".learning-composer"));
+  // Native keyboard scrolling can finish after the key event returns.
+  await expect(composer).toBeInViewport({ ratio: 1 });
+  await inViewport(page, composer);
   await inViewport(page, input(page));
   await inViewport(page, send);
   const layout = await input(page).evaluate((element) => ({
