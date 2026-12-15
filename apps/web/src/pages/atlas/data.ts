@@ -72,7 +72,7 @@ function useRequest() {
     [],
   );
   return async function run<T>(
-    load: () => Promise<T>,
+    load: (isCurrent: () => boolean) => Promise<T>,
     onStart: () => void,
     onSuccess: (value: T) => void,
     onFailure: (error: unknown) => void,
@@ -88,7 +88,7 @@ function useRequest() {
       scope.isLive() && request.current.sequence === sequence;
     onStart();
     try {
-      const value = await load();
+      const value = await load(isCurrent);
       if (isCurrent()) onSuccess(value);
     } catch (error) {
       if (isCurrent()) {
@@ -193,23 +193,44 @@ export function useAtlasPage<T>(
   });
   const run = useRequest();
   const refreshCtx = useContext(AtlasRefresh);
+  // Pages actually applied to the collection. Preservation may replay at
+  // most this many pages, so a shrunken or duplicate-heavy source can never
+  // drive an unbounded fetch on refresh.
+  const pagesLoaded = useRef(0);
   function read(
     after: string | null,
     replace: boolean,
     trackFlight?: () => () => void,
-    preserveCount = 0,
+    preserveBudget = 0,
+    preserveItems = 0,
   ) {
+    let replays = 0;
     void run(
-      async () => {
+      async (isCurrent) => {
         let page = await load(after);
         if (after !== null && after === page.nextAfter)
           throw new Error("Continuation did not advance");
-        if (after === null && preserveCount > 0) {
+        if (after === null && preserveBudget > 0) {
           const loaded = new Set(page.items.map(keyOf));
-          while (loaded.size < preserveCount && page.nextAfter !== null) {
+          // One traversal's cursors; a cursor seen twice means the server
+          // oscillates and the replay would never converge.
+          const requested = new Set<string | null>();
+          while (
+            replays + 1 < preserveBudget &&
+            loaded.size < preserveItems &&
+            page.nextAfter !== null &&
+            isCurrent()
+          ) {
+            if (requested.has(page.nextAfter))
+              throw new Error("Continuation cycle");
+            requested.add(page.nextAfter);
+            // The loop-top `isCurrent()` fence above re-verifies route,
+            // session and request ownership before every continuation
+            // request, so a stale replay stops without results.
             const next = await load(page.nextAfter);
-            if (next.nextAfter === page.nextAfter)
-              throw new Error("Continuation did not advance");
+            replays += 1;
+            if (next.nextAfter !== null && requested.has(next.nextAfter))
+              throw new Error("Continuation cycle");
             for (const item of next.items) {
               const key = keyOf(item);
               if (!loaded.has(key)) loaded.add(key);
@@ -229,7 +250,9 @@ export function useAtlasPage<T>(
           continuing: after !== null,
           error: undefined,
         })),
-      ({ items, nextAfter }) =>
+      ({ items, nextAfter }) => {
+        pagesLoaded.current =
+          after === null ? 1 + replays : pagesLoaded.current + 1;
         setState((old) => {
           const combined = after !== null ? (old.items?.slice() ?? []) : [];
           const seen = new Set(combined.map(keyOf));
@@ -248,7 +271,8 @@ export function useAtlasPage<T>(
             failedContinuation: false,
             generation: old.generation + (after === null ? 1 : 0),
           };
-        }),
+        });
+      },
       (error) =>
         setState((old) => ({
           ...old,
@@ -267,6 +291,8 @@ export function useAtlasPage<T>(
       null,
       true,
       refreshCtx?.track,
+      // Preserve by *page count*: replay at most the pages already loaded.
+      refreshCtx?.preservePages ? pagesLoaded.current : 0,
       refreshCtx?.preservePages ? (state.items?.length ?? 0) : 0,
     ),
   );

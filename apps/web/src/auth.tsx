@@ -59,6 +59,13 @@ function writeLocalLogout(value: boolean): void {
   else window.localStorage.removeItem(LOCAL_LOGOUT_KEY);
 }
 
+type SessionVerification =
+  | { kind: "confirmed"; me: Me }
+  | { kind: "revoked" }
+  | { kind: "inconclusive" };
+
+const ME_VERIFY_TIMEOUT_MS = 10_000;
+
 interface AuthContextValue {
   me: Me | null;
   loading: boolean;
@@ -73,7 +80,7 @@ interface AuthContextValue {
   isCurrentSession: (epoch: number) => boolean;
   verifyingIdentity: boolean;
   canMutateSession: (epoch: number) => boolean;
-  verifySession: () => Promise<Me | null>;
+  verifySession: () => Promise<SessionVerification>;
   revalidateLostSession: () => void;
   /** Sign in via Better Auth email provider, then load the profile. */
   signIn: (email: string, password: string) => Promise<void>;
@@ -115,29 +122,53 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [isCurrentSession],
   );
   const meRef = useRef<Me | null>(null);
-  // Sign-out advances the sequence so an in-flight response cannot restore
-  // the session after logout.
   const loadSeq = useRef(0);
-  const loadMeFlight = useRef<Promise<Me | null> | null>(null);
+  const identityGeneration = useRef(0);
+  const verificationGeneration = useRef(0);
+  const loadMeFlight = useRef<{
+    generation: number;
+    promise: Promise<SessionVerification>;
+  } | null>(null);
+  const advanceIdentityGeneration = useCallback(() => {
+    identityGeneration.current += 1;
+    loadSeq.current += 1;
+    verificationGeneration.current += 1;
+    loadMeFlight.current = null;
+  }, []);
   useEffect(() => {
     meRef.current = me;
   }, [me]);
 
-  const loadMe = useCallback((): Promise<Me | null> => {
-    if (endingSession.current) return Promise.resolve(meRef.current);
-    if (loadMeFlight.current) return loadMeFlight.current;
-    const request = (async (): Promise<Me | null> => {
-      const seq = ++loadSeq.current;
-      const stale = () => seq !== loadSeq.current;
+  const loadMe = useCallback((): Promise<SessionVerification> => {
+    if (endingSession.current) return Promise.resolve({ kind: "inconclusive" });
+    const generation = identityGeneration.current;
+    if (loadMeFlight.current?.generation === generation)
+      return loadMeFlight.current.promise;
+
+    const seq = ++loadSeq.current;
+    const stale = () =>
+      generation !== identityGeneration.current || seq !== loadSeq.current;
+    const controller = new AbortController();
+    const timeout = window.setTimeout(
+      () => controller.abort(),
+      ME_VERIFY_TIMEOUT_MS,
+    );
+    const request = (async (): Promise<SessionVerification> => {
       try {
-        const profile = await meApi.get();
-        if (stale()) return meRef.current;
+        const profile = await meApi.get(controller.signal);
+        window.clearTimeout(timeout);
+        if (stale()) return { kind: "inconclusive" };
+        if (controller.signal.aborted) {
+          ++loadSeq.current;
+          setSessionError("Could not verify your session.");
+          return { kind: "inconclusive" };
+        }
         if (readLocalLogout()) {
           // Explicit local logout persists until a voluntary sign-in, even if
           // the server cookie is still valid.
           setMe(null);
           finishVerification();
-          return null;
+          return { kind: "revoked" };
         }
         // Compare the persisted identity before replacing it: switching
         // accounts must drop the previous account's private cache first.
@@ -147,17 +178,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setMe(null);
           await clearOfflineData();
           sendLogout(persisted.id); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
-          if (stale()) return meRef.current;
+          if (stale()) return { kind: "inconclusive" };
         }
         setMe(profile);
         setOffline(false);
         setSessionError("");
         writeLastAccount(profile);
         finishVerification();
-        return profile;
+        return { kind: "confirmed", me: profile };
       } catch (err) {
+        if (stale()) return { kind: "inconclusive" };
+        if (controller.signal.aborted) {
+          // A timed-out request is no longer allowed to acknowledge identity,
+          // even if its adapter settles after the deadline.
+          ++loadSeq.current;
+          setSessionError("Could not verify your session.");
+          return { kind: "inconclusive" };
+        }
         if (err instanceof ApiError && err.status === 401) {
-          if (stale()) return meRef.current;
           // Revoked session: revalidation failed, drop private cached content
           // and the persisted identity so it cannot be restored offline.
           const revokedAccountId =
@@ -166,18 +204,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setMe(null);
           await clearOfflineData();
           sendLogout(revokedAccountId);
-          if (stale()) return meRef.current;
+          if (stale()) return { kind: "inconclusive" };
           writeLastAccount(null);
           setMe(null);
           setSessionError("");
           finishVerification();
-          return null;
+          return { kind: "revoked" };
         }
         if (err instanceof ApiError && err.status === 0) {
-          if (stale()) return meRef.current;
           if (identityUnresolved.current) {
             setSessionError("Could not verify your session.");
-            return meRef.current;
+            return { kind: "inconclusive" };
           }
           // Network unreachable: restore the last authenticated account so
           // downloaded lessons remain readable offline — unless the user
@@ -186,38 +223,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (readLocalLogout()) {
             setMe(null);
             setSessionError("");
-            return null;
+            return { kind: "revoked" };
           }
           const last = readLastAccount();
           if (last) {
             setMe(last);
             setOffline(true);
             setSessionError("");
-            return last;
+            return { kind: "inconclusive" };
           }
           setMe(null);
           setSessionError("");
-          return null;
+          return { kind: "inconclusive" };
         }
-        if (!stale()) {
-          setSessionError(
-            err instanceof Error
-              ? `Session check failed: ${err.message}`
-              : "Session check failed.",
-          );
-        }
-        // Transient error (e.g. a proxy error page): keep the current session
-        // state; the next reconnect/resume revalidates again.
-        return meRef.current;
+        setSessionError(
+          err instanceof Error
+            ? `Session check failed: ${err.message}`
+            : "Session check failed.",
+        );
+        // A transient error retains the current profile but never confirms it.
+        return { kind: "inconclusive" };
+      } finally {
+        window.clearTimeout(timeout);
       }
     })();
-    loadMeFlight.current = request;
+    loadMeFlight.current = { generation, promise: request };
     void request.then(
       () => {
-        if (loadMeFlight.current === request) loadMeFlight.current = null;
+        if (loadMeFlight.current?.promise === request)
+          loadMeFlight.current = null;
       },
       () => {
-        if (loadMeFlight.current === request) loadMeFlight.current = null;
+        if (loadMeFlight.current?.promise === request)
+          loadMeFlight.current = null;
       },
     );
     return request;
@@ -225,13 +263,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const revalidateLostSession = useCallback(() => {
     if (endingSession.current || identityUnresolved.current) return;
+    advanceIdentityGeneration();
     // An operation's 401 does not identify which account /api/me will report.
     // Pause dispatch synchronously without discarding in-memory recovery data.
     identityUnresolved.current = true;
     verificationPending.current = true;
     setVerifyingIdentity(true);
     void loadMe();
-  }, [loadMe]);
+  }, [advanceIdentityGeneration, loadMe]);
 
   useEffect(() => {
     let cancelled = false;
@@ -253,16 +292,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [loadMe]);
 
-  const verifySession = useCallback(() => {
-    if (!navigator.onLine) return Promise.resolve(null);
+  const verifySession = useCallback((): Promise<SessionVerification> => {
+    if (!navigator.onLine) return Promise.resolve({ kind: "inconclusive" });
+    const generation = ++verificationGeneration.current;
     verificationPending.current = true;
     setVerifyingIdentity(true);
-    return loadMe().finally(() => {
-      if (!identityUnresolved.current) {
-        verificationPending.current = false;
-        setVerifyingIdentity(false);
-      }
-    });
+    return loadMe()
+      .then((result): SessionVerification =>
+        generation === verificationGeneration.current
+          ? result
+          : { kind: "inconclusive" },
+      )
+      .finally(() => {
+        if (
+          generation === verificationGeneration.current &&
+          !identityUnresolved.current
+        ) {
+          verificationPending.current = false;
+          setVerifyingIdentity(false);
+        }
+      });
   }, [loadMe]);
 
   // Revalidate the session on reconnect and on resume: while offline the
@@ -294,19 +343,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signIn = useCallback(
     async (email: string, password: string) => {
       await authApi.signInEmail(email, password);
+      advanceIdentityGeneration();
       // Voluntary sign-in lifts an explicit local logout.
       writeLocalLogout(false);
-      await loadMe();
+      const result = await verifySession();
+      if (result.kind !== "confirmed")
+        throw new Error("Could not verify your session.");
       navigate("/");
     },
-    [loadMe],
+    [advanceIdentityGeneration, verifySession],
   );
 
   const signOut = useCallback(async () => {
     if (endingSession.current) return;
     endingSession.current = true;
-    ++loadSeq.current;
-    loadMeFlight.current = null;
+    advanceIdentityGeneration();
     invalidateSession();
     finishVerification();
     setLoading(true);
@@ -346,7 +397,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       endingSession.current = false;
       setLoading(false);
     }
-  }, [finishVerification, invalidateSession]);
+  }, [advanceIdentityGeneration, finishVerification, invalidateSession]);
 
   const value = useMemo(
     () => ({

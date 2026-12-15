@@ -151,6 +151,7 @@ const mockState = vi.hoisted(() => ({
         nextAfter: string | null;
       }>),
   verifyingIdentity: false,
+  verificationResult: null as null | { kind: string },
 }));
 
 vi.mock("./api", async (importOriginal) => {
@@ -220,12 +221,8 @@ vi.mock("./auth", () => ({
     isCurrentSession: () => true,
     canMutateSession: () => true,
     revalidateLostSession: () => {},
-    verifySession: async () => ({
-      id: "owner-1",
-      name: "Owner",
-      email: "owner@example.com",
-      role: "learner",
-    }),
+    verifySession: async () =>
+      mockState.verificationResult ?? { kind: "confirmed" },
     verifyingIdentity: mockState.verifyingIdentity,
   }),
 }));
@@ -244,6 +241,11 @@ beforeEach(() => {
   root = createRoot(container);
   mockState.calls = [];
   mockState.verifyingIdentity = false;
+  mockState.verificationResult = null;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
   const parentName = "Parent Domain";
   const conceptName = "Target Concept";
   const childDomain = makeDomain(DOMAIN_CHILD, "Child Domain", DOMAIN_PARENT);
@@ -784,5 +786,18 @@ describe("P2.0-F2b R10–R12 Atlas navigation and refresh", () => {
       "search:domain:season",
       "search:skill:season",
     ]);
+  });
+
+  it("does not dispatch private Atlas refreshes when identity verification is inconclusive", async () => {
+    await mountAt("#/atlas");
+    mockState.calls = [];
+    mockState.verificationResult = { kind: "inconclusive" };
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+
+    expect(mockState.calls).toEqual([]);
   });
 });

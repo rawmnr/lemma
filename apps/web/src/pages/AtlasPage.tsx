@@ -358,8 +358,9 @@ function AtlasVisit({
     revalidating.current = true;
     const visit = getRouteVisit();
     try {
-      await verifySession();
+      const verification = await verifySession();
       if (
+        verification.kind !== "confirmed" ||
         !mounted.current ||
         getRouteVisit() !== visit ||
         !isCurrentSession(sessionEpoch) ||

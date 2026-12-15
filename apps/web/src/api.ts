@@ -162,7 +162,8 @@ export const authApi = {
 };
 
 export const meApi = {
-  get: () => request<Me>("/api/me"),
+  get: (signal?: AbortSignal) =>
+    request<Me>("/api/me", { signal: signal ?? null }),
 };
 
 export type RunType = RunSummary["runType"];
