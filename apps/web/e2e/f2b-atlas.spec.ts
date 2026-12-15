@@ -1087,8 +1087,8 @@ test("one Refresh page restarts the page; failed sections retry only themselves"
   await expect(prereqs()).toHaveLength(2);
   expect(related()).toHaveLength(1);
   await button(page, "Refresh page").click();
-  await expect(prereqs()).toHaveLength(3);
-  expect(related()).toHaveLength(2);
+  await expect.poll(prereqs).toHaveLength(3);
+  await expect.poll(related).toHaveLength(2);
   await expect(lookup(page, /^余白/)).toBeVisible();
 });
 

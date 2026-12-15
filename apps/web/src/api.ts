@@ -162,15 +162,23 @@ export const authApi = {
 };
 
 export const meApi = {
-  get: () => request<Me>("/api/me"),
+  get: (signal?: AbortSignal) =>
+    request<Me>("/api/me", { signal: signal ?? null }),
 };
 
 export type RunType = RunSummary["runType"];
 
 export const runsApi = {
-  list: (opts?: { type?: RunType }) => {
-    const query = opts?.type ? `?type=${encodeURIComponent(opts.type)}` : "";
-    return request<RunSummary[]>(`/api/runs${query}`);
+  list: (
+    opts?: { type?: RunType; status?: RunStatus },
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams();
+    if (opts?.type) query.set("type", opts.type);
+    if (opts?.status) query.set("status", opts.status);
+    return request<RunSummary[]>(`/api/runs${query.size ? `?${query}` : ""}`, {
+      signal: signal ?? null,
+    });
   },
   submit: (idempotencyKey: string) =>
     request<RunSummary>("/api/runs", {
@@ -182,7 +190,8 @@ export const runsApi = {
       method: "POST",
       body: JSON.stringify({ idempotencyKey, prompt }),
     }),
-  detail: (id: string) => request<RunDetail>(`/api/runs/${id}`),
+  detail: (id: string, signal?: AbortSignal) =>
+    request<RunDetail>(`/api/runs/${id}`, { signal: signal ?? null }),
   cancel: (id: string) =>
     request<RunDetail>(`/api/runs/${id}/cancel`, { method: "POST" }),
   /** P2.0-D4: explicit bounded, idempotent retry of a failed reflection run. */

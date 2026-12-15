@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * P2.0-F2b R10–R12 integrated Atlas regressions (real AtlasPage, Details,
+ * P2.0-F2b R10–R12 and PR #50 R6 integrated Atlas regressions (real AtlasPage, Details,
  * breadcrumbs, data hooks, UI controls, and router in jsdom):
  *
  *  - R10: coordinated Refresh page revalidates contextual memberships and
@@ -17,7 +17,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
-import { act } from "react";
+import { act, useState, type ReactNode } from "react";
 import type {
   GraphConcept,
   GraphDomain,
@@ -135,7 +135,11 @@ const mockState = vi.hoisted(() => ({
       }>),
   neighbors: null as
     | null
-    | ((kind: GraphNeighborKind, id: string) => Promise<GraphNeighborPage>),
+    | ((
+        kind: GraphNeighborKind,
+        id: string,
+        after: string | null,
+      ) => Promise<GraphNeighborPage>),
   membership: null as
     null | ((q: MembershipQuery) => Promise<{ kind: string; exists: boolean }>),
   masteryGet: null as null | ((id: string) => Promise<MasteryProjection>),
@@ -151,12 +155,16 @@ const mockState = vi.hoisted(() => ({
         nextAfter: string | null;
       }>),
   verifyingIdentity: false,
+  identityConfirmed: true,
+  verificationResult: null as null | { kind: string },
+  notifyAuth: null as null | (() => void),
 }));
 
 vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
   return {
     ...actual,
+    runsApi: { ...actual.runsApi, list: async () => [] },
     graphApi: {
       listDomains: () => {
         mockState.calls.push("listDomains");
@@ -178,9 +186,13 @@ vi.mock("./api", async (importOriginal) => {
         mockState.calls.push(`search:${kind}:${q}`);
         return mockState.search!(kind, q);
       },
-      neighbors: (kind: GraphNeighborKind, id: string) => {
+      neighbors: (
+        kind: GraphNeighborKind,
+        id: string,
+        page: { after: string | null },
+      ) => {
         mockState.calls.push(`neighbors:${kind}:${id}`);
-        return mockState.neighbors!(kind, id);
+        return mockState.neighbors!(kind, id, page.after);
       },
       membership: (q: MembershipQuery) => {
         mockState.calls.push(`membership:${q.kind}`);
@@ -217,9 +229,19 @@ vi.mock("./auth", () => ({
     },
     sessionEpoch: 1,
     isCurrentSession: () => true,
-    canMutateSession: () => true,
-    revalidateLostSession: () => {},
+    canMutateSession: () => mockState.identityConfirmed,
+    revalidateLostSession: () => {
+      mockState.identityConfirmed = false;
+      mockState.verifyingIdentity = true;
+      mockState.notifyAuth?.();
+    },
+    verifySession: async () => {
+      const result = mockState.verificationResult ?? { kind: "confirmed" };
+      mockState.identityConfirmed = result.kind === "confirmed";
+      return result;
+    },
     verifyingIdentity: mockState.verifyingIdentity,
+    identityConfirmed: mockState.identityConfirmed,
   }),
 }));
 
@@ -231,12 +253,25 @@ import { getRouteVisit, replaceRoute } from "./router";
 let container: HTMLDivElement;
 let root: Root;
 
+function AuthRerenderHarness({ children }: { children: () => ReactNode }) {
+  const [, rerender] = useState(0);
+  mockState.notifyAuth = () => rerender((value) => value + 1);
+  return children();
+}
+
 beforeEach(() => {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   mockState.calls = [];
   mockState.verifyingIdentity = false;
+  mockState.identityConfirmed = true;
+  mockState.verificationResult = null;
+  mockState.notifyAuth = null;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
   const parentName = "Parent Domain";
   const conceptName = "Target Concept";
   const childDomain = makeDomain(DOMAIN_CHILD, "Child Domain", DOMAIN_PARENT);
@@ -308,9 +343,13 @@ async function mountAt(hash: string) {
     window.location.hash = hash;
     window.dispatchEvent(new HashChangeEvent("hashchange"));
     root.render(
-      <AtlasCorrectionSession>
-        <AtlasPage />
-      </AtlasCorrectionSession>,
+      <AuthRerenderHarness>
+        {() => (
+          <AtlasCorrectionSession>
+            <AtlasPage />
+          </AtlasCorrectionSession>
+        )}
+      </AuthRerenderHarness>,
     );
   });
   await act(async () => {});
@@ -722,6 +761,98 @@ describe("P2.0-F2b R10–R12 Atlas navigation and refresh", () => {
     expect(refreshButton().getAttribute("aria-disabled")).toBe("false");
   });
 
+  it("R6: retries discarded mastery batches after same-owner verification", async () => {
+    const skills = Array.from({ length: 21 }, (_, index) =>
+      makeSkill(
+        `30000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+        `Skill ${index + 1}`,
+        `Criterion ${index + 1}.`,
+        "foundational",
+      ),
+    );
+    mockState.neighbors = async (kind, _id, after) => {
+      if (kind === "concept_skills") {
+        const first = after === null;
+        return {
+          kind,
+          items: first ? skills.slice(0, 20) : skills.slice(20),
+          nextAfter: first ? "skills-next" : null,
+        } as GraphNeighborPage;
+      }
+      return { kind, items: [], nextAfter: null } as GraphNeighborPage;
+    };
+
+    const batchIds: string[][] = [];
+    const batches: ReturnType<
+      typeof deferred<{
+        entries: { mastery: MasteryProjection }[];
+      }>
+    >[] = [];
+    mockState.masteryBatch = (ids) => {
+      batchIds.push([...ids]);
+      const gate = deferred<{ entries: { mastery: MasteryProjection }[] }>();
+      batches.push(gate);
+      return gate.promise;
+    };
+
+    await mountAt(`#/atlas/concepts/${CONCEPT_ID}`);
+    expect(batchIds).toHaveLength(1);
+    expect(batchIds[0]).toHaveLength(20);
+
+    const loadMore = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Load more skills",
+    )!;
+    await act(async () => loadMore.click());
+    expect(batchIds).toHaveLength(2);
+    expect(batchIds[1]).toEqual([skills[20]!.id]);
+
+    await act(async () => {
+      batches[0]!.reject(new ApiError(401, "Unauthorized"));
+      await Promise.resolve();
+    });
+    expect(mockState.verifyingIdentity).toBe(true);
+
+    // Batch B settles during /api/me verification and must not be applied.
+    await act(async () => {
+      batches[1]!.resolve({
+        entries: [{ mastery: makeProjection(skills[20]!.id) }],
+      });
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelectorAll('[data-testid="mastery-state"]'),
+    ).toHaveLength(0);
+
+    // /api/me confirms the same owner without changing sessionEpoch.
+    await act(async () => {
+      mockState.identityConfirmed = true;
+      mockState.verifyingIdentity = false;
+      mockState.notifyAuth?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(batchIds.map((ids) => ids.length)).toEqual([20, 1, 20, 1]);
+    expect(batchIds[2]).toHaveLength(20);
+    expect(batchIds[3]).toEqual([skills[20]!.id]);
+
+    await act(async () => {
+      batches[2]!.resolve({
+        entries: batchIds[2]!.map((skillId) => ({
+          mastery: makeProjection(skillId),
+        })),
+      });
+      batches[3]!.resolve({
+        entries: [{ mastery: makeProjection(skills[20]!.id) }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelectorAll('[data-testid="mastery-state"]'),
+    ).toHaveLength(21);
+    expect(container.textContent).not.toContain("Loading mastery…");
+  });
+
   it("R12: skill search results display both depth and concise criterion without extra reads", async () => {
     mockState.search = async (kind) => {
       if (kind === "skill") {
@@ -777,5 +908,39 @@ describe("P2.0-F2b R10–R12 Atlas navigation and refresh", () => {
       "search:domain:season",
       "search:skill:season",
     ]);
+  });
+
+  it("manual refresh explicitly verifies identity before private Atlas reads", async () => {
+    await mountAt("#/atlas");
+    mockState.calls = [];
+    mockState.verificationResult = { kind: "inconclusive" };
+
+    await act(async () => {
+      refreshButton().click();
+      await Promise.resolve();
+    });
+    expect(mockState.calls).toEqual([]);
+    expect(mockState.identityConfirmed).toBe(false);
+
+    mockState.verificationResult = { kind: "confirmed" };
+    await act(async () => {
+      refreshButton().click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockState.calls).toContain("listDomains");
+  });
+
+  it("does not dispatch private Atlas refreshes when identity verification is inconclusive", async () => {
+    await mountAt("#/atlas");
+    mockState.calls = [];
+    mockState.verificationResult = { kind: "inconclusive" };
+
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+
+    expect(mockState.calls).toEqual([]);
   });
 });

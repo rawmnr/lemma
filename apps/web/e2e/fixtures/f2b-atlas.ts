@@ -427,6 +427,7 @@ export async function installAtlasApi(
       return ok({ success: true });
     }
     if (api.revoked) return rejected(401, "UNAUTHENTICATED");
+    if (path === "/api/runs") return ok([]);
     if (api.owner !== "sam")
       return path === "/api/graph/domains"
         ? ok({ domains: [other], nextAfter: null })

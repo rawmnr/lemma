@@ -42,7 +42,7 @@ function VisibleSkills({
   limited: boolean;
 }) {
   const scope = useAtlasScope();
-  const { verifyingIdentity } = useAuth();
+  const { identityConfirmed, verifyingIdentity } = useAuth();
   const refreshCtx = useContext(AtlasRefresh);
   const flights = useRef(new Map<string, symbol>());
   const initialFlight = useRef<(() => void) | null>(null);
@@ -75,11 +75,18 @@ function VisibleSkills({
     });
     function apply(batch: string[], projections: Map<string, Estimate>) {
       const current = batch.every((id) => flights.current.get(id) === token);
+      const live = scope.isLive();
       if (trackInitial && current) {
         initialFlight.current?.();
         initialFlight.current = null;
+        if (!live) initialTracked.current = false;
       }
-      if (!scope.isLive() || !current) return;
+      if (!live || !current) {
+        if (current) {
+          for (const id of batch) flights.current.delete(id);
+        }
+        return;
+      }
       for (const id of batch) flights.current.delete(id);
       setEstimates((old) => {
         const next = new Map(old);
@@ -119,8 +126,8 @@ function VisibleSkills({
     ),
   );
   useEffect(() => {
-    if (!verifyingIdentity) loadNew();
-  }, [skills, verifyingIdentity]);
+    if (identityConfirmed && !verifyingIdentity) loadNew();
+  }, [skills, identityConfirmed, verifyingIdentity]);
 
   const groups: Record<GraphSkill["depth"], GraphSkill[]> = {
     foundational: [],

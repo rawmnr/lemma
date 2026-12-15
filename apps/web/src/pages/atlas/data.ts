@@ -17,7 +17,8 @@ export const ATLAS_PAGE_SIZE = 20;
 export const AtlasRefresh = createContext<{
   generation: number;
   pending: boolean;
-  refresh: () => void;
+  preservePages: boolean;
+  refresh: (preservePages?: boolean) => void;
   track?: () => () => void;
 } | null>(null);
 
@@ -40,10 +41,11 @@ export function useAtlasScope() {
     mounted.current &&
     getRouteVisit() === visit &&
     isCurrentSession(sessionEpoch) &&
+    canMutateSession(sessionEpoch) &&
     navigator.onLine;
   return {
     isLive,
-    canStart: () => isLive() && canMutateSession(sessionEpoch),
+    canStart: isLive,
     onError: (error: unknown) => {
       if (error instanceof ApiError && error.status === 401)
         revalidateLostSession();
@@ -71,7 +73,7 @@ function useRequest() {
     [],
   );
   return async function run<T>(
-    load: () => Promise<T>,
+    load: (isCurrent: () => boolean) => Promise<T>,
     onStart: () => void,
     onSuccess: (value: T) => void,
     onFailure: (error: unknown) => void,
@@ -87,7 +89,7 @@ function useRequest() {
       scope.isLive() && request.current.sequence === sequence;
     onStart();
     try {
-      const value = await load();
+      const value = await load(isCurrent);
       if (isCurrent()) onSuccess(value);
     } catch (error) {
       if (isCurrent()) {
@@ -110,18 +112,29 @@ function denied(error: unknown) {
   );
 }
 
-function usePageRead(read: () => void, coordinated = true) {
+function usePageRead(
+  read: (preservePages: boolean) => void,
+  coordinated = true,
+) {
   const run = useEffectEvent(read);
-  const { verifyingIdentity } = useAuth();
+  const { verifyingIdentity, identityConfirmed } = useAuth();
   const refresh = useContext(AtlasRefresh);
   const generation = coordinated ? (refresh?.generation ?? 0) : 0;
   const last = useRef<number | undefined>(undefined);
+  const recovering = useRef(false);
   useEffect(() => {
-    if (!verifyingIdentity && last.current !== generation) {
-      last.current = generation;
-      run();
+    if (!identityConfirmed || verifyingIdentity) {
+      last.current = undefined;
+      recovering.current = true;
+      return;
     }
-  }, [generation, verifyingIdentity]);
+    if (last.current !== generation) {
+      last.current = generation;
+      const preservePages = recovering.current;
+      recovering.current = false;
+      run(preservePages);
+    }
+  }, [generation, identityConfirmed, verifyingIdentity]);
   useEffect(
     () => () => {
       last.current = undefined;
@@ -192,16 +205,54 @@ export function useAtlasPage<T>(
   });
   const run = useRequest();
   const refreshCtx = useContext(AtlasRefresh);
+  // Pages actually applied to the collection. Preservation may replay at
+  // most this many pages, so a shrunken or duplicate-heavy source can never
+  // drive an unbounded fetch on refresh.
+  const pagesLoaded = useRef(0);
   function read(
     after: string | null,
     replace: boolean,
     trackFlight?: () => () => void,
+    preserveBudget = 0,
+    preserveItems = 0,
   ) {
+    let replays = 0;
     void run(
-      async () => {
-        const page = await load(after);
+      async (isCurrent) => {
+        let page = await load(after);
         if (after !== null && after === page.nextAfter)
           throw new Error("Continuation did not advance");
+        if (after === null && preserveBudget > 0) {
+          const loaded = new Set(page.items.map(keyOf));
+          // One traversal's cursors; a cursor seen twice means the server
+          // oscillates and the replay would never converge.
+          const requested = new Set<string | null>();
+          while (
+            replays + 1 < preserveBudget &&
+            loaded.size < preserveItems &&
+            page.nextAfter !== null &&
+            isCurrent()
+          ) {
+            if (requested.has(page.nextAfter))
+              throw new Error("Continuation cycle");
+            requested.add(page.nextAfter);
+            // The loop-top `isCurrent()` fence above re-verifies route,
+            // session and request ownership before every continuation
+            // request, so a stale replay stops without results.
+            const next = await load(page.nextAfter);
+            replays += 1;
+            if (next.nextAfter !== null && requested.has(next.nextAfter))
+              throw new Error("Continuation cycle");
+            for (const item of next.items) {
+              const key = keyOf(item);
+              if (!loaded.has(key)) loaded.add(key);
+            }
+            page = {
+              items: [...page.items, ...next.items],
+              nextAfter: next.nextAfter,
+            };
+          }
+        }
         return page;
       },
       () =>
@@ -211,7 +262,9 @@ export function useAtlasPage<T>(
           continuing: after !== null,
           error: undefined,
         })),
-      ({ items, nextAfter }) =>
+      ({ items, nextAfter }) => {
+        pagesLoaded.current =
+          after === null ? 1 + replays : pagesLoaded.current + 1;
         setState((old) => {
           const combined = after !== null ? (old.items?.slice() ?? []) : [];
           const seen = new Set(combined.map(keyOf));
@@ -230,7 +283,8 @@ export function useAtlasPage<T>(
             failedContinuation: false,
             generation: old.generation + (after === null ? 1 : 0),
           };
-        }),
+        });
+      },
       (error) =>
         setState((old) => ({
           ...old,
@@ -244,7 +298,17 @@ export function useAtlasPage<T>(
       trackFlight,
     );
   }
-  usePageRead(() => read(null, true, refreshCtx?.track));
+  usePageRead((recovering) => {
+    const preservePages = recovering || Boolean(refreshCtx?.preservePages);
+    read(
+      null,
+      true,
+      refreshCtx?.track,
+      // Preserve by *page count*: replay at most the pages already loaded.
+      preservePages ? pagesLoaded.current : 0,
+      preservePages ? (state.items?.length ?? 0) : 0,
+    );
+  });
   return {
     ...state,
     more: () => {

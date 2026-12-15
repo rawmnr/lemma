@@ -96,6 +96,7 @@ const authState = vi.hoisted(() => ({
     role: "learner",
   },
   sessionEpoch: 0,
+  identityConfirmed: true,
 }));
 
 vi.mock("./api", async (importOriginal) => ({

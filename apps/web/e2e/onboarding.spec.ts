@@ -582,6 +582,9 @@ test("atlas: inspect domain, skill mastery and provenance; record a declared cor
       },
     });
   });
+  context.route(/\/api\/runs(?:\?.*)?$/, (route) =>
+    route.fulfill({ json: [] }),
+  );
 
   await page.goto("/#/atlas");
   await expect(page.getByTestId("atlas-domains")).toContainText(
