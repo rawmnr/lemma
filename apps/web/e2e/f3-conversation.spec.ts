@@ -175,7 +175,9 @@ for (const [profile, viewport, action] of [
 
     await input(page).fill(MOZART);
     await button(page, "Send").click();
-    await expect(page.getByText(MOZART, { exact: true })).toBeVisible();
+    await expect(
+      page.getByTestId("conversation-turns").getByTestId("turn-question"),
+    ).toHaveText(MOZART);
     expect(fixture.posts).toEqual([
       { path: CREATE, body: null },
       {
