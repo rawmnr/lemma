@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 //
-// R1 regressions for the coordinated Atlas refresh preservation path
-// (`useAtlasPage` + `AtlasRefresh`): the replay loop must be bounded by the
-// number of pages already loaded, every continuation request must verify the
-// originating route/session/request still owns the operation, and cursor
-// cycles must terminate without applying results.
-import { act } from "react";
+// R1 and R6 regressions for coordinated Atlas reads: preservation replay is
+// bounded and fenced, and reads discarded during identity verification resume
+// at the same generation only after identity is confirmed.
+import { act, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AtlasRefresh, useAtlasPage, type PagedCollection } from "./data";
+import { ApiError } from "../../api";
+import {
+  AtlasRefresh,
+  useAtlasPage,
+  useAtlasRead,
+  type PagedCollection,
+} from "./data";
 
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
 
@@ -16,6 +20,7 @@ const authState = vi.hoisted(() => ({
   epoch: 0,
   verifyingIdentity: false,
   identityConfirmed: true,
+  notify: null as null | (() => void),
 }));
 
 vi.mock("../../auth", () => ({
@@ -27,7 +32,11 @@ vi.mock("../../auth", () => ({
       epoch === authState.epoch &&
       authState.identityConfirmed &&
       !authState.verifyingIdentity,
-    revalidateLostSession: () => {},
+    revalidateLostSession: () => {
+      authState.identityConfirmed = false;
+      authState.verifyingIdentity = true;
+      authState.notify?.();
+    },
   }),
 }));
 
@@ -56,7 +65,25 @@ let root: Root;
 let load: Load;
 let afterCalls: (string | null)[] = [];
 let deferreds: Deferred<Page>[] = [];
+let detailLoad: () => Promise<string>;
+let detailCalls: Deferred<string>[] = [];
 let pageRef: { current: PagedCollection<Item> | null } = { current: null };
+
+function RecoveryProbe() {
+  const detail = useAtlasRead(detailLoad);
+  const page = useAtlasPage(load, (item: Item) => item.id);
+  return (
+    <div>
+      <output data-testid="detail">
+        {detail.value ?? (detail.pending ? "loading" : "failed")}
+      </output>
+      <output data-testid="page">
+        {page.items?.map(({ id }) => id).join(",") ??
+          (page.pending ? "loading" : "failed")}
+      </output>
+    </div>
+  );
+}
 
 function Probe() {
   const page = useAtlasPage(load, (item: Item) => item.id);
@@ -67,10 +94,14 @@ function Probe() {
 function Harness({
   generation,
   preserve,
+  children = <Probe />,
 }: {
   generation: number;
   preserve: boolean;
+  children?: ReactNode;
 }) {
+  const [, rerender] = useState(0);
+  authState.notify = () => rerender((value) => value + 1);
   return (
     <AtlasRefresh
       value={{
@@ -80,7 +111,7 @@ function Harness({
         refresh: () => {},
       }}
     >
-      <Probe />
+      {children}
     </AtlasRefresh>
   );
 }
@@ -97,9 +128,17 @@ async function flush() {
   });
 }
 
-async function render(generation: number, preserve: boolean) {
+async function render(
+  generation: number,
+  preserve: boolean,
+  children: ReactNode = <Probe />,
+) {
   await act(async () => {
-    root.render(<Harness generation={generation} preserve={preserve} />);
+    root.render(
+      <Harness generation={generation} preserve={preserve}>
+        {children}
+      </Harness>,
+    );
   });
   await flush();
 }
@@ -140,9 +179,16 @@ beforeEach(() => {
   authState.epoch = 0;
   authState.verifyingIdentity = false;
   authState.identityConfirmed = true;
+  authState.notify = null;
   window.location.hash = "#/atlas";
   afterCalls = [];
   deferreds = [];
+  detailCalls = [];
+  detailLoad = vi.fn(() => {
+    const handle = deferred<string>();
+    detailCalls.push(handle);
+    return handle.promise;
+  });
   load = vi.fn(async (after: string | null): Promise<Page> => {
     afterCalls.push(after);
     const handle = deferred<Page>();
@@ -158,6 +204,45 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+});
+
+describe("Atlas identity recovery (R6)", () => {
+  it("restarts discarded reads after same-owner verification at the same generation", async () => {
+    await render(0, false, <RecoveryProbe />);
+    expect(detailCalls).toHaveLength(1);
+    expect(afterCalls).toEqual([null]);
+
+    await act(async () => {
+      detailCalls[0]!.reject(new ApiError(401, "Unauthorized"));
+      await Promise.resolve();
+    });
+    expect(authState.verifyingIdentity).toBe(true);
+
+    // This response must be discarded while /api/me is still held.
+    await resolveCall(0, page(["stale"], null));
+    expect(container.textContent).toContain("loading");
+    expect(container.textContent).not.toContain("stale");
+
+    // Same owner, same session epoch and same Atlas generation.
+    await act(async () => {
+      authState.identityConfirmed = true;
+      authState.verifyingIdentity = false;
+      authState.notify?.();
+      await Promise.resolve();
+    });
+    expect(detailCalls).toHaveLength(2);
+    expect(afterCalls).toEqual([null, null]);
+
+    await act(async () => {
+      detailCalls[1]!.resolve("fresh-detail");
+      deferreds[1]!.resolve(page(["fresh-page"], null));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("fresh-detail");
+    expect(container.textContent).toContain("fresh-page");
+    expect(container.textContent).not.toContain("stale");
+  });
 });
 
 describe("Atlas preservation replay (R1)", () => {

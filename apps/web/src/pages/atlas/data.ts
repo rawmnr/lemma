@@ -112,20 +112,27 @@ function denied(error: unknown) {
   );
 }
 
-function usePageRead(read: () => void, coordinated = true) {
+function usePageRead(
+  read: (preservePages: boolean) => void,
+  coordinated = true,
+) {
   const run = useEffectEvent(read);
   const { verifyingIdentity, identityConfirmed } = useAuth();
   const refresh = useContext(AtlasRefresh);
   const generation = coordinated ? (refresh?.generation ?? 0) : 0;
   const last = useRef<number | undefined>(undefined);
+  const recovering = useRef(false);
   useEffect(() => {
-    if (
-      identityConfirmed &&
-      !verifyingIdentity &&
-      last.current !== generation
-    ) {
+    if (!identityConfirmed || verifyingIdentity) {
+      last.current = undefined;
+      recovering.current = true;
+      return;
+    }
+    if (last.current !== generation) {
       last.current = generation;
-      run();
+      const preservePages = recovering.current;
+      recovering.current = false;
+      run(preservePages);
     }
   }, [generation, identityConfirmed, verifyingIdentity]);
   useEffect(
@@ -291,16 +298,17 @@ export function useAtlasPage<T>(
       trackFlight,
     );
   }
-  usePageRead(() =>
+  usePageRead((recovering) => {
+    const preservePages = recovering || Boolean(refreshCtx?.preservePages);
     read(
       null,
       true,
       refreshCtx?.track,
       // Preserve by *page count*: replay at most the pages already loaded.
-      refreshCtx?.preservePages ? pagesLoaded.current : 0,
-      refreshCtx?.preservePages ? (state.items?.length ?? 0) : 0,
-    ),
-  );
+      preservePages ? pagesLoaded.current : 0,
+      preservePages ? (state.items?.length ?? 0) : 0,
+    );
+  });
   return {
     ...state,
     more: () => {
