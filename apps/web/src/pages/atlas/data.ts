@@ -17,7 +17,8 @@ export const ATLAS_PAGE_SIZE = 20;
 export const AtlasRefresh = createContext<{
   generation: number;
   pending: boolean;
-  refresh: () => void;
+  preservePages: boolean;
+  refresh: (preservePages?: boolean) => void;
   track?: () => () => void;
 } | null>(null);
 
@@ -196,12 +197,29 @@ export function useAtlasPage<T>(
     after: string | null,
     replace: boolean,
     trackFlight?: () => () => void,
+    preserveCount = 0,
   ) {
     void run(
       async () => {
-        const page = await load(after);
+        let page = await load(after);
         if (after !== null && after === page.nextAfter)
           throw new Error("Continuation did not advance");
+        if (after === null && preserveCount > 0) {
+          const loaded = new Set(page.items.map(keyOf));
+          while (loaded.size < preserveCount && page.nextAfter !== null) {
+            const next = await load(page.nextAfter);
+            if (next.nextAfter === page.nextAfter)
+              throw new Error("Continuation did not advance");
+            for (const item of next.items) {
+              const key = keyOf(item);
+              if (!loaded.has(key)) loaded.add(key);
+            }
+            page = {
+              items: [...page.items, ...next.items],
+              nextAfter: next.nextAfter,
+            };
+          }
+        }
         return page;
       },
       () =>
@@ -244,7 +262,14 @@ export function useAtlasPage<T>(
       trackFlight,
     );
   }
-  usePageRead(() => read(null, true, refreshCtx?.track));
+  usePageRead(() =>
+    read(
+      null,
+      true,
+      refreshCtx?.track,
+      refreshCtx?.preservePages ? (state.items?.length ?? 0) : 0,
+    ),
+  );
   return {
     ...state,
     more: () => {

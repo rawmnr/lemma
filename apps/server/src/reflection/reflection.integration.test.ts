@@ -19,6 +19,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { REFLECTION_MIN_SOURCE_CONTEXT_BYTES } from "@lemma/contracts";
+import type { Auth } from "../auth/auth.js";
+import { createApp, type AppContext } from "../app.js";
+import { loadConfig } from "../config.js";
 import { createDb, createPool } from "../db/pool.js";
 import { withPrincipal } from "../db/principal.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
@@ -303,6 +306,8 @@ describe.skipIf(!superUrl)(
     let repo: RunRepo;
     let workerCtx: WorkerContext;
     let fake: Awaited<ReturnType<typeof startScriptedProvider>>;
+    let app: ReturnType<typeof createApp>;
+    let currentSession: { id: string; role: "learner" | "admin" } | null = null;
 
     const asApp = async (
       text: string,
@@ -341,6 +346,28 @@ describe.skipIf(!superUrl)(
       } finally {
         await client.end();
       }
+    };
+
+    const http = async (
+      method: string,
+      path: string,
+      body?: unknown,
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const response = await app.request(path, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          origin: "http://localhost:3000",
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return {
+        status: response.status,
+        body: (await response.json()) as Record<string, unknown>,
+      };
+    };
+    const asLearnerHttp = (id: string) => {
+      currentSession = { id, role: "learner" };
     };
 
     const ownerId = () => `learner-${randomUUID().slice(0, 8)}`;
@@ -956,6 +983,41 @@ describe.skipIf(!superUrl)(
         log: () => {},
         piDurableDir: await mkdtemp(join(tmpdir(), `lemma-d4-pi-${suffix}-`)),
       };
+
+      const stubAuth = {
+        handler: async () =>
+          new Response(JSON.stringify({ error: "not-found" }), { status: 404 }),
+        api: {
+          getSession: async () => {
+            const session = currentSession;
+            if (session === null) return null;
+            return {
+              user: {
+                id: session.id,
+                name: "Learner",
+                email: `${session.id}@lemma.test`,
+                role: session.role,
+                banned: false,
+                createdAt: new Date(),
+              },
+            };
+          },
+        },
+      } as unknown as Auth;
+      const config = loadConfig({
+        DATABASE_URL: appUrl,
+        BETTER_AUTH_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef",
+      });
+      const ctx: AppContext = {
+        config,
+        db,
+        pool: appPool,
+        auth: stubAuth,
+        boss: bossRuntime.boss,
+        envelope,
+        repo,
+      };
+      app = createApp(ctx);
     }, 180_000);
 
     afterAll(async () => {
@@ -3839,5 +3901,133 @@ describe.skipIf(!superUrl)(
         }
       },
     );
+
+    it("F3 exposes a reflection via filtered discovery and publishes graph state through the worker", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      await seedGraph(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const sources = await commitAsks(owner, document, block.id, 3);
+      const admitted = await admit(owner);
+      expect(admitted.status).toBe("admitted");
+      if (admitted.status !== "admitted") throw new Error("unadmitted");
+      const reflectionRunId = admitted.run.id;
+
+      const byType = await http(
+        "GET",
+        "/api/runs?type=reflection&status=queued",
+      );
+      expect(
+        (byType.body as unknown as { id: string }[]).map((r) => r.id),
+      ).toContain(reflectionRunId);
+      const preSucceeded = await http(
+        "GET",
+        "/api/runs?type=reflection&status=succeeded",
+      );
+      expect(
+        (preSucceeded.body as unknown as { id: string }[]).map((r) => r.id),
+      ).not.toContain(reflectionRunId);
+      const detailBefore = await http("GET", `/api/runs/${reflectionRunId}`);
+      expect(detailBefore.status).toBe(200);
+      const dbBefore = detailBefore.body as {
+        status: string;
+        reflection?: {
+          sourceRunIds: string[];
+          kind: string;
+          mutationOutcome: string | null;
+        };
+      };
+      expect(dbBefore.status).toBe("queued");
+      expect([...(dbBefore.reflection?.sourceRunIds ?? [])].sort()).toEqual(
+        [...sources].sort(),
+      );
+      expect(dbBefore.reflection?.mutationOutcome).toBeNull();
+
+      const graphBefore = await http("GET", "/api/graph/domains?limit=100");
+      expect(graphBefore.status).toBe(200);
+      expect(
+        (graphBefore.body["domains"] as { name: string }[]).map((d) => d.name),
+      ).not.toContain("Mozart");
+
+      const plan = {
+        graphAddition: {
+          domains: [{ ref: "mozart", name: "Mozart" }],
+          concepts: [
+            {
+              ref: "sonata",
+              name: "Sonata form",
+              definition: "Exposition, development, recapitulation.",
+            },
+          ],
+          skills: [
+            {
+              ref: "hear-sonata",
+              capability: "Identify sonata form in a movement",
+              criterion: "Names the three sections.",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            {
+              kind: "domain_concept",
+              domainRef: "mozart",
+              conceptRef: "sonata",
+            },
+            {
+              kind: "concept_skill",
+              conceptRef: "sonata",
+              skillRef: "hear-sonata",
+            },
+          ],
+        },
+      };
+      fake.script(`reflect:${sources[0]}`, [
+        { toolCalls: [proposeCall("f3-reflect", plan)] },
+        { text: "Reflected: mapped sonata form under Mozart." },
+      ]);
+      await handleOwn(reflectionRunId);
+      expect((await readRun(reflectionRunId, owner)).status).toBe("succeeded");
+
+      const succeededAfter = await http(
+        "GET",
+        "/api/runs?type=reflection&status=succeeded",
+      );
+      expect(
+        (succeededAfter.body as unknown as { id: string }[]).map((r) => r.id),
+      ).toContain(reflectionRunId);
+      const queuedAfter = await http(
+        "GET",
+        "/api/runs?type=reflection&status=queued",
+      );
+      expect(
+        (queuedAfter.body as unknown as { id: string }[]).map((r) => r.id),
+      ).not.toContain(reflectionRunId);
+
+      const detailAfter = await http("GET", `/api/runs/${reflectionRunId}`);
+      const dbAfter = detailAfter.body as {
+        status: string;
+        reflection?: { mutationOutcome: string | null };
+      };
+      expect(dbAfter.status).toBe("succeeded");
+      expect(dbAfter.reflection?.mutationOutcome).toBe("published");
+
+      const graphAfter = await http("GET", "/api/graph/domains?limit=100");
+      expect(graphAfter.status).toBe(200);
+      expect(
+        (graphAfter.body["domains"] as { name: string }[]).map((d) => d.name),
+      ).toContain("Mozart");
+
+      const other = ownerId();
+      await createUser(other);
+      asLearnerHttp(other);
+      const foreign = await http("GET", "/api/runs?type=reflection");
+      expect(
+        (foreign.body as unknown as { id: string }[]).map((r) => r.id),
+      ).not.toContain(reflectionRunId);
+      const foreignDetail = await http("GET", `/api/runs/${reflectionRunId}`);
+      expect(foreignDetail.status).toBe(404);
+    }, 60_000);
   },
 );

@@ -12,6 +12,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
+import {
+  atlasDomainPageSchema,
+  globalConversationTurnSchema,
+  runSummarySchema,
+  tutorConversationDetailSchema,
+  tutorConversationSchema,
+} from "@lemma/contracts";
 import type { Auth } from "../auth/auth.js";
 import { createApp, type AppContext } from "../app.js";
 import { loadConfig } from "../config.js";
@@ -3023,6 +3030,126 @@ describe.skipIf(!superUrl)(
       );
       expect(state.mastery.body.state).toBe("partial");
       expect(state.mastery.body.provenance).toBe("inferred");
+    }, 60_000);
+
+    it("F3 creates without inference, then publishes only the edited topic from an independent global turn", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      const seed = await http("POST", "/api/graph/domains", {
+        idempotencyKey: randomUUID(),
+        name: "Ancient Rome",
+      });
+      expect(seed.status).toBe(200);
+
+      const createLearning = async () => {
+        const response = await http(
+          "POST",
+          "/api/onboarding/learning-conversation",
+        );
+        expect(response.status).toBe(201);
+        return tutorConversationSchema.parse(response.body);
+      };
+      const readConversation = async (id: string) => {
+        const response = await http("GET", `/api/ask/conversations/${id}`);
+        expect(response.status).toBe(200);
+        return tutorConversationDetailSchema.parse(response.body);
+      };
+      const ask = async (conversationId: string, question: string) => {
+        const response = await http("POST", "/api/ask", {
+          idempotencyKey: randomUUID(),
+          conversationId,
+          intent: "learning",
+          question,
+        });
+        expect(response.status).toBe(201);
+        return globalConversationTurnSchema.parse(response.body).id;
+      };
+      const readDomains = async () => {
+        const response = await http("GET", "/api/graph/domains");
+        expect(response.status).toBe(200);
+        return atlasDomainPageSchema
+          .parse(response.body)
+          .domains.map(({ name }) => name);
+      };
+
+      const japanese = await createLearning();
+      const jpQuestion = "京都の歴史について教えてください。";
+      fake.script(jpQuestion, [{ text: "京都は日本の古都です。" }]);
+      await handleOwn(await ask(japanese.id, jpQuestion));
+      const original = await readConversation(japanese.id);
+      expect(original.turns[0]?.answer?.text).toBe("京都は日本の古都です。");
+
+      const callsBefore = fake.bodies().length;
+      const runsBefore = runSummarySchema
+        .array()
+        .parse((await http("GET", "/api/runs")).body);
+      const fromAtlas = await createLearning();
+      expect(fromAtlas.id).not.toBe(japanese.id);
+      expect(fromAtlas).toMatchObject({
+        kind: "global",
+        intent: "learning",
+        documentId: null,
+        revisionId: null,
+        blockId: null,
+      });
+      expect((await readConversation(fromAtlas.id)).turns).toEqual([]);
+      expect(
+        runSummarySchema.array().parse((await http("GET", "/api/runs")).body),
+      ).toEqual(runsBefore);
+      expect(fake.bodies()).toHaveLength(callsBefore);
+      expect(await readDomains()).toEqual(["Ancient Rome"]);
+
+      const question =
+        "Teach me about Wolfgang Amadeus Mozart and his piano concertos.";
+      const answer = "Mozart's piano concertos balance soloist and orchestra.";
+      fake.script(question, [
+        {
+          toolCalls: [
+            {
+              id: "f3-mozart",
+              name: "propose_workspace_update",
+              args: {
+                plan: {
+                  graphAddition: {
+                    domains: [{ ref: "mozart", name: "Mozart" }],
+                  },
+                },
+              },
+            },
+          ],
+        },
+        { text: answer },
+      ]);
+      const admitted = await ask(fromAtlas.id, question);
+      expect(await readDomains()).toEqual(["Ancient Rome"]);
+      await handleOwn(admitted);
+
+      const calls = fake.bodies().slice(callsBefore) as {
+        messages: { role: string; content?: unknown }[];
+      }[];
+      expect(calls).toHaveLength(2);
+      for (const { messages } of calls) {
+        expect(
+          messages
+            .filter(({ role }) => role === "user")
+            .map(({ content }) => JSON.parse(String(content))),
+        ).toEqual([
+          { question, conversation: { kind: "global", intent: "learning" } },
+        ]);
+        expect(JSON.stringify(messages)).not.toContain("Ancient Rome");
+      }
+      expect(await readDomains()).toEqual(["Ancient Rome", "Mozart"]);
+      expect((await readConversation(fromAtlas.id)).turns).toMatchObject([
+        {
+          runId: admitted,
+          question,
+          answer: { text: answer },
+          status: "succeeded",
+        },
+      ]);
+      expect(await readConversation(japanese.id)).toEqual(original);
     }, 60_000);
   },
 );

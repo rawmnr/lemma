@@ -15,8 +15,14 @@ import {
 import { graphApi } from "../api";
 import { useAuth } from "../auth";
 import { getRouteVisit, useRoute, type CanonicalRoute } from "../router";
+import { AtlasConversationActions } from "./atlas/ConversationActions";
 import { AtlasDetails } from "./atlas/Details";
 import { ATLAS_PAGE_SIZE, AtlasRefresh, useAtlasPage } from "./atlas/data";
+import {
+  ReflectionNotice,
+  useAtlasReflection,
+  type AtlasReflection,
+} from "./atlas/reflection";
 import {
   atlasLink,
   AtlasIntro,
@@ -198,6 +204,7 @@ function AtlasIndex() {
             ? "Search domains, concepts, and skills. Results open their own Atlas pages."
             : "A directory of the subjects you have begun to map."}
         </p>
+        {!search && <AtlasConversationActions target={{ kind: "index" }} />}
       </AtlasIntro>
       <form className="search atlas-search" role="search" onSubmit={submit}>
         <input
@@ -245,13 +252,28 @@ function AtlasIndex() {
   );
 }
 
-function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
-  const { verifyingIdentity } = useAuth();
+function AtlasVisit({
+  canonical,
+  reflection,
+  checkReflection,
+}: {
+  canonical: CanonicalRoute | null;
+  reflection: AtlasReflection;
+  checkReflection: () => void;
+}) {
+  const { sessionEpoch, isCurrentSession, canMutateSession, verifySession } =
+    useAuth();
   const [generation, setGeneration] = useState(0);
   const [active, setActive] = useState(0);
   const [primed, setPrimed] = useState(false);
   const flights = useRef(new Set<symbol>());
   const primedRef = useRef(false);
+  const mounted = useRef(true);
+  const revalidating = useRef(false);
+  const [refreshQueued, setRefreshQueued] = useState(false);
+  const [preservePages, setPreservePages] = useState(false);
+  const committedRefresh = useRef(false);
+  const lastReflection = useRef(reflection);
 
   useLayoutEffect(() => {
     if (!window.history.state?.atlasSection) window.scrollTo(0, 0);
@@ -275,19 +297,103 @@ function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
 
   const pending = primed || active > 0;
 
-  const refresh = useCallback(() => {
-    if (
-      primedRef.current ||
-      flights.current.size > 0 ||
-      verifyingIdentity ||
-      !navigator.onLine
-    ) {
-      return;
+  const refresh = useCallback(
+    (keepPages = false) => {
+      if (
+        !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch) ||
+        !navigator.onLine
+      )
+        return;
+      if (flights.current.size > 0) {
+        setPreservePages((prior) => prior || keepPages);
+        setRefreshQueued(true);
+        return;
+      }
+      if (primedRef.current) return;
+      committedRefresh.current = false;
+      primedRef.current = true;
+      setRefreshQueued(false);
+      setPreservePages(keepPages);
+      setPrimed(true);
+      setGeneration((value) => value + 1);
+    },
+    [canMutateSession, isCurrentSession, sessionEpoch],
+  );
+
+  useEffect(() => {
+    if (reflection !== lastReflection.current && reflection.kind === "terminal")
+      committedRefresh.current = true;
+    lastReflection.current = reflection;
+    if (committedRefresh.current) {
+      if (pending) {
+        committedRefresh.current = false;
+        setPreservePages(true);
+        setRefreshQueued(true);
+      } else {
+        refresh(true);
+      }
     }
-    primedRef.current = true;
-    setPrimed(true);
-    setGeneration((value) => value + 1);
-  }, [verifyingIdentity]);
+  }, [pending, reflection, refresh]);
+
+  useEffect(() => {
+    if (refreshQueued && !pending && !primedRef.current) {
+      setRefreshQueued(false);
+      refresh(preservePages);
+    }
+  }, [pending, preservePages, refresh, refreshQueued]);
+
+  const manualRefresh = useCallback(() => {
+    refresh(true);
+    checkReflection();
+  }, [checkReflection, refresh]);
+
+  const revalidate = useCallback(async () => {
+    if (
+      document.visibilityState === "hidden" ||
+      !mounted.current ||
+      revalidating.current
+    )
+      return;
+    revalidating.current = true;
+    const visit = getRouteVisit();
+    try {
+      await verifySession();
+      if (
+        !mounted.current ||
+        getRouteVisit() !== visit ||
+        !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch)
+      )
+        return;
+      refresh(true);
+      checkReflection();
+    } finally {
+      revalidating.current = false;
+    }
+  }, [
+    canMutateSession,
+    checkReflection,
+    isCurrentSession,
+    refresh,
+    sessionEpoch,
+    verifySession,
+  ]);
+
+  useEffect(() => {
+    mounted.current = true;
+    window.addEventListener("focus", revalidate);
+    window.addEventListener("online", revalidate);
+    window.addEventListener("pageshow", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
+    return () => {
+      mounted.current = false;
+      window.removeEventListener("focus", revalidate);
+      window.removeEventListener("online", revalidate);
+      window.removeEventListener("pageshow", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
+    };
+  }, [revalidate]);
 
   function rememberSection(event: MouseEvent<HTMLDivElement>) {
     if (
@@ -314,11 +420,20 @@ function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
   }
 
   return (
-    <AtlasRefresh value={{ generation, pending, refresh, track }}>
+    <AtlasRefresh
+      value={{
+        generation,
+        pending,
+        preservePages,
+        refresh: manualRefresh,
+        track,
+      }}
+    >
       <div
         className={`editorial-page atlas-page${canonical ? "" : " atlas-index"}`}
         onClickCapture={rememberSection}
       >
+        <ReflectionNotice reflection={reflection} />
         {canonical ? <AtlasDetails route={canonical} /> : <AtlasIndex />}
       </div>
     </AtlasRefresh>
@@ -327,5 +442,13 @@ function AtlasVisit({ canonical }: { canonical: CanonicalRoute | null }) {
 
 export function AtlasPage() {
   const { canonical } = useRoute();
-  return <AtlasVisit key={getRouteVisit()} canonical={canonical} />;
+  const { reflection, check } = useAtlasReflection();
+  return (
+    <AtlasVisit
+      key={getRouteVisit()}
+      canonical={canonical}
+      reflection={reflection}
+      checkReflection={check}
+    />
+  );
 }

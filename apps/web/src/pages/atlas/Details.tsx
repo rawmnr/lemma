@@ -3,6 +3,10 @@ import type { GraphDomain, GraphNeighborKind } from "@lemma/contracts";
 import { graphApi } from "../../api";
 import type { AtlasContext, CanonicalRoute } from "../../router";
 import { useBreadcrumbs } from "./breadcrumbs";
+import {
+  AtlasConversationActions,
+  type AtlasConversationTarget,
+} from "./ConversationActions";
 import { ConceptSkills } from "./ConceptSkills";
 import { type AtlasNeighbor, useAtlasRead, useNeighbors } from "./data";
 import {
@@ -90,6 +94,11 @@ function ContextualDetail({
 }) {
   const crumbs = useBreadcrumbs(route, parent);
   const sections = SECTIONS[route.section];
+  let target: AtlasConversationTarget;
+  if (route.section === "domains") target = { kind: "domain", label: title };
+  else if (route.section === "concepts")
+    target = { kind: "concept", label: title };
+  else target = { kind: "skill", label: title };
   return (
     <>
       <Breadcrumbs
@@ -98,6 +107,7 @@ function ContextualDetail({
       />
       <AtlasIntro kind={kind} title={title}>
         {intro}
+        <AtlasConversationActions target={target} />
       </AtlasIntro>
       {readStatus}
       {(route.context.domain || route.context.concept) && (

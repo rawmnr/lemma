@@ -157,6 +157,7 @@ vi.mock("./api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./api")>();
   return {
     ...actual,
+    runsApi: { ...actual.runsApi, list: async () => [] },
     graphApi: {
       listDomains: () => {
         mockState.calls.push("listDomains");
@@ -219,6 +220,12 @@ vi.mock("./auth", () => ({
     isCurrentSession: () => true,
     canMutateSession: () => true,
     revalidateLostSession: () => {},
+    verifySession: async () => ({
+      id: "owner-1",
+      name: "Owner",
+      email: "owner@example.com",
+      role: "learner",
+    }),
     verifyingIdentity: mockState.verifyingIdentity,
   }),
 }));

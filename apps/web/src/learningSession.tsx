@@ -55,6 +55,7 @@ interface RunObservation {
 }
 interface ConversationWork {
   draft: string;
+  draftAuthored?: boolean | undefined;
   submission?: Submission | undefined;
   admitting: boolean;
   receipts: Map<string, RunObservation & { question: string }>;
@@ -63,7 +64,7 @@ interface ConversationWork {
   state?: TutorConversation["state"] | undefined;
 }
 
-interface TurnWorkspace {
+export interface TurnWorkspace {
   isLive(): boolean;
   canMutate(): boolean;
   onUnauthorized(): void;
@@ -132,8 +133,10 @@ function createTurnWorkspace({
     },
     attach(id: string, creation: Creation) {
       const work = entry(id);
-      // A learner-selected recovery conversation may already be in use.
-      if (work.draft || work.submission || work.admitting) return false;
+      // A learner-selected recovery conversation may already be in use,
+      // including one whose draft the learner deliberately cleared.
+      if (work.draft || work.draftAuthored || work.submission || work.admitting)
+        return false;
       work.draft = creation.draft;
       work.submission = creation.submission;
       return true;
@@ -142,6 +145,7 @@ function createTurnWorkspace({
       const work = entry(id);
       if (work.admitting) return;
       work.draft = draft;
+      work.draftAuthored = true;
       changed();
     },
     abandon(id: string) {
@@ -233,6 +237,7 @@ function createTurnWorkspace({
         const turn = result.data;
         work.submission = undefined;
         if (work.draft.trim() === question) work.draft = "";
+        work.draftAuthored = undefined;
         work.receipts.set(turn.id, {
           runId: turn.id,
           question,
@@ -260,6 +265,7 @@ function createTurnWorkspace({
 
 interface LearningSession {
   turns: TurnWorkspace;
+  atlas: AtlasConversationController;
   paused: boolean;
   records: Record<Origin, Entry>;
   edit: (origin: Origin, draft: string) => void;
@@ -298,6 +304,95 @@ function admitRejected(error: unknown): boolean {
       createRejected(error) ||
       (error.status === 404 && error.code === "CONVERSATION_NOT_FOUND"))
   );
+}
+
+/**
+ * The Atlas action a learner explicitly activates. Each CTA carries a plain
+ * display prompt (the visible entity label, never a hidden anchor or subject).
+ */
+export type AtlasConversationTarget =
+  { kind: "index" } | { kind: "domain" | "concept" | "skill"; label: string };
+
+type AtlasPreCreation = {
+  phase: "creating" | "createRejected" | "createUnconfirmed";
+  target: AtlasConversationTarget;
+  prompt: string;
+  visit: number;
+  error?: string | undefined;
+  conflict?: string;
+};
+
+/**
+ * Route-owned Atlas conversation operation. One authenticated operation is
+ * latched in the session store so the same creation stays pending across
+ * Atlas visits and an ambiguous lost create is never retried implicitly.
+ * A confirmed creation clears the latch and hands the conversation to the
+ * existing Agent composer; only creation in flight or unresolved is shown.
+ */
+export type AtlasConversationOperation = AtlasPreCreation;
+
+/** Session-scoped store that owns the Atlas create-only conversation action. */
+export interface AtlasConversationController {
+  get(): AtlasConversationOperation | undefined;
+  subscribe(listener: () => void): () => void;
+  /**
+   * Synchronously latch and start creating a conversation carrying the plain
+   * display prompt. Latched while any operation is pending; never duplicates.
+   */
+  activate(target: AtlasConversationTarget, prompt: string): void;
+  /** Retry a definitively rejected creation with the same prompt. */
+  retryCreate(): void;
+  /**
+   * Explicit reconciliation of an unconfirmed creation: attach the original
+   * draft to a verified conversation, or (`undefined`) discard the operation
+   * with the disclosed possibility that the empty conversation still exists.
+   */
+  resolveAmbiguity(conversation?: TutorConversation): void;
+  /** Clear a rejected or unconfirmed operation without sending. */
+  dismiss(): void;
+}
+
+export type CreateConversationOutcome =
+  | { ok: true; conversation: TutorConversation }
+  | {
+      ok: false;
+      rejected: boolean;
+      /** A 401 is surfaced so the caller can revalidate only if it still owns
+       * the attempt; it must never revalidate a new owner's session. */
+      unauthorized?: boolean | undefined;
+      error?: string | undefined;
+    };
+
+/**
+ * Create-only boundary shared by the Home/Agent first send and the Atlas
+ * action. POSTs the learning conversation with the same deadline, verifies
+ * the response schema, and classifies a definitive no-commit rejection versus
+ * an unproven (unconfirmed) outcome. The caller still owns the synchronous
+ * latch, the visit/session fences, and the decision to revalidate a 401.
+ */
+export async function createLearningConversation(): Promise<CreateConversationOutcome> {
+  try {
+    const conversation = activeLearningConversation(
+      await onboardingApi.startLearningConversation(
+        AbortSignal.timeout(REQUEST_DEADLINE_MS),
+      ),
+    );
+    if (!conversation)
+      return {
+        ok: false,
+        rejected: false,
+        error: "The creation response could not be verified.",
+      };
+    return { ok: true, conversation };
+  } catch (error) {
+    const rejected = createRejected(error);
+    return {
+      ok: false,
+      rejected,
+      unauthorized: error instanceof ApiError && error.status === 401,
+      error: rejected && error instanceof Error ? error.message : undefined,
+    };
+  }
 }
 
 export function LearningSessionProvider({
@@ -340,6 +435,103 @@ export function LearningSessionProvider({
       },
     }),
   );
+
+  const [atlas] = useState<AtlasConversationController>(() => {
+    let operation: AtlasConversationOperation | undefined;
+    const listeners = new Set<() => void>();
+    function set(next: AtlasConversationOperation | undefined) {
+      operation = next;
+      for (const listener of listeners) listener();
+    }
+    async function runCreate(staged: AtlasPreCreation, prompt: string) {
+      const outcome = await createLearningConversation();
+      if (operation !== staged || !isLive()) return;
+      if (!outcome.ok) {
+        if (outcome.unauthorized) revalidateLostSession();
+        set({
+          ...staged,
+          phase: outcome.rejected ? "createRejected" : "createUnconfirmed",
+          error: outcome.error,
+        });
+        return;
+      }
+      const creation: Creation = { draft: prompt, phase: "ready" };
+      const attached = turns.attach(outcome.conversation.id, creation);
+      turns.created();
+      if (operation !== staged) return;
+      if (!attached) {
+        set({
+          ...staged,
+          phase: "createUnconfirmed",
+          conflict:
+            "That conversation already has a draft or pending send. Choose another or start a new one.",
+        });
+        return;
+      }
+      set(undefined);
+      if (isLive() && getRouteVisit() === staged.visit)
+        navigate(`/agent/${encodeURIComponent(outcome.conversation.id)}`);
+    }
+    return {
+      get: () => operation,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      activate(target, prompt) {
+        if (operation || !turns.canMutate()) return;
+        const staged: AtlasPreCreation = {
+          phase: "creating",
+          target,
+          prompt,
+          visit: getRouteVisit(),
+        };
+        set(staged);
+        void runCreate(staged, prompt);
+      },
+      retryCreate() {
+        const op = operation;
+        if (!op || op.phase !== "createRejected" || !turns.canMutate()) return;
+        const staged: AtlasPreCreation = {
+          ...op,
+          phase: "creating",
+          visit: getRouteVisit(),
+        };
+        set(staged);
+        void runCreate(staged, op.prompt);
+      },
+      resolveAmbiguity(conversation) {
+        const op = operation;
+        if (!op || op.phase !== "createUnconfirmed") return;
+        if (!conversation) {
+          if (!turns.canMutate()) return;
+          set(undefined);
+          return;
+        }
+        if (!turns.canMutate()) return;
+        const creation: Creation = { draft: op.prompt, phase: "ready" };
+        const attached = turns.attach(conversation.id, creation);
+        turns.created();
+        if (!attached) {
+          set({
+            ...op,
+            conflict:
+              "That conversation already has a draft or pending send. Choose another or start a new one.",
+          });
+          return;
+        }
+        set(undefined);
+        navigate(`/agent/${encodeURIComponent(conversation.id)}`);
+      },
+      dismiss() {
+        const op = operation;
+        if (!op || op.phase === "creating") return;
+        set(undefined);
+      },
+    };
+  });
 
   async function send(origin: Origin, retry: boolean) {
     if (!turns.canMutate()) return;
@@ -392,31 +584,21 @@ export function LearningSessionProvider({
       );
     };
 
-    let created: TutorConversation;
-    try {
-      const value = activeLearningConversation(
-        await onboardingApi.startLearningConversation(
-          AbortSignal.timeout(REQUEST_DEADLINE_MS),
-        ),
-      );
-      if (!value)
-        throw new Error("The creation response could not be verified.");
-      created = value;
-    } catch (error) {
+    const outcome = await createLearningConversation();
+    if (!outcome.ok) {
       if (!ownsAttempt()) return;
-      const rejected = createRejected(error);
+      if (outcome.unauthorized) revalidateLostSession();
       update(origin, {
         draft: record.draft,
         submission,
-        phase: rejected ? "createRejected" : "createUnconfirmed",
-        error: rejected && error instanceof Error ? error.message : undefined,
+        phase: outcome.rejected ? "createRejected" : "createUnconfirmed",
+        error: outcome.error,
       });
-      if (error instanceof ApiError && error.status === 401)
-        revalidateLostSession();
       return;
     }
     if (!ownsAttempt()) return;
     // Transfer the frozen identity even if stage two must wait for another Send.
+    const created = outcome.conversation;
     const attached = turns.attach(created.id, creating);
     update(
       origin,
@@ -440,6 +622,7 @@ export function LearningSessionProvider({
         records,
         send,
         turns,
+        atlas,
         paused: offline || verifyingIdentity,
         edit(origin, draft) {
           const record = ref.current[origin];
@@ -493,7 +676,21 @@ export function useAgentTurnWorkspace() {
   return { workspace, paused: session?.paused ?? false };
 }
 
-function ReconcileCreation({
+const noopSubscribe = () => () => {};
+const noopSnapshot = () => undefined;
+
+/** The route-owned Atlas conversation operation plus the current pause state. */
+export function useAtlasConversationAction() {
+  const session = useContext(Context);
+  const controller = session?.atlas;
+  const operation = useSyncExternalStore(
+    controller?.subscribe ?? noopSubscribe,
+    controller?.get ?? noopSnapshot,
+  );
+  return { controller, operation, paused: session?.paused ?? false };
+}
+
+export function ReconcileCreation({
   choose,
   conflict,
 }: {
