@@ -15,14 +15,18 @@ import { AtlasRefresh, useAtlasPage, type PagedCollection } from "./data";
 const authState = vi.hoisted(() => ({
   epoch: 0,
   verifyingIdentity: false,
+  identityConfirmed: true,
 }));
 
 vi.mock("../../auth", () => ({
   useAuth: () => ({
     sessionEpoch: authState.epoch,
+    identityConfirmed: authState.identityConfirmed,
     isCurrentSession: (epoch: number) => epoch === authState.epoch,
     canMutateSession: (epoch: number) =>
-      epoch === authState.epoch && !authState.verifyingIdentity,
+      epoch === authState.epoch &&
+      authState.identityConfirmed &&
+      !authState.verifyingIdentity,
     revalidateLostSession: () => {},
   }),
 }));
@@ -135,6 +139,7 @@ async function primeTwoPages() {
 beforeEach(() => {
   authState.epoch = 0;
   authState.verifyingIdentity = false;
+  authState.identityConfirmed = true;
   window.location.hash = "#/atlas";
   afterCalls = [];
   deferreds = [];
@@ -156,6 +161,32 @@ afterEach(() => {
 });
 
 describe("Atlas preservation replay (R1)", () => {
+  it("does not start private reads until identity is confirmed", async () => {
+    authState.identityConfirmed = false;
+    await render(0, true);
+    expect(afterCalls).toEqual([]);
+
+    authState.identityConfirmed = true;
+    await render(0, true);
+    expect(afterCalls).toEqual([null]);
+  });
+
+  it("stops a continuation when verification becomes inconclusive", async () => {
+    await primeTwoPages();
+    await setGeneration(1, true);
+    authState.identityConfirmed = false;
+
+    await resolveCall(2, page(["b01"], "R1"));
+
+    expect(afterCalls).not.toContain("R1");
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual([
+      "a01",
+      "a02",
+      "a21",
+      "a22",
+    ]);
+  });
+
   it("stops a preservation replay when the route changes mid-refresh", async () => {
     await primeTwoPages();
 

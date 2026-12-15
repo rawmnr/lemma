@@ -41,10 +41,11 @@ export function useAtlasScope() {
     mounted.current &&
     getRouteVisit() === visit &&
     isCurrentSession(sessionEpoch) &&
+    canMutateSession(sessionEpoch) &&
     navigator.onLine;
   return {
     isLive,
-    canStart: () => isLive() && canMutateSession(sessionEpoch),
+    canStart: isLive,
     onError: (error: unknown) => {
       if (error instanceof ApiError && error.status === 401)
         revalidateLostSession();
@@ -113,16 +114,20 @@ function denied(error: unknown) {
 
 function usePageRead(read: () => void, coordinated = true) {
   const run = useEffectEvent(read);
-  const { verifyingIdentity } = useAuth();
+  const { verifyingIdentity, identityConfirmed } = useAuth();
   const refresh = useContext(AtlasRefresh);
   const generation = coordinated ? (refresh?.generation ?? 0) : 0;
   const last = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (!verifyingIdentity && last.current !== generation) {
+    if (
+      identityConfirmed &&
+      !verifyingIdentity &&
+      last.current !== generation
+    ) {
       last.current = generation;
       run();
     }
-  }, [generation, verifyingIdentity]);
+  }, [generation, identityConfirmed, verifyingIdentity]);
   useEffect(
     () => () => {
       last.current = undefined;

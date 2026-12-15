@@ -47,6 +47,7 @@ export function useAtlasReflection() {
   const {
     sessionEpoch,
     verifyingIdentity,
+    identityConfirmed,
     canMutateSession,
     revalidateLostSession,
   } = useAuth();
@@ -58,7 +59,7 @@ export function useAtlasReflection() {
 
   useEffect(() => {
     setReflection(IDLE);
-    if (verifyingIdentity) return;
+    if (verifyingIdentity || !identityConfirmed) return;
     let controller: AbortController | undefined;
     let nextPoll: number | undefined;
     let deadline: number | undefined;
@@ -188,9 +189,12 @@ export function useAtlasReflection() {
       window.removeEventListener("pageshow", suspend);
       window.removeEventListener("offline", suspend);
     };
-  }, [sessionEpoch, verifyingIdentity]);
+  }, [identityConfirmed, sessionEpoch, verifyingIdentity]);
 
-  return { reflection: verifyingIdentity ? IDLE : reflection, check };
+  return {
+    reflection: verifyingIdentity || !identityConfirmed ? IDLE : reflection,
+    check,
+  };
 }
 
 export function ReflectionNotice({

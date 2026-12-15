@@ -343,11 +343,6 @@ function AtlasVisit({
     }
   }, [pending, preservePages, refresh, refreshQueued]);
 
-  const manualRefresh = useCallback(() => {
-    refresh(true);
-    checkReflection();
-  }, [checkReflection, refresh]);
-
   const revalidate = useCallback(async () => {
     if (
       document.visibilityState === "hidden" ||
@@ -380,6 +375,10 @@ function AtlasVisit({
     sessionEpoch,
     verifySession,
   ]);
+
+  const manualRefresh = useCallback(() => {
+    void revalidate();
+  }, [revalidate]);
 
   useEffect(() => {
     mounted.current = true;

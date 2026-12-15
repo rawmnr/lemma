@@ -170,12 +170,15 @@ describe("session verification authority", () => {
     expect(latest.verifyingIdentity).toBe(false);
   });
 
-  it("reports transient verification as inconclusive without replacing the last profile", async () => {
+  it("keeps private dispatch fenced after inconclusive verification until a retry confirms", async () => {
     mocks.me
       .mockResolvedValueOnce(makeMe("account-a"))
-      .mockRejectedValueOnce(new ApiError(503, "Unavailable"));
+      .mockRejectedValueOnce(new ApiError(503, "Unavailable"))
+      .mockResolvedValueOnce(makeMe("account-a"));
     await mount();
 
+    const epoch = latest.sessionEpoch;
+    expect(latest.identityConfirmed).toBe(true);
     let result: unknown;
     await act(async () => {
       result = await latest.verifySession();
@@ -183,6 +186,88 @@ describe("session verification authority", () => {
 
     expect(result).toEqual({ kind: "inconclusive" });
     expect(latest.me?.id).toBe("account-a");
+    expect(latest.identityConfirmed).toBe(false);
+    expect(latest.canMutateSession(epoch)).toBe(false);
+
+    await act(async () => {
+      result = await latest.verifySession();
+    });
+    expect(result).toEqual({ kind: "confirmed", me: makeMe("account-a") });
+    expect(latest.identityConfirmed).toBe(true);
+    expect(latest.canMutateSession(epoch)).toBe(true);
+  });
+
+  it("keeps offline reader identity available without authorizing private dispatch", async () => {
+    window.localStorage.setItem(
+      "lemma:last-account:v1",
+      JSON.stringify(makeMe("account-a")),
+    );
+    mocks.me.mockRejectedValue(new ApiError(0, "Offline"));
+    await mount();
+
+    expect(latest.me?.id).toBe("account-a");
+    expect(latest.offline).toBe(true);
+    expect(latest.workspaceOffline).toBe(true);
+    expect(latest.identityConfirmed).toBe(false);
+    expect(latest.canMutateSession(latest.sessionEpoch)).toBe(false);
+  });
+
+  it("shares one verification authority across concurrent consumers", async () => {
+    const held = deferred<Me>();
+    await mount();
+    mocks.me.mockReturnValueOnce(held.promise);
+
+    let first!: Promise<unknown>;
+    let second!: Promise<unknown>;
+    await act(async () => {
+      first = latest.verifySession();
+      second = latest.verifySession();
+      await Promise.resolve();
+    });
+    expect(mocks.me).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      held.resolve(makeMe("account-a"));
+      await Promise.all([first, second]);
+    });
+    await expect(first).resolves.toEqual({
+      kind: "confirmed",
+      me: makeMe("account-a"),
+    });
+    await expect(second).resolves.toEqual({
+      kind: "confirmed",
+      me: makeMe("account-a"),
+    });
+  });
+
+  it("keeps sign-in verification authoritative when visibility joins its flight", async () => {
+    const held = deferred<Me>();
+    mocks.me
+      .mockResolvedValueOnce(makeMe("account-a"))
+      .mockReturnValueOnce(held.promise);
+    await mount();
+
+    let signIn!: Promise<void>;
+    await act(async () => {
+      signIn = latest.signIn("b@example.com", "password");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.me).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(mocks.me).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      held.resolve(makeMe("account-b"));
+      await signIn;
+    });
+    expect(latest.me?.id).toBe("account-b");
+    expect(latest.identityConfirmed).toBe(true);
+    expect(mocks.navigate).toHaveBeenCalledWith("/");
   });
 
   it("does not navigate after sign-in until /api/me confirms the identity", async () => {
@@ -226,6 +311,7 @@ describe("session verification authority", () => {
 
     expect(result).toEqual({ kind: "revoked" });
     expect(latest.me).toBeNull();
+    expect(latest.identityConfirmed).toBe(false);
     expect(mocks.clearOffline).toHaveBeenCalled();
   });
 

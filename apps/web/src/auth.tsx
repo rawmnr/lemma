@@ -79,6 +79,7 @@ interface AuthContextValue {
   sessionEpoch: number;
   isCurrentSession: (epoch: number) => boolean;
   verifyingIdentity: boolean;
+  identityConfirmed: boolean;
   canMutateSession: (epoch: number) => boolean;
   verifySession: () => Promise<SessionVerification>;
   revalidateLostSession: () => void;
@@ -99,6 +100,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const epochRef = useRef(0);
   const endingSession = useRef(false);
   const [verifyingIdentity, setVerifyingIdentity] = useState(false);
+  const [identityConfirmed, setIdentityConfirmed] = useState(false);
+  const identityConfirmedRef = useRef(false);
+  const setIdentityConfidence = useCallback((confirmed: boolean) => {
+    identityConfirmedRef.current = confirmed;
+    setIdentityConfirmed(confirmed);
+  }, []);
   const identityUnresolved = useRef(false);
   const verificationPending = useRef(false);
   const finishVerification = useCallback(() => {
@@ -116,6 +123,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const canMutateSession = useCallback(
     (epoch: number) =>
       isCurrentSession(epoch) &&
+      identityConfirmedRef.current &&
       !identityUnresolved.current &&
       !verificationPending.current &&
       navigator.onLine,
@@ -127,6 +135,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const verificationGeneration = useRef(0);
   const loadMeFlight = useRef<{
     generation: number;
+    verificationGeneration: number;
     promise: Promise<SessionVerification>;
   } | null>(null);
   const advanceIdentityGeneration = useCallback(() => {
@@ -134,7 +143,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     loadSeq.current += 1;
     verificationGeneration.current += 1;
     loadMeFlight.current = null;
-  }, []);
+    verificationPending.current = false;
+    setVerifyingIdentity(false);
+    setIdentityConfidence(false);
+  }, [setIdentityConfidence]);
   useEffect(() => {
     meRef.current = me;
   }, [me]);
@@ -146,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return loadMeFlight.current.promise;
 
     const seq = ++loadSeq.current;
+    const flightVerificationGeneration = ++verificationGeneration.current;
     const stale = () =>
       generation !== identityGeneration.current || seq !== loadSeq.current;
     const controller = new AbortController();
@@ -167,6 +180,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // Explicit local logout persists until a voluntary sign-in, even if
           // the server cookie is still valid.
           setMe(null);
+          setIdentityConfidence(false);
           finishVerification();
           return { kind: "revoked" };
         }
@@ -174,6 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // accounts must drop the previous account's private cache first.
         const persisted = readLastAccount();
         if (persisted && persisted.id !== profile.id) {
+          setIdentityConfidence(false);
           invalidateSession();
           setMe(null);
           await clearOfflineData();
@@ -181,6 +196,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (stale()) return { kind: "inconclusive" };
         }
         setMe(profile);
+        setIdentityConfidence(true);
         setOffline(false);
         setSessionError("");
         writeLastAccount(profile);
@@ -200,6 +216,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // and the persisted identity so it cannot be restored offline.
           const revokedAccountId =
             readLastAccount()?.id ?? meRef.current?.id ?? null;
+          setIdentityConfidence(false);
           invalidateSession();
           setMe(null);
           await clearOfflineData();
@@ -247,19 +264,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         window.clearTimeout(timeout);
       }
     })();
-    loadMeFlight.current = { generation, promise: request };
-    void request.then(
-      () => {
-        if (loadMeFlight.current?.promise === request)
-          loadMeFlight.current = null;
-      },
-      () => {
-        if (loadMeFlight.current?.promise === request)
-          loadMeFlight.current = null;
-      },
-    );
+    verificationPending.current = true;
+    setVerifyingIdentity(true);
+    loadMeFlight.current = {
+      generation,
+      verificationGeneration: flightVerificationGeneration,
+      promise: request,
+    };
+    const finishFlight = () => {
+      if (loadMeFlight.current?.promise === request) {
+        loadMeFlight.current = null;
+        verificationPending.current = false;
+        setVerifyingIdentity(false);
+      }
+    };
+    void request.then(finishFlight, finishFlight);
     return request;
-  }, [finishVerification, invalidateSession]);
+  }, [finishVerification, invalidateSession, setIdentityConfidence]);
 
   const revalidateLostSession = useCallback(() => {
     if (endingSession.current || identityUnresolved.current) return;
@@ -293,26 +314,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [loadMe]);
 
   const verifySession = useCallback((): Promise<SessionVerification> => {
-    if (!navigator.onLine) return Promise.resolve({ kind: "inconclusive" });
-    const generation = ++verificationGeneration.current;
-    verificationPending.current = true;
-    setVerifyingIdentity(true);
-    return loadMe()
-      .then((result): SessionVerification =>
-        generation === verificationGeneration.current
-          ? result
-          : { kind: "inconclusive" },
-      )
-      .finally(() => {
-        if (
-          generation === verificationGeneration.current &&
-          !identityUnresolved.current
-        ) {
-          verificationPending.current = false;
-          setVerifyingIdentity(false);
-        }
-      });
-  }, [loadMe]);
+    if (!navigator.onLine || endingSession.current)
+      return Promise.resolve({ kind: "inconclusive" });
+    const request = loadMe();
+    const generation =
+      loadMeFlight.current?.verificationGeneration ??
+      verificationGeneration.current;
+    return request.then((result): SessionVerification => {
+      if (generation !== verificationGeneration.current)
+        return { kind: "inconclusive" };
+      if (result.kind === "inconclusive") setIdentityConfidence(false);
+      return result;
+    });
+  }, [loadMe, setIdentityConfidence]);
 
   // Revalidate the session on reconnect and on resume: while offline the
   // restored identity is provisional; the next successful /api/me confirms
@@ -409,6 +423,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionEpoch,
       isCurrentSession,
       verifyingIdentity,
+      identityConfirmed,
       canMutateSession,
       verifySession,
       revalidateLostSession,
@@ -424,6 +439,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionEpoch,
       isCurrentSession,
       verifyingIdentity,
+      identityConfirmed,
       canMutateSession,
       verifySession,
       revalidateLostSession,

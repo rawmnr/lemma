@@ -13,7 +13,8 @@ const runApi = vi.hoisted(() => ({
 }));
 const authState = vi.hoisted(() => ({
   verifyingIdentity: false,
-  canMutateSession: () => true,
+  identityConfirmed: true,
+  canMutateSession: () => authState.identityConfirmed,
   revalidateLostSession: () => {},
 }));
 
@@ -34,6 +35,7 @@ vi.mock("../../auth", () => ({
   useAuth: () => ({
     sessionEpoch: 0,
     verifyingIdentity: authState.verifyingIdentity,
+    identityConfirmed: authState.identityConfirmed,
     canMutateSession: authState.canMutateSession,
     revalidateLostSession: authState.revalidateLostSession,
   }),
@@ -73,6 +75,7 @@ beforeEach(() => {
     );
   runApi.detail.mockReset();
   authState.verifyingIdentity = false;
+  authState.identityConfirmed = true;
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -84,6 +87,48 @@ afterEach(() => {
 });
 
 describe("Atlas reflection observer", () => {
+  it("suspends private discovery while identity is unconfirmed and resumes after recovery", async () => {
+    authState.identityConfirmed = false;
+    await act(async () => {
+      root.render(<Probe />);
+      await Promise.resolve();
+    });
+    expect(runApi.list).not.toHaveBeenCalled();
+
+    authState.identityConfirmed = true;
+    await act(async () => {
+      root.render(<Probe />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(runApi.list).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops automatic discovery after verification becomes inconclusive", async () => {
+    await act(async () => {
+      root.render(<Probe />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(runApi.list).toHaveBeenCalledTimes(3);
+
+    authState.identityConfirmed = false;
+    authState.verifyingIdentity = true;
+    await act(async () => {
+      root.render(<Probe />);
+    });
+    authState.verifyingIdentity = false;
+    await act(async () => {
+      root.render(<Probe />);
+      await Promise.resolve();
+    });
+
+    expect(runApi.list).toHaveBeenCalledTimes(3);
+    expect((runApi.list.mock.calls[0]?.[1] as AbortSignal).aborted).toBe(true);
+  });
+
   it("keeps observation active on visible and gives each discovery request its own deadline", async () => {
     await act(async () => {
       root.render(<Probe />);

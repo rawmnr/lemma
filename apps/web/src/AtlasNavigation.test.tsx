@@ -151,6 +151,7 @@ const mockState = vi.hoisted(() => ({
         nextAfter: string | null;
       }>),
   verifyingIdentity: false,
+  identityConfirmed: true,
   verificationResult: null as null | { kind: string },
 }));
 
@@ -219,11 +220,15 @@ vi.mock("./auth", () => ({
     },
     sessionEpoch: 1,
     isCurrentSession: () => true,
-    canMutateSession: () => true,
+    canMutateSession: () => mockState.identityConfirmed,
     revalidateLostSession: () => {},
-    verifySession: async () =>
-      mockState.verificationResult ?? { kind: "confirmed" },
+    verifySession: async () => {
+      const result = mockState.verificationResult ?? { kind: "confirmed" };
+      mockState.identityConfirmed = result.kind === "confirmed";
+      return result;
+    },
     verifyingIdentity: mockState.verifyingIdentity,
+    identityConfirmed: mockState.identityConfirmed,
   }),
 }));
 
@@ -241,6 +246,7 @@ beforeEach(() => {
   root = createRoot(container);
   mockState.calls = [];
   mockState.verifyingIdentity = false;
+  mockState.identityConfirmed = true;
   mockState.verificationResult = null;
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
@@ -786,6 +792,27 @@ describe("P2.0-F2b R10–R12 Atlas navigation and refresh", () => {
       "search:domain:season",
       "search:skill:season",
     ]);
+  });
+
+  it("manual refresh explicitly verifies identity before private Atlas reads", async () => {
+    await mountAt("#/atlas");
+    mockState.calls = [];
+    mockState.verificationResult = { kind: "inconclusive" };
+
+    await act(async () => {
+      refreshButton().click();
+      await Promise.resolve();
+    });
+    expect(mockState.calls).toEqual([]);
+    expect(mockState.identityConfirmed).toBe(false);
+
+    mockState.verificationResult = { kind: "confirmed" };
+    await act(async () => {
+      refreshButton().click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockState.calls).toContain("listDomains");
   });
 
   it("does not dispatch private Atlas refreshes when identity verification is inconclusive", async () => {
