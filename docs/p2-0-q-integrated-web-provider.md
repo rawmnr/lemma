@@ -60,7 +60,7 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 
 ## Consolidation status
 
-The integrated web and real-provider evidence below is historical qualification evidence against source commit `702fbcab8de753b69f0f83aaf83e278a8b7557db` and the preserved `lemma-p2q-clean` instance, not proof of this consolidation's acceptance. P2.0-Q remains **IN PROGRESS** until the focused PR's exact final head passes both Platform CI jobs.
+The integrated web and real-provider evidence below records qualification against source commit `702fbcab8de753b69f0f83aaf83e278a8b7557db` and the preserved `lemma-p2q-clean` instance. **P2.0-Q0 is qualified at the maintainer review gate** on candidate `0208ff6393aa5f559ff3bc657e12c7088f121002`: exact-head [Platform CI run #49772324901](https://github.com/rawmnr/lemma/actions/runs/49772324901) passed both jobs. P2.0-Q remains **IN PROGRESS**; Q1 cancellation recovery and explicitly excluded multimodal/physical BOOX qualification remain open.
 
 - OAuth implementation removed from this PR and parked at `p2/parked-openrouter-oauth` (`8d4a827581b7a1acd7d82092d5bfcd3457feb59b`); no OAuth flow or consent was exercised.
 - Existing OpenRouter API-key catalog/configuration, diagnostic compatibility, learner authorization and document-author JSON contract are retained. The currently running instance is still on the prior image until a separately managed deployment; no restart or volume/account changes were made.
@@ -70,13 +70,14 @@ The integrated web and real-provider evidence below is historical qualification 
 ## Regression checks
 
 - Pinned Docker build: Node 24.23.0, pnpm 12.26.0; server, web and contracts build passed.
-- Q0 consolidation integration: `apps/server/src/admin/catalog.test.ts` passed 14/14, including HTTP catalog success, invalid-credential error sanitization and existing provider checks. `apps/server/src/db/integration.test.ts` now asserts admin provider-catalog access and learner denial; agent-read learner/admin/disabled-account authorization and graph ownership integration coverage remain in place.
+- Q0 consolidation integration: `apps/server/src/admin/catalog.test.ts` passed 14/14; `apps/server/src/db/integration.test.ts` passed 11/11; agent-read authorization, graph integration and Pi transport tests passed 41/41.
 - Pinned Docker unit tests: server 235/235, web 224/224, contracts 175/175 (634 total).
 - Pinned Docker typecheck: `pnpm typecheck` passed.
 - Repository checks: `check:eol` passed (647 tracked files LF-only); `format:check` passed; `lint` exited successfully.
 - Playwright mocked-flow regression: 115/115 passed across Ask, F1, F2b, F3, multimodal, offline, onboarding, reader and STT specs. `platform.spec.ts` was excluded because it restarts the default Compose project and uses CI bootstrap credentials; it was not safe for this isolated maintainer instance.
 - The E2E host emitted the repository engine warning: Node 24.13.0 is below the required 24.23.0. The Docker build, unit suites and typecheck used pinned Node 24.23.0. E2E still completed 115/115.
-- Exact-head remote CI: PASS for qualification code commit `702fbcab8de753b69f0f83aaf83e278a8b7557db`; [Platform CI run 49742988237](https://github.com/rawmnr/lemma/actions/runs/49742988237) passed both `checks` and `deployment-and-browser`, including PostgreSQL-backed regression, isolated Compose deployment, browser/auth/routing/isolation/restart recovery, and backup/restore. GitHub emitted only the Node 20 action deprecation annotation; actions ran on Node 24. No merge was performed.
+- Historical exact-head CI: PASS for source commit `702fbcab8de753b69f0f83aaf83e278a8b7557db`; [run #49742988237](https://github.com/rawmnr/lemma/actions/runs/49742988237) passed both Platform jobs.
+- Q0 exact-head CI: PASS for candidate `0208ff6393aa5f559ff3bc657e12c7088f121002`; [run #49772324901](https://github.com/rawmnr/lemma/actions/runs/49772324901) passed `checks` and `deployment-and-browser`, including full PostgreSQL-backed regression, production image build, browser/auth/routing/isolation/restart recovery, and backup/restore. GitHub emitted only the Node 20 action deprecation annotation; both jobs ran on Node 24. The PR remains open; no merge was performed.
 
 ## Prioritized remaining work
 
