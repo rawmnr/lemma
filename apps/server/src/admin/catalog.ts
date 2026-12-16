@@ -517,7 +517,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         baseUrl: provider.baseUrl!,
         apiKey,
         timeoutMs: provider.timeoutMs,
-        fetch: deps.catalogFetch,
+        ...(deps.catalogFetch ? { fetch: deps.catalogFetch } : {}),
       });
       return c.json(providerModelCatalogSchema.parse(models));
     } catch (err) {
