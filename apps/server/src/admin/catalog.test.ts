@@ -122,7 +122,7 @@ function adminApp(
       db,
       envelope,
       defaultMaxOutputTokens: 2048,
-      catalogFetch,
+      ...(catalogFetch ? { catalogFetch } : {}),
     }),
   );
   return app;
