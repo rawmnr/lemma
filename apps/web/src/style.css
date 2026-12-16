@@ -211,6 +211,15 @@ button.small {
 .inline-form .error {
   flex-basis: 100%;
 }
+.inline-form > .openrouter-catalog {
+  flex: 1 1 100%;
+}
+.inline-form > .openrouter-catalog input,
+.inline-form > .openrouter-catalog select {
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+}
 
 .check {
   display: inline-flex;

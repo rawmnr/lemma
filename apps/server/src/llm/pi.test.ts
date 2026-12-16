@@ -107,21 +107,30 @@ describe("runDiagnosticCompletion — keyed and keyless wire behavior", () => {
   });
 
   it("sends the configured key on the wire and reports real usage", async () => {
+    let requestBody: Record<string, unknown> | undefined;
     const fake = await startSse((req, res) => {
-      fake.requests.push({ authorization: req.headers.authorization });
-      beginSse(res);
-      res.write(
-        completionStream(
-          CHUNK("", null),
-          CHUNK("pong", null),
-          CHUNK(undefined, "stop", {
-            prompt_tokens: 12,
-            completion_tokens: 3,
-            total_tokens: 15,
-          }),
-        ),
-      );
-      res.end();
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        requestBody = JSON.parse(body) as Record<string, unknown>;
+        fake.requests.push({ authorization: req.headers.authorization });
+        beginSse(res);
+        res.write(
+          completionStream(
+            CHUNK("", null),
+            CHUNK("pong", null),
+            CHUNK(undefined, "stop", {
+              prompt_tokens: 12,
+              completion_tokens: 3,
+              total_tokens: 15,
+            }),
+          ),
+        );
+        res.end();
+      });
     });
     try {
       const outcome = await runDiagnosticCompletion(
@@ -134,6 +143,16 @@ describe("runDiagnosticCompletion — keyed and keyless wire behavior", () => {
       // Compat models have no known rates: cost stays unknown, never 0.
       expect(outcome.costUsd).toBeNull();
       expect(fake.requests[0]?.authorization).toBe("Bearer sk-test-123");
+      expect(requestBody).toMatchObject({
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the single word pong.",
+          },
+        ],
+      });
+      expect(requestBody).not.toHaveProperty("store");
     } finally {
       await fake.close();
     }
@@ -237,6 +256,26 @@ describe("runDiagnosticCompletion — malformed and interrupted providers", () =
       ).rejects.toMatchObject({
         name: "ProviderCallError",
         code: "PROVIDER_ERROR",
+      });
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("reports safe upstream HTTP status without exposing the response body", async () => {
+    const fake = await startSse((req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "do-not-expose-this" } }));
+    });
+    try {
+      await expect(
+        runDiagnosticCompletion(ref(`${fake.baseUrl}/v1`), {
+          signal: signal(),
+        }),
+      ).rejects.toMatchObject({
+        name: "ProviderCallError",
+        code: "PROVIDER_ERROR",
+        message: "The provider returned HTTP 401.",
       });
     } finally {
       await fake.close();

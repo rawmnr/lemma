@@ -8,6 +8,7 @@ import {
   modelInputSchema,
   modelSummarySchema,
   providerInputSchema,
+  providerModelCatalogSchema,
   providerPatchSchema,
   providerSummarySchema,
   providerTestResultSchema,
@@ -35,8 +36,16 @@ import {
   runDiagnosticCompletion,
   type DiagnosticModelRef,
 } from "../llm/pi.js";
-import { ProviderSecurityError } from "../providers/secure-fetch.js";
+import {
+  ProviderSecurityError,
+  type ProviderFetch,
+} from "../providers/secure-fetch.js";
 import { providerSecretContext } from "../providers/secrets.js";
+import {
+  fetchOpenRouterModelCatalog,
+  isOpenRouterBaseUrl,
+  OpenRouterCatalogError,
+} from "./openrouter-catalog.js";
 
 const PROBE_ERROR_MESSAGES: Record<string, string> = {
   MISSING_CREDENTIAL: "No API key is configured for this provider.",
@@ -59,6 +68,7 @@ export interface CatalogDeps {
   db: AppDb;
   envelope: Envelope | null;
   defaultMaxOutputTokens: number;
+  catalogFetch?: ProviderFetch;
 }
 
 interface ProviderRow {
@@ -405,11 +415,12 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
           allowPrivateNetwork: provider.allowPrivateNetwork,
           apiKey,
           timeoutMs: provider.timeoutMs,
-          maxOutputTokens: 8,
+          maxOutputTokens: 64,
         };
         try {
           const outcome = await runDiagnosticCompletion(ref, {
             signal: AbortSignal.timeout(provider.timeoutMs + 5_000),
+            probeMode: true,
           });
           if (outcome.text.trim().length === 0) {
             // A probe that answers nothing is a failed probe, not a success.
@@ -468,6 +479,69 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         errorCode: result.errorCode,
       }),
     );
+  });
+
+  app.get("/providers/:id/model-catalog", async (c) => {
+    const adminPrincipal = adminPrincipalOf(c);
+    const providerId = c.req.param("id");
+    const found = await getProviderWithSecret(
+      deps.db,
+      adminPrincipal,
+      providerId,
+    );
+    if (!found)
+      return httpError(c, 404, "PROVIDER_NOT_FOUND", "Provider not found.");
+    const { provider, secret } = found;
+    if (
+      provider.protocol !== "openai_compatible" ||
+      !isOpenRouterBaseUrl(provider.baseUrl ?? "")
+    ) {
+      return httpError(
+        c,
+        422,
+        "MODEL_CATALOG_UNAVAILABLE",
+        "Model catalog discovery is available for OpenRouter providers only.",
+      );
+    }
+    const apiKey = await apiKeyOf(deps, secret, providerId);
+    if (!apiKey) {
+      return httpError(
+        c,
+        422,
+        "MISSING_CREDENTIAL",
+        "Set an OpenRouter API key before loading its model catalog.",
+      );
+    }
+    try {
+      const models = await fetchOpenRouterModelCatalog({
+        baseUrl: provider.baseUrl!,
+        apiKey,
+        timeoutMs: provider.timeoutMs,
+        ...(deps.catalogFetch ? { fetch: deps.catalogFetch } : {}),
+      });
+      return c.json(providerModelCatalogSchema.parse(models));
+    } catch (err) {
+      if (err instanceof ProviderSecurityError) {
+        return httpError(
+          c,
+          502,
+          "MODEL_CATALOG_NETWORK_ERROR",
+          "The OpenRouter model catalog request was blocked by network policy.",
+        );
+      }
+      if (err instanceof OpenRouterCatalogError) {
+        return httpError(c, 502, `MODEL_CATALOG_${err.code}`, err.message);
+      }
+      if (err instanceof DOMException && err.name === "TimeoutError") {
+        return httpError(
+          c,
+          504,
+          "MODEL_CATALOG_TIMEOUT",
+          "Timed out while loading the OpenRouter model catalog.",
+        );
+      }
+      throw err;
+    }
   });
 
   // ---- models --------------------------------------------------------------

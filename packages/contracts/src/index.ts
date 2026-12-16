@@ -206,6 +206,18 @@ export const modelSummarySchema = modelInputSchema
     probedCapabilities: providerCapabilitiesSchema.nullable(),
   })
   .strict();
+export const providerModelCatalogOptionSchema = z
+  .object({
+    modelId: z.string().trim().min(1).max(200),
+    displayName: z.string().trim().min(1).max(100),
+    capabilities: providerCapabilitiesSchema,
+    contextLimit: z.number().int().positive().nullable(),
+    outputLimit: z.number().int().positive().nullable(),
+  })
+  .strict();
+export const providerModelCatalogSchema = z
+  .array(providerModelCatalogOptionSchema)
+  .max(5_000);
 export const routeInputSchema = z
   .object({
     modelId: z.string().uuid().nullable(),
@@ -268,6 +280,9 @@ export type ProviderInput = z.input<typeof providerInputSchema>;
 export type ProviderSummary = z.infer<typeof providerSummarySchema>;
 export type ModelInput = z.input<typeof modelInputSchema>;
 export type ModelSummary = z.infer<typeof modelSummarySchema>;
+export type ProviderModelCatalogOption = z.infer<
+  typeof providerModelCatalogOptionSchema
+>;
 export type RunSummary = z.infer<typeof runSummarySchema>;
 export type RunDetail = z.infer<typeof runDetailSchema>;
 export type DiagnosticResult = z.infer<typeof diagnosticResultSchema>;

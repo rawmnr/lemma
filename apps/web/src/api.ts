@@ -34,6 +34,7 @@ import type {
   OnboardingStartResult,
   OnboardingState,
   PasswordResetInput,
+  ProviderModelCatalogOption,
   ProviderSummary,
   PublishedDocument,
   RouteInput,
@@ -495,6 +496,11 @@ export const adminApi = {
     }),
 
   listModels: () => request<ModelSummary[]>("/api/admin/models"),
+  listProviderModelCatalog: (id: string, signal?: AbortSignal) =>
+    request<ProviderModelCatalogOption[]>(
+      `/api/admin/providers/${id}/model-catalog`,
+      signal ? { signal } : {},
+    ),
   createModel: (body: ModelInput) =>
     request<ModelSummary>("/api/admin/models", {
       method: "POST",
