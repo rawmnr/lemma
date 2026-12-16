@@ -4,7 +4,8 @@
 
 ## Pinned baseline and isolated environment
 
-- Baseline after PR #50: `a5355cab9f1c339f0a0a318a0b1bed7d52516acf` (`Merge pull request #50 from rawmnr/p2/f3-atlas-agent`, 2026-12-15). Qualification changes are still uncommitted; this SHA is the pinned baseline, not the current changed tree.
+- Baseline after PR #50: `a5355cab9f1c339f0a0a318a0b1bed7d52516acf` (`Merge pull request #50 from rawmnr/p2/f3-atlas-agent`, 2026-12-15).
+- Qualification code commit: `702fbcab8de753b69f0f83aaf83e278a8b7557db` on `p2/p2-0-q-integrated-web-provider`, parented directly on the pinned baseline.
 - Isolated Compose project: `lemma-p2q-clean`; application URL: `http://127.0.0.1:3001`.
 - PostgreSQL, application, worker, migrations, pg-boss migrations, and Pi Durable were healthy. PostgreSQL was restarted without volume changes; `pg_isready` accepted connections, `/api/health/ready` returned HTTP 200 `{"status":"ok"}`, and the application still returned all 21 learner-B run records, including the published lesson run. App and worker were healthy after the restart.
 - No unrelated Docker project, network, volume, service, or credential was removed. The OpenRouter key remains encrypted in the existing provider-secret store; its value was never read, logged, copied, or captured.
@@ -65,7 +66,7 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 - Repository checks: `check:eol` passed (647 tracked files LF-only); `format:check` passed; `lint` exited successfully.
 - Playwright mocked-flow regression: 115/115 passed across Ask, F1, F2b, F3, multimodal, offline, onboarding, reader and STT specs. `platform.spec.ts` was excluded because it restarts the default Compose project and uses CI bootstrap credentials; it was not safe for this isolated maintainer instance.
 - The E2E host emitted the repository engine warning: Node 24.13.0 is below the required 24.23.0. The Docker build, unit suites and typecheck used pinned Node 24.23.0. E2E still completed 115/115.
-- Exact-head remote CI: NOT RUN. The changes are uncommitted; no commit/push authorization was given. No merge was performed.
+- Exact-head remote CI: PASS for qualification code commit `702fbcab8de753b69f0f83aaf83e278a8b7557db`; [Platform CI run 49742988237](https://github.com/rawmnr/lemma/actions/runs/49742988237) passed both `checks` and `deployment-and-browser`, including PostgreSQL-backed regression, isolated Compose deployment, browser/auth/routing/isolation/restart recovery, and backup/restore. GitHub emitted only the Node 20 action deprecation annotation; actions ran on Node 24. No merge was performed.
 
 ## Prioritized remaining work
 
