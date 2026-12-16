@@ -323,6 +323,14 @@ describe.skipIf(!superUrl)("P1.0 platform invariants on PostgreSQL", () => {
     expect(learnerALogin.response.status).toBe(200);
     expect(learnerBLogin.response.status).toBe(200);
 
+    const adminProviders = await app.request("/api/admin/providers", {
+      headers: { cookie: adminLogin.cookie },
+    });
+    expect(adminProviders.status).toBe(200);
+    const forbiddenProviderRead = await app.request("/api/admin/providers", {
+      headers: { cookie: learnerALogin.cookie },
+    });
+    expect(forbiddenProviderRead.status).toBe(403);
     const forbiddenAdminRead = await app.request("/api/admin/users", {
       headers: { cookie: learnerALogin.cookie },
     });

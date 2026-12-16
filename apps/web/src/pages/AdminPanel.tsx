@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type {
   ModelSummary,
-  OpenRouterLoginStart,
   ProviderModelCatalogOption,
   ProviderPatch,
   ProviderSummary,
@@ -384,11 +383,6 @@ function ProviderRow({
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState("");
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null);
-  const [login, setLogin] = useState<OpenRouterLoginStart | null>(null);
-  const [authorizationCode, setAuthorizationCode] = useState("");
-  const [loginBusy, setLoginBusy] = useState(false);
-  const [loginError, setLoginError] = useState("");
-  const [loginMessage, setLoginMessage] = useState("");
 
   async function toggle() {
     setBusy(true);
@@ -415,65 +409,6 @@ function ProviderRow({
       setError(err instanceof Error ? err.message : "Test failed");
     } finally {
       setTesting(false);
-    }
-  }
-
-  async function startOpenRouterSignIn() {
-    setLoginBusy(true);
-    setLoginError("");
-    setLoginMessage("");
-    try {
-      setLogin(await adminApi.startOpenRouterLogin(provider.id));
-      setAuthorizationCode("");
-    } catch (err) {
-      setLoginError(
-        err instanceof Error
-          ? err.message
-          : "Could not start OpenRouter sign-in.",
-      );
-    } finally {
-      setLoginBusy(false);
-    }
-  }
-
-  async function finishOpenRouterSignIn() {
-    if (!login) return;
-    setLoginBusy(true);
-    setLoginError("");
-    setLoginMessage("");
-    try {
-      await adminApi.completeOpenRouterLogin(
-        provider.id,
-        login.loginId,
-        authorizationCode,
-      );
-      setLogin(null);
-      setAuthorizationCode("");
-      setLoginMessage("OpenRouter connected. Credential stored securely.");
-      onChanged();
-    } catch (err) {
-      setLoginError(
-        err instanceof Error ? err.message : "OpenRouter sign-in failed.",
-      );
-    } finally {
-      setLoginBusy(false);
-    }
-  }
-
-  async function cancelOpenRouterSignIn() {
-    if (!login) return;
-    setLoginBusy(true);
-    setLoginError("");
-    try {
-      await adminApi.cancelOpenRouterLogin(provider.id, login.loginId);
-      setLogin(null);
-      setAuthorizationCode("");
-    } catch (err) {
-      setLoginError(
-        err instanceof Error ? err.message : "Could not cancel sign-in.",
-      );
-    } finally {
-      setLoginBusy(false);
     }
   }
 
@@ -531,65 +466,6 @@ function ProviderRow({
           </p>
         )}
       </div>
-      {isOpenRouterProvider(provider) && (
-        <div className="stack">
-          {!login ? (
-            <>
-              {provider.hasApiKey && (
-                <p className="muted small">
-                  Completing sign-in replaces the currently stored key.
-                </p>
-              )}
-              <button
-                className="secondary"
-                disabled={loginBusy}
-                onClick={() => void startOpenRouterSignIn()}
-              >
-                {loginBusy
-                  ? "Starting OpenRouter sign-in…"
-                  : "Sign in with OpenRouter"}
-              </button>
-            </>
-          ) : (
-            <div className="stack">
-              <a href={login.authorizationUrl} target="_blank" rel="noreferrer">
-                Continue to OpenRouter
-              </a>
-              <p className="muted small">
-                After approval, copy the authorization code or full redirect URL
-                and paste it here. The Pi callback runs inside the server
-                container and may not be reachable from this browser.
-              </p>
-              <label>
-                Authorization code or redirect URL
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={authorizationCode}
-                  onChange={(event) => setAuthorizationCode(event.target.value)}
-                />
-              </label>
-              <div className="actions">
-                <button
-                  disabled={loginBusy || !authorizationCode.trim()}
-                  onClick={() => void finishOpenRouterSignIn()}
-                >
-                  {loginBusy ? "Finishing sign-in…" : "Finish sign-in"}
-                </button>
-                <button
-                  className="secondary"
-                  disabled={loginBusy}
-                  onClick={() => void cancelOpenRouterSignIn()}
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-          {loginError && <ErrorBox message={loginError} />}
-          {loginMessage && <p className="muted small">{loginMessage}</p>}
-        </div>
-      )}
       {editing && (
         <ProviderEdit
           provider={provider}

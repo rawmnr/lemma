@@ -10,6 +10,7 @@ import { Client, type Pool } from "pg";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createEnvelope } from "../crypto/envelope.js";
+import type { ProviderFetch } from "../providers/secure-fetch.js";
 import { adminCatalogApi } from "./catalog.js";
 import { encryptedSecrets, providerConnections } from "../db/domain-schema.js";
 import { createDb, createPool } from "../db/pool.js";
@@ -99,6 +100,7 @@ async function startFakeProvider(): Promise<FakeProvider> {
 function adminApp(
   db: AppDb,
   envelope = createEnvelope(Buffer.alloc(32, 7), "test-key"),
+  catalogFetch?: ProviderFetch,
 ) {
   const app = new Hono<AppEnv>();
   // Mirrors app.ts: ApiErrors map to their status codes, nothing leaks.
@@ -116,7 +118,12 @@ function adminApp(
   });
   app.route(
     "/",
-    adminCatalogApi({ db, envelope, defaultMaxOutputTokens: 2048 }),
+    adminCatalogApi({
+      db,
+      envelope,
+      defaultMaxOutputTokens: 2048,
+      catalogFetch,
+    }),
   );
   return app;
 }
@@ -359,6 +366,87 @@ describe.skipIf(!superUrl)(
         }
         await fake.close();
       }
+    });
+
+    it("loads the OpenRouter catalog through the admin endpoint without exposing credentials", async () => {
+      const credential = "sk-catalog-never-return-this";
+      const { id, status } = await createCompatProvider({
+        name: `openrouter-${randomUUID().slice(0, 8)}`,
+        baseUrl: "https://openrouter.ai/api/v1",
+        allowPrivateNetwork: false,
+        keyless: false,
+        apiKey: credential,
+      });
+      expect(status).toBe(201);
+      const fetchCatalog: ProviderFetch = async (_url, init) => {
+        expect(new Headers(init?.headers).get("authorization")).toBe(
+          `Bearer ${credential}`,
+        );
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "qwen/qwen4-35b-a3b",
+                name: "Qwen4",
+                context_length: 262_144,
+                architecture: {
+                  input_modalities: ["text"],
+                  output_modalities: ["text"],
+                  tokenizer: "Qwen",
+                  instruct_type: "chat",
+                },
+                supported_parameters: ["tools", "structured_outputs"],
+                endpoints: ["/api/v1/chat/completions"],
+                top_provider: { max_completion_tokens: 32_768 },
+              },
+            ],
+            total_count: 1,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+      const response = await adminApp(
+        db,
+        createEnvelope(Buffer.alloc(32, 7), "test-key"),
+        fetchCatalog,
+      ).request(`/providers/${id}/model-catalog`);
+      const body = await response.text();
+      expect(response.status).toBe(200);
+      expect(body).toContain("qwen/qwen4-35b-a3b");
+      expect(body).not.toContain(credential);
+    });
+
+    it("returns a sanitized catalog rejection for invalid credentials", async () => {
+      const credential = "sk-invalid-do-not-expose";
+      const { id, status } = await createCompatProvider({
+        name: `openrouter-${randomUUID().slice(0, 8)}`,
+        baseUrl: "https://openrouter.ai/api/v1",
+        allowPrivateNetwork: false,
+        keyless: false,
+        apiKey: credential,
+      });
+      expect(status).toBe(201);
+      const fetchCatalog: ProviderFetch = async (_url, init) => {
+        expect(new Headers(init?.headers).get("authorization")).toBe(
+          `Bearer ${credential}`,
+        );
+        return new Response(
+          JSON.stringify({ error: { message: credential } }),
+          {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      };
+      const response = await adminApp(
+        db,
+        createEnvelope(Buffer.alloc(32, 7), "test-key"),
+        fetchCatalog,
+      ).request(`/providers/${id}/model-catalog`);
+      const body = await response.text();
+      expect(response.status).toBe(502);
+      expect(body).toContain("MODEL_CATALOG_UPSTREAM_REJECTED");
+      expect(body).not.toContain(credential);
     });
 
     it("fails the probe with MISSING_CREDENTIAL when a non-keyless provider has no key", async () => {

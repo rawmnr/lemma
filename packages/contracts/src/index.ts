@@ -189,29 +189,6 @@ export const providerTestResultSchema = z
     errorCode: z.string().max(80).nullable(),
   })
   .strict();
-export const openRouterLoginInputSchema = z
-  .object({
-    authorizationCode: z.string().trim().min(1).max(4_096),
-  })
-  .strict();
-export const openRouterLoginStartSchema = z
-  .object({
-    loginId: z.string().uuid(),
-    authorizationUrl: z
-      .string()
-      .url()
-      .max(2_048)
-      .refine((value) => {
-        const url = new URL(value);
-        return (
-          url.origin === "https://openrouter.ai" &&
-          url.username === "" &&
-          url.password === "" &&
-          url.pathname === "/auth"
-        );
-      }),
-  })
-  .strict();
 export const modelInputSchema = z
   .object({
     providerId: z.string().uuid(),
@@ -319,7 +296,6 @@ export type DiagnosticRequest = z.input<typeof diagnosticRequestSchema>;
 export type ApiError = z.infer<typeof apiErrorSchema>;
 export type ProviderPatch = z.input<typeof providerPatchSchema>;
 export type ProviderTestResult = z.infer<typeof providerTestResultSchema>;
-export type OpenRouterLoginStart = z.infer<typeof openRouterLoginStartSchema>;
 export type AccountCreateInput = z.input<typeof accountCreateSchema>;
 export type PasswordResetInput = z.input<typeof passwordResetSchema>;
 export * from "./documents.js";

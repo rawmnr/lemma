@@ -7,10 +7,8 @@ import {
   capabilityRoleSchema,
   modelInputSchema,
   modelSummarySchema,
-  openRouterLoginInputSchema,
-  openRouterLoginStartSchema,
-  providerModelCatalogSchema,
   providerInputSchema,
+  providerModelCatalogSchema,
   providerPatchSchema,
   providerSummarySchema,
   providerTestResultSchema,
@@ -38,18 +36,16 @@ import {
   runDiagnosticCompletion,
   type DiagnosticModelRef,
 } from "../llm/pi.js";
-import { ProviderSecurityError } from "../providers/secure-fetch.js";
+import {
+  ProviderSecurityError,
+  type ProviderFetch,
+} from "../providers/secure-fetch.js";
 import { providerSecretContext } from "../providers/secrets.js";
 import {
   fetchOpenRouterModelCatalog,
   isOpenRouterBaseUrl,
   OpenRouterCatalogError,
 } from "./openrouter-catalog.js";
-import {
-  beginOpenRouterLogin,
-  cancelOpenRouterLogin,
-  completeOpenRouterLogin,
-} from "./openrouter-login.js";
 
 const PROBE_ERROR_MESSAGES: Record<string, string> = {
   MISSING_CREDENTIAL: "No API key is configured for this provider.",
@@ -72,6 +68,7 @@ export interface CatalogDeps {
   db: AppDb;
   envelope: Envelope | null;
   defaultMaxOutputTokens: number;
+  catalogFetch?: ProviderFetch;
 }
 
 interface ProviderRow {
@@ -520,6 +517,7 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
         baseUrl: provider.baseUrl!,
         apiKey,
         timeoutMs: provider.timeoutMs,
+        fetch: deps.catalogFetch,
       });
       return c.json(providerModelCatalogSchema.parse(models));
     } catch (err) {
@@ -544,150 +542,6 @@ export function adminCatalogApi(deps: CatalogDeps): Hono<AppEnv> {
       }
       throw err;
     }
-  });
-
-  app.post("/providers/:id/openrouter-login", async (c) => {
-    const adminPrincipal = adminPrincipalOf(c);
-    const providerId = c.req.param("id");
-    const found = await getProviderWithSecret(
-      deps.db,
-      adminPrincipal,
-      providerId,
-    );
-    if (!found)
-      return httpError(c, 404, "PROVIDER_NOT_FOUND", "Provider not found.");
-    if (
-      found.provider.protocol !== "openai_compatible" ||
-      !isOpenRouterBaseUrl(found.provider.baseUrl ?? "")
-    ) {
-      return httpError(
-        c,
-        422,
-        "OPENROUTER_LOGIN_UNAVAILABLE",
-        "Pi OpenRouter sign-in is available for OpenRouter providers only.",
-      );
-    }
-    if (!deps.envelope) {
-      return httpError(
-        c,
-        500,
-        "MISSING_ENCRYPTION_KEY",
-        "Encryption key is not configured.",
-      );
-    }
-    try {
-      return c.json(
-        openRouterLoginStartSchema.parse(
-          await beginOpenRouterLogin(adminPrincipal.id, providerId),
-        ),
-      );
-    } catch {
-      return httpError(
-        c,
-        503,
-        "OPENROUTER_LOGIN_FAILED",
-        "Could not start OpenRouter sign-in. Try again.",
-      );
-    }
-  });
-
-  app.post("/providers/:id/openrouter-login/:loginId", async (c) => {
-    const adminPrincipal = adminPrincipalOf(c);
-    const providerId = c.req.param("id");
-    const loginId = c.req.param("loginId");
-    const body = await parseBody(c, openRouterLoginInputSchema);
-    if (!body.ok) return body.response;
-    const found = await getProviderWithSecret(
-      deps.db,
-      adminPrincipal,
-      providerId,
-    );
-    if (!found)
-      return httpError(c, 404, "PROVIDER_NOT_FOUND", "Provider not found.");
-    if (
-      found.provider.protocol !== "openai_compatible" ||
-      !isOpenRouterBaseUrl(found.provider.baseUrl ?? "")
-    ) {
-      return httpError(
-        c,
-        422,
-        "OPENROUTER_LOGIN_UNAVAILABLE",
-        "Pi OpenRouter sign-in is available for OpenRouter providers only.",
-      );
-    }
-    const envelope = deps.envelope;
-    if (!envelope) {
-      return httpError(
-        c,
-        500,
-        "MISSING_ENCRYPTION_KEY",
-        "Encryption key is not configured.",
-      );
-    }
-    let apiKey: string;
-    try {
-      apiKey = await completeOpenRouterLogin({
-        loginId,
-        adminId: adminPrincipal.id,
-        providerId,
-        authorizationCode: body.value.authorizationCode,
-      });
-    } catch {
-      return httpError(
-        c,
-        400,
-        "OPENROUTER_LOGIN_FAILED",
-        "OpenRouter sign-in failed or expired. Start again.",
-      );
-    }
-    const payload = envelope.seal(apiKey, SECRET_CONTEXT(providerId));
-    await withPrincipal(deps.db, adminPrincipal, async (tx) => {
-      await tx
-        .insert(encryptedSecrets)
-        .values({
-          providerConnectionId: providerId,
-          kind: "api_key",
-          keyIdentifier: envelope.keyId,
-          payload,
-        })
-        .onConflictDoUpdate({
-          target: [
-            encryptedSecrets.providerConnectionId,
-            encryptedSecrets.kind,
-          ],
-          set: {
-            payload,
-            keyIdentifier: envelope.keyId,
-            createdAt: new Date(),
-          },
-        });
-      await tx
-        .update(providerConnections)
-        .set({
-          keyless: false,
-          health: "unknown",
-          lastTestAt: null,
-          lastTestError: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(providerConnections.id, providerId));
-    });
-    const updated = await getProviderWithSecret(
-      deps.db,
-      adminPrincipal,
-      providerId,
-    );
-    return c.json(toProviderSummary(updated!.provider, true));
-  });
-
-  app.delete("/providers/:id/openrouter-login/:loginId", async (c) => {
-    const adminPrincipal = adminPrincipalOf(c);
-    const cancelled = cancelOpenRouterLogin({
-      loginId: c.req.param("loginId"),
-      adminId: adminPrincipal.id,
-      providerId: c.req.param("id"),
-    });
-    return c.json({ cancelled });
   });
 
   // ---- models --------------------------------------------------------------

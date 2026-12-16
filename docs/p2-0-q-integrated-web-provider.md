@@ -14,7 +14,7 @@
 ## Real-provider setup and usage
 
 - Admin → Providers and Models were exercised in the browser. The OpenRouter catalog loaded key-authorized models; the approved `qwen/qwen4-35b-a3b` was registered from the catalog. Routing was set through the UI: General reasoning, Document generation, and Margin tutoring → Qwen4. Qwen3.8 remains registered but unbound. The provider key was not changed outside the UI or exposed to the worker.
-- The Qwen3.8 plain-chat probe passed in 3.72 s, but its Agent/tool turn failed. Qwen4 passed real tool, Agent, reflection, document-generation and anchored-Ask turns. The admin probe and successful model runs demonstrate that the existing key is valid; no invalid-key test was attempted because this is the only stored key and overwriting it would risk losing the user's credential.
+- The Qwen3.8 plain-chat probe passed in 3.72 s, but its Agent/tool turn failed. Qwen4 passed real tool, Agent, reflection, document-generation and anchored-Ask turns. The maintained key was not changed. During Q0 consolidation, an isolated disabled OpenRouter connection with an intentionally invalid disposable key returned a sanitized HTTP 502 `MODEL_CATALOG_UPSTREAM_REJECTED`; the error body did not expose the credential. The temporary connection was removed and the eight active route records compared equal before and after. The Qwen4 diagnostic probe still passed; the existing enabled OpenRouter connection and all three Qwen4 routes were unchanged.
 - Usage is from OpenRouter/Pi response metadata. Successful-run latency is `startedAt` → `completedAt`; this includes queue/context/worker time, not just network time. Two rejected document outputs have provider usage in their local Pi Durable entries but no usage persisted on the failed PostgreSQL runs.
 
 | Qwen4 run set | Runs | Input tokens | Output tokens | Reported cost |
@@ -32,7 +32,7 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 | Fresh production-like Compose environment, migrations, PostgreSQL, pg-boss, app, worker | PASS | Isolated project remained healthy; database restart and persistence check passed. |
 | Provider administration, OpenRouter catalog, key status, model registration and capability routing | PASS | Configured only through Admin UI. Key value was never read. Qwen4 routed to General reasoning, Document generation and Margin tutoring. |
 | Provider diagnostics | PASS | OpenRouter probe answered; Qwen4 subsequently completed real runs. Qwen3.8 plain-chat probe passed but its tool-backed Agent run failed. |
-| Pi OpenRouter `models.login` UX | PASS (mocked path only) | Existing in-memory credential flow and ownership tests pass. No live OAuth consent was attempted; it could replace the stored key. |
+| OpenRouter OAuth login | PARKED | Removed from this PR; preserved intact on `p2/parked-openrouter-oauth` at `8d4a827581b7a1acd7d82092d5bfcd3457feb59b` for separately authorized qualification. OAuth was not exercised. |
 | Synthetic learner authentication and account isolation | PASS | Learner A remained empty while learner B created private Atlas and Library data. |
 | Onboarding initialize / skip / resume | PASS | Started, skipped, and reopened through Agent. A prior conversation whose provider route changed became `SESSION_INCONSISTENT`; a fresh conversation recovered successfully and retained the old history. |
 | Home continuity | PASS | Home exposed the published lesson, recent conversation and learner domain, with the shared composer. |
@@ -47,7 +47,7 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 | Library document import | OUT OF SCOPE / NOT IMPLEMENTED | Current Library UI exposes published lessons, downloads, drafts and lesson generation; no import control or import flow exists in the implemented P2.0 web surface. No import feature was added. |
 | Document-anchored Ask | PASS | Selected a lesson block in the browser, submitted a question, and received a real Qwen4 answer grounded in the selected passage. |
 | Browser-supported multimodal | BLOCKED | Ask exposed Dictate, but it was disabled with “Speech-to-text is not configured on this server.” Real-provider image/ink input was not available in this browser flow. Mocked Playwright multimodal tests pass; that is not real-provider qualification. |
-| Invalid provider credentials | BLOCKED | Not tested: there is no disposable second credential/connection. Replacing the sole stored key would violate credential-preservation requirements. |
+| Invalid provider credentials | PASS (catalog failure path) | A disabled, unrouted disposable OpenRouter connection returned sanitized HTTP 502 `MODEL_CATALOG_UPSTREAM_REJECTED`; no key was exposed. Temporary connection removed. No invalid credential was sent through an active route. |
 | Provider failure and recovery | PASS with limitation | Qwen3.8 tool turn failed while its plain-chat probe passed; routing Qwen4 through the UI restored successful real-provider flows. Same-thread recovery after cancellation/route mismatch remains blocked as above. |
 | Browser console, network and reader UX | PASS (smoke) | Screenshot of the generated reader inspected; all three pages and controls were visible. Reloaded reader had 0 console errors and 0 failed/4xx/5xx requests in the captured interval. A 2-hour filtered Compose-log scan found none of the selected structured failure markers. |
 | Physical BOOX qualification | OUT OF SCOPE | P2.0-Q did not include hardware testing. |
@@ -58,9 +58,19 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 - `skills/document-author/SKILL.md`: removed ambiguity in the model's JSON block contract by specifying exact `type` and per-block field names. Real Qwen4 generation now validates against `generatedDocumentSchema`.
 - An intermediate app/worker image mismatch produced `INSTRUCTION_CONTRACT_MISMATCH`; both services were rebuilt from the same source/image before rerunning. The final generation passed.
 
+## Consolidation status
+
+The integrated web and real-provider evidence below is historical qualification evidence against source commit `702fbcab8de753b69f0f83aaf83e278a8b7557db` and the preserved `lemma-p2q-clean` instance, not proof of this consolidation's acceptance. P2.0-Q remains **IN PROGRESS** until the focused PR's exact final head passes both Platform CI jobs.
+
+- OAuth implementation removed from this PR and parked at `p2/parked-openrouter-oauth` (`8d4a827581b7a1acd7d82092d5bfcd3457feb59b`); no OAuth flow or consent was exercised.
+- Existing OpenRouter API-key catalog/configuration, diagnostic compatibility, learner authorization and document-author JSON contract are retained. The currently running instance is still on the prior image until a separately managed deployment; no restart or volume/account changes were made.
+- The P2.0-Q1 follow-on is **same-session cancellation recovery only**. Keep the existing `SESSION_INCONSISTENT` fail-closed behavior; preserve prior transcript, never silently replay across conversations, and require explicit user intent for any resend.
+- No document import, P2.1, or physical BOOX test is authorized by this consolidation.
+
 ## Regression checks
 
 - Pinned Docker build: Node 24.23.0, pnpm 12.26.0; server, web and contracts build passed.
+- Q0 consolidation integration: `apps/server/src/admin/catalog.test.ts` passed 14/14, including HTTP catalog success, invalid-credential error sanitization and existing provider checks. `apps/server/src/db/integration.test.ts` now asserts admin provider-catalog access and learner denial; agent-read learner/admin/disabled-account authorization and graph ownership integration coverage remain in place.
 - Pinned Docker unit tests: server 235/235, web 224/224, contracts 175/175 (634 total).
 - Pinned Docker typecheck: `pnpm typecheck` passed.
 - Repository checks: `check:eol` passed (647 tracked files LF-only); `format:check` passed; `lint` exited successfully.
@@ -70,8 +80,8 @@ Successful-run latency: 1.417–18.671 s; median 10.395 s. The two rejected outp
 
 ## Prioritized remaining work
 
-1. **High — native-session recovery:** reproduce and fix or explicitly qualify the `SESSION_INCONSISTENT` state after a cancelled turn or provider-route change. Preserve the old transcript; any cross-conversation resend must remain explicit because it loses prior context.
-2. **Medium — invalid-key qualification:** obtain a disposable credential or isolated provider connection before testing invalid credentials. Do not overwrite the maintained OpenRouter key.
+1. **P2.0-Q1 — cancellation recovery:** design and qualify same-session recovery after a cancelled turn. Keep the current `SESSION_INCONSISTENT` fail-closed safeguards until Q1 is separately authorized; preserve the transcript and require explicit action before any resend.
+2. **Qualified boundary:** catalog invalid-credential behavior passed against both a fake upstream (automated integration) and a temporary live, unrouted provider connection. An invalid key was not tested against a routed learning flow. The maintained OpenRouter credential was neither read nor changed.
 3. **Blocked by current scope/configuration — multimodal:** configure a browser-available STT/image path before real-provider multimodal qualification. Keep mocked and real-provider evidence distinct.
 4. **Not implemented / out of scope — Library import:** the current P2.0 Library has no import flow; do not add one as part of this qualification without a separately authorized increment.
 

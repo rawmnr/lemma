@@ -4,14 +4,14 @@
 // fighting .gitattributes and `pnpm format:check` will fail on dozens of
 // files at once — the recurring accident this check exists to catch.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const BINARY =
   /\.(png|jpe?g|gif|ico|webp|apk|jar|keystore|woff2?|ttf|otf|zip|db|sqlite|pdf)$/i;
 
 const files = execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" })
   .split("\0")
-  .filter((f) => f.length > 0);
+  .filter((f) => f.length > 0 && existsSync(f));
 
 const offenders = [];
 for (const file of files) {
