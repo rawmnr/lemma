@@ -8,6 +8,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
@@ -24,7 +27,7 @@ import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
-import type { DiagnosticModelRef } from "../llm/pi.js";
+import { diagnosticModel, type DiagnosticModelRef } from "../llm/pi.js";
 import { runDurableConversationTurn } from "../llm/pi-durable.js";
 import type { DocumentAst } from "@lemma/contracts";
 import { publishDocument } from "../documents/documents.js";
@@ -1052,14 +1055,231 @@ describe.skipIf(!superUrl)(
       documentTitle: string,
       question: string,
       committedAnswers: readonly { runId: string; text: string }[],
+      cancelledRunIds?: readonly string[],
+      ref = tutorRef(),
     ) =>
       runDurableConversationTurn(
-        tutorRef(),
+        ref,
         runId,
         join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
-        { question, documentTitle, block, committedAnswers },
-        new AbortController().signal,
+        {
+          question,
+          documentTitle,
+          block,
+          committedAnswers,
+          ...(cancelledRunIds === undefined ? {} : { cancelledRunIds }),
+        },
+        AbortSignal.timeout(10_000),
       );
+
+    const withdrawalKind = "lemma.cancelled-turn-withdrawal";
+    const cancellationFixture = async () => {
+      const owner = ownerId();
+      const principal = principalOf(owner);
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const { id } = await startConversation(repo, principal, {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const ask = (question: string) =>
+        askTurn(owner, document, block.id, question, id);
+      const committed: { runId: string; text: string }[] = [];
+      const cancelled: string[] = [];
+      const complete = (runId: string, question: string) =>
+        executeTurnDirectly(
+          id,
+          runId,
+          block,
+          document.ast.title,
+          question,
+          committed,
+          cancelled,
+        );
+      const cancel = async (runId: string) => {
+        expect((await requestCancelRun(repo, principal, runId)).status).toBe(
+          "cancelled",
+        );
+        cancelled.push(runId);
+      };
+      const commit = async (runId: string) => {
+        await handleOwn(runId);
+        const row = await readRun(runId, owner);
+        expect(row).toMatchObject({ status: "succeeded", error_code: null });
+        committed.push({ runId, text: row.output!.text });
+      };
+      return {
+        id,
+        ask,
+        committed,
+        cancelled,
+        complete,
+        cancel,
+        commit,
+        document,
+        block,
+      };
+    };
+
+    const openTutorSession = async (conversationId: string) => {
+      const storage = await openNodeSqliteStorage(
+        join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
+      );
+      const { models } = diagnosticModel(tutorRef());
+      const harness = await Harness.open(
+        storage,
+        { models, registry: createRegistry() },
+        BACKGROUND_CONTEXT,
+      );
+      const conversation = await harness.root(BACKGROUND_CONTEXT);
+      return { storage, harness, conversation };
+    };
+
+    const withdrawalMarkers = async (conversationId: string) => {
+      const { harness, conversation } = await openTutorSession(conversationId);
+      try {
+        return (await conversation.context(BACKGROUND_CONTEXT)).entries.filter(
+          ({ kind }) => kind === withdrawalKind,
+        );
+      } finally {
+        await harness.close(BACKGROUND_CONTEXT);
+      }
+    };
+
+    it("R1 appends only the new withdrawal and reuses both markers on later turns", async () => {
+      const session = await cancellationFixture();
+      const first = await session.ask("Cancelled answer one?");
+      await session.complete(first.run.id, "Cancelled answer one?");
+      await session.cancel(first.run.id);
+
+      const kept = await session.ask("Keep this committed answer?");
+      await session.commit(kept.run.id);
+      const [firstMarker] = await withdrawalMarkers(session.id);
+      expect(firstMarker?.edits).toHaveLength(2);
+
+      const second = await session.ask("Cancelled answer two?");
+      await session.complete(second.run.id, "Cancelled answer two?");
+      await session.cancel(second.run.id);
+
+      const resend = await session.ask("Explicit next question?");
+      await session.commit(resend.run.id);
+      const markers = await withdrawalMarkers(session.id);
+      expect(markers).toHaveLength(2);
+      expect(markers[0]).toEqual(firstMarker);
+      expect(markers[1]?.edits).toHaveLength(2);
+      expect(
+        new Set(
+          markers.flatMap((marker) =>
+            marker.edits!.map(({ target }) => target),
+          ),
+        ).size,
+      ).toBe(4);
+      const wire = JSON.stringify(marginBodies().at(-1));
+      expect(wire).toContain(
+        "Margin answer. Question: Keep this committed answer?",
+      );
+      expect(wire).not.toContain("Cancelled answer one?");
+      expect(wire).not.toContain("Cancelled answer two?");
+
+      const later = await session.ask("Later question?");
+      await session.commit(later.run.id);
+      expect(await withdrawalMarkers(session.id)).toEqual(markers);
+    }, 30_000);
+
+    it("R2 recovers the current completed submission after a historical withdrawal", async () => {
+      const session = await cancellationFixture();
+      const cancelled = await session.ask("Do not replay this answer?");
+      await session.complete(cancelled.run.id, "Do not replay this answer?");
+      await session.cancel(cancelled.run.id);
+
+      const current = await session.ask("Recover exactly this answer?");
+      const completed = await session.complete(
+        current.run.id,
+        "Recover exactly this answer?",
+      );
+      const markers = await withdrawalMarkers(session.id);
+      expect(markers).toHaveLength(1);
+      const calls = marginBodies().length;
+
+      await session.commit(current.run.id);
+      expect(session.committed[0]?.text).toBe(completed.text);
+      expect(marginBodies()).toHaveLength(calls);
+      expect(await withdrawalMarkers(session.id)).toEqual(markers);
+    }, 30_000);
+
+    it.each([
+      "lineage",
+      "route",
+      "route without committed answers",
+      "stale live identity",
+    ] as const)(
+      "R3 rejects %s mismatch before appending a withdrawal",
+      async (mismatch) => {
+        const session = await cancellationFixture();
+        if (mismatch !== "route without committed answers") {
+          const kept = await session.ask("Committed native answer?");
+          await session.commit(kept.run.id);
+        }
+        const cancelled = await session.ask("Unpublished native answer?");
+        await session.complete(cancelled.run.id, "Unpublished native answer?");
+        await session.cancel(cancelled.run.id);
+        if (mismatch === "stale live identity") {
+          const native = await openTutorSession(session.id);
+          try {
+            const submission = await native.storage.submissionByRequest(
+              native.conversation.id,
+              cancelled.run.id,
+              BACKGROUND_CONTEXT,
+            );
+            if (submission?.type !== "input" || submission.status !== "done")
+              throw new Error("Missing cancelled native submission");
+            await native.conversation.commit(async (tx) => {
+              const live = await tx.doc(LiveDoc, native.conversation.id);
+              live.run = {
+                taskId: "stale-task" as never,
+                inputs: [submission.id],
+                turns: 0,
+                first: (submission.entry + 1) as never,
+              };
+            }, BACKGROUND_CONTEXT);
+          } finally {
+            await native.harness.close(BACKGROUND_CONTEXT);
+          }
+        }
+        const calls = fake.bodies().length;
+
+        const lineage = mismatch === "lineage";
+        await expect(
+          executeTurnDirectly(
+            session.id,
+            randomUUID(),
+            session.block,
+            session.document.ast.title,
+            "Do not execute?",
+            lineage
+              ? session.committed.map(({ runId }) => ({
+                  runId,
+                  text: "Wrong committed answer",
+                }))
+              : session.committed,
+            session.cancelled,
+            lineage || mismatch === "stale live identity"
+              ? tutorRef()
+              : { ...tutorRef(), modelId: "other-model" },
+          ),
+        ).rejects.toMatchObject({
+          code:
+            lineage || mismatch === "stale live identity"
+              ? "SESSION_INCONSISTENT"
+              : "SESSION_MODEL_MISMATCH",
+        });
+        expect(await withdrawalMarkers(session.id)).toEqual([]);
+        expect(fake.bodies()).toHaveLength(calls);
+      },
+      30_000,
+    );
 
     it("re-initializes from the anchor when the first turn was cancelled before execution", async () => {
       const owner = ownerId();
