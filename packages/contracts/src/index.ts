@@ -189,6 +189,29 @@ export const providerTestResultSchema = z
     errorCode: z.string().max(80).nullable(),
   })
   .strict();
+export const openRouterLoginInputSchema = z
+  .object({
+    authorizationCode: z.string().trim().min(1).max(4_096),
+  })
+  .strict();
+export const openRouterLoginStartSchema = z
+  .object({
+    loginId: z.string().uuid(),
+    authorizationUrl: z
+      .string()
+      .url()
+      .max(2_048)
+      .refine((value) => {
+        const url = new URL(value);
+        return (
+          url.origin === "https://openrouter.ai" &&
+          url.username === "" &&
+          url.password === "" &&
+          url.pathname === "/auth"
+        );
+      }),
+  })
+  .strict();
 export const modelInputSchema = z
   .object({
     providerId: z.string().uuid(),
@@ -206,6 +229,18 @@ export const modelSummarySchema = modelInputSchema
     probedCapabilities: providerCapabilitiesSchema.nullable(),
   })
   .strict();
+export const providerModelCatalogOptionSchema = z
+  .object({
+    modelId: z.string().trim().min(1).max(200),
+    displayName: z.string().trim().min(1).max(100),
+    capabilities: providerCapabilitiesSchema,
+    contextLimit: z.number().int().positive().nullable(),
+    outputLimit: z.number().int().positive().nullable(),
+  })
+  .strict();
+export const providerModelCatalogSchema = z
+  .array(providerModelCatalogOptionSchema)
+  .max(5_000);
 export const routeInputSchema = z
   .object({
     modelId: z.string().uuid().nullable(),
@@ -268,6 +303,9 @@ export type ProviderInput = z.input<typeof providerInputSchema>;
 export type ProviderSummary = z.infer<typeof providerSummarySchema>;
 export type ModelInput = z.input<typeof modelInputSchema>;
 export type ModelSummary = z.infer<typeof modelSummarySchema>;
+export type ProviderModelCatalogOption = z.infer<
+  typeof providerModelCatalogOptionSchema
+>;
 export type RunSummary = z.infer<typeof runSummarySchema>;
 export type RunDetail = z.infer<typeof runDetailSchema>;
 export type DiagnosticResult = z.infer<typeof diagnosticResultSchema>;
@@ -281,6 +319,7 @@ export type DiagnosticRequest = z.input<typeof diagnosticRequestSchema>;
 export type ApiError = z.infer<typeof apiErrorSchema>;
 export type ProviderPatch = z.input<typeof providerPatchSchema>;
 export type ProviderTestResult = z.infer<typeof providerTestResultSchema>;
+export type OpenRouterLoginStart = z.infer<typeof openRouterLoginStartSchema>;
 export type AccountCreateInput = z.input<typeof accountCreateSchema>;
 export type PasswordResetInput = z.input<typeof passwordResetSchema>;
 export * from "./documents.js";

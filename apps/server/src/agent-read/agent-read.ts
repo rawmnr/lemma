@@ -157,7 +157,11 @@ async function authorize(context: AgentReadContext): Promise<void> {
         `,
       );
       const row = result.rows[0];
-      if (!row || row["banned"] === true || row["role"] !== "user") {
+      if (
+        !row ||
+        row["banned"] === true ||
+        (row["role"] !== "learner" && row["role"] !== "user")
+      ) {
         throw new ApiError(
           403,
           "UNAUTHORIZED_PRINCIPAL",

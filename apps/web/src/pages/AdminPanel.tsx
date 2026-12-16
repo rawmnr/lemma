@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type {
   ModelSummary,
+  OpenRouterLoginStart,
+  ProviderModelCatalogOption,
   ProviderPatch,
   ProviderSummary,
   ProviderTestResult,
@@ -76,6 +78,18 @@ const capabilitySummary = (c: ModelSummary["capabilities"]) =>
   ]
     .filter(Boolean)
     .join(", ") || "none";
+function isOpenRouterProvider(provider: ProviderSummary | undefined): boolean {
+  if (provider?.protocol !== "openai_compatible") return false;
+  try {
+    const url = new URL(provider.baseUrl);
+    return (
+      url.origin === "https://openrouter.ai" &&
+      (url.pathname === "/api/v1" || url.pathname === "/api/v1/")
+    );
+  } catch {
+    return false;
+  }
+}
 
 function UsersTab() {
   const { data: users, error, loading, refresh } = useLoad(adminApi.listUsers);
@@ -370,6 +384,11 @@ function ProviderRow({
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState("");
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null);
+  const [login, setLogin] = useState<OpenRouterLoginStart | null>(null);
+  const [authorizationCode, setAuthorizationCode] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState("");
+  const [loginMessage, setLoginMessage] = useState("");
 
   async function toggle() {
     setBusy(true);
@@ -396,6 +415,65 @@ function ProviderRow({
       setError(err instanceof Error ? err.message : "Test failed");
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function startOpenRouterSignIn() {
+    setLoginBusy(true);
+    setLoginError("");
+    setLoginMessage("");
+    try {
+      setLogin(await adminApi.startOpenRouterLogin(provider.id));
+      setAuthorizationCode("");
+    } catch (err) {
+      setLoginError(
+        err instanceof Error
+          ? err.message
+          : "Could not start OpenRouter sign-in.",
+      );
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function finishOpenRouterSignIn() {
+    if (!login) return;
+    setLoginBusy(true);
+    setLoginError("");
+    setLoginMessage("");
+    try {
+      await adminApi.completeOpenRouterLogin(
+        provider.id,
+        login.loginId,
+        authorizationCode,
+      );
+      setLogin(null);
+      setAuthorizationCode("");
+      setLoginMessage("OpenRouter connected. Credential stored securely.");
+      onChanged();
+    } catch (err) {
+      setLoginError(
+        err instanceof Error ? err.message : "OpenRouter sign-in failed.",
+      );
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function cancelOpenRouterSignIn() {
+    if (!login) return;
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      await adminApi.cancelOpenRouterLogin(provider.id, login.loginId);
+      setLogin(null);
+      setAuthorizationCode("");
+    } catch (err) {
+      setLoginError(
+        err instanceof Error ? err.message : "Could not cancel sign-in.",
+      );
+    } finally {
+      setLoginBusy(false);
     }
   }
 
@@ -453,6 +531,65 @@ function ProviderRow({
           </p>
         )}
       </div>
+      {isOpenRouterProvider(provider) && (
+        <div className="stack">
+          {!login ? (
+            <>
+              {provider.hasApiKey && (
+                <p className="muted small">
+                  Completing sign-in replaces the currently stored key.
+                </p>
+              )}
+              <button
+                className="secondary"
+                disabled={loginBusy}
+                onClick={() => void startOpenRouterSignIn()}
+              >
+                {loginBusy
+                  ? "Starting OpenRouter sign-in…"
+                  : "Sign in with OpenRouter"}
+              </button>
+            </>
+          ) : (
+            <div className="stack">
+              <a href={login.authorizationUrl} target="_blank" rel="noreferrer">
+                Continue to OpenRouter
+              </a>
+              <p className="muted small">
+                After approval, copy the authorization code or full redirect URL
+                and paste it here. The Pi callback runs inside the server
+                container and may not be reachable from this browser.
+              </p>
+              <label>
+                Authorization code or redirect URL
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={authorizationCode}
+                  onChange={(event) => setAuthorizationCode(event.target.value)}
+                />
+              </label>
+              <div className="actions">
+                <button
+                  disabled={loginBusy || !authorizationCode.trim()}
+                  onClick={() => void finishOpenRouterSignIn()}
+                >
+                  {loginBusy ? "Finishing sign-in…" : "Finish sign-in"}
+                </button>
+                <button
+                  className="secondary"
+                  disabled={loginBusy}
+                  onClick={() => void cancelOpenRouterSignIn()}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+          {loginError && <ErrorBox message={loginError} />}
+          {loginMessage && <p className="muted small">{loginMessage}</p>}
+        </div>
+      )}
       {editing && (
         <ProviderEdit
           provider={provider}
@@ -769,7 +906,7 @@ function ModelsTab() {
           <span>{m.enabled ? "Enabled" : "Disabled"}</span>
         </div>
       ))}
-      <ModelCreate onCreated={() => void refresh()} />
+      <ModelCreate models={models ?? []} onCreated={() => void refresh()} />
     </Card>
   );
 }
@@ -782,7 +919,13 @@ interface Caps {
   audio: boolean;
 }
 
-function ModelCreate({ onCreated }: { onCreated: () => void }) {
+function ModelCreate({
+  models,
+  onCreated,
+}: {
+  models: ModelSummary[];
+  onCreated: () => void;
+}) {
   const { data: providers } = useLoad(adminApi.listProviders);
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
@@ -796,11 +939,68 @@ function ModelCreate({ onCreated }: { onCreated: () => void }) {
   });
   const [contextLimit, setContextLimit] = useState("");
   const [outputLimit, setOutputLimit] = useState("");
+  const [catalog, setCatalog] = useState<ProviderModelCatalogOption[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogFilter, setCatalogFilter] = useState("");
+  const [catalogRefresh, setCatalogRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   const toggleCap = (key: keyof Caps) =>
     setCaps((prev) => ({ ...prev, [key]: !prev[key] }));
+  const selectedProvider = providers?.find(
+    (provider) => provider.id === providerId,
+  );
+  const isOpenRouter = isOpenRouterProvider(selectedProvider);
+  const registeredIds = new Set(
+    models
+      .filter((model) => model.providerId === providerId)
+      .map((model) => model.modelId),
+  );
+  const normalizedCatalogFilter = catalogFilter.trim().toLowerCase();
+  const visibleCatalog = catalog.filter((model) =>
+    `${model.displayName} ${model.modelId}`
+      .toLowerCase()
+      .includes(normalizedCatalogFilter),
+  );
+
+  useEffect(() => {
+    setCatalog([]);
+    setCatalogError("");
+    if (!providerId || !isOpenRouter || !selectedProvider?.hasApiKey) {
+      setCatalogLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setCatalogLoading(true);
+    void adminApi
+      .listProviderModelCatalog(providerId, controller.signal)
+      .then(setCatalog)
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setCatalogError(
+            err instanceof Error
+              ? err.message
+              : "Failed to load OpenRouter models.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCatalogLoading(false);
+      });
+    return () => controller.abort();
+  }, [catalogRefresh, isOpenRouter, providerId, selectedProvider?.hasApiKey]);
+
+  function chooseCatalogModel(modelId: string) {
+    const model = catalog.find((candidate) => candidate.modelId === modelId);
+    if (!model) return;
+    setModelId(model.modelId);
+    setDisplayName(model.displayName);
+    setCaps(model.capabilities);
+    setContextLimit(model.contextLimit?.toString() ?? "");
+    setOutputLimit(model.outputLimit?.toString() ?? "");
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -821,6 +1021,7 @@ function ModelCreate({ onCreated }: { onCreated: () => void }) {
       setDisplayName("");
       setContextLimit("");
       setOutputLimit("");
+      setCatalogFilter("");
       onCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to register model");
@@ -855,6 +1056,67 @@ function ModelCreate({ onCreated }: { onCreated: () => void }) {
         placeholder="Model ID"
         required
       />
+      {isOpenRouter && (
+        <div className="stack openrouter-catalog">
+          {catalog.length > 0 && (
+            <label>
+              Search available models
+              <input
+                type="search"
+                value={catalogFilter}
+                onChange={(event) => setCatalogFilter(event.target.value)}
+                placeholder="Model name or ID"
+              />
+            </label>
+          )}
+          <label>
+            OpenRouter model catalog
+            <select
+              aria-label="OpenRouter model catalog"
+              value=""
+              onChange={(event) => chooseCatalogModel(event.target.value)}
+              disabled={!selectedProvider?.hasApiKey || catalogLoading}
+            >
+              <option value="">
+                {catalogLoading ? "Loading models…" : "Choose a model…"}
+              </option>
+              {visibleCatalog.map((model) => {
+                const registered = registeredIds.has(model.modelId);
+                return (
+                  <option
+                    key={model.modelId}
+                    value={model.modelId}
+                    disabled={registered}
+                  >
+                    {model.displayName} — {model.modelId}
+                    {registered ? " (registered)" : ""}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+          {selectedProvider?.hasApiKey ? (
+            <button
+              type="button"
+              className="secondary"
+              disabled={catalogLoading}
+              onClick={() => setCatalogRefresh((value) => value + 1)}
+            >
+              {catalogLoading ? "Loading catalog…" : "Refresh model catalog"}
+            </button>
+          ) : (
+            <p className="muted small">
+              Set the OpenRouter API key in Providers to load available models.
+            </p>
+          )}
+          {catalogError && <ErrorBox message={catalogError} />}
+          {catalog.length > 0 && (
+            <p className="muted small">
+              {catalog.length} OpenRouter chat models available.
+            </p>
+          )}
+        </div>
+      )}
       <input
         value={contextLimit}
         onChange={(e) => setContextLimit(e.target.value)}

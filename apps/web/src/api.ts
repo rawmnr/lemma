@@ -31,6 +31,8 @@ import type {
   MemorySnapshot,
   ModelInput,
   ModelSummary,
+  OpenRouterLoginStart,
+  ProviderModelCatalogOption,
   OnboardingStartResult,
   OnboardingState,
   PasswordResetInput,
@@ -493,8 +495,35 @@ export const adminApi = {
     request<ProviderTestResult>(`/api/admin/providers/${id}/test`, {
       method: "POST",
     }),
+  startOpenRouterLogin: (id: string) =>
+    request<OpenRouterLoginStart>(
+      `/api/admin/providers/${id}/openrouter-login`,
+      { method: "POST" },
+    ),
+  completeOpenRouterLogin: (
+    id: string,
+    loginId: string,
+    authorizationCode: string,
+  ) =>
+    request<ProviderSummary>(
+      `/api/admin/providers/${id}/openrouter-login/${loginId}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ authorizationCode }),
+      },
+    ),
+  cancelOpenRouterLogin: (id: string, loginId: string) =>
+    request<{ cancelled: boolean }>(
+      `/api/admin/providers/${id}/openrouter-login/${loginId}`,
+      { method: "DELETE" },
+    ),
 
   listModels: () => request<ModelSummary[]>("/api/admin/models"),
+  listProviderModelCatalog: (id: string, signal?: AbortSignal) =>
+    request<ProviderModelCatalogOption[]>(
+      `/api/admin/providers/${id}/model-catalog`,
+      signal ? { signal } : {},
+    ),
   createModel: (body: ModelInput) =>
     request<ModelSummary>("/api/admin/models", {
       method: "POST",

@@ -108,6 +108,7 @@ function baseModel(
     contextWindow: 128_000,
     maxTokens,
     compat: {
+      supportsStore: false,
       supportsDeveloperRole: false,
       supportsReasoningEffort: false,
       maxTokensField: "max_tokens",
@@ -364,11 +365,14 @@ export async function runDiagnosticCompletion(
   opts: { signal: AbortSignal; probeMode?: boolean },
 ): Promise<DiagnosticOutcome> {
   const { models, model } = diagnosticModel(ref);
+  let responseStatus: number | undefined;
   const message = await models
     .streamSimple(
       model,
       {
-        systemPrompt: DIAGNOSTIC_SYSTEM_PROMPT,
+        ...(opts.probeMode === true
+          ? {}
+          : { systemPrompt: DIAGNOSTIC_SYSTEM_PROMPT }),
         messages: [
           {
             role: "user",
@@ -388,6 +392,9 @@ export async function runDiagnosticCompletion(
             url: "https://github.com/rawmnr/lemma",
           },
         },
+        onResponse: ({ status }) => {
+          responseStatus = status;
+        },
       },
     )
     .result();
@@ -406,7 +413,9 @@ export async function runDiagnosticCompletion(
     }
     throw new ProviderCallError(
       "PROVIDER_ERROR",
-      "The provider request failed.",
+      responseStatus === undefined
+        ? "The provider request failed."
+        : `The provider returned HTTP ${responseStatus}.`,
     );
   }
   return diagnosticAnswer(message);
