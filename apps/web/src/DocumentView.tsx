@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type TouchEvent,
 } from "react";
 import type { DocumentAst } from "@lemma/contracts";
@@ -41,6 +42,85 @@ const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
 
 type Block = DocumentAst["blocks"][number];
 
+/** Superscript glyphs (¹²³ and ⁰⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾) mapped to ASCII. */
+const SUPERSCRIPT_ASCII: Record<string, string> = {
+  "\u00B9": "1",
+  "\u00B2": "2",
+  "\u00B3": "3",
+  "\u2070": "0",
+  "\u2074": "4",
+  "\u2075": "5",
+  "\u2076": "6",
+  "\u2077": "7",
+  "\u2078": "8",
+  "\u2079": "9",
+  "\u207A": "+",
+  "\u207B": "-",
+  "\u207C": "=",
+  "\u207D": "(",
+  "\u207E": ")",
+};
+const SUPERSCRIPT_GLYPH_RE = /[\u00B9\u00B2\u00B3\u2070-\u207E]/g;
+/**
+ * Inline math `$…$`: one line, escaped `\$` never opens or closes, content has
+ * no leading or trailing space, and the closing `$` neither starts a `$$` pair
+ * nor precedes a digit (so "$5 and $10" stays literal). Single capture group:
+ * split() emits the math content at odd indexes.
+ */
+const INLINE_MATH_RE = /(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/g;
+/**
+ * Emphasis (#53): `**bold**` then `*italic*`, rendered as React elements, never
+ * as raw HTML. Bold's longer marker is tried first. Italic content must be
+ * non-empty and not whitespace-padded, so "5 * 3 * 2" stays literal instead of
+ * formatting multiplication.
+ */
+const EMPHASIS_RE = /(\*\*[^*]+\*\*|\*[^*\s](?:[^*]*[^*\s])?\*)/g;
+
+function superscriptText(token: string): string {
+  const body = token.startsWith("^") ? token.slice(1) : token;
+  return body.replace(
+    SUPERSCRIPT_GLYPH_RE,
+    (glyph) => SUPERSCRIPT_ASCII[glyph] ?? glyph,
+  );
+}
+
+/**
+ * Number ranges "300-400" gain an en dash; hyphen-chained digit groups
+ * (2026-12-17, 1.2.3-4) keep their hyphens.
+ */
+function enDashRanges(text: string): string {
+  return text.replace(/(\d+)-(\d+)/g, (match, a, b, offset) => {
+    const before = /-?\d+$/.exec(text.slice(0, offset))?.[0];
+    const after = /^-?\d+/.exec(text.slice(offset + match.length))?.[0];
+    const chained =
+      (before ? before.split("-").filter(Boolean).length : 0) +
+      2 +
+      (after ? after.split("-").filter(Boolean).length : 0);
+    return chained > 2 ? match : `${a}\u2013${b}`;
+  });
+}
+
+/**
+ * Scientific typography for explicit markers only: "5x10^6" → "5 × 10" plus a
+ * superscript exponent, "cm^-3"/"cm⁻³" → "cm" plus a superscript, "5 800" →
+ * thin-space grouped, "300-400" → "300–400". Plain unmarked numbers pass
+ * through unchanged.
+ */
+function formatScientificText(text: string): ReactNode[] {
+  const typographic = enDashRanges(text)
+    .replace(
+      /(\d)\s*[xX*]\s*10(?=\^|[\u00B9\u00B2\u00B3\u2070-\u2079])/g,
+      "$1 × 10",
+    )
+    .replace(/(?<=\d) (?=\d{3}(?!\d))/g, "\u2009");
+  const parts = typographic.split(
+    /(\^[-+]?\d+(?:\.\d+)?|[\u00B9\u00B2\u00B3\u2070-\u207E]+)/g,
+  );
+  return parts.map((part, index) =>
+    index % 2 === 1 ? <sup key={index}>{superscriptText(part)}</sup> : part,
+  );
+}
+
 function MathExpression({
   source,
   display = false,
@@ -51,7 +131,7 @@ function MathExpression({
   try {
     const html = katex.renderToString(source, {
       displayMode: display,
-      throwOnError: false,
+      throwOnError: true,
       errorColor: "var(--muted)",
       trust: false,
       strict: "error",
@@ -70,15 +150,17 @@ function MathExpression({
 
 export function TextWithMath({ text }: { text: string }) {
   // Display math $$...$$ is extracted first (it may span line breaks); inline
-  // $...$ is then resolved within the remaining plain-text segments. Anything
-  // malformed stays literal text and MathExpression falls back safely.
+  // $...$ is then resolved within the remaining plain-text segments. A display
+  // segment needs at least one real char: "$$x$$" renders, degenerate "$$\n$$"
+  // and "$$$$" stay literal, and anything malformed falls back safely.
   const segments = text.split(/(\$\$[\s\S]+?\$\$)/g);
   return (
     <>
       {segments.map((segment, index) =>
-        segment.length > 4 &&
+        segment.length >= 5 &&
         segment.startsWith("$$") &&
-        segment.endsWith("$$") ? (
+        segment.endsWith("$$") &&
+        /[^\s$]/.test(segment.slice(2, -2)) ? (
           <MathExpression key={index} source={segment.slice(2, -2)} display />
         ) : (
           <InlineTextWithMath key={index} text={segment} />
@@ -89,14 +171,46 @@ export function TextWithMath({ text }: { text: string }) {
 }
 
 function InlineTextWithMath({ text }: { text: string }) {
-  const parts = text.split(/(?<!\\)\$([^$\n]+)(?<!\\)\$/g);
+  // Emphasis (#53) first, so math (#54) and scientific (#55) markers can sit
+  // inside bold/italic runs; the plain runs between markers fall through to
+  // math. Everything renders as React nodes, so any HTML-looking source text
+  // stays literal.
+  const emphasized = text.split(EMPHASIS_RE);
+  return (
+    <>
+      {emphasized.map((part, index) => {
+        if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+          return (
+            <strong key={index}>
+              <InlineMathText text={part.slice(2, -2)} />
+            </strong>
+          );
+        }
+        if (part.startsWith("*") && part.endsWith("*") && part.length >= 2) {
+          return (
+            <em key={index}>
+              <InlineMathText text={part.slice(1, -1)} />
+            </em>
+          );
+        }
+        return <InlineMathText key={index} text={part} />;
+      })}
+    </>
+  );
+}
+
+/** Inline math `$…$` plus scientific typography for the remaining text. */
+function InlineMathText({ text }: { text: string }) {
+  const parts = text.split(INLINE_MATH_RE);
   return (
     <>
       {parts.map((part, index) =>
         index % 2 === 1 ? (
           <MathExpression key={index} source={part} />
         ) : (
-          <Fragment key={index}>{part.replace(/\\\$/g, "$")}</Fragment>
+          <Fragment key={index}>
+            {formatScientificText(part.replace(/\\\$/g, "$"))}
+          </Fragment>
         ),
       )}
     </>
