@@ -1,11 +1,14 @@
 import { Hono } from "hono";
 import {
   MAX_ASK_BODY_BYTES,
+  MAX_CONVERSATION_CURSOR_LENGTH,
+  MAX_SUBJECT_CONVERSATION_PAGE_SIZE,
   askInteractionListSchema,
   askInteractionSchema,
   contextualAskRequestSchema,
   globalConversationTurnSchema,
   startConversationRequestSchema,
+  subjectConversationPageSchema,
   tutorConversationDetailSchema,
   tutorConversationListSchema,
   tutorConversationSchema,
@@ -22,6 +25,7 @@ import {
   listBlockInteractions,
   listConversations,
   listGlobalConversations,
+  listSubjectConversations,
   startConversation,
   toAskInteraction,
   toGlobalTurn,
@@ -102,6 +106,65 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
         principalOf(user),
       );
       return c.json(tutorConversationListSchema.parse(conversations));
+    }
+    // P2.0-F: the global conversations attached to one Atlas entity
+    // (subjectKind + subjectId), owner-scoped and keyset-paginated.
+    if (c.req.query("kind") === "subject") {
+      const subjectKind = c.req.query("subjectKind");
+      const subjectId = c.req.query("subjectId");
+      const before = c.req.query("before");
+      const limitRaw = c.req.query("limit");
+      if (
+        (subjectKind !== "domain" &&
+          subjectKind !== "concept" &&
+          subjectKind !== "skill") ||
+        !subjectId ||
+        !UUID_RE.test(subjectId)
+      ) {
+        return httpError(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "subjectKind must be domain, concept or skill and subjectId must be a UUID.",
+        );
+      }
+      if (
+        before !== undefined &&
+        before.length > MAX_CONVERSATION_CURSOR_LENGTH
+      ) {
+        return httpError(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "before exceeds the conversation cursor bound.",
+        );
+      }
+      let limit: number | undefined;
+      if (limitRaw !== undefined) {
+        limit = Number(limitRaw);
+        if (
+          !Number.isInteger(limit) ||
+          limit < 1 ||
+          limit > MAX_SUBJECT_CONVERSATION_PAGE_SIZE
+        ) {
+          return httpError(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "limit must be an integer between 1 and 50.",
+          );
+        }
+      }
+      const page = await listSubjectConversations(
+        repo,
+        principalOf(user),
+        { kind: subjectKind, id: subjectId },
+        {
+          ...(limit === undefined ? {} : { limit }),
+          ...(before === undefined ? {} : { before }),
+        },
+      );
+      return c.json(subjectConversationPageSchema.parse(page));
     }
     const documentId = c.req.query("documentId");
     const blockId = c.req.query("blockId");

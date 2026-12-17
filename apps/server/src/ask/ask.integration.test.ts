@@ -400,6 +400,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0018_reflection.sql",
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
+      "0021_conversation_metadata.sql",
     ]) {
       await apply(file);
     }

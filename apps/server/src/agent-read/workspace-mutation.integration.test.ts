@@ -252,6 +252,7 @@ describe.skipIf(!superUrl)(
       "0018_reflection.sql",
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
+      "0021_conversation_metadata.sql",
     ];
 
     let superClient: Client;

@@ -811,9 +811,13 @@ export function AskPanel({
           value={question}
           onChange={(event) => setQuestion(event.target.value)}
           onKeyDown={(event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+            if (
+              event.key === "Enter" &&
+              !event.shiftKey &&
+              !event.nativeEvent.isComposing
+            ) {
               event.preventDefault();
-              void submit();
+              if (question.trim()) void submit();
             }
           }}
           placeholder="Ask about the selected passage…"

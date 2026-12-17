@@ -41,9 +41,11 @@ import type {
   RunDetail,
   RunStatus,
   RunSummary,
+  ConversationSubject,
   StartConversationRequest,
   SttAnchor,
   SttStatus,
+  SubjectConversationPage,
   TranscriptionResult,
   TutorConversation,
   TutorConversationDetail,
@@ -260,6 +262,28 @@ export const askApi = {
     request<TutorConversation[]>("/api/ask/conversations?kind=global", {
       signal: signal ?? null,
     }),
+  /**
+   * P2.0-F: one page of the owner's global conversations attached to one
+   * Atlas entity (typed subject), newest activity first, keyset-paginated on
+   * (updated_at, id) via `before`.
+   */
+  subjectConversations: (
+    subjectKind: "domain" | "concept" | "skill",
+    subjectId: string,
+    before?: string | null,
+    limit?: number,
+  ) => {
+    const params = new URLSearchParams({
+      kind: "subject",
+      subjectKind,
+      subjectId,
+    });
+    if (before) params.set("before", before);
+    if (limit !== undefined) params.set("limit", String(limit));
+    return request<SubjectConversationPage>(
+      `/api/ask/conversations?${params.toString()}`,
+    );
+  },
   conversationDetail: (id: string) =>
     request<TutorConversationDetail>(`/api/ask/conversations/${id}`),
 };
@@ -283,9 +307,18 @@ export const onboardingApi = {
     request<OnboardingState>("/api/onboarding/skip", { method: "POST" }),
   complete: () =>
     request<OnboardingState>("/api/onboarding/complete", { method: "POST" }),
-  startLearningConversation: (signal?: AbortSignal) =>
+  /**
+   * P2.0-F: starts a learning conversation, optionally attached to one of the
+   * learner's Atlas entities via its typed subject (the Atlas CTA sends the
+   * real entity id; the server verifies existence and ownership).
+   */
+  startLearningConversation: (
+    body?: { subject?: ConversationSubject },
+    signal?: AbortSignal,
+  ) =>
     request<TutorConversation>("/api/onboarding/learning-conversation", {
       method: "POST",
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: signal ?? null,
     }),
 };

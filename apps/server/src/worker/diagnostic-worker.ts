@@ -35,7 +35,9 @@ import {
   type Principal,
 } from "../db/principal.js";
 import {
+  CONVERSATION_TITLE_TIMEOUT_MS,
   ProviderCallError,
+  runConversationTitleCompletion,
   type DiagnosticModelRef,
   type DiagnosticOutcome,
 } from "../llm/pi.js";
@@ -55,6 +57,7 @@ import {
 } from "../reflection/reflection-service.js";
 import {
   blockExcerptText,
+  generateConversationTitleIfFirstAnswer,
   resolveAuthorizedBlockTx,
   storeAnswerMessage,
 } from "../ask/ask-service.js";
@@ -1280,6 +1283,31 @@ export async function handleDiagnosticJob(
         })
         .onConflictDoNothing();
     });
+    // P2.0-F (#58): after the FIRST committed answer of a global
+    // conversation, generate a short title over the existing provider route
+    // (same routed model). Strictly bounded and fail-soft: any provider
+    // failure, timeout, invalid or oversized title leaves `title` NULL and
+    // never affects the turn, which was already committed as succeeded here.
+    // No new durable run, job or session is created; the attempt is claimed
+    // exactly once per conversation (so a replayed job after a failure never
+    // calls the provider again) and the persistence is gated on `title IS
+    // NULL` so the title is set once, never overwritten.
+    if (askContext?.conversationId && askContext.intent !== undefined) {
+      await generateConversationTitleIfFirstAnswer(
+        { db: ctx.db },
+        owner,
+        runId,
+        askContext.conversationId,
+        (prompt, signal) =>
+          runConversationTitleCompletion(ref, prompt, { signal }).then(
+            (outcome) => outcome.title,
+          ),
+        {
+          signal: AbortSignal.timeout(CONVERSATION_TITLE_TIMEOUT_MS),
+          log: (message) => ctx.log(message),
+        },
+      );
+    }
   } catch (err) {
     let code =
       err instanceof ProviderCallError

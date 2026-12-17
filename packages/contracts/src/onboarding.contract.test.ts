@@ -3,9 +3,11 @@ import {
   contextualAskRequestSchema,
   conversationIntentSchema,
   globalConversationTurnSchema,
+  MAX_CONVERSATION_TITLE_LENGTH,
   onboardingStartResultSchema,
   onboardingStateSchema,
   startConversationRequestSchema,
+  subjectConversationPageSchema,
   tutorConversationSchema,
 } from "./index.js";
 
@@ -91,6 +93,34 @@ describe("P2.0-E conversation intent and global conversation contracts", () => {
     ).toBe(false);
   });
 
+  function block() {
+    return {
+      id: uuid(5),
+      kind: "block" as const,
+      documentId: uuid(2),
+      revisionId: uuid(3),
+      blockId: uuid(4),
+      intent: null,
+      state: "active" as const,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+    };
+  }
+
+  function global() {
+    return {
+      id: uuid(6),
+      kind: "global" as const,
+      documentId: null,
+      revisionId: null,
+      blockId: null,
+      intent: "onboarding" as const,
+      state: "active" as const,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+    };
+  }
+
   it("shapes block and global conversations", () => {
     const block = {
       id: uuid(5),
@@ -124,6 +154,69 @@ describe("P2.0-E conversation intent and global conversation contracts", () => {
       tutorConversationSchema.safeParse({ ...block, intent: "learning" })
         .success,
     ).toBe(false);
+  });
+
+  it("P2.0-F: carries a nullable title and an optional typed Atlas subject", () => {
+    const titled = {
+      ...global(),
+      title: "Vent solaire",
+      subject: { kind: "concept", id: uuid(9) },
+    };
+    expect(tutorConversationSchema.safeParse(titled).success).toBe(true);
+    // Absent title defaults to null; subject stays absent.
+    const parsed = tutorConversationSchema.parse(global());
+    expect(parsed.title).toBeNull();
+    // A block conversation never carries metadata.
+    expect(
+      tutorConversationSchema.safeParse({ ...block(), title: "Title" }).success,
+    ).toBe(false);
+    expect(
+      tutorConversationSchema.safeParse({
+        ...block(),
+        subject: { kind: "domain", id: uuid(9) },
+      }).success,
+    ).toBe(false);
+    // Title bound.
+    expect(
+      tutorConversationSchema.safeParse({
+        ...titled,
+        title: "x".repeat(MAX_CONVERSATION_TITLE_LENGTH + 1),
+      }).success,
+    ).toBe(false);
+    // The typed subject accepts every kind and rejects unknown kinds.
+    for (const kind of ["domain", "concept", "skill"] as const) {
+      expect(
+        tutorConversationSchema.safeParse({
+          ...titled,
+          subject: { kind, id: uuid(9) },
+        }).success,
+      ).toBe(true);
+    }
+    expect(
+      tutorConversationSchema.safeParse({
+        ...titled,
+        subject: { kind: "domain", id: "not-a-uuid" },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("P2.0-F: shapes the entity conversation page", () => {
+    const page = {
+      conversations: [{ ...global(), title: "Vent solaire" }],
+      nextBefore:
+        "2026-12-10T10:00:00.123456Z|00000000-0000-4000-8000-000000000005",
+    };
+    expect(subjectConversationPageSchema.safeParse(page).success).toBe(true);
+    expect(
+      subjectConversationPageSchema.safeParse({ ...page, extra: 1 }).success,
+    ).toBe(false);
+    expect(
+      subjectConversationPageSchema.safeParse({
+        ...page,
+        conversations: [],
+        nextBefore: null,
+      }).success,
+    ).toBe(true);
   });
 
   it("shapes a global conversation turn response", () => {

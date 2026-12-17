@@ -18,6 +18,7 @@ import { getRouteVisit, navigate, useRoute } from "../router";
 import { Card, EmptyState, ErrorBox } from "../ui";
 import { Composer } from "../Composer";
 import { NewLearningComposer, useAgentTurnWorkspace } from "../learningSession";
+import { atlasLink } from "./atlas/ui";
 import "../agent.css";
 
 const POLL_INTERVAL_MS = 1500;
@@ -401,16 +402,57 @@ export function AgentPage({
     state.status !== "completed" &&
     state.status !== "skipped";
 
+  // P2.0-F (#57): a global conversation shows its generated title, with the
+  // "Learning conversation" fallback; block conversations keep their labels.
   const title = conversationId
-    ? activeIntent
-      ? `${INTENT_LABELS[activeIntent] ?? ""} conversation`
-      : "Conversation"
+    ? detail?.conversation.kind === "global"
+      ? (detail.conversation.title ?? "Learning conversation")
+      : activeIntent
+        ? `${INTENT_LABELS[activeIntent] ?? ""} conversation`
+        : "Conversation"
     : "Agent";
+
+  const subject = detail?.conversation.subject ?? null;
+  const subjectLabel =
+    subject === null
+      ? null
+      : subject.kind === "domain"
+        ? "Domain"
+        : subject.kind === "concept"
+          ? "Concept"
+          : "Skill";
+  const subjectSection =
+    subject === null
+      ? null
+      : subject.kind === "domain"
+        ? "domains"
+        : subject.kind === "concept"
+          ? "concepts"
+          : "skills";
+  const subjectHref =
+    subject !== null && subjectSection !== null
+      ? atlasLink(subjectSection, subject.id)
+      : null;
 
   return (
     <div className="agent editorial-page" data-testid="agent">
       <div className="agent-head">
-        {conversationId && <h1 className="editorial-title">{title}</h1>}
+        {conversationId && (
+          <span className="agent-title-line">
+            <h1 className="editorial-title">{title}</h1>
+            {subject !== null &&
+              subjectLabel !== null &&
+              subjectHref !== null && (
+                <a
+                  className="agent-subject-badge"
+                  href={subjectHref}
+                  title="Open the linked Atlas entity"
+                >
+                  {subjectLabel}
+                </a>
+              )}
+          </span>
+        )}
         <div className="agent-actions">
           {conversationId && (
             <a className="agent-new-link" href="#/agent">
@@ -458,9 +500,8 @@ export function AgentPage({
                       data-testid={`conversation-${conv.intent}`}
                     >
                       <span className="row-main">
-                        <span>
-                          {INTENT_LABELS[conv.intent ?? ""] ?? conv.intent}{" "}
-                          conversation
+                        <span className="row-title">
+                          {conv.title ?? "Learning conversation"}
                         </span>
                         <span className="muted small">
                           Updated {formatDate(conv.updatedAt)}
@@ -470,6 +511,26 @@ export function AgentPage({
                         </span>
                       </span>
                     </a>
+                    {conv.subject && (
+                      <a
+                        className="agent-subject-badge"
+                        href={atlasLink(
+                          conv.subject.kind === "domain"
+                            ? "domains"
+                            : conv.subject.kind === "concept"
+                              ? "concepts"
+                              : "skills",
+                          conv.subject.id,
+                        )}
+                        title="Open the linked Atlas entity"
+                      >
+                        {conv.subject.kind === "domain"
+                          ? "Domain"
+                          : conv.subject.kind === "concept"
+                            ? "Concept"
+                            : "Skill"}
+                      </a>
+                    )}
                   </li>
                 ))}
               </ul>

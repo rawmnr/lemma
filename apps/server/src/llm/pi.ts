@@ -60,6 +60,20 @@ export const DIAGNOSTIC_SYSTEM_PROMPT =
 export const DIAGNOSTIC_USER_PROMPT =
   "Reply with the single word READY and one short sentence stating the model configuration you are running on.";
 export const PROBE_USER_PROMPT = "Reply with the single word pong.";
+/**
+ * P2.0-F (#58): bounded title generation for global conversations. One short
+ * plain-text title, at most 80 characters, from the conversation's first
+ * question. The prompt and the output budget are strictly bounded; the
+ * caller persists the answer fail-soft (any error leaves the title NULL).
+ */
+export const CONVERSATION_TITLE_SYSTEM_PROMPT =
+  "You are the LEMMA conversation-title assistant. From the learner's first question in a conversation, write ONE short plain-text title of at most 80 characters that names the topic. Rules: plain text only — no Markdown, no symbols, no quotes, no emojis, no line breaks, no trailing period. Reply with the title only.";
+/** Hard cap on one title-generation output (tokens). */
+export const MAX_CONVERSATION_TITLE_OUTPUT_TOKENS = 64;
+/** Hard cap on the question excerpt sent for title generation (chars). */
+export const MAX_CONVERSATION_TITLE_PROMPT_CHARS = 400;
+/** Hard cap on one title-generation attempt (wall-clock). */
+export const CONVERSATION_TITLE_TIMEOUT_MS = 10_000;
 
 /** Hard cap on collected text; equals the shared result schema max (12k), so
  * a bounded completion always validates when persisted. */
@@ -360,6 +374,75 @@ export function diagnosticAnswer(message: AssistantMessage): DiagnosticOutcome {
   };
 }
 
+/**
+ * P2.0-F (#58): one bounded, non-durable title generation over the EXISTING
+ * provider route (same model/ref as the turn, capped output, capped timeout).
+ * It never creates a run, a job or a durable session. Any provider failure
+ * surfaces as a ProviderCallError for the caller's fail-soft handling.
+ */
+export async function runConversationTitleCompletion(
+  ref: DiagnosticModelRef,
+  question: string,
+  opts: { signal: AbortSignal },
+): Promise<{ title: string }> {
+  const titleRef: DiagnosticModelRef = {
+    protocol: ref.protocol,
+    providerName: ref.providerName,
+    modelId: ref.modelId,
+    baseUrl: ref.baseUrl,
+    allowPrivateNetwork: ref.allowPrivateNetwork,
+    apiKey: ref.apiKey,
+    timeoutMs: ref.timeoutMs,
+    maxOutputTokens: Math.min(
+      ref.maxOutputTokens,
+      MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
+    ),
+    vision: false,
+  };
+  const { models, model } = diagnosticModel(titleRef);
+  // The user turn states the role of the excerpt explicitly (and stays
+  // distinguishable from the conversation turn wire on the same route).
+  const prompt = `The learner's first question in the conversation:\n${question
+    .slice(0, MAX_CONVERSATION_TITLE_PROMPT_CHARS)
+    .trim()}`;
+  const message = await models
+    .streamSimple(
+      model,
+      {
+        systemPrompt: CONVERSATION_TITLE_SYSTEM_PROMPT,
+        messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+      },
+      {
+        signal: opts.signal,
+        identity: {
+          attribution: {
+            name: "LEMMA",
+            url: "https://github.com/rawmnr/lemma",
+          },
+        },
+      },
+    )
+    .result();
+  if (message.stopReason === "aborted") {
+    throw new ProviderCallError(
+      "REQUEST_ABORTED",
+      "The title generation request was aborted.",
+    );
+  }
+  if (message.stopReason === "error") {
+    throw new ProviderCallError(
+      "PROVIDER_ERROR",
+      message.errorMessage === "NETWORK_POLICY"
+        ? "The provider request was blocked by the destination network policy."
+        : "The provider request failed.",
+    );
+  }
+  const title = diagnosticAnswer(message).text.trim();
+  if (title.length === 0) {
+    throw new ProviderCallError("TITLE_EMPTY", "No title generated.");
+  }
+  return { title };
+}
 export async function runDiagnosticCompletion(
   ref: DiagnosticModelRef,
   opts: { signal: AbortSignal; probeMode?: boolean },

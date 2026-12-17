@@ -13,7 +13,11 @@ import type { AppDb } from "../db/pool.js";
 import { withPrincipal, type Principal } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
-import { INCONSISTENT_EXISTS, toConversation } from "../ask/ask-service.js";
+import {
+  INCONSISTENT_EXISTS,
+  pgErrorCode,
+  toConversation,
+} from "../ask/ask-service.js";
 
 export interface OnboardingRepo {
   db: AppDb;
@@ -115,6 +119,8 @@ export async function startOnboarding(
     if (row.status === "active" && row.conversation_id != null) {
       const conv = await tx.execute(sql`
         SELECT id, kind, intent, document_id, revision_id, block_id,
+               title, subject_kind, subject_domain_id,
+               subject_concept_id, subject_skill_id,
                ${INCONSISTENT_EXISTS} AS inconsistent, created_at, updated_at
         FROM app.tutor_conversations
         WHERE id = ${String(row.conversation_id)}
@@ -139,6 +145,8 @@ export async function startOnboarding(
       INSERT INTO app.tutor_conversations (id, owner_id, kind, intent)
       VALUES (${id}, ${principal.id}, 'global', 'onboarding')
       RETURNING id, kind, intent, document_id, revision_id, block_id,
+                title, subject_kind, subject_domain_id,
+                subject_concept_id, subject_skill_id,
                 false AS inconsistent, created_at, updated_at
     `);
     const conversation = toConversation(inserted.rows[0]!);
@@ -302,6 +310,8 @@ export async function restartOnboarding(
       INSERT INTO app.tutor_conversations (id, owner_id, kind, intent)
       VALUES (${id}, ${principal.id}, 'global', 'onboarding')
       RETURNING id, kind, intent, document_id, revision_id, block_id,
+                title, subject_kind, subject_domain_id,
+                subject_concept_id, subject_skill_id,
                 false AS inconsistent, created_at, updated_at
     `);
     await tx.execute(sql`
@@ -328,19 +338,53 @@ export async function restartOnboarding(
   });
 }
 
-/** Starts a global learning conversation (no onboarding involved). */
+/**
+ * Starts a global learning conversation (no onboarding involved). P2.0-F: an
+ * optional typed Atlas subject attaches the conversation to one of the
+ * learner's graph entities; the composite owner FKs reject unknown or
+ * foreign entity ids at the database.
+ */
 export async function startLearningConversation(
   repo: OnboardingRepo,
   principal: Principal,
+  subject?: { kind: "domain" | "concept" | "skill"; id: string } | null,
 ): Promise<TutorConversation> {
   return withPrincipal(repo.db, principal, async (tx) => {
     const id = randomUUID();
-    const inserted = await tx.execute(sql`
-      INSERT INTO app.tutor_conversations (id, owner_id, kind, intent)
-      VALUES (${id}, ${principal.id}, 'global', 'learning')
-      RETURNING id, kind, intent, document_id, revision_id, block_id,
-                false AS inconsistent, created_at, updated_at
-    `);
-    return tutorConversationSchema.parse(toConversation(inserted.rows[0]!));
+    const subjectKind = subject?.kind ?? null;
+    const subjectId = subject?.id ?? null;
+    try {
+      const inserted = await tx.execute(sql`
+        INSERT INTO app.tutor_conversations
+          (id, owner_id, kind, intent,
+           subject_kind, subject_domain_id, subject_concept_id, subject_skill_id)
+        VALUES (${id}, ${principal.id}, 'global', 'learning',
+                ${subjectKind},
+                ${subjectKind === "domain" ? subjectId : null},
+                ${subjectKind === "concept" ? subjectId : null},
+                ${subjectKind === "skill" ? subjectId : null})
+        RETURNING id, kind, intent, document_id, revision_id, block_id,
+                  title, subject_kind, subject_domain_id,
+                  subject_concept_id, subject_skill_id,
+                  false AS inconsistent, created_at, updated_at
+      `);
+      return tutorConversationSchema.parse(toConversation(inserted.rows[0]!));
+    } catch (err) {
+      if (pgErrorCode(err) === "23503") {
+        throw new ApiError(
+          404,
+          "ENTITY_NOT_FOUND",
+          "The subject entity does not exist for this owner.",
+        );
+      }
+      if (pgErrorCode(err) === "23514") {
+        throw new ApiError(
+          400,
+          "INVALID_SUBJECT",
+          "The subject does not match the conversation kind.",
+        );
+      }
+      throw err;
+    }
   });
 }

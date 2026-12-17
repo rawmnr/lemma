@@ -9,6 +9,7 @@ import {
 } from "./ConversationActions";
 import { ConceptSkills } from "./ConceptSkills";
 import { type AtlasNeighbor, useAtlasRead, useNeighbors } from "./data";
+import { EntityConversations } from "./EntityConversations";
 import {
   atlasLink,
   AtlasIntro,
@@ -60,11 +61,13 @@ const SECTIONS = {
   domains: [
     ["domain_concepts", "Concepts"],
     ["domain_children", "Subdomains"],
+    ["atlas-conversations-heading", "Conversations"],
   ],
   concepts: [
     ["atlas-skills-heading", "Skills"],
     ["concept_domains", "Domains"],
     ["concept_associations", "Associated concepts"],
+    ["atlas-conversations-heading", "Conversations"],
   ],
   skills: [
     ["atlas-estimate-heading", "Current estimate"],
@@ -72,6 +75,7 @@ const SECTIONS = {
     ["skill_concepts", "Related concepts"],
     ["skill_prerequisites", "Prerequisites"],
     ["skill_dependents", "Dependent skills"],
+    ["atlas-conversations-heading", "Conversations"],
   ],
 } as const;
 
@@ -95,10 +99,11 @@ function ContextualDetail({
   const crumbs = useBreadcrumbs(route, parent);
   const sections = SECTIONS[route.section];
   let target: AtlasConversationTarget;
-  if (route.section === "domains") target = { kind: "domain", label: title };
+  if (route.section === "domains")
+    target = { kind: "domain", label: title, id: route.id };
   else if (route.section === "concepts")
-    target = { kind: "concept", label: title };
-  else target = { kind: "skill", label: title };
+    target = { kind: "concept", label: title, id: route.id };
+  else target = { kind: "skill", label: title, id: route.id };
   return (
     <>
       <Breadcrumbs
@@ -224,6 +229,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
                 </AtlasRow>
               )}
             />
+            <EntityConversations id={id} kind="domain" />
           </>
         )}
       </ContextualDetail>
@@ -285,6 +291,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
                 </AtlasRow>
               )}
             />
+            <EntityConversations id={id} kind="concept" />
           </>
         )}
       </ContextualDetail>
@@ -367,6 +374,7 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
               </AtlasRow>
             )}
           />
+          <EntityConversations id={id} kind="skill" />
         </>
       )}
     </ContextualDetail>

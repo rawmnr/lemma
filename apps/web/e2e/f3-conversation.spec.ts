@@ -174,12 +174,24 @@ for (const [profile, viewport, action] of [
     await capture(page, `agent-draft-${profile}`);
 
     await input(page).fill(MOZART);
-    await button(page, "Send").click();
+    await input(page).press("Shift+Enter");
+    await expect(input(page)).toHaveValue(`${MOZART}\n`);
+    expect(fixture.posts.map(({ path }) => path)).toEqual([CREATE]);
+    await input(page).fill(MOZART);
+    await input(page).press("Enter");
     await expect(
       page.getByTestId("conversation-turns").getByTestId("turn-question"),
     ).toHaveText(MOZART);
     expect(fixture.posts).toEqual([
-      { path: CREATE, body: null },
+      {
+        path: CREATE,
+        body: {
+          subject: {
+            id: "60000001-0000-4000-8000-000000000002",
+            kind: "domain",
+          },
+        },
+      },
       {
         path: "/api/ask",
         body: {

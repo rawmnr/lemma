@@ -308,10 +308,18 @@ function admitRejected(error: unknown): boolean {
 
 /**
  * The Atlas action a learner explicitly activates. Each CTA carries a plain
- * display prompt (the visible entity label, never a hidden anchor or subject).
+ * display prompt (the visible entity label) AND the real entity id: the
+ * creation request sends the typed subject `{ kind, id }`, so the server
+ * verifies existence and ownership from its own graph tables — the label is
+ * never treated as an anchor or an authorization.
  */
 export type AtlasConversationTarget =
-  { kind: "index" } | { kind: "domain" | "concept" | "skill"; label: string };
+  | { kind: "index" }
+  | {
+      kind: "domain" | "concept" | "skill";
+      label: string;
+      id: string;
+    };
 
 type AtlasPreCreation = {
   phase: "creating" | "createRejected" | "createUnconfirmed";
@@ -370,10 +378,15 @@ export type CreateConversationOutcome =
  * an unproven (unconfirmed) outcome. The caller still owns the synchronous
  * latch, the visit/session fences, and the decision to revalidate a 401.
  */
-export async function createLearningConversation(): Promise<CreateConversationOutcome> {
+export async function createLearningConversation(
+  target?: AtlasConversationTarget,
+): Promise<CreateConversationOutcome> {
   try {
     const conversation = activeLearningConversation(
       await onboardingApi.startLearningConversation(
+        target && target.kind !== "index"
+          ? { subject: { kind: target.kind, id: target.id } }
+          : undefined,
         AbortSignal.timeout(REQUEST_DEADLINE_MS),
       ),
     );
@@ -444,7 +457,7 @@ export function LearningSessionProvider({
       for (const listener of listeners) listener();
     }
     async function runCreate(staged: AtlasPreCreation, prompt: string) {
-      const outcome = await createLearningConversation();
+      const outcome = await createLearningConversation(staged.target);
       if (operation !== staged || !isLive()) return;
       if (!outcome.ok) {
         if (outcome.unauthorized) revalidateLostSession();

@@ -150,6 +150,28 @@ export type ConversationIntent = z.infer<typeof conversationIntentSchema>;
 /** P2.0-E: block-anchored tutor conversation vs global conversation. */
 export const conversationKindSchema = z.enum(["block", "global"]);
 export type ConversationKind = z.infer<typeof conversationKindSchema>;
+/**
+ * P2.0-F: optional typed Atlas subject of a global conversation. The id
+ * references the learner's own learning-graph entity; the server persists it
+ * with composite owner FK columns so neither existence nor ownership ever
+ * relies on client labels or UUID syntax.
+ */
+export const conversationSubjectSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("domain"), id: uuid }),
+  z.strictObject({ kind: z.literal("concept"), id: uuid }),
+  z.strictObject({ kind: z.literal("skill"), id: uuid }),
+]);
+export type ConversationSubject = z.infer<typeof conversationSubjectSchema>;
+
+/** Hard ceiling of an auto-generated conversation title (P2.0-F #58). */
+export const MAX_CONVERSATION_TITLE_LENGTH = 80;
+/**
+ * Bound on one keyset cursor of the owner-scoped entity conversation
+ * listing: fixed `YYYY-MM-DDTHH:mm:ss.SSSSSSZ|id` (24 + 1 + 36 chars).
+ */
+export const MAX_CONVERSATION_CURSOR_LENGTH = 64;
+/** Default and maximum page size of the entity conversation listing. */
+export const MAX_SUBJECT_CONVERSATION_PAGE_SIZE = 50;
 
 /**
  * P1.2-A contextual Ask submission, extended (P1.2-D2) with optional typed
@@ -239,10 +261,14 @@ export const startBlockConversationRequestSchema = z.strictObject({
 
 /**
  * P2.0-E: explicitly start a global conversation (conversational onboarding
- * or free learning) without a document anchor.
+ * or free learning) without a document anchor. P2.0-F: may carry the typed
+ * Atlas subject the conversation is about; the id is validated against the
+ * learner's own graph by the server (composite owner FK), never trusted from
+ * the label.
  */
 export const startGlobalConversationRequestSchema = z.strictObject({
   intent: conversationIntentSchema,
+  subject: conversationSubjectSchema.optional(),
 });
 
 /** Start a block-anchored or a global conversation. */
@@ -250,6 +276,14 @@ export const startConversationRequestSchema = z.union([
   startBlockConversationRequestSchema,
   startGlobalConversationRequestSchema,
 ]);
+/**
+ * P2.0-F: optional body of the standalone learning-conversation start (the
+ * Atlas CTA): a typed Atlas subject the conversation is about. Absent body
+ * starts an unattached learning conversation, exactly as before.
+ */
+export const startLearningConversationRequestSchema = z.strictObject({
+  subject: conversationSubjectSchema.optional(),
+});
 
 /**
  * Stable conversation identity. Block conversations are scoped to owner,
@@ -269,14 +303,31 @@ export const tutorConversationSchema = z
     revisionId: uuid.nullable(),
     blockId: uuid.nullable(),
     intent: conversationIntentSchema.nullable(),
+    /**
+     * P2.0-F: learner-facing title of a global conversation, null until the
+     * first committed answer triggers generation (and null on any failure).
+     * Block conversations never carry one. Defaulted to null so pre-F shapes
+     * parsed by this contract stay valid; the server always includes it.
+     */
+    title: z
+      .string()
+      .max(MAX_CONVERSATION_TITLE_LENGTH)
+      .nullable()
+      .default(null),
+    /**
+     * P2.0-F: the typed Atlas entity the conversation is about; absent (or
+     * null) when the conversation is not attached to an entity. Block
+     * conversations never carry one.
+     */
+    subject: conversationSubjectSchema.nullable().optional(),
     state: z.enum(["active", "inconsistent"]),
     createdAt: z.iso.datetime(),
     updatedAt: z.iso.datetime(),
   })
   .superRefine((conversation, ctx) => {
     // Mirrors the migration CHECK: a block conversation always carries its
-    // full anchor triple and no intent; a global one never carries anchors
-    // and always carries an intent.
+    // full anchor triple, no intent and no metadata; a global one never
+    // carries anchors and always carries an intent.
     const anchored =
       conversation.documentId !== null &&
       conversation.revisionId !== null &&
@@ -288,6 +339,15 @@ export const tutorConversationSchema = z
       ctx.addIssue({
         code: "custom",
         message: "A block conversation needs its anchor triple and no intent.",
+      });
+    }
+    if (
+      conversation.kind === "block" &&
+      (conversation.title !== null || conversation.subject !== undefined)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "A block conversation carries no title or subject.",
       });
     }
     if (
@@ -339,6 +399,22 @@ export const tutorConversationDetailSchema = z.strictObject({
 });
 
 export const tutorConversationListSchema = z.array(tutorConversationSchema);
+/**
+ * P2.0-F: one page of the owner-scoped conversations attached to one Atlas
+ * entity. Keyset-paginated on the stable (updated_at, id) order; `nextBefore`
+ * carries the exact last row's cursor and is null on the last page.
+ */
+export const subjectConversationPageSchema = z
+  .object({
+    conversations: z
+      .array(tutorConversationSchema)
+      .max(MAX_SUBJECT_CONVERSATION_PAGE_SIZE),
+    nextBefore: z.string().max(MAX_CONVERSATION_CURSOR_LENGTH).nullable(),
+  })
+  .strict();
+export type SubjectConversationPage = z.infer<
+  typeof subjectConversationPageSchema
+>;
 
 /**
  * P2.0-E: the admitted turn of a global conversation (onboarding or free
@@ -422,8 +498,17 @@ export type AskInteraction = z.infer<typeof askInteractionSchema>;
 export type StartConversationRequest = z.input<
   typeof startConversationRequestSchema
 >;
+export type StartLearningConversationRequest = z.input<
+  typeof startLearningConversationRequestSchema
+>;
 export type TutorConversation = z.infer<typeof tutorConversationSchema>;
 export type TutorTurn = z.infer<typeof tutorTurnSchema>;
 export type TutorConversationDetail = z.infer<
   typeof tutorConversationDetailSchema
+>;
+export type ConversationSubjectInput = z.input<
+  typeof conversationSubjectSchema
+>;
+export type StartConversationSubject = z.input<
+  typeof conversationSubjectSchema
 >;

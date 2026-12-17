@@ -9,7 +9,10 @@ import {
   documentAstSchema,
   globalConversationTurnSchema,
   MAX_AGENT_READ_RESULT_BYTES,
+  MAX_CONVERSATION_TITLE_LENGTH,
+  MAX_SUBJECT_CONVERSATION_PAGE_SIZE,
   startConversationRequestSchema,
+  subjectConversationPageSchema,
   tutorConversationDetailSchema,
   tutorConversationListSchema,
   tutorConversationSchema,
@@ -24,6 +27,7 @@ import {
   type GlobalConversationTurn,
   type DocumentAst,
   type StartConversationRequest,
+  type SubjectConversationPage,
   type TutorConversation,
   type TutorConversationDetail,
 } from "@lemma/contracts";
@@ -52,6 +56,25 @@ export interface AskRepo {
 }
 
 const CONTEXT_EXCERPT_MAX = 200;
+/**
+ * Extracts the PostgreSQL SQLSTATE (e.g. '23503') from a driver error,
+ * walking the wrapped-cause chain exactly like the HTTP layer's unique-
+ * violation detection.
+ */
+export function pgErrorCode(err: unknown): string | undefined {
+  let current: unknown = err;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && typeof current === "object";
+    depth += 1
+  ) {
+    if ("code" in current && typeof current.code === "string")
+      return current.code;
+    if (!("cause" in current)) return undefined;
+    current = current.cause;
+  }
+  return undefined;
+}
 
 /**
  * Short single-line excerpt of a block for multimodal context (additional
@@ -234,6 +257,22 @@ export const INCONSISTENT_EXISTS = sql`
   )
 `;
 
+/**
+ * P2.0-F: maps the typed subject columns of a conversation row to the
+ * contract's discriminated `{ kind, id }` shape. The row's kind decides the
+ * id column; the DB CHECK guarantees at most one is set.
+ */
+export function subjectOfRow(row: Record<string, unknown>) {
+  const kind = row["subject_kind"];
+  if (kind === "domain" && row["subject_domain_id"] != null)
+    return { kind: "domain" as const, id: String(row["subject_domain_id"]) };
+  if (kind === "concept" && row["subject_concept_id"] != null)
+    return { kind: "concept" as const, id: String(row["subject_concept_id"]) };
+  if (kind === "skill" && row["subject_skill_id"] != null)
+    return { kind: "skill" as const, id: String(row["subject_skill_id"]) };
+  return undefined;
+}
+
 /** Maps one conversation row to its contract shape (exported for onboarding). */
 export function toConversation(row: Record<string, unknown>) {
   return tutorConversationSchema.parse({
@@ -243,6 +282,8 @@ export function toConversation(row: Record<string, unknown>) {
     revisionId: row["revision_id"] == null ? null : String(row["revision_id"]),
     blockId: row["block_id"] == null ? null : String(row["block_id"]),
     intent: row["intent"] == null ? null : String(row["intent"]),
+    title: row["title"] == null ? null : String(row["title"]),
+    subject: subjectOfRow(row),
     state: row["inconsistent"] ? "inconsistent" : "active",
     createdAt: toIso(row["created_at"]),
     updatedAt: toIso(row["updated_at"]),
@@ -263,22 +304,53 @@ export async function startConversation(
   const input = startConversationRequestSchema.parse(rawInput);
   return withPrincipal(repo.db, principal, async (tx) => {
     // P2.0-E: a global conversation carries an intent and no anchors.
+    // P2.0-F: an optional typed subject is written as kind + one id column;
+    // the composite (id, owner_id) FKs make an unknown or foreign entity a
+    // database-level rejection — never a client-side label decision.
     if ("intent" in input) {
       const id = randomUUID();
-      const inserted = await tx.execute(sql`
-        INSERT INTO app.tutor_conversations
-          (id, owner_id, kind, intent)
-        VALUES (
-          ${id},
-          ${principal.id},
-          'global',
-          ${input.intent}
-        )
-        RETURNING id, kind, intent, document_id, revision_id, block_id,
-                  false AS inconsistent,
-                  created_at, updated_at
-      `);
-      return toConversation(inserted.rows[0]!);
+      const subject = input.subject ?? null;
+      const subjectKind = subject?.kind ?? null;
+      const subjectId = subject?.id ?? null;
+      try {
+        const inserted = await tx.execute(sql`
+          INSERT INTO app.tutor_conversations
+            (id, owner_id, kind, intent,
+             subject_kind, subject_domain_id, subject_concept_id, subject_skill_id)
+          VALUES (
+            ${id},
+            ${principal.id},
+            'global',
+            ${input.intent},
+            ${subjectKind},
+            ${subjectKind === "domain" ? subjectId : null},
+            ${subjectKind === "concept" ? subjectId : null},
+            ${subjectKind === "skill" ? subjectId : null}
+          )
+          RETURNING id, kind, intent, document_id, revision_id, block_id,
+                    title, subject_kind, subject_domain_id,
+                    subject_concept_id, subject_skill_id,
+                    false AS inconsistent,
+                    created_at, updated_at
+        `);
+        return toConversation(inserted.rows[0]!);
+      } catch (err) {
+        if (pgErrorCode(err) === "23503") {
+          throw new ApiError(
+            404,
+            "ENTITY_NOT_FOUND",
+            "The subject entity does not exist for this owner.",
+          );
+        }
+        if (pgErrorCode(err) === "23514") {
+          throw new ApiError(
+            400,
+            "INVALID_SUBJECT",
+            "The subject does not match the conversation kind.",
+          );
+        }
+        throw err;
+      }
     }
     const resolved = await resolveAuthorizedBlockTx(
       tx,
@@ -313,6 +385,8 @@ export async function startConversation(
         ${input.blockId}
       )
       RETURNING id, kind, intent, document_id, revision_id, block_id,
+                title, subject_kind, subject_domain_id,
+                subject_concept_id, subject_skill_id,
                 false AS inconsistent,
                 created_at, updated_at
     `);
@@ -333,6 +407,8 @@ export async function listGlobalConversations(
   return withPrincipal(repo.db, principal, async (tx) => {
     const result = await tx.execute(sql`
       SELECT id, kind, intent, document_id, revision_id, block_id,
+             title, subject_kind, subject_domain_id,
+             subject_concept_id, subject_skill_id,
              ${INCONSISTENT_EXISTS} AS inconsistent,
              created_at, updated_at
       FROM app.tutor_conversations
@@ -357,6 +433,8 @@ export async function listConversations(
   return withPrincipal(repo.db, principal, async (tx) => {
     const result = await tx.execute(sql`
       SELECT id, kind, intent, document_id, revision_id, block_id,
+             title, subject_kind, subject_domain_id,
+             subject_concept_id, subject_skill_id,
              ${INCONSISTENT_EXISTS} AS inconsistent,
              created_at, updated_at
       FROM app.tutor_conversations
@@ -384,6 +462,8 @@ export async function getConversationDetail(
   return withPrincipal(repo.db, principal, async (tx) => {
     const conv = await tx.execute(sql`
       SELECT id, kind, intent, document_id, revision_id, block_id,
+             title, subject_kind, subject_domain_id,
+             subject_concept_id, subject_skill_id,
              ${INCONSISTENT_EXISTS} AS inconsistent,
              created_at, updated_at
       FROM app.tutor_conversations
@@ -423,6 +503,199 @@ export async function getConversationDetail(
       })),
     });
   });
+}
+
+/**
+ * P2.0-F: owner-scoped, keyset-paginated read of the global conversations
+ * attached to one Atlas entity via their typed subject. The subject's kind
+ * picks the id column; the composite owner FKs plus FORCE RLS mean only the
+ * owner's own conversations can ever match, and a foreign or unknown entity
+ * id simply yields an empty page — never an error. Bounded like the other
+ * listings, ordered by the stable (updated_at, id) keyset; `before` is the
+ * previous page's `nextBefore` cursor.
+ */
+export async function listSubjectConversations(
+  repo: AskRepo,
+  principal: Principal,
+  subject: { kind: "domain" | "concept" | "skill"; id: string },
+  options: { limit?: number; before?: string | null } = {},
+): Promise<SubjectConversationPage> {
+  const limit = Math.min(
+    Math.max(options.limit ?? MAX_SUBJECT_CONVERSATION_PAGE_SIZE, 1),
+    MAX_SUBJECT_CONVERSATION_PAGE_SIZE,
+  );
+  const cursor =
+    options.before == null ? null : parseConversationCursor(options.before);
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const idColumn =
+      subject.kind === "domain"
+        ? sql`subject_domain_id`
+        : subject.kind === "concept"
+          ? sql`subject_concept_id`
+          : sql`subject_skill_id`;
+    const result = await tx.execute(sql`
+      SELECT id, kind, intent, document_id, revision_id, block_id,
+             title, subject_kind, subject_domain_id,
+             subject_concept_id, subject_skill_id,
+             ${INCONSISTENT_EXISTS} AS inconsistent,
+             created_at, updated_at,
+             ${AT_TEXT("updated_at")} AS updated_at_text
+      FROM app.tutor_conversations
+      WHERE kind = 'global'
+        AND subject_kind = ${subject.kind}
+        AND ${idColumn} = ${subject.id}
+        AND (${cursor === null ? sql.raw("true") : sql`(updated_at, id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`})
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ${limit + 1}
+    `);
+    const rows = result.rows;
+    const conversations = rows.slice(0, limit).map(toConversation);
+    const last = rows[limit - 1];
+    const nextBefore =
+      rows.length > limit && last
+        ? `${String(last["updated_at_text"])}|${String(last["id"])}`
+        : null;
+    return subjectConversationPageSchema.parse({ conversations, nextBefore });
+  });
+}
+
+/** P2.0-F (#58): markdown/symbol characters a generated title may not carry. */
+const GENERATED_TITLE_FORBIDDEN: Record<string, true> = {
+  "#": true,
+  "*": true,
+  _: true,
+  "`": true,
+  "[": true,
+  "]": true,
+  "<": true,
+  ">": true,
+  "~": true,
+  "\\": true,
+};
+
+/** P2.0-F (#58): an accepted auto-generated title is a single trimmed line
+ * of at most 80 characters with no Markdown, symbols (emojis) or combining
+ * marks. */
+export function isValidGeneratedTitle(title: string): boolean {
+  if (
+    title.length < 1 ||
+    title.length > MAX_CONVERSATION_TITLE_LENGTH ||
+    title !== title.trim()
+  )
+    return false;
+  for (const character of title) {
+    if (character < " " || GENERATED_TITLE_FORBIDDEN[character] === true)
+      return false;
+  }
+  if (/[\p{M}\p{S}]/u.test(title)) return false;
+  return true;
+}
+
+/**
+ * P2.0-F (#58): generates the short title of a global conversation after its
+ * FIRST committed answer and ATTEMPTS it exactly once per conversation. The
+ * attempt is claimed atomically BEFORE the provider call by setting
+ * `title_attempted_at` in a single qualifying UPDATE — qualification keys on
+ * the run attached to the EARLIEST committed question that already has a
+ * committed answer, not on a total answer count: the first turn's title
+ * generation runs after its success transaction, when the next turn may
+ * already be admitted and committed, and a failed or cancelled earlier turn
+ * has no answer and must not suppress title generation. Racing deliveries,
+ * job redelivery, a concurrent worker or a later turn can never call the
+ * generator again — even when the attempt fails, times out or the process
+ * dies, leaving `title` NULL (fail-soft: the turn was already committed as
+ * succeeded and no new durable run exists). A successful title persists only
+ * while it is still NULL and is never overwritten. Setting the title or the
+ * attempt marker never bumps `updated_at` (it is metadata, not activity).
+ */
+export async function generateConversationTitleIfFirstAnswer(
+  repo: AskRepo,
+  principal: Principal,
+  runId: string,
+  conversationId: string,
+  generate: (prompt: string, signal: AbortSignal) => Promise<string>,
+  opts: { signal: AbortSignal; log?: (message: string) => void } = {
+    signal: new AbortController().signal,
+  },
+): Promise<void> {
+  const log = opts.log ?? (() => undefined);
+  try {
+    // Exactly-once claim (#58): one atomic UPDATE both qualifies the
+    // conversation (global, no title yet, no prior attempt) and records the
+    // attempt. Qualification identifies the EARLIEST committed question that
+    // already has a committed answer and requires that question to be THIS
+    // run's — never a total answer count: the first turn's finalization may
+    // legitimately lag a later committed answer (title generation runs after
+    // its success transaction, admitting the next turn), and a failed or
+    // cancelled earlier turn has no answer and must not suppress title
+    // generation. Only the winning worker observes a returned row and
+    // proceeds to the provider; every other delivery — a racing worker, a
+    // later turn, a replay — is a no-op from now on.
+    let claimed = false;
+    await withPrincipal(repo.db, principal, async (tx) => {
+      const result = await tx.execute(sql`
+        UPDATE app.tutor_conversations
+        SET title_attempted_at = now()
+        WHERE id = ${conversationId}
+          AND kind = 'global'
+          AND title IS NULL
+          AND title_attempted_at IS NULL
+          AND ${runId} = (
+            SELECT q.run_id
+            FROM app.tutor_messages q
+            JOIN app.tutor_messages a
+              ON a.run_id = q.run_id
+             AND a.conversation_id = q.conversation_id
+             AND a.role = 'answer'
+             AND a.owner_id = q.owner_id
+            WHERE q.conversation_id = ${conversationId}
+              AND q.role = 'question'
+            ORDER BY q.created_at, q.id
+            LIMIT 1
+          )
+        RETURNING id
+      `);
+      claimed = result.rows.length === 1;
+    });
+    if (!claimed) return;
+    let question = "";
+    await withPrincipal(repo.db, principal, async (tx) => {
+      const rows = await tx.execute(sql`
+        SELECT q.text AS text
+        FROM app.tutor_messages q
+        WHERE q.conversation_id = ${conversationId}
+          AND q.role = 'question'
+          AND q.run_id = ${runId}
+        LIMIT 1
+      `);
+      question = String(rows.rows[0]?.["text"] ?? "");
+    });
+    const title = (await generate(question, opts.signal))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!isValidGeneratedTitle(title)) {
+      log(
+        `Conversation title rejected for ${conversationId}: ${JSON.stringify(title)}`,
+      );
+      return;
+    }
+    await withPrincipal(repo.db, principal, async (tx) => {
+      await tx.execute(sql`
+        UPDATE app.tutor_conversations
+        SET title = ${title}
+        WHERE id = ${conversationId}
+          AND kind = 'global'
+          AND title IS NULL
+      `);
+    });
+  } catch (err) {
+    // Fail-soft: any failure leaves the title NULL; the committed turn and
+    // its run outcome are never affected. The claim stays recorded, so the
+    // provider is never called again for this conversation.
+    log(
+      `Conversation title generation failed for ${conversationId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }
 
 /**

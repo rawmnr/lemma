@@ -153,10 +153,15 @@ test("select, ask, display+inline math answer, reload and reopen; geometry untou
   interactionsRoute(context, new Map());
   conversationsRoute(context);
   sttStatusRoute(context);
-  askSubmitRoute(context, () => ({
-    status: 201,
-    json: interaction({ status: "queued", answer: null }),
-  }));
+  const submissions: Record<string, unknown>[] = [];
+  askSubmitRoute(
+    context,
+    () => ({
+      status: 201,
+      json: interaction({ status: "queued", answer: null }),
+    }),
+    submissions,
+  );
   runDetailRoute(context, runId, [
     { status: 200, json: succeededRun(displayAnswer) },
   ]);
@@ -182,10 +187,16 @@ test("select, ask, display+inline math answer, reload and reopen; geometry untou
   expect(await block.boundingBox()).toEqual(rectBefore);
   expect(await block.getAttribute("class")).toContain("is-selected");
 
-  await panel
-    .getByLabel("Your question")
-    .fill("Why does the total energy stay constant?");
-  await panel.getByTestId("ask-submit").click();
+  const question = panel.getByLabel("Your question");
+  await question.fill("Why does the total energy stay constant?");
+  await question.press("Shift+Enter");
+  await expect(question).toHaveValue(
+    "Why does the total energy stay constant?\n",
+  );
+  expect(submissions).toHaveLength(0);
+  await question.fill("Why does the total energy stay constant?");
+  await question.press("Enter");
+  expect(submissions).toHaveLength(1);
   const answer = panel.getByTestId("ask-answer-text");
   await expect(answer).toContainText("First line of the answer.");
   // Safe rendering of both display and inline math in the answer.

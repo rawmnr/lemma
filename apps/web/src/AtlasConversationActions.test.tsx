@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TutorConversation } from "@lemma/contracts";
+import type { ConversationSubject, TutorConversation } from "@lemma/contracts";
 import type * as ApiModule from "./api";
 
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
@@ -16,8 +16,10 @@ vi.mock("./api", async (importOriginal) => {
     ...actual,
     onboardingApi: {
       ...actual.onboardingApi,
-      startLearningConversation: (signal?: AbortSignal) =>
-        apiState.create(signal),
+      startLearningConversation: (
+        body?: { subject?: ConversationSubject },
+        signal?: AbortSignal,
+      ) => apiState.create(body, signal),
     },
   };
 });
@@ -47,6 +49,7 @@ function conversation(): TutorConversation {
     kind: "global",
     intent: "learning",
     state: "active",
+    title: null,
     documentId: null,
     revisionId: null,
     blockId: null,
@@ -81,7 +84,11 @@ describe("Atlas conversation actions", () => {
         <LearningSessionProvider sessionEpoch={1}>
           <NewLearningComposer origin="agent" />
           <AtlasConversationActions
-            target={{ kind: "domain", label: "Ancient Rome" }}
+            target={{
+              kind: "domain",
+              label: "Ancient Rome",
+              id: "11111111-1111-4111-8111-111111111111",
+            }}
           />
         </LearningSessionProvider>,
       );
@@ -103,7 +110,15 @@ describe("Atlas conversation actions", () => {
       ).click();
     });
     expect(apiState.create).toHaveBeenCalledTimes(1);
-    expect(apiState.create.mock.calls[0]?.[0]).toBeDefined();
+    // P2.0-F (#57): the CTA sends the REAL entity id as the typed subject,
+    // never a label; the server verifies existence and ownership.
+    expect(apiState.create.mock.calls[0]?.[0]).toEqual({
+      subject: {
+        kind: "domain",
+        id: "11111111-1111-4111-8111-111111111111",
+      },
+    });
+    expect(apiState.create.mock.calls[0]?.[1]).toBeDefined();
     expect(window.location.hash).toBe(`#/agent/${ID}`);
     expect(composer().value).toBe("My independent draft");
     expect(container.textContent).not.toContain("Sending your message");
