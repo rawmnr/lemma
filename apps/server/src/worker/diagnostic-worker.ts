@@ -452,6 +452,7 @@ export async function handleDiagnosticJob(
     block: DocumentAst["blocks"][number] | null;
     conversationId: string | null;
     committedAnswers: { runId: string; text: string }[];
+    cancelledRunIds: string[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
@@ -465,7 +466,11 @@ export async function handleDiagnosticJob(
     // the conversation are loaded, exactly as for block conversations.
     const conversationId = askRequest.conversationId ?? null;
     const committedAnswers = await withPrincipal(ctx.db, owner, async (tx) => {
-      if (!conversationId) return [] as { runId: string; text: string }[];
+      if (!conversationId)
+        return {
+          committedAnswers: [] as { runId: string; text: string }[],
+          cancelledRunIds: [] as string[],
+        };
       const answers = await tx.execute<{ run_id: string; text: string }>(sql`
         SELECT run_id, text
         FROM app.tutor_messages
@@ -473,14 +478,30 @@ export async function handleDiagnosticJob(
           AND role = 'answer'
         ORDER BY created_at, id
       `);
-      return answers.rows.map(({ run_id, text }) => ({ runId: run_id, text }));
+      const cancelled = await tx.execute<{ run_id: string }>(sql`
+        SELECT q.run_id
+        FROM app.tutor_messages q
+        JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
+        WHERE q.conversation_id = ${conversationId}
+          AND q.role = 'question'
+          AND r.status = 'cancelled'
+        ORDER BY q.created_at, q.id
+      `);
+      return {
+        committedAnswers: answers.rows.map(({ run_id, text }) => ({
+          runId: run_id,
+          text,
+        })),
+        cancelledRunIds: cancelled.rows.map(({ run_id }) => run_id),
+      };
     });
     askContext = {
       question: askRequest.question,
       documentTitle: null,
       block: null,
       conversationId,
-      committedAnswers,
+      committedAnswers: committedAnswers.committedAnswers,
+      cancelledRunIds: committedAnswers.cancelledRunIds,
       ink: null,
       image: null,
       contextBlocks: [],
@@ -501,6 +522,7 @@ export async function handleDiagnosticJob(
       );
       if (block.kind !== "ok") return block;
       let committedAnswers: { runId: string; text: string }[] = [];
+      let cancelledRunIds: string[] = [];
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
         const answers = await tx.execute<{ run_id: string; text: string }>(sql`
@@ -514,6 +536,16 @@ export async function handleDiagnosticJob(
           runId: run_id,
           text,
         }));
+        const cancelled = await tx.execute<{ run_id: string }>(sql`
+          SELECT q.run_id
+          FROM app.tutor_messages q
+          JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
+          WHERE q.conversation_id = ${conversationId}
+            AND q.role = 'question'
+            AND r.status = 'cancelled'
+          ORDER BY q.created_at, q.id
+        `);
+        cancelledRunIds = cancelled.rows.map(({ run_id }) => run_id);
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
       // (revalidated here: the run must still be owner-authorized). The loaded
@@ -551,6 +583,7 @@ export async function handleDiagnosticJob(
         ...block,
         conversationId,
         committedAnswers,
+        cancelledRunIds,
         ink: ink?.payload ?? null,
         contextBlocks,
         image:
@@ -590,6 +623,7 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
+      cancelledRunIds: resolved.cancelledRunIds,
       ink: resolved.ink,
       image: resolved.image,
       intent: undefined,

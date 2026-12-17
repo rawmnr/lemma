@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
@@ -7,6 +8,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import type { Job } from "pg-boss";
@@ -23,7 +27,7 @@ import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
-import type { DiagnosticModelRef } from "../llm/pi.js";
+import { diagnosticModel, type DiagnosticModelRef } from "../llm/pi.js";
 import { runDurableConversationTurn } from "../llm/pi-durable.js";
 import type { DocumentAst } from "@lemma/contracts";
 import { publishDocument } from "../documents/documents.js";
@@ -69,8 +73,10 @@ function connString(
 function startFakeProvider(): Promise<{
   url: string;
   bodies: () => unknown[];
+  holdNextStream: () => Promise<void>;
   close: () => Promise<void>;
 }> {
+  let onStream: (() => void) | undefined;
   const bodies: unknown[] = [];
   let resolveClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
@@ -146,6 +152,13 @@ function startFakeProvider(): Promise<{
       },
     ];
     res.writeHead(200, { "content-type": "text/event-stream" });
+    if (onStream) {
+      const notify = onStream;
+      onStream = undefined;
+      res.write(`data: ${JSON.stringify(chunks[0])}\n\n`);
+      notify();
+      return;
+    }
     for (const chunk of chunks) {
       res.write(`data: ${JSON.stringify(chunk)}\n\n`);
     }
@@ -158,8 +171,13 @@ function startFakeProvider(): Promise<{
       resolve({
         url: `http://127.0.0.1:${address.port}`,
         bodies: () => bodies,
+        holdNextStream: () =>
+          new Promise<void>((resolve) => {
+            onStream = resolve;
+          }),
         close: () => {
           server.close();
+          server.closeAllConnections();
           return closed;
         },
       });
@@ -186,16 +204,13 @@ describe.skipIf(!superUrl)(
 
     let superClient: Client;
     let appClient: Client;
+    let appUrl: string;
     let appPool: Pool;
     let bossRuntime: BossRuntime;
     let envelope: Envelope;
     let repo: RunRepo;
     let workerCtx: WorkerContext;
-    let fake: {
-      url: string;
-      bodies: () => unknown[];
-      close: () => Promise<void>;
-    };
+    let fake: Awaited<ReturnType<typeof startFakeProvider>>;
     let fastModelId: string;
     let deadModelId: string;
 
@@ -269,6 +284,102 @@ describe.skipIf(!superUrl)(
         new AbortController().signal,
       );
     };
+
+    const requeueJob = async (runId: string) => {
+      const row = await appClient.query<{ id: string }>(
+        `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
+        [DIAGNOSTIC_QUEUE, runId],
+      );
+      const jobId = row.rows[0]?.id;
+      if (!jobId) throw new Error("pg-boss job not found");
+      await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+        id: jobId,
+        retryCount: 0,
+      });
+      await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, jobId);
+    };
+
+    const handleOwnPolling = async (runId: string): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const job = await fetchOwnJob(runId);
+        if (job) {
+          await handleDiagnosticJob(
+            workerCtx,
+            pseudoJob(job),
+            new AbortController().signal,
+          );
+          return;
+        }
+        // pg-boss persists its retry delay using the real database clock.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error(`requeued job for ${runId} was not fetched`);
+    };
+
+    const runInChildUntilNativeCompletion = async (
+      runId: string,
+    ): Promise<number> => {
+      const childScript = `
+        import { createPool, createDb } from "./src/db/pool.ts";
+        import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
+        import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+        import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
+        import { createEnvelope } from "./src/crypto/envelope.ts";
+        const pool = createPool(process.env.LEMMA_APP_URL, "tutor-q1-child");
+        const db = createDb(pool);
+        const runtime = await createRuntimeBoss(pool);
+        await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+        let job;
+        for (let i = 0; i < 32 && !job; i++) {
+          const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+          const fetched = jobs[0];
+          if (!fetched) break;
+          if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
+          else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        }
+        if (!job) throw new Error("child: tutor job not found");
+        await handleDiagnosticJob({
+          db,
+          boss: runtime.boss,
+          envelope: createEnvelope(Buffer.alloc(32).fill(7), "test-key"),
+          maxRunSeconds: ${MAX_RUN_SECONDS},
+          maxActiveRunsPerOwner: 5,
+          diagnosticMaxOutputTokens: 128,
+          log: () => {},
+          piDurableDir: process.env.LEMMA_PI_DIR,
+          onNativeSubmissionDone: () => process.exit(86),
+        }, job, new AbortController().signal);
+        process.exit(0);
+      `;
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", childScript],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            LEMMA_APP_URL: appUrl,
+            LEMMA_RUN_ID: runId,
+            LEMMA_PI_DIR: workerCtx.piDurableDir,
+          },
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      );
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const exited = await new Promise<{
+        code: number | null;
+        signal: string | null;
+      }>((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      if (exited.code !== 86)
+        throw new Error(stderr || "Child did not stop at native completion.");
+      return exited.code;
+    };
+
     const readRun = async (id: string, owner: string) => {
       const rows = await asApp(
         `SELECT id, status, error_code, output FROM app.agent_runs WHERE id = '${id}'`,
@@ -337,7 +448,7 @@ describe.skipIf(!superUrl)(
         roles.migrator,
         passwords.migrator,
       );
-      const appUrl = connString(parsed, dbName, roles.app, passwords.app);
+      appUrl = connString(parsed, dbName, roles.app, passwords.app);
       for (const [key, value] of Object.entries(roles)) {
         await superClient.query(
           `CREATE ROLE ${value} LOGIN PASSWORD '${passwords[key as keyof typeof passwords]}'`,
@@ -653,6 +764,99 @@ describe.skipIf(!superUrl)(
       expect(listed.map((c) => c.id)).toContain(conversation.id);
     });
 
+    it("resends after streaming cancellation without exposing the cancelled turn", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const principal = principalOf(owner);
+      const { id } = await startConversation(repo, principal, {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const first = await askTurn(owner, document, block.id, "Committed?", id);
+      await handleOwn(first.run.id);
+      const cancelled = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Resend me?",
+        id,
+      );
+      const started = fake.holdNextStream();
+      const processing = handleOwn(cancelled.run.id);
+      await Promise.race([
+        started,
+        processing.then(() => {
+          throw new Error("Worker stopped before streaming");
+        }),
+      ]);
+      const boss = repo.boss;
+      repo.boss = { cancel: async () => ({ affected: 0 }) } as never;
+      try {
+        const resendRequest = () =>
+          createContextualAsk(
+            repo,
+            principal,
+            {
+              idempotencyKey: randomUUID(),
+              documentId: document.id,
+              revisionId: document.revisionId,
+              blockId: block.id,
+              question: "Resend me?",
+              conversationId: id,
+            },
+            MAX_RUN_SECONDS,
+            5,
+          );
+        const [cancelResult, retryA, retryB] = await Promise.allSettled([
+          requestCancelRun(repo, principal, cancelled.run.id),
+          resendRequest(),
+          resendRequest(),
+        ]);
+        expect(cancelResult).toMatchObject({
+          status: "fulfilled",
+          value: { status: "cancellation_requested" },
+        });
+        expect(retryA).toMatchObject({
+          status: "rejected",
+          reason: { code: "CONVERSATION_BUSY" },
+        });
+        expect(retryB).toMatchObject({
+          status: "rejected",
+          reason: { code: "CONVERSATION_BUSY" },
+        });
+      } finally {
+        repo.boss = boss;
+      }
+      await processing;
+      expect((await readRun(cancelled.run.id, owner)).status).toBe("cancelled");
+
+      const resent = await askTurn(owner, document, block.id, "Resend me?", id);
+      await handleOwn(resent.run.id);
+      expect(await readRun(resent.run.id, owner)).toMatchObject({
+        status: "succeeded",
+        error_code: null,
+      });
+      const wire = JSON.stringify(marginBodies().at(-1));
+      expect(wire).toContain("Margin answer. Question: Committed?");
+      expect(wire.split("Resend me?")).toHaveLength(2);
+
+      const next = await askTurn(owner, document, block.id, "Continue?", id);
+      await handleOwn(next.run.id);
+      const detail = await getConversationDetail(repo, principal, id);
+      expect(detail!.conversation.state).toBe("active");
+      expect(
+        detail!.turns.map((turn) => [turn.status, turn.answer?.text]),
+      ).toEqual([
+        ["succeeded", "Margin answer. Question: Committed?"],
+        ["cancelled", undefined],
+        ["succeeded", "Margin answer. Question: Resend me?"],
+        ["succeeded", "Margin answer. Question: Continue?"],
+      ]);
+    });
+
     it("keeps two conversations on the same block independent", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -851,14 +1055,231 @@ describe.skipIf(!superUrl)(
       documentTitle: string,
       question: string,
       committedAnswers: readonly { runId: string; text: string }[],
+      cancelledRunIds?: readonly string[],
+      ref = tutorRef(),
     ) =>
       runDurableConversationTurn(
-        tutorRef(),
+        ref,
         runId,
         join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
-        { question, documentTitle, block, committedAnswers },
-        new AbortController().signal,
+        {
+          question,
+          documentTitle,
+          block,
+          committedAnswers,
+          ...(cancelledRunIds === undefined ? {} : { cancelledRunIds }),
+        },
+        AbortSignal.timeout(10_000),
       );
+
+    const withdrawalKind = "lemma.cancelled-turn-withdrawal";
+    const cancellationFixture = async () => {
+      const owner = ownerId();
+      const principal = principalOf(owner);
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const { id } = await startConversation(repo, principal, {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const ask = (question: string) =>
+        askTurn(owner, document, block.id, question, id);
+      const committed: { runId: string; text: string }[] = [];
+      const cancelled: string[] = [];
+      const complete = (runId: string, question: string) =>
+        executeTurnDirectly(
+          id,
+          runId,
+          block,
+          document.ast.title,
+          question,
+          committed,
+          cancelled,
+        );
+      const cancel = async (runId: string) => {
+        expect((await requestCancelRun(repo, principal, runId)).status).toBe(
+          "cancelled",
+        );
+        cancelled.push(runId);
+      };
+      const commit = async (runId: string) => {
+        await handleOwn(runId);
+        const row = await readRun(runId, owner);
+        expect(row).toMatchObject({ status: "succeeded", error_code: null });
+        committed.push({ runId, text: row.output!.text });
+      };
+      return {
+        id,
+        ask,
+        committed,
+        cancelled,
+        complete,
+        cancel,
+        commit,
+        document,
+        block,
+      };
+    };
+
+    const openTutorSession = async (conversationId: string) => {
+      const storage = await openNodeSqliteStorage(
+        join(workerCtx.piDurableDir, `${conversationId}.sqlite`),
+      );
+      const { models } = diagnosticModel(tutorRef());
+      const harness = await Harness.open(
+        storage,
+        { models, registry: createRegistry() },
+        BACKGROUND_CONTEXT,
+      );
+      const conversation = await harness.root(BACKGROUND_CONTEXT);
+      return { storage, harness, conversation };
+    };
+
+    const withdrawalMarkers = async (conversationId: string) => {
+      const { harness, conversation } = await openTutorSession(conversationId);
+      try {
+        return (await conversation.context(BACKGROUND_CONTEXT)).entries.filter(
+          ({ kind }) => kind === withdrawalKind,
+        );
+      } finally {
+        await harness.close(BACKGROUND_CONTEXT);
+      }
+    };
+
+    it("R1 appends only the new withdrawal and reuses both markers on later turns", async () => {
+      const session = await cancellationFixture();
+      const first = await session.ask("Cancelled answer one?");
+      await session.complete(first.run.id, "Cancelled answer one?");
+      await session.cancel(first.run.id);
+
+      const kept = await session.ask("Keep this committed answer?");
+      await session.commit(kept.run.id);
+      const [firstMarker] = await withdrawalMarkers(session.id);
+      expect(firstMarker?.edits).toHaveLength(2);
+
+      const second = await session.ask("Cancelled answer two?");
+      await session.complete(second.run.id, "Cancelled answer two?");
+      await session.cancel(second.run.id);
+
+      const resend = await session.ask("Explicit next question?");
+      await session.commit(resend.run.id);
+      const markers = await withdrawalMarkers(session.id);
+      expect(markers).toHaveLength(2);
+      expect(markers[0]).toEqual(firstMarker);
+      expect(markers[1]?.edits).toHaveLength(2);
+      expect(
+        new Set(
+          markers.flatMap((marker) =>
+            marker.edits!.map(({ target }) => target),
+          ),
+        ).size,
+      ).toBe(4);
+      const wire = JSON.stringify(marginBodies().at(-1));
+      expect(wire).toContain(
+        "Margin answer. Question: Keep this committed answer?",
+      );
+      expect(wire).not.toContain("Cancelled answer one?");
+      expect(wire).not.toContain("Cancelled answer two?");
+
+      const later = await session.ask("Later question?");
+      await session.commit(later.run.id);
+      expect(await withdrawalMarkers(session.id)).toEqual(markers);
+    }, 30_000);
+
+    it("R2 recovers the current completed submission after a historical withdrawal", async () => {
+      const session = await cancellationFixture();
+      const cancelled = await session.ask("Do not replay this answer?");
+      await session.complete(cancelled.run.id, "Do not replay this answer?");
+      await session.cancel(cancelled.run.id);
+
+      const current = await session.ask("Recover exactly this answer?");
+      const completed = await session.complete(
+        current.run.id,
+        "Recover exactly this answer?",
+      );
+      const markers = await withdrawalMarkers(session.id);
+      expect(markers).toHaveLength(1);
+      const calls = marginBodies().length;
+
+      await session.commit(current.run.id);
+      expect(session.committed[0]?.text).toBe(completed.text);
+      expect(marginBodies()).toHaveLength(calls);
+      expect(await withdrawalMarkers(session.id)).toEqual(markers);
+    }, 30_000);
+
+    it.each([
+      "lineage",
+      "route",
+      "route without committed answers",
+      "stale live identity",
+    ] as const)(
+      "R3 rejects %s mismatch before appending a withdrawal",
+      async (mismatch) => {
+        const session = await cancellationFixture();
+        if (mismatch !== "route without committed answers") {
+          const kept = await session.ask("Committed native answer?");
+          await session.commit(kept.run.id);
+        }
+        const cancelled = await session.ask("Unpublished native answer?");
+        await session.complete(cancelled.run.id, "Unpublished native answer?");
+        await session.cancel(cancelled.run.id);
+        if (mismatch === "stale live identity") {
+          const native = await openTutorSession(session.id);
+          try {
+            const submission = await native.storage.submissionByRequest(
+              native.conversation.id,
+              cancelled.run.id,
+              BACKGROUND_CONTEXT,
+            );
+            if (submission?.type !== "input" || submission.status !== "done")
+              throw new Error("Missing cancelled native submission");
+            await native.conversation.commit(async (tx) => {
+              const live = await tx.doc(LiveDoc, native.conversation.id);
+              live.run = {
+                taskId: "stale-task" as never,
+                inputs: [submission.id],
+                turns: 0,
+                first: (submission.entry + 1) as never,
+              };
+            }, BACKGROUND_CONTEXT);
+          } finally {
+            await native.harness.close(BACKGROUND_CONTEXT);
+          }
+        }
+        const calls = fake.bodies().length;
+
+        const lineage = mismatch === "lineage";
+        await expect(
+          executeTurnDirectly(
+            session.id,
+            randomUUID(),
+            session.block,
+            session.document.ast.title,
+            "Do not execute?",
+            lineage
+              ? session.committed.map(({ runId }) => ({
+                  runId,
+                  text: "Wrong committed answer",
+                }))
+              : session.committed,
+            session.cancelled,
+            lineage || mismatch === "stale live identity"
+              ? tutorRef()
+              : { ...tutorRef(), modelId: "other-model" },
+          ),
+        ).rejects.toMatchObject({
+          code:
+            lineage || mismatch === "stale live identity"
+              ? "SESSION_INCONSISTENT"
+              : "SESSION_MODEL_MISMATCH",
+        });
+        expect(await withdrawalMarkers(session.id)).toEqual([]);
+        expect(fake.bodies()).toHaveLength(calls);
+      },
+      30_000,
+    );
 
     it("re-initializes from the anchor when the first turn was cancelled before execution", async () => {
       const owner = ownerId();
@@ -1004,7 +1425,7 @@ describe.skipIf(!superUrl)(
     // process kill. An actual process-termination recovery test exists for
     // run-local Pi sessions ("resumes a committed Pi tool result after process
     // termination"); the same storage machinery backs both.
-    it("fails closed when a turn completed durably but was cancelled before SQL success", async () => {
+    it("continues after native completion was cancelled before SQL finalization", async () => {
       const owner = ownerId();
       await createUser(owner);
       const document = await generateAndPublish(owner);
@@ -1035,9 +1456,9 @@ describe.skipIf(!superUrl)(
         (await requestCancelRun(repo, principalOf(owner), turn1.run.id)).status,
       ).toBe("cancelled");
 
-      // The next turn asks the IDENTICAL question text with a different
-      // runId. Text/count equality must not classify it as a replay of turn 1:
-      // it fails closed with SESSION_INCONSISTENT, no provider call, no answer.
+      // Identical question text is a new explicit request, not an automatic
+      // replay of the cancelled request. Native context edits hide the
+      // uncommitted question/answer while preserving the original transcript.
       const bodiesBefore = marginBodies().length;
       const turn2 = await askTurn(
         owner,
@@ -1048,21 +1469,174 @@ describe.skipIf(!superUrl)(
       );
       expect(turn2.run.id).not.toBe(turn1.run.id);
       await handleOwn(turn2.run.id);
-      const failed = await readRun(turn2.run.id, owner);
-      expect(failed.status).toBe("failed");
-      expect(failed.error_code).toBe("SESSION_INCONSISTENT");
-      expect(marginBodies().length).toBe(bodiesBefore);
+      expect(await readRun(turn2.run.id, owner)).toMatchObject({
+        status: "succeeded",
+        error_code: null,
+      });
+      const wire = JSON.stringify(marginBodies().at(-1));
+      expect(marginBodies().length).toBe(bodiesBefore + 1);
+      expect(wire.split("Will diverge?")).toHaveLength(2);
+      expect(wire).not.toContain("Margin answer. Question: Will diverge?");
+      const turn3 = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Subsequent turn?",
+        conversation.id,
+      );
+      await handleOwn(turn3.run.id);
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.conversation.state).toBe("active");
+      expect(detail!.turns.map((turn) => turn.status)).toEqual([
+        "cancelled",
+        "succeeded",
+        "succeeded",
+      ]);
+      expect(detail!.turns[0]!.answer).toBeNull();
+      expect(detail!.turns[1]!.answer?.text).toBe(
+        "Margin answer. Question: Will diverge?",
+      );
+      expect(detail!.turns[2]!.answer?.text).toContain(
+        "Margin answer. Question: Subsequent turn?",
+      );
+    });
 
-      // The conversation is now read-only: readable, but no new turns.
+    it("recovers a cancelled native completion after worker process exit", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const principal = principalOf(owner);
+      const conversation = await startConversation(repo, principal, {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const first = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Committed before worker restart?",
+        conversation.id,
+      );
+      await handleOwn(first.run.id);
+      const cancelled = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Resend after worker restart?",
+        conversation.id,
+      );
+      expect(await runInChildUntilNativeCompletion(cancelled.run.id)).toBe(86);
+      const boss = repo.boss;
+      repo.boss = null as never;
+      try {
+        expect(
+          (await requestCancelRun(repo, principal, cancelled.run.id)).status,
+        ).toBe("cancellation_requested");
+      } finally {
+        repo.boss = boss;
+      }
+      await requeueJob(cancelled.run.id);
+      await handleOwnPolling(cancelled.run.id);
+      expect((await readRun(cancelled.run.id, owner)).status).toBe("cancelled");
+
+      const resent = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Resend after worker restart?",
+        conversation.id,
+      );
+      await handleOwn(resent.run.id);
+      const next = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Continue after worker restart?",
+        conversation.id,
+      );
+      await handleOwn(next.run.id);
+      const detail = await getConversationDetail(
+        repo,
+        principal,
+        conversation.id,
+      );
+      expect(detail!.conversation.state).toBe("active");
+      expect(detail!.turns.map((turn) => turn.status)).toEqual([
+        "succeeded",
+        "cancelled",
+        "succeeded",
+        "succeeded",
+      ]);
+      expect(detail!.turns[0]!.answer?.text).toContain(
+        "Committed before worker restart?",
+      );
+      expect(detail!.turns[1]!.answer).toBeNull();
+      expect(detail!.turns[2]!.answer?.text).toContain(
+        "Resend after worker restart?",
+      );
+      expect(detail!.turns[3]!.answer?.text).toContain(
+        "Continue after worker restart?",
+      );
+    }, 30_000);
+
+    it("fails closed on an uncommitted native turn with no PostgreSQL lineage", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const committed = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Committed turn?",
+        conversation.id,
+      );
+      await handleOwn(committed.run.id);
+      const committedAnswer = (await readRun(committed.run.id, owner)).output!;
+      await executeTurnDirectly(
+        conversation.id,
+        randomUUID(),
+        block,
+        document.ast.title,
+        "Unowned native input",
+        [{ runId: committed.run.id, text: committedAnswer.text }],
+      );
+      const callsBefore = marginBodies().length;
+
+      const next = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Must fail closed?",
+        conversation.id,
+      );
+      await handleOwn(next.run.id);
+      expect(await readRun(next.run.id, owner)).toMatchObject({
+        status: "failed",
+        error_code: "SESSION_INCONSISTENT",
+      });
+      expect(marginBodies()).toHaveLength(callsBefore);
       const detail = await getConversationDetail(
         repo,
         principalOf(owner),
         conversation.id,
       );
       expect(detail!.conversation.state).toBe("inconsistent");
-      await expect(
-        askTurn(owner, document, block.id, "One more?", conversation.id),
-      ).rejects.toMatchObject({ code: "CONVERSATION_INCONSISTENT" });
+      expect(detail!.turns.map((turn) => turn.status)).toEqual([
+        "succeeded",
+        "failed",
+      ]);
     });
 
     it("refuses continuation when the routed model changed under the conversation", async () => {

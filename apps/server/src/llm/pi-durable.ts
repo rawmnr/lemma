@@ -329,6 +329,14 @@ type NativeStorage = Awaited<ReturnType<typeof openNodeSqliteStorage>>;
 type NativeInput = Extract<SubmissionRecord, { type: "input" }>;
 type NativeAnswer = Extract<NativeInput, { status: "done" }>;
 type CommittedAnswer = { runId: string; text: string };
+const CANCELLED_TURN_WITHDRAWAL_KIND = "lemma.cancelled-turn-withdrawal";
+
+function sessionInconsistent(): ProviderCallError {
+  return new ProviderCallError(
+    "SESSION_INCONSISTENT",
+    "The durable session does not match the committed conversation turns.",
+  );
+}
 
 function terminalAssistant(message: AssistantMessage): boolean {
   return (
@@ -343,6 +351,7 @@ async function nativeLineageMatches(
   conversation: Conversation,
   committed: readonly CommittedAnswer[],
   current: SubmissionRecord | undefined,
+  withdrawnEntries: ReadonlySet<EntryId>,
   context: Context,
 ): Promise<boolean> {
   const ranges: { entry: EntryId; answer?: EntryId; text?: string }[] = [];
@@ -378,6 +387,20 @@ async function nativeLineageMatches(
   let index = 0;
   let placed = false;
   for (const entry of view.entries) {
+    if (withdrawnEntries.has(entry.id)) continue;
+    if (entry.kind === CANCELLED_TURN_WITHDRAWAL_KIND) {
+      const edits = entry.edits ?? [];
+      if (
+        entry.model !== undefined ||
+        edits.some(
+          (edit) =>
+            edit.action !== "omit" || !withdrawnEntries.has(edit.target),
+        ) ||
+        new Set(edits.map(({ target }) => target)).size !== edits.length
+      )
+        return false;
+      continue;
+    }
     const messages = entry.model;
     if (entry.edits?.length) return false;
     if (!messages?.length || SystemEntry.is(entry)) continue;
@@ -413,6 +436,211 @@ async function nativeLineageMatches(
   return current?.status === "placed"
     ? placed && index === ranges.length - 1
     : !placed && index === ranges.length;
+}
+
+async function withdrawCancelledTurn(
+  storage: NativeStorage,
+  harness: Harness,
+  conversation: Conversation,
+  committedAnswers: readonly CommittedAnswer[],
+  current: SubmissionRecord | undefined,
+  cancelledRunIds: readonly string[],
+  context: Context,
+): Promise<ReadonlySet<EntryId>> {
+  if (cancelledRunIds.length === 0) return new Set();
+  const submissions: Extract<SubmissionRecord, { type: "input" }>[] = [];
+  const committedInputs = new Set<EntryId>();
+  for (const { runId } of committedAnswers) {
+    const submission = await storage.submissionByRequest(
+      conversation.id,
+      runId,
+      context,
+    );
+    if (submission?.type !== "input" || submission.status !== "done")
+      throw sessionInconsistent();
+    committedInputs.add(submission.entry);
+  }
+  if (
+    current?.type === "input" &&
+    (current.status === "placed" || current.status === "done")
+  )
+    committedInputs.add(current.entry);
+  for (const runId of cancelledRunIds) {
+    const submission = await storage.submissionByRequest(
+      conversation.id,
+      runId,
+      context,
+    );
+    if (!submission) continue;
+    if (submission.type !== "input") throw sessionInconsistent();
+    if (submission.status === "queued") {
+      const queuedSubmission = await harness.submission(submission.id, context);
+      if (!queuedSubmission) throw sessionInconsistent();
+      await queuedSubmission.abort(context);
+    } else if (submission.status === "placed") {
+      await conversation.abort(context);
+    }
+    const settled = await storage.submission(submission.id, context);
+    if (
+      settled?.type !== "input" ||
+      (settled.status !== "unanswered" && settled.status !== "done")
+    )
+      throw sessionInconsistent();
+    submissions.push(settled);
+  }
+  const view = await conversation.context(context);
+  const first = submissions.find(({ entry }) => entry !== undefined)?.entry;
+  if (first === undefined) {
+    if (
+      view.entries.some(
+        (entry) => entry.kind === CANCELLED_TURN_WITHDRAWAL_KIND,
+      )
+    )
+      throw sessionInconsistent();
+    return new Set();
+  }
+  const start = view.entries.findIndex(({ id }) => id === first);
+  if (start < 0) throw sessionInconsistent();
+  const cancelledEntries = new Set(
+    submissions.flatMap(({ entry }) => (entry === undefined ? [] : [entry])),
+  );
+  const cancelledAnswers = new Set(
+    submissions.flatMap((submission) =>
+      submission.status === "done" ? [submission.answer] : [],
+    ),
+  );
+  const tail = view.entries.slice(start);
+  const targets = new Set<EntryId>();
+  const markers = [];
+  let inCancelledTurn = false;
+  for (const entry of tail) {
+    if (entry.kind === CANCELLED_TURN_WITHDRAWAL_KIND) {
+      markers.push(entry);
+      continue;
+    }
+    if (SystemEntry.is(entry)) continue;
+    if (entry.edits?.length) throw sessionInconsistent();
+    if (UserEntry.is(entry)) {
+      if (cancelledEntries.has(entry.id)) {
+        inCancelledTurn = true;
+        targets.add(entry.id);
+        continue;
+      }
+      if (committedInputs.has(entry.id)) {
+        inCancelledTurn = false;
+        continue;
+      }
+      throw sessionInconsistent();
+    }
+    if (!AssistantEntry.is(entry) && !ToolResultEntry.is(entry))
+      throw sessionInconsistent();
+    if (!inCancelledTurn) continue;
+    if (cancelledAnswers.has(entry.id)) {
+      const message = entry.model?.[0];
+      if (
+        !AssistantEntry.is(entry) ||
+        message?.role !== "assistant" ||
+        !terminalAssistant(message)
+      )
+        throw sessionInconsistent();
+    }
+    targets.add(entry.id);
+  }
+  const edits = markers.flatMap((entry) => entry.edits ?? []);
+  const edited = new Set(edits.map(({ target }) => target));
+  if (
+    edits.some((edit) => edit.action !== "omit") ||
+    edits.length !== edited.size ||
+    [...edited].some((id) => !targets.has(id))
+  )
+    throw sessionInconsistent();
+  const missing = [...targets].filter((id) => !edited.has(id));
+  if (missing.length > 0) {
+    await conversation.commit(
+      (tx) =>
+        tx.appendEntry(conversation.id, {
+          kind: CANCELLED_TURN_WITHDRAWAL_KIND,
+          edits: missing.map((target) => ({ target, action: "omit" })),
+        }),
+      context,
+    );
+  }
+  return targets;
+}
+
+async function cancelledNativeTargets(
+  storage: NativeStorage,
+  conversation: Conversation,
+  submissions: readonly Extract<SubmissionRecord, { type: "input" }>[],
+  context: Context,
+): Promise<ReadonlySet<EntryId>> {
+  const view = await conversation.context(context);
+  const targets = new Set<EntryId>();
+  for (const submission of submissions) {
+    if (submission.entry === undefined) continue;
+    const start = view.entries.findIndex(({ id }) => id === submission.entry);
+    const input = view.entries[start];
+    if (
+      start < 0 ||
+      !UserEntry.is(input) ||
+      input.conversationId !== conversation.id ||
+      input.edits?.length ||
+      input.model?.length !== 1 ||
+      input.model[0]?.role !== "user"
+    )
+      throw sessionInconsistent();
+    targets.add(input.id);
+    let foundAnswer = false;
+    for (const entry of view.entries.slice(start + 1)) {
+      if (UserEntry.is(entry)) break;
+      if (
+        entry.kind === CANCELLED_TURN_WITHDRAWAL_KIND ||
+        SystemEntry.is(entry)
+      )
+        continue;
+      if (
+        entry.conversationId !== conversation.id ||
+        entry.edits?.length ||
+        (!AssistantEntry.is(entry) && !ToolResultEntry.is(entry))
+      )
+        throw sessionInconsistent();
+      const message = entry.model?.[0];
+      if (AssistantEntry.is(entry)) {
+        if (!message || message.role !== "assistant")
+          throw sessionInconsistent();
+        if (submission.status === "done" && entry.id === submission.answer) {
+          if (!terminalAssistant(message) || foundAnswer)
+            throw sessionInconsistent();
+          foundAnswer = true;
+        } else if (terminalAssistant(message)) {
+          throw sessionInconsistent();
+        }
+      } else if (!message || message.role !== "toolResult") {
+        throw sessionInconsistent();
+      }
+      targets.add(entry.id);
+    }
+    if (submission.status === "done" && !foundAnswer)
+      throw sessionInconsistent();
+    if (
+      submission.status !== "done" &&
+      submission.status !== "placed" &&
+      submission.status !== "unanswered"
+    )
+      throw sessionInconsistent();
+    if (submission.status === "done") {
+      const answer = (await storage.entry(submission.answer, context))?.entry;
+      const message = answer?.model?.[0];
+      if (
+        !AssistantEntry.is(answer) ||
+        answer.conversationId !== conversation.id ||
+        message?.role !== "assistant" ||
+        !terminalAssistant(message)
+      )
+        throw sessionInconsistent();
+    }
+  }
+  return targets;
 }
 
 async function readNativeOutcome(
@@ -473,7 +701,10 @@ export async function runDurableConversationTurn(
   ref: DiagnosticModelRef,
   runId: string,
   databasePath: string,
-  input: AskRunInput & { committedAnswers: readonly CommittedAnswer[] },
+  input: AskRunInput & {
+    committedAnswers: readonly CommittedAnswer[];
+    cancelledRunIds?: readonly string[];
+  },
   signal: AbortSignal,
   personal?: PersonalContextInput,
 ): Promise<DiagnosticOutcome> {
@@ -557,35 +788,129 @@ export async function runDurableConversationTurn(
           : { maxTurns: workspace.maxTurns }),
       },
     });
-    const inconsistent = (): ProviderCallError =>
-      new ProviderCallError(
-        "SESSION_INCONSISTENT",
-        "The durable session does not match the committed conversation turns.",
-      );
     const prior = await storage.submissionByRequest(
       conversation.id,
       runId,
       context,
     );
+    if (
+      prior !== undefined &&
+      (prior.requestId !== runId || prior.conversationId !== conversation.id)
+    )
+      throw sessionInconsistent();
+    const cancelledRunIds = input.cancelledRunIds ?? [];
+    const cancelledSubmissions = [];
+    for (const cancelledRunId of cancelledRunIds) {
+      const cancelled = await storage.submissionByRequest(
+        conversation.id,
+        cancelledRunId,
+        context,
+      );
+      if (
+        cancelled !== undefined &&
+        (cancelled.type !== "input" ||
+          cancelled.requestId !== cancelledRunId ||
+          cancelled.conversationId !== conversation.id)
+      )
+        throw sessionInconsistent();
+      if (cancelled?.type === "input") cancelledSubmissions.push(cancelled);
+    }
+    const { submissions } = await harness.inspect(context);
+    const knownIds = new Set([
+      ...(prior === undefined ? [] : [prior.id]),
+      ...cancelledSubmissions.map(({ id }) => id),
+    ]);
     const live = (await harness.snapshot(LiveDoc, conversation.id, context))
       ?.run;
-    const { submissions } = await harness.inspect(context);
+    const placed = submissions.filter(({ status }) => status === "placed");
     if (
-      submissions.some((submission) => submission.id !== prior?.id) ||
-      (prior?.status === "placed"
-        ? live?.first !== prior.entry ||
-          live?.inputs.length !== 1 ||
-          live?.inputs[0] !== prior.id
-        : live !== undefined) ||
+      submissions.some((submission) => !knownIds.has(submission.id)) ||
+      (placed.length === 0
+        ? live !== undefined
+        : placed.length !== 1 ||
+          placed[0]?.type !== "input" ||
+          live === undefined ||
+          live.first !== placed[0].entry ||
+          live.inputs.length !== 1 ||
+          live.inputs[0] !== placed[0].id)
+    )
+      throw sessionInconsistent();
+
+    const agent = await conversation.agent(context);
+    if (
+      !agent.model ||
+      agent.model.provider !== model.provider ||
+      agent.model.modelId !== model.id
+    ) {
+      throw new ProviderCallError(
+        "SESSION_MODEL_MISMATCH",
+        "The conversation was created with a different model route.",
+      );
+    }
+    for (const { runId: committedRunId, text } of input.committedAnswers) {
+      const committed = await storage.submissionByRequest(
+        conversation.id,
+        committedRunId,
+        context,
+      );
+      if (
+        committed?.type !== "input" ||
+        committed.status !== "done" ||
+        committed.requestId !== committedRunId ||
+        committed.conversationId !== conversation.id
+      )
+        throw sessionInconsistent();
+      const answer = (await storage.entry(committed.answer, context))?.entry;
+      const message = answer?.model?.[0];
+      if (
+        !AssistantEntry.is(answer) ||
+        answer.conversationId !== conversation.id ||
+        message?.role !== "assistant" ||
+        !terminalAssistant(message) ||
+        diagnosticAnswer(message).text.trim() !== text
+      )
+        throw sessionInconsistent();
+    }
+
+    const preflightTargets = await cancelledNativeTargets(
+      storage,
+      conversation,
+      cancelledSubmissions,
+      context,
+    );
+    if (
       !(await nativeLineageMatches(
         storage,
         conversation,
         input.committedAnswers,
         prior,
+        preflightTargets,
+        context,
+      ))
+    )
+      throw sessionInconsistent();
+
+    const firstTurn = input.committedAnswers.length === 0;
+    const withdrawnEntries = await withdrawCancelledTurn(
+      storage,
+      harness,
+      conversation,
+      input.committedAnswers,
+      prior,
+      cancelledRunIds,
+      context,
+    );
+    if (
+      !(await nativeLineageMatches(
+        storage,
+        conversation,
+        input.committedAnswers,
+        prior,
+        withdrawnEntries,
         context,
       ))
     ) {
-      throw inconsistent();
+      throw sessionInconsistent();
     }
 
     const readAnswer = async (answer: NativeAnswer) => {
@@ -601,29 +926,11 @@ export async function runDurableConversationTurn(
       return outcome;
     };
 
-    const firstTurn = input.committedAnswers.length === 0;
-    if (!firstTurn) {
-      // Route/model compatibility: the persisted agent model must match the
-      // currently routed model, otherwise continuation is refused rather than
-      // silently re-routed.
-      const agent = await conversation.agent(context);
-      if (
-        !agent.model ||
-        agent.model.provider !== model.provider ||
-        agent.model.modelId !== model.id
-      ) {
-        throw new ProviderCallError(
-          "SESSION_MODEL_MISMATCH",
-          "The conversation was created with a different model route.",
-        );
-      }
-    }
-
     if (prior?.type === "input" && prior.status === "done")
       return await readAnswer(prior);
     if (prior !== undefined) {
       const submission = await harness.submission(prior.id, context);
-      if (!submission) throw inconsistent();
+      if (!submission) throw sessionInconsistent();
       const settled = await submission.wait(context);
       if (settled.status !== "done" || settled.type !== "input") {
         throw new ProviderCallError(
