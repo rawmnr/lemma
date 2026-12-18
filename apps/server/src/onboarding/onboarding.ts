@@ -2,8 +2,11 @@ import { Hono } from "hono";
 import {
   onboardingStartResultSchema,
   onboardingStateSchema,
+  startLearningConversationRequestSchema,
   tutorConversationSchema,
+  type ConversationSubject,
 } from "@lemma/contracts";
+import { parseBody } from "../http/errors.js";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
 import { makeRequireUser } from "../http/middleware.js";
@@ -78,11 +81,22 @@ export function onboardingApi(ctx: AppContext): Hono<AppEnv> {
 
   // An ordinary learning conversation is global too; starting one never
   // touches the onboarding state (an existing learner opens a new domain
-  // without restarting onboarding).
+  // without restarting onboarding). P2.0-F: the Atlas CTA may attach the new
+  // conversation to one of the learner's graph entities via the typed
+  // subject; the server verifies existence and ownership (composite FK).
   app.post("/learning-conversation", async (c) => {
+    // P2.0-F: the subject body is optional; a body-less start (the pre-F
+    // Home/Agent first send) keeps working unchanged.
+    let subject: ConversationSubject | undefined;
+    if (c.req.raw.body) {
+      const body = await parseBody(c, startLearningConversationRequestSchema);
+      if (!body.ok) return body.response;
+      subject = body.value.subject;
+    }
+    const user = c.get("user");
     return c.json(
       tutorConversationSchema.parse(
-        await startLearningConversation(repo, principalOf(c.get("user"))),
+        await startLearningConversation(repo, principalOf(user), subject),
       ),
       201,
     );

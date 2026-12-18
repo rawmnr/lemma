@@ -56,7 +56,7 @@ export function Composer({
         onKeyDown={(event) => {
           if (
             event.key === "Enter" &&
-            (event.ctrlKey || event.metaKey) &&
+            !event.shiftKey &&
             !event.nativeEvent.isComposing
           ) {
             event.preventDefault();

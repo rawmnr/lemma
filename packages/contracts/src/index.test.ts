@@ -358,6 +358,20 @@ describe("tutor conversation contracts", () => {
     expect(
       startConversationRequestSchema.safeParse({ ...start, extra: 1 }).success,
     ).toBe(false);
+    // P2.0-F: a global start may carry a typed Atlas subject; the id must be
+    // a UUID and the kind must be one of domain/concept/skill.
+    expect(
+      startConversationRequestSchema.safeParse({
+        intent: "learning",
+        subject: { kind: "skill", id: "50000000-0000-4000-8000-000000000002" },
+      }).success,
+    ).toBe(true);
+    expect(
+      startConversationRequestSchema.safeParse({
+        intent: "learning",
+        subject: { kind: "domain", id: "not-a-uuid" },
+      }).success,
+    ).toBe(false);
     const conversation = {
       id: "50000000-0000-4000-8000-000000000001",
       kind: "block" as const,
@@ -376,6 +390,26 @@ describe("tutor conversation contracts", () => {
         state: "inconsistent",
       }).success,
     ).toBe(true);
+    // P2.0-F: a global conversation carries a nullable title and an optional
+    // subject; a block one never does.
+    const global = {
+      id: "50000000-0000-4000-8000-000000000001",
+      kind: "global" as const,
+      documentId: null,
+      revisionId: null,
+      blockId: null,
+      intent: "learning" as const,
+      title: "Vent solaire",
+      subject: { kind: "concept", id: ask.documentId },
+      state: "active" as const,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      updatedAt: "2026-12-08T10:00:00.000Z",
+    };
+    expect(tutorConversationSchema.safeParse(global).success).toBe(true);
+    expect(
+      tutorConversationSchema.safeParse({ ...conversation, title: "Nope" })
+        .success,
+    ).toBe(false);
     expect(
       tutorConversationSchema.safeParse({ ...conversation, state: "bogus" })
         .success,

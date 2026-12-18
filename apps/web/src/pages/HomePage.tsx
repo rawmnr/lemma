@@ -222,9 +222,7 @@ export function HomePage() {
               >
                 <span className="row-main">
                   <strong>
-                    {conversation.intent === "onboarding"
-                      ? "Onboarding conversation"
-                      : "Learning conversation"}
+                    {conversation.title ?? "Learning conversation"}
                   </strong>
                   <span className="muted small">
                     Updated {formatDate(conversation.updatedAt)}

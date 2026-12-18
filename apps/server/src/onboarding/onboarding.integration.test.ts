@@ -37,8 +37,10 @@ import {
 } from "../worker/diagnostic-worker.js";
 import {
   createContextualAsk,
+  generateConversationTitleIfFirstAnswer,
   getConversationDetail,
   listGlobalConversations,
+  listSubjectConversations,
   type AskRepo,
 } from "../ask/ask-service.js";
 import {
@@ -93,7 +95,8 @@ function connString(
 
 type Reply =
   | { text: string }
-  | { toolCalls: { id: string; name: string; args: unknown }[] };
+  | { toolCalls: { id: string; name: string; args: unknown }[] }
+  | { error: true };
 
 /**
  * Deterministic wire-capturing fake provider. Replies are scripted per
@@ -130,18 +133,6 @@ function startScriptedProvider(): Promise<{
       .filter((m) => m.role === "system")
       .map((m) => String(m.content ?? ""))
       .join("\n");
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const chunk = (delta: object, finish: string | null, usage?: object) => {
-      res.write(
-        `data: ${JSON.stringify({
-          id: "chatcmpl-fake",
-          object: "chat.completion.chunk",
-          model: "probe-model",
-          choices: [{ index: 0, delta, finish_reason: finish }],
-          usage: usage ?? null,
-        })}\n\n`,
-      );
-    };
     let key = "default";
     for (const message of payload.messages ?? []) {
       if (message.role !== "user" || typeof message.content !== "string")
@@ -159,6 +150,25 @@ function startScriptedProvider(): Promise<{
       : {
           text: `ok (${systemText.includes("onboarding") ? "onboarding" : "other"})`,
         };
+    // The status decision must precede any write; a scripted failure is a
+    // plain 500 so the turn itself stays green while the title call fails.
+    if ("error" in reply) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "scripted provider failure" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const chunk = (delta: object, finish: string | null, usage?: object) => {
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl-fake",
+          object: "chat.completion.chunk",
+          model: "probe-model",
+          choices: [{ index: 0, delta, finish_reason: finish }],
+          usage: usage ?? null,
+        })}\n\n`,
+      );
+    };
     if ("toolCalls" in reply) {
       chunk(
         {
@@ -250,12 +260,14 @@ describe.skipIf(!superUrl)(
       "0018_reflection.sql",
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
+      "0021_conversation_metadata.sql",
     ];
 
     let superClient: Client;
     let appClient: Client;
     let appPool: Pool;
     let appUrl: string;
+    let migratorUrl: string;
     let bossRuntime: BossRuntime;
     let envelope: Envelope;
     let repo: RunRepo;
@@ -267,6 +279,23 @@ describe.skipIf(!superUrl)(
     let deadModelId: string;
     let app: ReturnType<typeof createApp>;
     let currentSession: { id: string; role: "learner" | "admin" } | null = null;
+
+    const substitute = (sqlText: string) =>
+      sqlText
+        .replaceAll("lemma_migrator", roles.migrator)
+        .replaceAll("lemma_app", roles.app)
+        .replaceAll("lemma_pgboss", roles.pgboss);
+    const apply = async (file: string) => {
+      const migrator = new Client({ connectionString: migratorUrl });
+      await migrator.connect();
+      try {
+        await migrator.query(
+          substitute(readFileSync(join(MIGRATIONS_DIR, file), "utf8")),
+        );
+      } finally {
+        await migrator.end();
+      }
+    };
 
     const asApp = async (
       text: string,
@@ -341,6 +370,37 @@ describe.skipIf(!superUrl)(
         new AbortController().signal,
       );
     };
+    /**
+     * P2.0-F (#58): commits the fenced-success writes of a real admitted turn
+     * (run status flip + answer message) WITHOUT the title finalization, so a
+     * test can deterministically arrange the race state (answers committed,
+     * claim not yet run) and then drive generateConversationTitleIfFirstAnswer
+     * directly — which is exactly the delayed-first-finalization window the
+     * worker's success transaction opens. The queued job is cancelled instead
+     * of handled.
+     */
+    const commitTurnAnswer = async (
+      owner: string,
+      conversationId: string,
+      runId: string,
+      text: string,
+    ): Promise<void> => {
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs
+           SET status = 'succeeded', finished_at = now(), updated_at = now()
+           WHERE id = '${runId}'`,
+      );
+      await asOwner(
+        owner,
+        `INSERT INTO app.tutor_messages
+           (owner_id, conversation_id, run_id, role, text)
+         VALUES ($1, $2, $3, 'answer', $4)`,
+        [owner, conversationId, runId, text],
+      );
+      const job = await fetchOwnJob(runId);
+      if (job) await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+    };
     const readRun = async (id: string, owner: string) => {
       const rows = await asOwner(
         owner,
@@ -381,13 +441,37 @@ describe.skipIf(!superUrl)(
     const asLearnerHttp = (id: string) => {
       currentSession = { id, role: "learner" };
     };
+    /**
+     * P2.0-F (#58): true when a captured provider request is the bounded
+     * title-generation call (identified by its system prompt), so turn-wire
+     * assertions can filter it out. Title generation never changes the turn
+     * requests themselves.
+     */
+    const isTitleGenerationBody = (body: unknown): boolean => {
+      if (typeof body !== "object" || body === null || !("messages" in body))
+        return false;
+      const messages = body.messages;
+      if (!Array.isArray(messages)) return false;
+      return messages.some(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          "role" in message &&
+          message.role === "system" &&
+          "content" in message &&
+          typeof message.content === "string" &&
+          message.content.includes("conversation-title"),
+      );
+    };
+    const turnBodies = (bodies: unknown[]) =>
+      bodies.filter((body) => !isTitleGenerationBody(body));
 
     beforeAll(async () => {
       superClient = new Client({ connectionString: superUrl });
       await superClient.connect();
       const parsed = new URL(superUrl!);
       await superClient.query(`CREATE DATABASE ${dbName}`);
-      const migratorUrl = connString(
+      migratorUrl = connString(
         parsed,
         dbName,
         roles.migrator,
@@ -419,22 +503,6 @@ describe.skipIf(!superUrl)(
         `GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migrator}`,
       );
       await adminDb.end();
-      const substitute = (sqlText: string) =>
-        sqlText
-          .replaceAll("lemma_migrator", roles.migrator)
-          .replaceAll("lemma_app", roles.app)
-          .replaceAll("lemma_pgboss", roles.pgboss);
-      const apply = async (file: string) => {
-        const migrator = new Client({ connectionString: migratorUrl });
-        await migrator.connect();
-        try {
-          await migrator.query(
-            substitute(readFileSync(join(MIGRATIONS_DIR, file), "utf8")),
-          );
-        } finally {
-          await migrator.end();
-        }
-      };
       for (const file of ALL_MIGRATIONS) await apply(file);
 
       appClient = new Client({ connectionString: appUrl });
@@ -790,6 +858,765 @@ describe.skipIf(!superUrl)(
       await http("POST", `/api/runs/${runId}/cancel`);
     });
 
+    it("P2.0-F: starts conversations with a typed subject and rejects foreign or unknown entity ids", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const addition = await applyGraphAddition(
+        { db: repo.db },
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          domains: [{ ref: "d", name: "Astronomy" }],
+          concepts: [
+            {
+              ref: "c",
+              name: "Solar wind",
+              definition: "Plasma flow from the Sun.",
+            },
+          ],
+          skills: [
+            {
+              ref: "s",
+              capability: "Explain the solar wind",
+              criterion: "Correct statement.",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            { kind: "domain_concept", domainRef: "d", conceptRef: "c" },
+            { kind: "concept_skill", conceptRef: "c", skillRef: "s" },
+          ],
+        },
+      );
+      const conceptId = addition.concepts[0]!.id;
+      const domainId = addition.domains[0]!.id;
+      const skillId = addition.skills[0]!.id;
+
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+        subject: { kind: "concept", id: conceptId },
+      });
+      expect(created.status).toBe(201);
+      expect(created.body["kind"]).toBe("global");
+      expect(created.body["subject"]).toEqual({
+        kind: "concept",
+        id: conceptId,
+      });
+      expect(created.body["title"]).toBeNull();
+
+      // Every kind round-trips through the onboarding learning-conversation
+      // route (the Atlas CTA entry point).
+      for (const [kind, id] of [
+        ["domain", domainId],
+        ["concept", conceptId],
+        ["skill", skillId],
+      ] as const) {
+        const viaOnboarding = await http(
+          "POST",
+          "/api/onboarding/learning-conversation",
+          { subject: { kind, id } },
+        );
+        expect(viaOnboarding.status).toBe(201);
+        expect(viaOnboarding.body["subject"]).toEqual({ kind, id });
+      }
+
+      // Unknown entity: 404 ENTITY_NOT_FOUND — existence is database-checked
+      // by the composite owner FK, never a client label decision.
+      const unknown = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+        subject: { kind: "concept", id: randomUUID() },
+      });
+      expect(unknown.status).toBe(404);
+      expect((unknown.body["error"] as string) ?? "").toContain(
+        "ENTITY_NOT_FOUND",
+      );
+
+      // A foreign owner's entity id never authorizes a subject: 404.
+      const other = ownerId();
+      await createUser(other);
+      const foreign = await applyGraphAddition(
+        { db: repo.db },
+        principalOf(other),
+        {
+          idempotencyKey: randomUUID(),
+          concepts: [
+            { ref: "x", name: "Foreign concept", definition: "Not yours." },
+          ],
+        },
+      );
+      const stolen = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+        subject: { kind: "concept", id: foreign.concepts[0]!.id },
+      });
+      expect(stolen.status).toBe(404);
+    });
+
+    it("P2.0-F: lists the conversations of one entity, owner-scoped and keyset-paginated", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const addition = await applyGraphAddition(
+        { db: repo.db },
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          concepts: [
+            {
+              ref: "c",
+              name: "Solar wind",
+              definition: "Plasma from the Sun.",
+            },
+            {
+              ref: "u",
+              name: "Unrelated",
+              definition: "A different topic.",
+            },
+          ],
+          skills: [
+            {
+              ref: "s1",
+              capability: "Explain the solar wind",
+              criterion: "Correct statement.",
+              depth: "foundational",
+            },
+            {
+              ref: "s2",
+              capability: "Explain an unrelated topic",
+              criterion: "Correct statement.",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            { kind: "concept_skill", conceptRef: "c", skillRef: "s1" },
+            { kind: "concept_skill", conceptRef: "u", skillRef: "s2" },
+          ],
+        },
+      );
+      const conceptId = addition.concepts[0]!.id;
+      const otherConceptId = addition.concepts[1]!.id;
+
+      const created: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const res = await http("POST", "/api/ask/conversations", {
+          intent: "learning",
+          subject: { kind: "concept", id: conceptId },
+        });
+        expect(res.status).toBe(201);
+        created.push(res.body["id"] as string);
+      }
+      // Conversations on another entity or without a subject never match.
+      await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+        subject: { kind: "concept", id: otherConceptId },
+      });
+      await http("POST", "/api/ask/conversations", { intent: "learning" });
+
+      const getPage = async (extra: string) => {
+        const response = await http(
+          "GET",
+          `/api/ask/conversations?kind=subject&subjectKind=concept&subjectId=${conceptId}${extra}`,
+        );
+        expect(response.status).toBe(200);
+        return response.body as {
+          conversations: { id: string }[];
+          nextBefore: string | null;
+        };
+      };
+      const first = await getPage("&limit=2");
+      expect(first.conversations).toHaveLength(2);
+      expect(first.nextBefore).not.toBeNull();
+      const seen = new Set(first.conversations.map((c) => c.id));
+      let before = first.nextBefore;
+      while (before !== null) {
+        const next = await getPage(
+          `&limit=2&before=${encodeURIComponent(before)}`,
+        );
+        for (const conversation of next.conversations) {
+          expect(seen.has(conversation.id)).toBe(false);
+          seen.add(conversation.id);
+        }
+        before = next.nextBefore;
+      }
+      expect(seen.size).toBe(5);
+
+      // Service-level read agrees and stays owner-scoped.
+      const servicePage = await listSubjectConversations(
+        askRepo,
+        principalOf(owner),
+        { kind: "concept", id: conceptId },
+        { limit: 50 },
+      );
+      expect(servicePage.conversations).toHaveLength(5);
+
+      // Another learner sees an empty page for the same entity, never an
+      // error and never another owner's conversations.
+      const other = ownerId();
+      await createUser(other);
+      asLearnerHttp(other);
+      const foreign = await http(
+        "GET",
+        `/api/ask/conversations?kind=subject&subjectKind=concept&subjectId=${conceptId}`,
+      );
+      expect(foreign.status).toBe(200);
+      expect(
+        (foreign.body as { conversations: unknown[] }).conversations,
+      ).toHaveLength(0);
+      asLearnerHttp(owner);
+
+      // Invalid parameters are rejected at the boundary.
+      const bad = await http(
+        "GET",
+        `/api/ask/conversations?kind=subject&subjectKind=concept&subjectId=nope`,
+      );
+      expect(bad.status).toBe(400);
+    });
+
+    it("P2.0-F: generates a short title after the first committed answer and never overwrites it", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const addition = await applyGraphAddition(
+        { db: repo.db },
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          concepts: [
+            {
+              ref: "sw",
+              name: "Solar wind",
+              definition: "Plasma from the Sun.",
+            },
+          ],
+          skills: [
+            {
+              ref: "s1",
+              capability: "Explain the solar wind",
+              criterion: "Correct statement.",
+              depth: "foundational",
+            },
+          ],
+          relations: [
+            { kind: "concept_skill", conceptRef: "sw", skillRef: "s1" },
+          ],
+        },
+      );
+      const conceptId = addition.concepts[0]!.id;
+
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+        subject: { kind: "concept", id: conceptId },
+      });
+      expect(created.status).toBe(201);
+      const conversationId = created.body["id"] as string;
+      expect(created.body["title"]).toBeNull();
+
+      const question = "What is the solar wind?";
+      fake.script(question, [
+        { text: "The solar wind is a stream of charged particles." },
+      ]);
+      fake.script(
+        `The learner's first question in the conversation:\n${question}`,
+        [{ text: "Vent solaire" }],
+      );
+
+      const turn = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      expect(turn.status).toBe(201);
+      const runId = turn.body["id"] as string;
+      await handleOwn(runId);
+
+      const run = await readRun(runId, owner);
+      expect(run.status).toBe("succeeded");
+      const detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+      expect(detail?.turns[0]?.answer?.text).toBe(
+        "The solar wind is a stream of charged particles.",
+      );
+
+      // A second committed answer never overwrites the title.
+      const secondQuestion = "Where does the solar wind come from?";
+      fake.script(secondQuestion, [{ text: "From the Sun's corona." }]);
+      const turn2 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question: secondQuestion,
+      });
+      await handleOwn(turn2.body["id"] as string);
+      const detail2 = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail2?.conversation.title).toBe("Vent solaire");
+
+      // The entity conversation list carries the title (and the fallback
+      // contract keeps the shape for untitled conversations).
+      const list = await http(
+        "GET",
+        `/api/ask/conversations?kind=subject&subjectKind=concept&subjectId=${conceptId}`,
+      );
+      const items = list.body as {
+        conversations: { id: string; title: string | null }[];
+      };
+      expect(
+        items.conversations.find((c) => c.id === conversationId)?.title,
+      ).toBe("Vent solaire");
+    });
+
+    it("P2.0-F: fail-soft title generation leaves title NULL and the turn succeeded", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // Provider failure for the title call: the turn still succeeds with
+      // its committed answer and the title stays NULL.
+      const question = "Why is the sky blue?";
+      fake.script(question, [{ text: "Rayleigh scattering." }]);
+      fake.script(
+        `The learner's first question in the conversation:\n${question}`,
+        [{ error: true }],
+      );
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      const conversationId = created.body["id"] as string;
+      const turn = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      await handleOwn(turn.body["id"] as string);
+      const run = await readRun(turn.body["id"] as string, owner);
+      expect(run.status).toBe("succeeded");
+      const detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBeNull();
+      expect(detail?.turns[0]?.answer?.text).toBe("Rayleigh scattering.");
+
+      // Oversized generated title is rejected at the bound; the second turn
+      // never retries the generation (once per conversation).
+      const q2 = "Why is the sea salty?";
+      fake.script(q2, [{ text: "Dissolved minerals." }]);
+      fake.script(`The learner's first question in the conversation:\n${q2}`, [
+        { text: "x".repeat(90) },
+      ]);
+      const created2 = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      const conversation2 = created2.body["id"] as string;
+      const turn2 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId: conversation2,
+        intent: "learning",
+        question: q2,
+      });
+      await handleOwn(turn2.body["id"] as string);
+      let detail2 = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversation2,
+      );
+      expect(detail2?.conversation.title).toBeNull();
+
+      const q3 = "What makes a star shine?";
+      fake.script(q3, [{ text: "Fusion." }]);
+      const turn3 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId: conversation2,
+        intent: "learning",
+        question: q3,
+      });
+      await handleOwn(turn3.body["id"] as string);
+      detail2 = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversation2,
+      );
+      expect(detail2?.conversation.title).toBeNull();
+      expect(detail2?.turns).toHaveLength(2);
+    }, 60_000);
+    it("P2.0-F (#58): replaying the first-answer finalization after a title-provider failure never calls the provider twice", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      const question = "What causes the aurora borealis?";
+      fake.script(question, [{ text: "Charged particles from the Sun." }]);
+      fake.script(
+        `The learner's first question in the conversation:\n${question}`,
+        [{ error: true }],
+      );
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      const conversationId = created.body["id"] as string;
+      const turn = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      const runId = turn.body["id"] as string;
+      // The provider server is shared across the suite, so count only the
+      // bodies added from here on.
+      const bodiesBeforeTurn = fake.bodies().length;
+      await handleOwn(runId);
+
+      // First finalization: the title provider failed, but the turn was
+      // already committed as succeeded and the attempt was claimed.
+      const titleCallsAfterTurn = fake
+        .bodies()
+        .slice(bodiesBeforeTurn)
+        .filter(isTitleGenerationBody).length;
+      expect(titleCallsAfterTurn).toBe(1);
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+      let detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBeNull();
+      expect(detail?.turns[0]?.answer?.text).toBe(
+        "Charged particles from the Sun.",
+      );
+      const claim = await asOwner(
+        owner,
+        `SELECT title_attempted_at FROM app.tutor_conversations WHERE id = '${conversationId}'`,
+      );
+      expect(claim[0]).toMatchObject({
+        title_attempted_at: expect.anything(),
+      });
+
+      // Replay of the same first-answer finalization (job redelivery): the
+      // exactly-once claim must short-circuit before any provider call.
+      let replayProviderCalls = 0;
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId,
+        conversationId,
+        () => {
+          replayProviderCalls += 1;
+          throw new Error("provider failed");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(replayProviderCalls).toBe(0);
+      expect(
+        fake.bodies().slice(bodiesBeforeTurn).filter(isTitleGenerationBody),
+      ).toHaveLength(titleCallsAfterTurn);
+
+      // Nothing changed: still no title, committed answer and run intact.
+      detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBeNull();
+      expect(detail?.turns[0]?.answer?.text).toBe(
+        "Charged particles from the Sun.",
+      );
+      expect((await readRun(runId, owner)).status).toBe("succeeded");
+    }, 60_000);
+
+    it("P2.0-F (#58): a delayed first-answer finalization claims after a later answer committed; later turns cannot claim", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // #58 race state: the first turn's answer is committed, its
+      // finalization is delayed past the commit (title generation runs after
+      // the success transaction), and BEFORE its claim runs the second turn
+      // is admitted and commits its answer too. The claim must key on the
+      // earliest committed question that has an answer, not on a total answer
+      // count of one.
+      const question = "What causes the aurora borealis?";
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      expect(created.status).toBe(201);
+      const conversationId = created.body["id"] as string;
+      expect(created.body["title"]).toBeNull();
+
+      const turn1 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      const runId1 = turn1.body["id"] as string;
+      await commitTurnAnswer(
+        owner,
+        conversationId,
+        runId1,
+        "Charged particles from the Sun.",
+      );
+      const turn2 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question: "Where does the aurora come from?",
+      });
+      const runId2 = turn2.body["id"] as string;
+      await commitTurnAnswer(owner, conversationId, runId2, "From the Sun.");
+
+      // Both answers committed, no attempt recorded yet: exactly what the
+      // delayed first finalization observes.
+      const messages = await asOwner(
+        owner,
+        `SELECT role FROM app.tutor_messages WHERE conversation_id = '${conversationId}' ORDER BY created_at, id`,
+      );
+      expect((messages as { role: string }[]).map((m) => m.role)).toEqual([
+        "question",
+        "answer",
+        "question",
+        "answer",
+      ]);
+      const conv = await asOwner(
+        owner,
+        `SELECT title, title_attempted_at FROM app.tutor_conversations WHERE id = '${conversationId}'`,
+      );
+      expect(conv[0]).toEqual({ title: null, title_attempted_at: null });
+
+      // The first finalization claims despite the second committed answer and
+      // sets the title exactly once.
+      let providerCalls = 0;
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId1,
+        conversationId,
+        () => {
+          providerCalls += 1;
+          return Promise.resolve("Vent solaire");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(providerCalls).toBe(1);
+      let detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+      expect(detail?.turns).toMatchObject([
+        {
+          runId: runId1,
+          answer: { text: "Charged particles from the Sun." },
+          status: "succeeded",
+        },
+        {
+          runId: runId2,
+          answer: { text: "From the Sun." },
+          status: "succeeded",
+        },
+      ]);
+
+      // Neither a replay of the first finalization nor the later turn's own
+      // finalization may claim or call the provider again.
+      let replayCalls = 0;
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId1,
+        conversationId,
+        () => {
+          replayCalls += 1;
+          throw new Error("provider failed");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(replayCalls).toBe(0);
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId2,
+        conversationId,
+        () => {
+          replayCalls += 1;
+          throw new Error("provider failed");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(replayCalls).toBe(0);
+      detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+      expect(detail?.turns).toHaveLength(2);
+      const claim = await asOwner(
+        owner,
+        `SELECT title_attempted_at FROM app.tutor_conversations WHERE id = '${conversationId}'`,
+      );
+      expect(claim[0]).toMatchObject({
+        title_attempted_at: expect.anything(),
+      });
+    }, 60_000);
+
+    it("P2.0-F (#58): a failed earlier turn has no answer and cannot suppress the first successful Q/A pair", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // Turn 1 fails (question committed, no answer); turns 2 and 3 commit
+      // answers. The first later successful pair (turn 2) must still qualify
+      // as the earliest answered question — a total answer count of two would
+      // have suppressed the title forever.
+      const question = "What causes the aurora borealis?";
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      expect(created.status).toBe(201);
+      const conversationId = created.body["id"] as string;
+      const turn1 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      const runId1 = turn1.body["id"] as string;
+      await asOwner(
+        owner,
+        `UPDATE app.agent_runs
+           SET status = 'failed', error_code = 'PROVIDER_FAILED',
+               finished_at = now(), updated_at = now()
+           WHERE id = '${runId1}'`,
+      );
+      const job1 = await fetchOwnJob(runId1);
+      if (job1) await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job1.id);
+
+      const turn2 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      const runId2 = turn2.body["id"] as string;
+      await commitTurnAnswer(
+        owner,
+        conversationId,
+        runId2,
+        "Charged particles from the Sun.",
+      );
+      const turn3 = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question: "Where does the aurora come from?",
+      });
+      const runId3 = turn3.body["id"] as string;
+      await commitTurnAnswer(owner, conversationId, runId3, "From the Sun.");
+
+      // Two committed answers, no attempt recorded, no title yet.
+      const conv = await asOwner(
+        owner,
+        `SELECT title, title_attempted_at FROM app.tutor_conversations WHERE id = '${conversationId}'`,
+      );
+      expect(conv[0]).toEqual({ title: null, title_attempted_at: null });
+
+      // The first successful pair (turn 2) claims and titles exactly once.
+      let providerCalls = 0;
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId2,
+        conversationId,
+        () => {
+          providerCalls += 1;
+          return Promise.resolve("Vent solaire");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(providerCalls).toBe(1);
+      let detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+      expect(detail?.turns).toMatchObject([
+        { runId: runId1, answer: null, status: "failed" },
+        {
+          runId: runId2,
+          answer: { text: "Charged particles from the Sun." },
+          status: "succeeded",
+        },
+        {
+          runId: runId3,
+          answer: { text: "From the Sun." },
+          status: "succeeded",
+        },
+      ]);
+
+      // The failed turn's own finalization and the later turn's finalization
+      // can neither claim nor call the provider again.
+      let replayCalls = 0;
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId1,
+        conversationId,
+        () => {
+          replayCalls += 1;
+          throw new Error("provider failed");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(replayCalls).toBe(0);
+      await generateConversationTitleIfFirstAnswer(
+        { db: repo.db },
+        principalOf(owner),
+        runId3,
+        conversationId,
+        () => {
+          replayCalls += 1;
+          throw new Error("provider failed");
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(replayCalls).toBe(0);
+      detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+      expect(detail?.turns).toHaveLength(3);
+      const claim = await asOwner(
+        owner,
+        `SELECT title_attempted_at FROM app.tutor_conversations WHERE id = '${conversationId}'`,
+      );
+      expect(claim[0]).toMatchObject({
+        title_attempted_at: expect.anything(),
+      });
+    }, 60_000);
+
+    it("0021_conversation_metadata.sql reruns idempotently against live data", async () => {
+      // The migration must be re-runnable (columns IF NOT EXISTS, FKs and
+      // CHECKs guarded by name, the subject CHECK converging on re-creation)
+      // even after conversations with titles, attempt markers and subjects
+      // exist. It converges on the exact same end state, so nothing changes.
+      await expect(
+        apply("0021_conversation_metadata.sql"),
+      ).resolves.toBeUndefined();
+    });
+
     it("executes an onboarding turn, progressively initializes USER.md and seeds a shallow map atomically", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -935,9 +1762,11 @@ describe.skipIf(!superUrl)(
       expect(run.output?.text).toContain("Bernoulli");
 
       // The wire carried the onboarding task skill and a global first message.
-      const lastBody = fake.bodies()[fake.bodies().length - 1] as {
-        messages: { role: string; content?: unknown }[];
-      };
+      // P2.0-F (#58): the first committed answer adds one bounded title call
+      // after the turn's own requests; it carries none of the turn wire.
+      const lastTurnBody = turnBodies(fake.bodies()).pop() as
+        { messages: { role: string; content?: unknown }[] } | undefined;
+      const lastBody = lastTurnBody!;
       const systemText = lastBody.messages
         .filter((m) => m.role === "system")
         .map((m) => String(m.content ?? ""))
@@ -1223,7 +2052,9 @@ describe.skipIf(!superUrl)(
       expect(run2.status).toBe("succeeded");
       expect(run2.output?.text).toContain("forgot Bernoulli");
       // The wire shows the get_mastery read happened before answering.
-      const bodies = fake.bodies();
+      // P2.0-F (#58): the title call after the first committed answer carries
+      // no tool results, so the last TURN request is the authority here.
+      const bodies = turnBodies(fake.bodies());
       const last = bodies[bodies.length - 1] as {
         messages: { role: string; content?: unknown }[];
       };
@@ -1850,7 +2681,7 @@ describe.skipIf(!superUrl)(
       );
       await handleOwn(t2.run.id);
       expect((await readRun(t2.run.id, owner)).status).toBe("succeeded");
-      const bodies = fake.bodies();
+      const bodies = turnBodies(fake.bodies());
       const last = bodies[bodies.length - 1] as {
         messages: { role: string; content?: unknown }[];
       };
@@ -3129,8 +3960,17 @@ describe.skipIf(!superUrl)(
       const calls = fake.bodies().slice(callsBefore) as {
         messages: { role: string; content?: unknown }[];
       }[];
-      expect(calls).toHaveLength(2);
-      for (const { messages } of calls) {
+      // P2.0-F (#58): the first committed answer adds exactly one bounded
+      // title-generation request after the turn's own two requests.
+      const turnCalls = calls.filter(
+        ({ messages }) => !isTitleGenerationBody({ messages }),
+      );
+      const titleCalls = calls.filter(({ messages }) =>
+        isTitleGenerationBody({ messages }),
+      );
+      expect(turnCalls).toHaveLength(2);
+      expect(titleCalls).toHaveLength(1);
+      for (const { messages } of turnCalls) {
         expect(
           messages
             .filter(({ role }) => role === "user")

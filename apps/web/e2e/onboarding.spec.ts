@@ -421,6 +421,9 @@ test("atlas: inspect domain, skill mastery and provenance; record a declared cor
   context,
 }) => {
   meRoute(context);
+  context.route(/\/api\/ask\/conversations\?kind=subject/, (route) =>
+    route.fulfill({ json: { conversations: [], nextBefore: null } }),
+  );
   context.route("**/api/onboarding**", (route) =>
     route.fulfill({
       json: {

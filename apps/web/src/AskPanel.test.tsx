@@ -349,6 +349,70 @@ describe("AskPanel synchronous attachment validity", () => {
     expect(ink.snapshot.strokes.map((s) => s.id)).toEqual(["stroke-A"]);
   });
 
+  it("Enter submits a non-empty question; Shift+Enter preserves the newline action", async () => {
+    const h = mountPanel();
+    await settle();
+    typeQuestion(h.container, "A keyboard question");
+    const textarea = h.container.querySelector("textarea")!;
+
+    const shifted = new KeyboardEvent("keydown", {
+      key: "Enter",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => textarea.dispatchEvent(shifted));
+    expect(shifted.defaultPrevented).toBe(false);
+    expect(submitCalls).toHaveLength(0);
+
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => textarea.dispatchEvent(enter));
+    await settle();
+    expect(enter.defaultPrevented).toBe(true);
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!["question"]).toBe("A keyboard question");
+  });
+
+  it("keeps Ctrl+Enter as an Ask submit shortcut", async () => {
+    const h = mountPanel();
+    await settle();
+    typeQuestion(h.container, "A modified keyboard question");
+    const textarea = h.container.querySelector("textarea")!;
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    flushSync(() => textarea.dispatchEvent(enter));
+    await settle();
+    expect(enter.defaultPrevented).toBe(true);
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!["question"]).toBe("A modified keyboard question");
+  });
+
+  it("does not submit an empty or whitespace-only Ask question on Enter", async () => {
+    const h = mountPanel();
+    await settle();
+    const textarea = h.container.querySelector("textarea")!;
+    for (const question of ["", " \t "]) {
+      typeQuestion(h.container, question);
+      const enter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      });
+      flushSync(() => textarea.dispatchEvent(enter));
+      await settle();
+      expect(enter.defaultPrevented).toBe(true);
+      expect(submitCalls).toHaveLength(0);
+    }
+  });
+
   it("displays explicit errors from rejected renderCrop and sttApi.status", async () => {
     vi.spyOn(sttApi, "status").mockRejectedValueOnce(new Error("stt offline"));
     const failingCrop = async (): Promise<CropResult> => {

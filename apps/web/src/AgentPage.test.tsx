@@ -334,6 +334,90 @@ describe("P2.0-E/F1 AgentPage", () => {
     expect("blockId" in body).toBe(false);
   });
 
+  it("Enter submits a non-empty turn; Shift+Enter does not submit", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    await renderPage(state.conversationId);
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    const emptyEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      textarea.dispatchEvent(emptyEnter);
+    });
+    expect(emptyEnter.defaultPrevented).toBe(true);
+    expect(state.submitted).toHaveLength(0);
+
+    await typeMessage(" \t ");
+    const whitespaceEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      textarea.dispatchEvent(whitespaceEnter);
+    });
+    expect(whitespaceEnter.defaultPrevented).toBe(true);
+    expect(state.submitted).toHaveLength(0);
+
+    await typeMessage("A keyboard question");
+    const shifted = new KeyboardEvent("keydown", {
+      key: "Enter",
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      textarea.dispatchEvent(shifted);
+    });
+    expect(shifted.defaultPrevented).toBe(false);
+    expect(state.submitted).toHaveLength(0);
+
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      textarea.dispatchEvent(enter);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["question"]).toBe("A keyboard question");
+  });
+
+  it("keeps Ctrl+Enter as a submit shortcut", async () => {
+    state.onboarding = {
+      status: "active",
+      conversationId: state.conversationId,
+    };
+    await renderPage(state.conversationId);
+    await typeMessage("A modified keyboard question");
+    const textarea = container.querySelector(
+      'textarea[aria-label="Your message"]',
+    ) as HTMLTextAreaElement;
+    const enter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await act(async () => {
+      textarea.dispatchEvent(enter);
+    });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(state.submitted).toHaveLength(1);
+    expect(state.submitted[0]!["question"]).toBe(
+      "A modified keyboard question",
+    );
+  });
+
   async function typeMessage(text: string) {
     const textarea = container.querySelector(
       'textarea[aria-label="Your message"]',
@@ -1055,11 +1139,40 @@ describe("P2.0-E/F1 AgentPage", () => {
         turns: [],
       });
     await renderPage(A);
-    expect(byTestId("agent")!.textContent).toContain("Onboarding conversation");
+    // P2.0-F (#57): a global conversation without a generated title falls
+    // back to "Learning conversation" in the header.
+    expect(byTestId("agent")!.textContent).toContain("Learning conversation");
     await typeMessage("direct detail question");
     await clickSubmit();
     expect(state.submitted).toHaveLength(1);
     expect(state.submitted[0]!["conversationId"]).toBe(A);
     expect(state.submitted[0]!["intent"]).toBe("onboarding");
+  });
+
+  it("P2.0-F: shows the generated title and the Atlas subject badge in header and history", async () => {
+    const titled = {
+      ...conv(A, "learning"),
+      title: "Vent solaire",
+      subject: { kind: "concept", id: "20000000-0000-4000-8000-000000000001" },
+    };
+    state.conversationList = [titled];
+    state.detailImpl = () =>
+      Promise.resolve({ conversation: titled, turns: [] });
+    await renderPage(A);
+    expect(byTestId("agent")!.textContent).toContain("Vent solaire");
+    const badge = container.querySelector<HTMLAnchorElement>(
+      ".agent-subject-badge",
+    );
+    expect(badge).not.toBeNull();
+    expect(badge!.textContent).toBe("Concept");
+    expect(badge!.getAttribute("href")).toBe(
+      "#/atlas/concepts/20000000-0000-4000-8000-000000000001",
+    );
+    await act(async () => {
+      (byTestId("history-toggle") as HTMLButtonElement).click();
+    });
+    expect(byTestId("conversation-history")!.textContent).toContain(
+      "Vent solaire",
+    );
   });
 });

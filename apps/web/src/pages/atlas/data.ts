@@ -7,8 +7,12 @@ import {
   useRef,
   useState,
 } from "react";
-import type { GraphNeighborKind, GraphNeighborPage } from "@lemma/contracts";
-import { ApiError, graphApi } from "../../api";
+import type {
+  GraphNeighborKind,
+  GraphNeighborPage,
+  TutorConversation,
+} from "@lemma/contracts";
+import { ApiError, askApi, graphApi } from "../../api";
 import { useAuth } from "../../auth";
 import { getRouteVisit } from "../../router";
 
@@ -342,4 +346,32 @@ export function useNeighbors<K extends GraphNeighborKind>(
       nextAfter: page.nextAfter,
     };
   }, keyOf);
+}
+export type EntityConversationSubjectKind = "domain" | "concept" | "skill";
+
+/**
+ * P2.0-F (#59): paged read of the owner's global conversations attached to
+ * one Atlas entity. Uses the same keyset page machinery as the other Atlas
+ * listings (bounded pages, Load more, coordinated refresh, preservation
+ * replay); the server page `{ conversations, nextBefore }` is mapped onto
+ * the generic `{ items, nextAfter }` slice.
+ */
+export function useEntityConversations(
+  id: string,
+  kind: EntityConversationSubjectKind,
+): PagedCollection<TutorConversation> {
+  return useAtlasPage<TutorConversation>(
+    async (before) => {
+      const page = await askApi.subjectConversations(
+        kind,
+        id,
+        before,
+        ATLAS_PAGE_SIZE,
+      );
+      if (page.conversations.length > ATLAS_PAGE_SIZE)
+        throw new Error("Unexpected conversations page");
+      return { items: page.conversations, nextAfter: page.nextBefore };
+    },
+    (conv) => conv.id,
+  );
 }
