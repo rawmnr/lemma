@@ -183,6 +183,7 @@ test.describe("platform end-to-end", () => {
     const creates: string[] = [];
     const asks: { conversationId: string; question: string }[] = [];
     const creationStatuses: number[] = [];
+    const admissionStatuses: number[] = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
       if (request.method() !== "POST") return;
@@ -197,37 +198,51 @@ test.describe("platform end-to-end", () => {
         );
     });
     page.on("response", (response) => {
-      if (
-        new URL(response.url()).pathname ===
-        "/api/onboarding/learning-conversation"
-      )
+      const pathname = new URL(response.url()).pathname;
+      if (pathname === "/api/onboarding/learning-conversation")
         creationStatuses.push(response.status());
+      if (pathname === "/api/ask") admissionStatuses.push(response.status());
     });
 
-    await page.goto("/");
+    await page.goto("/", { timeout: 10_000 });
     await signIn(page, learnerA, learnerPassword);
     const composer = page.getByLabel("Your message");
     await composer.fill(
       "Explain one learning domain and one assessable skill.",
+      { timeout: 10_000 },
     );
-    await page.getByRole("button", { name: "Send" }).click();
+    await page.getByRole("button", { name: "Send" }).click({ timeout: 10_000 });
     await expect(
       page.getByTestId("conversation-turns").getByTestId("turn-question"),
-    ).toContainText("Explain one learning domain");
-    await expect.poll(() => creates.length).toBe(1);
-    await expect.poll(() => creationStatuses).toEqual([201]);
-    await expect.poll(() => asks.length).toBe(1);
+    ).toContainText("Explain one learning domain", { timeout: 10_000 });
+    await expect.poll(() => creates.length, { timeout: 10_000 }).toBe(1);
+    await expect
+      .poll(() => creationStatuses, { timeout: 10_000 })
+      .toEqual([201]);
+    await expect.poll(() => asks.length, { timeout: 10_000 }).toBe(1);
+    await expect
+      .poll(() => admissionStatuses, { timeout: 10_000 })
+      .toEqual([201]);
 
-    await page.getByRole("link", { name: "New conversation" }).click();
+    await page
+      .getByRole("link", { name: "New conversation" })
+      .click({ timeout: 10_000 });
     await expect(composer).toHaveValue("");
-    await composer.fill("Describe another assessable skill.");
-    await page.getByRole("button", { name: "Send" }).click();
+    await composer.fill("Describe another assessable skill.", {
+      timeout: 10_000,
+    });
+    await page.getByRole("button", { name: "Send" }).click({ timeout: 10_000 });
     await expect(
       page.getByTestId("conversation-turns").getByTestId("turn-question"),
-    ).toContainText("Describe another assessable skill.");
-    await expect.poll(() => creates.length).toBe(2);
-    await expect.poll(() => creationStatuses).toEqual([201, 201]);
-    await expect.poll(() => asks.length).toBe(2);
+    ).toContainText("Describe another assessable skill.", { timeout: 10_000 });
+    await expect.poll(() => creates.length, { timeout: 10_000 }).toBe(2);
+    await expect
+      .poll(() => creationStatuses, { timeout: 10_000 })
+      .toEqual([201, 201]);
+    await expect.poll(() => asks.length, { timeout: 10_000 }).toBe(2);
+    await expect
+      .poll(() => admissionStatuses, { timeout: 10_000 })
+      .toEqual([201, 201]);
     expect(creates).toEqual(["", ""]);
     expect(asks.map(({ question }) => question)).toEqual([
       "Explain one learning domain and one assessable skill.",
