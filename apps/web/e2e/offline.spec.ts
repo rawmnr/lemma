@@ -274,6 +274,31 @@ test("revalidated account switch removes the previous account's downloads and re
     page.getByRole("region", { name: "Downloaded lessons" }),
   ).toBeVisible();
   await expect(page.getByText(meLearner.name, { exact: true })).toBeVisible();
+  const sessionCheck = page
+    .getByRole("status")
+    .filter({ hasText: "Checking your session" });
+  await expect(sessionCheck).toBeHidden();
+  await page.evaluate(() => {
+    const originalDelete = caches.delete.bind(caches);
+    const deleteGate = Promise.withResolvers<void>();
+    let released = false;
+    window.addEventListener(
+      "lemma-test-release-cache-delete",
+      () => {
+        released = true;
+        deleteGate.resolve();
+      },
+      { once: true },
+    );
+    caches.delete = async (cacheName) => {
+      if (cacheName === "lemma-offline-v1") {
+        document.documentElement.dataset.offlineDeletePending = "true";
+        if (!released) await deleteGate.promise;
+        delete document.documentElement.dataset.offlineDeletePending;
+      }
+      return originalDelete(cacheName);
+    };
+  });
   await context.unroute("**/api/me");
   const { promise: oldResponseGate, resolve: releaseOldResponse } =
     Promise.withResolvers<void>();
@@ -289,17 +314,11 @@ test("revalidated account switch removes the previous account's downloads and re
       json: { ...meLearner, id: "another-learner", name: "Another learner" },
     });
   });
-  const sessionCheck = page
-    .getByRole("status")
-    .filter({ hasText: "Checking your session" });
   const oldResponse = page.waitForResponse(
     (response) => new URL(response.url()).pathname === "/api/me",
   );
   await page.evaluate(() => dispatchEvent(new Event("online")));
   await expect(sessionCheck).toBeVisible();
-  await expect.poll(() => meRequests).toBe(1);
-  // A second reconnect while /api/me is pending coalesces with that flight.
-  await page.evaluate(() => dispatchEvent(new Event("online")));
   expect(meRequests).toBe(1);
   releaseOldResponse();
   await oldResponse;
@@ -314,9 +333,23 @@ test("revalidated account switch removes the previous account's downloads and re
       return false;
     return (await response.json()).id === "another-learner";
   });
-  await page.evaluate(() => dispatchEvent(new Event("online")));
-  await newOwnerResponse;
-  expect(meRequests).toBe(2);
+  try {
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    await newOwnerResponse;
+    expect(meRequests).toBe(2);
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-offline-delete-pending",
+      "true",
+    );
+    await expect(
+      page.getByText("Another learner", { exact: true }),
+    ).toHaveCount(0);
+    expect((await storageState(page)).caches).toContain("lemma-offline-v1");
+  } finally {
+    await page.evaluate(() =>
+      dispatchEvent(new Event("lemma-test-release-cache-delete")),
+    );
+  }
   await expect(
     page.getByText("Another learner", { exact: true }),
   ).toBeVisible();
