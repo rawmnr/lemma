@@ -1,8 +1,9 @@
+import type { BrowserContextOptions } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
-import type { BrowserContextOptions, Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 const adminEmail = process.env["LEMMA_E2E_ADMIN_EMAIL"] ?? "admin@lemma.test";
 const adminPassword =
