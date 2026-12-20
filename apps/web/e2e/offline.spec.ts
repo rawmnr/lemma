@@ -273,13 +273,82 @@ test("revalidated account switch removes the previous account's downloads and re
   await expect(
     page.getByRole("region", { name: "Downloaded lessons" }),
   ).toBeVisible();
+  await expect(page.getByText(meLearner.name, { exact: true })).toBeVisible();
+  const sessionCheck = page
+    .getByRole("status")
+    .filter({ hasText: "Checking your session" });
+  await expect(sessionCheck).toBeHidden();
+  await page.evaluate(() => {
+    const originalDelete = caches.delete.bind(caches);
+    const deleteGate = Promise.withResolvers<void>();
+    let released = false;
+    window.addEventListener(
+      "lemma-test-release-cache-delete",
+      () => {
+        released = true;
+        deleteGate.resolve();
+      },
+      { once: true },
+    );
+    caches.delete = async (cacheName) => {
+      if (cacheName === "lemma-offline-v1") {
+        document.documentElement.dataset.offlineDeletePending = "true";
+        if (!released) await deleteGate.promise;
+        delete document.documentElement.dataset.offlineDeletePending;
+      }
+      return originalDelete(cacheName);
+    };
+  });
   await context.unroute("**/api/me");
-  await context.route("**/api/me", (route) =>
-    route.fulfill({
+  const { promise: oldResponseGate, resolve: releaseOldResponse } =
+    Promise.withResolvers<void>();
+  let meRequests = 0;
+  await context.route("**/api/me", async (route) => {
+    meRequests += 1;
+    if (meRequests === 1) {
+      await oldResponseGate;
+      await route.fulfill({ json: meLearner });
+      return;
+    }
+    await route.fulfill({
       json: { ...meLearner, id: "another-learner", name: "Another learner" },
-    }),
-  );
-  await page.evaluate(() => dispatchEvent(new Event("online")));
+    });
+  });
+  try {
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    await expect(sessionCheck).toBeVisible();
+    await expect.poll(() => meRequests).toBe(1);
+  } finally {
+    releaseOldResponse();
+  }
+  // The pending UI clears only after auth has finished the verification flight.
+  await expect(sessionCheck).toBeHidden();
+
+  const newOwnerResponse = page.waitForResponse(async (response) => {
+    if (
+      new URL(response.url()).pathname !== "/api/me" ||
+      response.status() !== 200
+    )
+      return false;
+    return (await response.json()).id === "another-learner";
+  });
+  try {
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    await newOwnerResponse;
+    expect(meRequests).toBe(2);
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-offline-delete-pending",
+      "true",
+    );
+    await expect(
+      page.getByText("Another learner", { exact: true }),
+    ).toHaveCount(0);
+    expect((await storageState(page)).caches).toContain("lemma-offline-v1");
+  } finally {
+    await page.evaluate(() =>
+      dispatchEvent(new Event("lemma-test-release-cache-delete")),
+    );
+  }
   await expect(
     page.getByText("Another learner", { exact: true }),
   ).toBeVisible();
