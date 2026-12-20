@@ -1,0 +1,62 @@
+# WP-F — functional and real-provider qualification report
+
+**Disposition: incomplete; web exit not recommended.** Candidate: `p2/q2-functional` at `c5cce5aa0b1deb0de654ce5950ca226f754aebe3`. Detailed one-record-per-variant results are in [`functional-manifest.json`](functional-manifest.json). No implementation changes were made; merged #61 behavior is preserved.
+
+## Evidence and limits
+
+- Exact-candidate Platform CI: [run 50612242701](https://github.com/rawmnr/lemma/actions/runs/50612242701), candidate SHA `c5cce5aa0b1deb0de654ce5950ca226f754aebe3`. Checks job passed contracts (12 files/177 tests), web (24/254) and server (43/679); deployment/browser job passed 118 e2e assertions and failed one at `offline.spec.ts:285`. The revalidated-account/downloads/resume case waited for the next learner’s `Another learner` rendering assertion; its subsequent restore step did not execute. This is **not** evidence of cross-account disclosure or failed cache clearing. WP-R owns [issue #63](https://github.com/rawmnr/lemma/issues/63); F-20 is `FAIL`. Named passing assertions are individually reused below and do not erase that failure.
+- Host reports Node `v24.13.0`; deployment image build uses pinned Node `24.23.0` and pnpm `12.26.0`. Host pnpm was not checked and host tests/builds were not run.
+- The candidate admin UI later showed `OpenRouter WP-F LIVE` with `API key set`; no key value was inspected. Exact authorized model `qwen/qwen4-35b-a3b` appeared in catalog, was registered with text/image/tools/structured capabilities, and the visible provider probe succeeded in 946ms. General reasoning, Document generation, and Margin tutoring were routed to it; fake AUTO provider/model remain present. No maintained credentials, accounts, provider routing, config, or volumes were inspected for reuse. F-11/F-13 remain `DEFERRED`: web speech/image-input support is not established by this text/tool route.
+
+## Stack isolation incident and recovery boundary
+
+The first Compose start attempt was mis-scoped and unexpectedly resolved to project `lemma`, despite the intended package-specific env file. At `2026-12-20T11:23:13+01:00` Compose recreated `lemma-postgres-1`; at 11:23:20 it recreated `lemma-db-provision-1`; at 11:23:22 `lemma-db-migrate-1`; at 11:23:23 `lemma-pgboss-migrate-1`; and at 11:23:24 the `lemma-lemma-worker-1` and `lemma-lemma-app-1` containers. PostgreSQL became healthy, but `db-provision` exited 2, preventing dependent services from starting. No `down`, remove, or volume command was issued. We do not assert whether those `lemma` resources were maintained or disposable, and do not claim their state was untouched. This incident was disclosed to the supervisor before any further Compose mutation.
+
+After explicit supervisor release, the effective Compose configuration was revalidated using `--project-name lemma-q2-functional`, the absolute candidate Compose base and candidate-local isolated override/env, with inherited Compose/POSTGRES/LEMMA variables unset. Read-only validation confirmed:
+
+- project `lemma-q2-functional`;
+- app bound only to `127.0.0.1:31401` and DB to `127.0.0.1:55401` (both were free immediately before authorized startup);
+- volume names `lemma-q2-functional_postgres_data` and `lemma-q2-functional_pi_durable_data`;
+- each secret source under the candidate worktree’s own `.q2-functional-runtime/secrets/` directory, with new synthetic values only;
+- built candidate services use unique image tag `rawmnr/lemma-platform:q2-functional-c5cce5a`; fake provider uses unique `rawmnr/lemma-fake-provider:q2-functional-c5cce5a`.
+
+After explicit release, the isolated startup completed under the exact package project/env/base/override paths: app, worker, PostgreSQL and fake-provider were all running and healthy; `/api/health/ready` returned HTTP 200. Actual app/worker/fake-provider tags were package-specific; app/worker, DB and Pi mounts were verified with `docker inspect` and filtered to names/destinations only. Disposable O was bootstrapped; A/B were created through Admin → Accounts and each signed in via the UI. Their Home views exposed the optional onboarding and no saved learning content. The sign-in screen showed no public signup control.
+
+## Scenario status summary
+
+| Scenario | Result | Summary |
+| --- | --- | --- |
+| F-01 | PASS | Candidate app/worker/DB/fake-provider ready, health HTTP 200; O bootstrapped; active learner A/B created and each signed in to a clean Home workspace. |
+| F-02 | PASS | A’s direct `#/admin` showed only the safe “Admin only” denial; O’s Settings → Admin exposed admin tabs; after sign-out, direct `#/admin` rendered Sign in. |
+| F-03 | REUSED | Exact-candidate `platform.spec.ts:328` passed “a second learner cannot see the first learner’s data.” This is reused coverage for that assertion; WP-F did not repeat the deep-link/search/history sweep. |
+| F-04 | REUSED | WP-F saw wrong-confirmation failure, old fresh login 401 and replacement login 200. Exact-candidate server integration also passed assertions for wrong admin password 403, correct reset 200, prior learner cookie returning null from `/api/auth/get-session`, and new-password login 200. A’s post-reset Home rendering alone was not used as server-session proof. |
+| F-05 | BLOCKED | Fake provider probe and General reasoning + Document generation AUTO routes succeeded. Diagnostic `cd97d232-bcb2-4b96-a030-b4cfb0d3b4c3` succeeded; provider-disable run `a1f5ad4c-0623-4733-aa8a-6e56094e066b` failed explicitly `PROVIDER_DISABLED` with no fallback; re-enable run `8654ac0d-ede1-42f0-92bd-97f6b8378afb` succeeded. Exact-candidate CI passed `src/providers/secure-fetch.test.ts` (61 tests), covering private/metadata/redirect validation. Model-disable UI/action was not tested, so F-05 remains incomplete.
+| F-06 | REUSED | The exact LIVE prompt was submitted once, but automation timed out; A’s later Library showed no draft/published lesson, and the UI exposed no F-06 terminal result. No retry. Separately, exact-candidate `platform.spec.ts:203` passed its AUTO fake-provider generate/publish/Ask/resume flow; that corroborates UI lifecycle only, not the LIVE lesson rubric. |
+| F-07 | REUSED | Exact-candidate `DocumentView.test.tsx` (22 tests), `ask.spec.ts:147` and `reader.spec.ts:6` passed. Assertions cover malformed math fallback, scientific/unit typography, safe HTML-like text, rendered math, no external links, and unchanged geometry. |
+| F-08 | REUSED | Exact-candidate `reader.spec.ts:6` passed fixed layout/revision, pagination and resume checks; `platform.spec.ts:203` passed generated-lesson reload/resume. These are fixture/AUTO assertions, not a separate user-specific D/B position run. |
+| F-09 | REUSED | LIVE margin route is configured, but no F-06 lesson or `LIVE-ASK` exists. Separate deterministic Ask/reopen assertions in `ask.spec.ts:147` and `platform.spec.ts:203` passed; they do not establish the LIVE rubric/thread. |
+| F-10 | REUSED | `ask.spec.ts:451` passed offline Ask rejection/explanation; several offline cache/resume/logout tests passed. The separate account-switch failure remains F-20/#63, and full reconnect/no-duplicate criteria are not all established. |
+| F-11 | DEFERRED | No approved STT route and supported browser microphone evidence. |
+| F-12 | REUSED | Exact-candidate `stt.spec.ts` (8 tests), web `stt.test.ts` (18) and server `stt.integration.test.ts` (14) passed; e2e covers unconfigured Dictate, errors, cancel/no upload, stale switch response, edited text and typed-text preservation. Microphone-denial branch was not separately exercised. |
+| F-13 | DEFERRED | No approved vision route or supported actual web image/ink input. |
+| F-14 | REUSED | `f2b-atlas.spec.ts:373,482` and `AtlasPage.test.tsx` passed mastery/provenance, correction and withdrawal assertions; WP-F did not separately exercise stale revision/replay. |
+| F-15 | REUSED | `f2b-atlas.spec.ts:139,182,407` and `graph.scale.integration.test.ts` (4 tests) passed cursor overlap, 205-skill traversal and bounded scale checks. Shared-skill-across-domains and simultaneous B scope remain unadjudicated. |
+| F-16 | REUSED | Candidate onboarding tests passed start/resume/complete, skip-and-learn and USER.md editing; WP-F also verified the STEM learner’s USER.md preference. SOUL.md revision and policy-override attempt remain unverified. |
+| F-17 | REUSED | Candidate subject-link e2e tests passed editable unsent drafts and edited-text send; title integration assertions passed. F0/#61 title UX adjudication remains outstanding. |
+| F-18 | REUSED | Candidate PostgreSQL/Pi Durable integration passed 34 workspace-mutation and 48 reflection tests; f3-reflection e2e passed terminal observer cases. No additional WP-F interruption was run. |
+| F-19 | REUSED | Candidate onboarding integration passed first-success title/no-overwrite, fail-soft title failure and no-repeat-on-replay assertions. This is deterministic-provider evidence, not an F-24 LIVE title result. |
+| F-20 | FAIL | Exact-head CI failed next-learner rendering assertion; no established disclosure or failed cache clear. Tracked once in #63 by WP-R. |
+| F-21 | BLOCKED | No backup/restore was attempted; this remains outside the evidence recorded here. |
+| F-22 | PASS | Candidate UI/API inventory found no learner export/delete, no account re-enable, and no Library import/export/archive controls or routes. Existing server integration assertion expects DELETE `/api/admin/users/:id` to return 404. See [MVP-002/010](../../../mvp-spec.md#2-mvp-definition) and the [Q2 gap statement](../../../p2-0-q2-web-acceptance-plan.md#requirement-discrepancies-and-qualification-gaps); these remain product gaps and block any full-MVP claim. |
+| F-23 | BLOCKED | No published F-06 lesson and committed F-09 thread; no route outage or recovery attempt. |
+| F-24 STEM | FAIL | Fresh learner C sent exact Background once; resumed the same thread after reload; chose Done for now; About me confirmed the preferences without demonstrated mastery. One exact Home momentum prompt then showed “Conversation creation is unconfirmed. Nothing has been sent.” No retry; later criteria are blocked. |
+| F-24 ARTS | FAIL | Fresh learner D skipped onboarding and sent the exact poetry Home prompt once. The same unconfirmed/no-send warning appeared. No retry; later criteria are blocked. Both variants match the visible first-send boundary tracked in #64; no separate HTTP status or shared root cause is asserted. |
+| F-25 | FAIL | Visible Admin → Accounts Disable click failed with `Disable failed: Request body must be valid JSON.`; account remained Active. The scenario stopped there; no password reset or post-disable sign-in tests were attempted. Filed once as [#66](https://github.com/rawmnr/lemma/issues/66), with #64 noted only as a related request-body contract family. |
+
+## Browser setup handoff
+
+The candidate stack is ready at `http://127.0.0.1:31401/#/admin`; disposable O is `wp-f-q2-admin@example.test`. Its one-time password remains only in the package-local secret file and is not included here. The isolated UI verifies the OpenRouter row is key-present without exposing the key. `qwen/qwen4-35b-a3b` is registered and its probe succeeded; General reasoning, Document generation, and Margin tutoring route to it. Fake AUTO remains available and the F-05 route/diagnostic snapshot is preserved. F-06 `LIVE-LESSON` was submitted once but automation timed out; A’s later Library/Diagnostics views did not reveal a terminal result, so do not retry without reconciling server state. F-24 STEM and ARTS were each attempted once and hit the unconfirmed Home conversation boundary; neither prompt was replayed. #64 is cross-linked only, without a separate HTTP-status or common-root assertion. No provider key value or maintained secret was inspected.
+
+## Conclusion
+
+Exact-candidate CI assertions provide reused AUTO evidence for F-03/04/06/07/08/09/10/12/14–19, while F-05 still lacks a model-disable route attempt. F-20 fails at an offline account-switch assertion (#63); F-25 fails at the visible Disable action (#66); both independent F-24 first Home sends fail with the same unconfirmed-creation warning tracked in #64. F-06’s one LIVE submission remains unresolved and was not retried; F-09/F-23 are blocked on its missing published lesson/thread. F-11/F-13 are deferred; F-21 restore was not attempted. The campaign is incomplete and does not claim full MVP acceptance; F-22 records known product gaps.
