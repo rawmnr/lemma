@@ -1,0 +1,423 @@
+{
+  "package": "WP-R",
+  "candidate": {
+    "branch": "p2/q2-reliability",
+    "sha": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3"
+  },
+  "qualification": "P2.0-Q2 R-01 through R-14",
+  "owner": "reliability QA",
+  "environment": {
+    "host": "Windows 10 x64",
+    "localNode": "24.13.0 (below required 24.23.0)",
+    "pnpm": "12.26.0",
+    "pinnedLinuxImage": "rawmnr/lemma-q2-reliability-tests:c5cce5a",
+    "pinnedLinuxBase": "node:24.23.0-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f",
+    "postgres": "18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5",
+    "databaseContainer": "lemma-q2-reliability-pg",
+    "databaseLabel": "com.lemma.qualification.project=lemma-q2-reliability",
+    "databasePort": "127.0.0.1:55403",
+    "databaseStorage": "tmpfs /var/lib/postgresql; no mounts",
+    "webPreviewContainer": "lemma-q2-reliability-web",
+    "webPreviewUrl": "http://127.0.0.1:31403",
+    "webPreviewBoundary": "pinned-image candidate production web bundle; mocked route fixtures; no backend/full-stack claim",
+    "fullStackRuntime": "isolated candidate Compose project lemma-q2-reliability at 127.0.0.1:31403; candidate-tagged app/fake images, pinned PostgreSQL 18.6, package-local secret files, project-prefixed volumes/networks, no published DB port; synthetic accounts only"
+  },
+  "platformCI": {
+    "url": "https://github.com/rawmnr/lemma/actions/runs/50612242701",
+    "candidateSha": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+    "checks": "PASS; workflow real-PostgreSQL check passed",
+    "deploymentAndBrowser": "FAIL; Exercise browser, auth, routing, isolation and restart recovery failed",
+    "originalBrowserResult": "118 passed / 1 failed; apps/web/e2e/offline.spec.ts:285 revalidated-account/downloads/resume case waited for the other learner",
+    "restoreStep": "SKIPPED after browser failure",
+    "limitation": "failure stopped before assertions on prior-account cache/resume; no confirmed disclosure or product root cause"
+  },
+  "executions": [
+    {
+      "command": "pnpm --filter @lemma/contracts build",
+      "boundary": "local Windows shared contract prerequisite",
+      "result": "PASS",
+      "observed": "TypeScript build completed"
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run <16 targeted integration modules> --maxWorkers=4",
+      "boundary": "isolated PostgreSQL 18.6, Pi Durable child processes and fake providers; local Windows Node 24.13.0",
+      "result": "FAIL",
+      "observed": "342 passed, 11 failed, 1 skipped; 4 failed files (ask, tutor, personal-context, reflection), 12 passed files. Failures included 5-second timeouts, an unexpected provider-call count, and recovery waits. Preserve as a distinct Windows run; no root cause inferred."
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/db/integration.test.ts",
+      "boundary": "isolated PostgreSQL 18.6; local Windows Node 24.13.0",
+      "result": "PASS",
+      "observed": "1 file, 11 tests passed"
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/runs/lifecycle.integration.test.ts",
+      "boundary": "isolated PostgreSQL 18.6; local Windows Node 24.13.0",
+      "result": "PASS",
+      "observed": "1 file, 25 tests passed"
+    },
+    {
+      "command": "docker build --target build --tag rawmnr/lemma-q2-reliability-tests:c5cce5a .",
+      "boundary": "Dockerfile pinned Linux build stage, Node 24.23.0, pnpm 12.26.0",
+      "result": "PASS",
+      "observed": "contracts, server and web builds completed; image tag unique to this package"
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/ask/ask.integration.test.ts",
+      "boundary": "pinned Linux image; PostgreSQL 18.6; full file",
+      "result": "PASS",
+      "observed": "13/13 passed"
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/ask/tutor.integration.test.ts",
+      "boundary": "pinned Linux image; PostgreSQL 18.6; full file",
+      "result": "PASS",
+      "observed": "19/19 passed"
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/memory/personal-context.integration.test.ts",
+      "boundary": "pinned Linux image; PostgreSQL 18.6; full file run as image default root",
+      "result": "FAIL",
+      "observed": "46/48 passed; A5 and B1 each timed out at 5 seconds. RB7 matched PostgreSQL + Pi SQLite backup/restore passed. Ask and document-generation real-process recovery cases passed."
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm --filter @lemma/server exec vitest run src/reflection/reflection.integration.test.ts",
+      "boundary": "pinned Linux image; PostgreSQL 18.6; full file run as image default root (uid 0, effective DAC override)",
+      "result": "FAIL (invalid permission-boundary mode)",
+      "observed": "46/48; R11 timed out at 5 seconds; chmod-0 EACCES check observed provider count 249 vs expected 248 because test runner was root. Do not treat as product failure."
+    },
+    {
+      "command": "TEST_DATABASE_URL=<package disposable PostgreSQL> pnpm exec vitest run src/reflection/reflection.integration.test.ts",
+      "boundary": "same pinned Linux image and isolated PostgreSQL, container user node (non-root), direct Vitest command",
+      "result": "PASS",
+      "observed": "full file 48/48; includes EACCES fail-closed, reflection concurrency, replay, revision fencing, truncation and real-process recovery assertions. Vitest continued without disk module cache because shared cache was not writable to node."
+    },
+    {
+      "command": "LEMMA_E2E_BASE_URL=http://127.0.0.1:31403 pnpm --filter @lemma/web exec playwright test e2e/ask.spec.ts e2e/multimodal.spec.ts e2e/f1-editorial.spec.ts e2e/f3-conversation.spec.ts",
+      "boundary": "local Playwright host Node 24.13.0; candidate production web bundle from pinned image; mock route fixtures; isolated preview port 31403",
+      "result": "PASS",
+      "observed": "53/53 passed (Ask 8, F1 editorial 27, F3 conversation 13, multimodal 5). Not integrated API/stack evidence."
+    },
+    {
+      "command": "LEMMA_E2E_BASE_URL=http://127.0.0.1:31403 pnpm --filter @lemma/web exec playwright test e2e/offline.spec.ts",
+      "boundary": "local Playwright host Node 24.13.0; candidate production web bundle from pinned image; service-worker/browser harness; isolated preview port 31403",
+      "result": "PASS",
+      "observed": "7/7 passed, including revalidated account switch case at line 261. This does not supersede exact-head CI failure."
+    },
+    {
+      "command": "TEST_DATABASE_URL=<not set> pnpm --filter @lemma/web exec playwright test e2e/ask.spec.ts e2e/multimodal.spec.ts e2e/f1-editorial.spec.ts e2e/f3-conversation.spec.ts",
+      "boundary": "local browser run with default base URL 127.0.0.1:3000 before isolated preview was available",
+      "result": "BLOCKED",
+      "observed": "0/53; every test stopped at initial page navigation with ERR_CONNECTION_REFUSED. This setup failure was superseded for mock UI purposes by the 31403 run, but remains recorded."
+    },
+    {
+      "command": "LEMMA_E2E_BASE_URL=http://127.0.0.1:31403 LEMMA_E2E_RESTART_AFTER_RUN=0 pnpm --filter @lemma/web exec playwright test e2e/platform.spec.ts",
+      "boundary": "full isolated candidate Compose app/worker/PostgreSQL/fake-provider stack; host Playwright Node 24.13.0; restart helper disabled",
+      "result": "PASS",
+      "observed": "4/4: diagnostic; lesson generation/publication/Ask persistence; second-learner data isolation; keyless-provider probe. Synthetic-only, real app/API/DB/worker."
+    },
+    {
+      "command": "One-off headless Playwright control with explicit `docker compose --project-name lemma-q2-reliability` fault commands",
+      "boundary": "own full Compose runtime; worker stopped before admission; package PostgreSQL and app/worker restarted explicitly; no shared/default Compose project",
+      "result": "PASS",
+      "observed": "accepted diagnostic row was queued before PostgreSQL restart; run 8e84ae69-ac5b-4ecb-849e-66f82055aab9 reached succeeded and rendered in learner history/detail UI afterward. Does not cover worker crash during inference/provider timeout."
+    },
+    {
+      "command": "Fresh matched restore: private source pg_dump + Pi directory snapshot; `pg_restore` and `docker cp` into `lemma-q2-r07-match`; learner history/detail UI check",
+      "boundary": "preflighted isolated Compose project `lemma-q2-r07-match`, loopback app port 31413, own PG/Pi volumes and package secrets",
+      "result": "PASS",
+      "observed": "app/worker/PostgreSQL healthy; completed run 8e84ae69-ac5b-4ecb-849e-66f82055aab9 restored as succeeded and visible to its synthetic learner. No interrupted native run was in the snapshot."
+    },
+    {
+      "command": "Provider outage/recovery headless UI control; explicit package Compose stop/start of fake-provider",
+      "boundary": "isolated matched-restore project only; fake-provider static response service; one configured provider",
+      "result": "BLOCKED",
+      "observed": "outage run cf100ff3-9df9-48fb-a372-a2e78d8f406d failed PROVIDER_ERROR with no answer and previous published lesson readable; after restart, fresh conversation run 849c9944-af32-4221-a205-8f8f3adf5ff1 succeeded. Same-thread retry run 948f98e9-e236-4be9-8ca7-827dc13e06d1 failed SESSION_INCONSISTENT; no key-redaction or multi-route fallback matrix."
+    },
+    {
+      "command": "Initial queued-run controller UI locator check",
+      "boundary": "own full Compose runtime after accepted queued diagnostic and PostgreSQL/app/worker restarts",
+      "result": "FAIL (controller locator)",
+      "observed": "60-second locator timed out while looking for result text on the diagnosis route; the corresponding DB row was succeeded, and a corrected learner history/detail check passed."
+    }
+  ],
+  "scenarios": [
+    {
+      "scenario": "R-01",
+      "variant": "AUTO PostgreSQL ownership plus browser UI",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO",
+      "profile": "isolated PostgreSQL; browser D/B not fully exercised against API stack",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "integration suite synthetic owners; full-stack platform test synthetic learners",
+      "executed": "db/integration.test.ts 11/11; full-stack platform.spec.ts 4/4 including second-learner document/run visibility",
+      "expected": "cross-owner protected reads/writes rejected with no partial state or provider context",
+      "observed": "DB integration assertions and one live-stack A/B document/run visibility case passed; full per-entity HTTP/UI matrix and provider-context observation not reached",
+      "artifacts": ["apps/server/src/db/integration.test.ts", "apps/server/src/ask/ask.integration.test.ts", "docs/qualification/p2-0-q2/reliability/reliability-report.md"]
+    },
+    {
+      "scenario": "R-02",
+      "variant": "AUTO provider/capability safety and synthetic attachments",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO",
+      "profile": "pinned Linux PostgreSQL integration and 31403 mock-route web preview",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "fake provider, synthetic ink/crop/transcription fixtures",
+      "executed": "ask.integration.test.ts 13/13; multimodal.spec.ts 5/5 within browser suite; ink/STT modules in combined run",
+      "expected": "no unsupported inference/fallback, safe errors, no committed false answer",
+      "observed": "unsupported vision and invalid attachment assertions and full-stack keyless-provider probe passed; no complete no-route/disabled-route/credential-failure/timeout control matrix or production wire capture",
+      "artifacts": ["apps/server/src/ask/ask.integration.test.ts", "apps/server/src/ink/ink.integration.test.ts", "apps/server/src/stt/stt.integration.test.ts", "apps/web/e2e/multimodal.spec.ts"]
+    },
+    {
+      "scenario": "R-03",
+      "variant": "AUTO browser deferred create/admit and late-response fencing",
+      "result": "PASS",
+      "owner": "WP-R",
+      "mode": "AUTO mock UI",
+      "profile": "built candidate web bundle at 127.0.0.1:31403; browser route fixtures",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "existing F1/F3/Ask synthetic route fixtures",
+      "executed": "Playwright full ask.spec.ts, f1-editorial.spec.ts, f3-conversation.spec.ts (within 53-test run)",
+      "expected": "one intent identity, explicit reconcile after ambiguous outcome, replay to confirmed conversation, no late cross-session redirect",
+      "observed": "route-fixture UI assertions plus full-stack lesson publication/Ask persistence passed; no complete live-stack admission/replay fault matrix claimed",
+      "artifacts": ["apps/web/e2e/ask.spec.ts", "apps/web/e2e/f1-editorial.spec.ts", "apps/web/e2e/f3-conversation.spec.ts"]
+    },
+    {
+      "scenario": "R-04",
+      "variant": "AUTO worker termination and redelivery boundaries by durable type",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO stack with PostgreSQL + Pi Durable",
+      "profile": "pinned Linux container plus isolated PostgreSQL",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic fake-provider durable worker fixtures",
+      "executed": "tutor 19/19; reflection 48/48 as non-root; personal-context 46/48 (A5/B1 timeouts); lifecycle 25/25",
+      "expected": "exactly-once business publication, correct native lineage and no repeated inference where claimed",
+      "observed": "many named child-process recovery assertions passed; complete six-family ledger for each run type still incomplete; preserve personal-context timeouts",
+      "artifacts": ["apps/server/src/ask/tutor.integration.test.ts", "apps/server/src/memory/personal-context.integration.test.ts", "apps/server/src/reflection/reflection.integration.test.ts", "apps/server/src/runs/lifecycle.integration.test.ts"]
+    },
+    {
+      "scenario": "R-05",
+      "variant": "AUTO cancellation, resend and follow-up lifecycle",
+      "result": "PASS",
+      "owner": "WP-R",
+      "mode": "AUTO stack and mock UI",
+      "profile": "pinned Linux worker tests; browser route fixtures at 31403",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "fake stream provider and synthetic Ask conversations",
+      "executed": "tutor.integration.test.ts 19/19, lifecycle.integration.test.ts 25/25, full Ask/F1/F3 browser files included in 53/53",
+      "expected": "cancel reflects server lifecycle; explicit resend/follow-up maintains transcript without committing cancelled answer",
+      "observed": "selected lifecycle/cancellation/redelivery assertions passed; no LIVE stream/provider claim",
+      "artifacts": ["apps/server/src/ask/tutor.integration.test.ts", "apps/server/src/runs/lifecycle.integration.test.ts", "apps/web/e2e/ask.spec.ts"]
+    },
+    {
+      "scenario": "R-06",
+      "variant": "AUTO offline account-switch and download owner fence",
+      "result": "FAIL",
+      "owner": "WP-R",
+      "mode": "AUTO browser harness; exact-head CI discrepancy retained",
+      "profile": "exact CI plus local 31403 preview",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic A/B accounts and downloaded lesson/resume data",
+      "executed": "CI run 50612242701 failed offline.spec.ts:285; local full offline.spec.ts 7/7 at 31403 on Node 24.13.0",
+      "expected": "revalidated account updates to new learner after prior learner download/cache/resume cleanup",
+      "observed": "CI named case waited for other learner before old-cache assertions; local same case passed. No confirmed disclosure or root cause.",
+      "artifacts": ["https://github.com/rawmnr/lemma/actions/runs/50612242701", "https://github.com/rawmnr/lemma/issues/63", "apps/web/e2e/offline.spec.ts"]
+    },
+    {
+      "scenario": "R-07",
+      "variant": "matched-pg-pi",
+      "result": "PASS",
+      "owner": "WP-R",
+      "mode": "AUTO recovery test variant",
+      "profile": "pinned Linux worker test plus fresh isolated Compose restore project at loopback port 31413",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "RB7 synthetic task plus full-stack completed diagnostic run",
+      "executed": "RB7 test; source app/worker stopped; fresh PG dump and Pi directory restored into lemma-q2-r07-match; browser learner history/detail checked",
+      "expected": "matched PG + Pi restore preserves committed run state without cross-project contamination",
+      "observed": "RB7 passed; full-stack restored app/worker/PostgreSQL became healthy and completed run 8e84ae69-ac5b-4ecb-849e-66f82055aab9 was visible as succeeded. No interrupted native run was in the snapshot.",
+      "artifacts": ["apps/server/src/memory/personal-context.integration.test.ts"]
+    },
+    {
+      "scenario": "R-07",
+      "variant": "db-only-restore",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO recovery",
+      "profile": "read-only isolated target configuration preflighted at port 31423; target not started",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "source snapshot contained completed runs only; no eligible interrupted native submission",
+      "executed": "Compose config and setup profile validated; no DB-only restore performed",
+      "expected": "missing Pi lineage for an eligible interrupted native run reports scope loss; no exact-once continuation claim",
+      "observed": "not established; without an eligible interrupted native run, completed-state readability cannot answer the required scope-loss behavior",
+      "artifacts": ["apps/server/src/memory/personal-context.integration.test.ts", "deploy/README.md"]
+    },
+    {
+      "scenario": "R-07",
+      "variant": "mismatched-pg-pi-lineage",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO recovery",
+      "profile": "read-only isolated target configuration preflighted at port 31433; target not started",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "source snapshot contained only completed runs; no eligible interrupted native submission for a divergent PG/Pi lineage",
+      "executed": "Compose config and setup profile validated; no mismatched restore performed",
+      "expected": "mismatched native lineage fails closed without duplicate publication or inference",
+      "observed": "not established; a mismatch among completed records would not reach the consumer-visible fail-closed lineage boundary",
+      "artifacts": ["apps/server/src/memory/personal-context.integration.test.ts", "apps/server/src/ask/tutor.integration.test.ts"]
+    },
+    {
+      "scenario": "R-08",
+      "variant": "AUTO disposable provider catalog/probe/runtime outage and recovery",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO fault control against the isolated matched-restore stack",
+      "profile": "headless browser; only package fake-provider container stopped/started",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic learner, published lesson, single configured fake provider",
+      "executed": "stopped provider; Ask failed; prior lesson remained readable; restarted provider and submitted a fresh conversation",
+      "expected": "no credential leak/fallback; previous content readable; explicit recovery",
+      "observed": "run cf100ff3-9df9-48fb-a372-a2e78d8f406d failed PROVIDER_ERROR without answer; restored provider yielded succeeded run 849c9944-af32-4221-a205-8f8f3adf5ff1. Same-conversation retry failed SESSION_INCONSISTENT (run 948f98e9-e236-4be9-8ca7-827dc13e06d1); no credential-redaction or alternate-route claim.",
+      "artifacts": ["deploy/fake-provider.mjs", "apps/web/e2e/platform.spec.ts"]
+    },
+    {
+      "scenario": "R-09",
+      "variant": "AUTO conflict, owner/logout, reflection discovery and retry",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO stack",
+      "profile": "pinned Linux integration files; combined Windows run",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic learner memory/onboarding/reflection sources",
+      "executed": "reflection module 48/48 as non-root; personal-context 46/48; onboarding in Windows combined module run",
+      "expected": "stale writes rejected, late results fenced, discovery failure does not consume/publish, retries do not duplicate",
+      "observed": "reflection conflict/revision tests passed; personal-context A5/B1 timed out; whole cross-scenario matrix not captured",
+      "artifacts": ["apps/server/src/onboarding/onboarding.integration.test.ts", "apps/server/src/memory/personal-context.integration.test.ts", "apps/server/src/reflection/reflection.integration.test.ts"]
+    },
+    {
+      "scenario": "R-10",
+      "variant": "AUTO high-fanout graph pagination, overlapping cursor and concurrent edit",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO PostgreSQL scale",
+      "profile": "full graph integration/scale files in combined run",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "checked-in graph integration fixtures",
+      "executed": "graph-f2a, graph-f2a.scale, graph, graph.scale modules included in 12 passing files",
+      "expected": "no omitted/duplicate tail, deterministic scope and bounded query count",
+      "observed": "existing suites passed; no saved response bytes/query plan or explicit concurrent-cursor artifact captured",
+      "artifacts": ["apps/server/src/graph/graph-f2a.integration.test.ts", "apps/server/src/graph/graph-f2a.scale.integration.test.ts", "apps/server/src/graph/graph.integration.test.ts", "apps/server/src/graph/graph.scale.integration.test.ts"]
+    },
+    {
+      "scenario": "R-11",
+      "variant": "AUTO private API cache and offline shell/account lifecycle",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO browser harness; production cache inventory required",
+      "profile": "offline.spec.ts local mock/service-worker harness at 31403",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic downloads, account and service-worker state",
+      "executed": "offline.spec.ts 7/7 passed locally",
+      "expected": "private API never cached; logout/revocation clears data; shell updates preserve only valid private download",
+      "observed": "mock/harness behavior passed; production HAR and Cache API inventory not captured",
+      "artifacts": ["apps/web/e2e/offline.spec.ts"]
+    },
+    {
+      "scenario": "R-12",
+      "variant": "AUTO attachment validation, synthetic multimodal input",
+      "result": "PASS",
+      "owner": "WP-R",
+      "mode": "AUTO PostgreSQL and mock UI",
+      "profile": "pinned Linux Ask integration; candidate production web bundle at 31403",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic ink/crop/transcription and malformed/mismatched attachment fixtures",
+      "executed": "ask.integration.test.ts 13/13; multimodal.spec.ts 5/5",
+      "expected": "server rejects invalid attachment without inference/publication; web state names unsupported path",
+      "observed": "server attachment validation and fake-bridge web assertions passed; native origin guard is explicitly not claimed",
+      "artifacts": ["apps/server/src/ask/ask.integration.test.ts", "apps/web/e2e/multimodal.spec.ts"]
+    },
+    {
+      "scenario": "R-13",
+      "variant": "AUTO durable terminal state after timeout, worker/queue and DB faults",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO durable worker and UI",
+      "profile": "pinned Linux recovery files plus full isolated Compose runtime; headless UI",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "synthetic accepted diagnostic run and fake provider",
+      "executed": "lifecycle 25/25; reflection 48/48 non-root; accepted queued diagnostic followed by package PostgreSQL and app/worker restart, then learner history/detail UI",
+      "expected": "actual terminal status, one publication, recoverability and prior result survive restart",
+      "observed": "queued run 8e84ae69-ac5b-4ecb-849e-66f82055aab9 succeeded and rendered after restart; worker was stopped before admission, so no during-inference worker crash or provider timeout was tested",
+      "artifacts": ["apps/server/src/runs/lifecycle.integration.test.ts", "apps/server/src/reflection/reflection.integration.test.ts"]
+    },
+    {
+      "scenario": "R-14",
+      "variant": "AUTO graph cycle, duplicate/replay and bounded latency",
+      "result": "BLOCKED",
+      "owner": "WP-R",
+      "mode": "AUTO graph/mastery scale",
+      "profile": "full graph/mastery modules in combined run",
+      "candidate": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+      "fixture": "checked-in graph/mastery fixtures; no special LIVE data",
+      "executed": "graph and mastery integration/scale files included in 12 passing files",
+      "expected": "acyclic atomic state, idempotent correction replay, bounded latency",
+      "observed": "integration assertions passed; a separate latency metric and exact conflicting API replay artifact were not captured",
+      "artifacts": ["apps/server/src/graph/graph.integration.test.ts", "apps/server/src/graph/graph.scale.integration.test.ts", "apps/server/src/mastery/mastery.integration.test.ts", "apps/server/src/mastery/mastery.scale.integration.test.ts"]
+    }
+  ],
+  "durableRunTypes": {
+    "diagnostic": {
+      "concurrency": {"result": "BLOCKED", "evidence": "lifecycle.integration.test.ts included in combined run and separately 25/25 passed; no complete per-type race mapping"},
+      "failClosed": {"result": "BLOCKED", "evidence": "no full diagnostic invalid-input/no-provider/no-write matrix captured"},
+      "replayStability": {"result": "BLOCKED", "evidence": "no diagnostic-specific byte-identical admitted native-input result"},
+      "revisionFencing": {"result": "BLOCKED", "evidence": "no diagnostic-specific binding race result captured"},
+      "boundedTruncation": {"result": "BLOCKED", "evidence": "no diagnostic-specific exact-byte ceiling result captured"},
+      "realProcessRecovery": {"result": "BLOCKED", "evidence": "lifecycle file passed but no complete diagnostic boundary ledger"}
+    },
+    "document_generation": {
+      "concurrency": {"result": "BLOCKED", "evidence": "lifecycle integration passed; no complete type-specific concurrent finalization ledger"},
+      "failClosed": {"result": "BLOCKED", "evidence": "malformed-output assertion passed within lifecycle module; complete missing/invalid/mismatched family not mapped"},
+      "replayStability": {"result": "BLOCKED", "evidence": "personal-context module had A5/B1 timeouts; no full byte-identical type-specific disposition"},
+      "revisionFencing": {"result": "BLOCKED", "evidence": "stale attempt rejection passed; no complete admitted/current matrix by type"},
+      "boundedTruncation": {"result": "BLOCKED", "evidence": "no exact document-generation byte-ceiling result captured"},
+      "realProcessRecovery": {"result": "BLOCKED", "evidence": "RB2-doc and RB5-doc passed; complete boundary matrix not established"}
+    },
+    "contextual_ask": {
+      "concurrency": {"result": "BLOCKED", "evidence": "tutor integration passed 19/19; no complete contextual-Ask admission/finalization concurrency matrix"},
+      "failClosed": {"result": "BLOCKED", "evidence": "Ask integration passed 13/13, including malformed attachment/no-vision; broader route/auth matrix incomplete"},
+      "replayStability": {"result": "BLOCKED", "evidence": "tutor redelivery assertions passed; complete native-input replay ledger not recorded"},
+      "revisionFencing": {"result": "BLOCKED", "evidence": "no complete per-type profile revision race result captured"},
+      "boundedTruncation": {"result": "BLOCKED", "evidence": "no contextual-Ask exact-byte ceiling result captured"},
+      "realProcessRecovery": {"result": "BLOCKED", "evidence": "Ask/tutor process-recovery assertions passed; not all boundaries are mapped"}
+    },
+    "reflection": {
+      "concurrency": {"result": "PASS", "evidence": "non-root full reflection module 48/48; concurrent admission lock and DB uniqueness assertions passed"},
+      "failClosed": {"result": "PASS", "evidence": "non-root full reflection module 48/48; missing/mismatched source and EACCES cases passed"},
+      "replayStability": {"result": "PASS", "evidence": "non-root full reflection module 48/48; pinned/changed budget and divergent rebuild assertions passed"},
+      "revisionFencing": {"result": "PASS", "evidence": "non-root full reflection module 48/48; admitted USER.md revision fence assertion passed"},
+      "boundedTruncation": {"result": "PASS", "evidence": "non-root full reflection module 48/48; 24 KiB/exact-ceiling and truncated-source evidence assertions passed"},
+      "realProcessRecovery": {"result": "PASS", "evidence": "non-root full reflection module 48/48; real child-process kill/redelivery boundaries passed"}
+    }
+  },
+  "issues": [
+    {
+      "url": "https://github.com/rawmnr/lemma/issues/63",
+      "scenario": "R-06",
+      "status": "open",
+      "scope": "intermittent exact-head revalidated-account browser CI failure; not a confirmed data leak or root cause"
+    }
+  ],
+  "unexecutedOrBlocked": [
+    "R-07 DB-only and deliberately mismatched PG/Pi lineage behavior for an eligible interrupted native run (only completed-state matched restore reached)",
+    "R-08 provider-key redaction, no/disabled-route behavior, and alternate-provider fallback boundaries",
+    "R-01 complete paired UI+HTTP ownership matrix and provider-context observation",
+    "R-10 response bytes/query plans and explicit overlapping-cursor-under-edit artifact",
+    "R-11 production HAR/Cache API inventory",
+    "R-13 worker crash during native inference, provider timeout and complete per-type fault/status matrix (queued run across DB/app/worker restart did pass)",
+    "R-14 bounded latency measurement",
+    "browser mock suites under Node 24.23.0 host runner",
+    "complete six-family test ledger for diagnostic, document_generation and contextual_ask"
+  ]
+}
