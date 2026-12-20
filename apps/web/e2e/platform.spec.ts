@@ -189,10 +189,12 @@ test.describe("platform end-to-end", () => {
       if (url.pathname === "/api/onboarding/learning-conversation")
         creates.push(request.postData() ?? "");
       if (url.pathname === "/api/ask")
-        asks.push(request.postDataJSON() as {
-          conversationId: string;
-          question: string;
-        });
+        asks.push(
+          request.postDataJSON() as {
+            conversationId: string;
+            question: string;
+          },
+        );
     });
     page.on("response", (response) => {
       if (
@@ -205,10 +207,13 @@ test.describe("platform end-to-end", () => {
     await page.goto("/");
     await signIn(page, learnerA, learnerPassword);
     const composer = page.getByLabel("Your message");
-    await composer.fill("Explain one learning domain and one assessable skill.");
+    await composer.fill(
+      "Explain one learning domain and one assessable skill.",
+    );
     await page.getByRole("button", { name: "Send" }).click();
-    await expect(page.getByTestId("conversation-turns").getByTestId("turn-question"))
-      .toContainText("Explain one learning domain");
+    await expect(
+      page.getByTestId("conversation-turns").getByTestId("turn-question"),
+    ).toContainText("Explain one learning domain");
     await expect.poll(() => creates.length).toBe(1);
     await expect.poll(() => creationStatuses).toEqual([201]);
     await expect.poll(() => asks.length).toBe(1);
@@ -246,9 +251,9 @@ test.describe("platform end-to-end", () => {
       data: { name: `HTTP contract ${randomUUID()}` },
     });
     expect(seeded.status()).toBe(200);
-    const {
-      domain,
-    } = (await seeded.json()) as { domain: { id: string; name: string } };
+    const { domain } = (await seeded.json()) as {
+      domain: { id: string; name: string };
+    };
 
     const creations: { body: unknown; status: number }[] = [];
     page.on("request", (request) => {
