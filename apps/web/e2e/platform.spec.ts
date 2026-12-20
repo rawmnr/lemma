@@ -81,7 +81,6 @@ test.describe("platform end-to-end", () => {
   let learnerB: string;
   let adminStorage: BrowserContextOptions["storageState"];
   let runId = "";
-  let documentUrl = "";
 
   test.beforeAll(async ({ browser }) => {
     const runSuffix = randomUUID().slice(0, 8);
@@ -526,11 +525,20 @@ test.describe("platform end-to-end", () => {
       resumedPanel.getByTestId(/ask-conversation-(open|item)/).first(),
     ).toBeVisible();
     // The panel auto-opens the active conversation after reload, but not
-    // always — retry whichever representation is present.
+    // always. The auto-open lands asynchronously and flips the list button's
+    // testid between item and open, so click the stable button element and
+    // require the open representation to settle instead of assuming a fixed
+    // one at check time.
     await expect(async () => {
       if ((await resumedPanel.getByTestId("ask-conversation-open").count()) > 0)
         return;
-      await resumedPanel.getByTestId("ask-conversation-item").first().click();
+      await resumedPanel
+        .locator(".ask-conversations .ask-history-item")
+        .first()
+        .click();
+      expect(
+        await resumedPanel.getByTestId("ask-conversation-open").count(),
+      ).toBe(1);
     }).toPass();
     await expect(resumedPanel.getByTestId("ask-turn")).toHaveCount(2);
     await expect(
@@ -541,13 +549,37 @@ test.describe("platform end-to-end", () => {
     ).toContainText("Margin tutor answer");
     await resumedPanel.getByRole("button", { name: "Close" }).click();
     await expect(page.getByTestId("ask-panel")).toHaveCount(0);
-    documentUrl = page.url();
     await page.getByRole("button", { name: "Sign out" }).click();
   });
 
   test("a second learner cannot see the first learner's data", async ({
+    browser,
     page,
   }) => {
+    // Resolve learner A's private document here instead of depending on the
+    // preceding test assigning a shared URL at its end, so an earlier failure
+    // cannot cascade into this isolation check. Opening the lesson as its
+    // owner also proves the URL below points at an existing private document.
+    let documentUrl: string;
+    const ownerContext = await browser.newContext();
+    try {
+      const ownerPage = await ownerContext.newPage();
+      await ownerPage.goto("/");
+      await signIn(ownerPage, learnerA, learnerPassword);
+      await ownerPage.getByRole("link", { name: "Library" }).click();
+      const lessonLink = ownerPage.getByRole("link", {
+        name: /Energy conservation/,
+      });
+      await expect(lessonLink).toBeVisible();
+      await lessonLink.click();
+      await expect(
+        ownerPage.getByRole("heading", { name: "Energy conservation" }),
+      ).toBeVisible();
+      documentUrl = ownerPage.url();
+    } finally {
+      await ownerContext.close();
+    }
+
     await page.goto("/");
     await signIn(page, learnerB, resetLearnerPassword);
     await page.goto(documentUrl);
