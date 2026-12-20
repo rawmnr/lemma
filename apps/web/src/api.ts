@@ -505,7 +505,10 @@ export const adminApi = {
       body: JSON.stringify(body),
     }),
   disableUser: (id: string) =>
-    request<unknown>(`/api/admin/users/${id}/disable`, { method: "POST" }),
+    request<unknown>(`/api/admin/users/${id}/disable`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   resetPassword: (id: string, body: PasswordResetInput) =>
     request<unknown>(`/api/admin/users/${id}/reset-password`, {
       method: "POST",
