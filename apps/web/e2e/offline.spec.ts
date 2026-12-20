@@ -273,13 +273,22 @@ test("revalidated account switch removes the previous account's downloads and re
   await expect(
     page.getByRole("region", { name: "Downloaded lessons" }),
   ).toBeVisible();
+  await expect(
+    page.getByText(meLearner.name, { exact: true }),
+  ).toBeVisible();
   await context.unroute("**/api/me");
   await context.route("**/api/me", (route) =>
     route.fulfill({
       json: { ...meLearner, id: "another-learner", name: "Another learner" },
     }),
   );
+  const revalidated = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/me" &&
+      response.status() === 200,
+  );
   await page.evaluate(() => dispatchEvent(new Event("online")));
+  await revalidated;
   await expect(
     page.getByText("Another learner", { exact: true }),
   ).toBeVisible();
