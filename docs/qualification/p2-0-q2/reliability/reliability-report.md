@@ -49,7 +49,7 @@
 
 ## Durable run-type mapping to six adversarial families
 
-Required type names from `runs-service.ts`: `diagnostic`, `document_generation`, `contextual_ask`, and `reflection`. Evidence below is mapped to the matching family but is not generalized across types. `BLOCKED` cells identify where a complete type-specific result is still missing; `FAIL` marks the exact failed reflection EACCES case.
+Required type names from `runs-service.ts`: `diagnostic`, `document_generation`, `contextual_ask`, and `reflection`. Evidence below is mapped to the matching family but is not generalized across types. `BLOCKED` cells identify where a complete type-specific result is still missing. The only scenario `FAIL` is R-06 exact-head CI; root-mode reflection EACCES was invalid runner-mode evidence and passed as non-root.
 
 | Durable run type | Concurrency | Fail-closed validation | Replay stability | Revision fencing | Bounded truncation | Real-process recovery |
 | --- | --- | --- | --- | --- | --- | --- |
