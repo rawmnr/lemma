@@ -314,14 +314,13 @@ test("revalidated account switch removes the previous account's downloads and re
       json: { ...meLearner, id: "another-learner", name: "Another learner" },
     });
   });
-  const oldResponse = page.waitForResponse(
-    (response) => new URL(response.url()).pathname === "/api/me",
-  );
-  await page.evaluate(() => dispatchEvent(new Event("online")));
-  await expect(sessionCheck).toBeVisible();
-  expect(meRequests).toBe(1);
-  releaseOldResponse();
-  await oldResponse;
+  try {
+    await page.evaluate(() => dispatchEvent(new Event("online")));
+    await expect(sessionCheck).toBeVisible();
+    await expect.poll(() => meRequests).toBe(1);
+  } finally {
+    releaseOldResponse();
+  }
   // The pending UI clears only after auth has finished the verification flight.
   await expect(sessionCheck).toBeHidden();
 
