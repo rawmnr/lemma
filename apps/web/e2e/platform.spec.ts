@@ -2,6 +2,10 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import {
+  globalConversationTurnSchema,
+  tutorConversationDetailSchema,
+} from "@lemma/contracts";
 import type { Page } from "@playwright/test";
 
 const adminEmail = process.env["LEMMA_E2E_ADMIN_EMAIL"] ?? "admin@lemma.test";
@@ -184,28 +188,13 @@ test.describe("platform end-to-end", () => {
     const creationPath = "/api/onboarding/learning-conversation";
     const observeResponses = (target: Page) => {
       const creationStatuses: number[] = [];
-      const admissions: {
-        conversationId: string;
-        question: string;
-        status: number;
-      }[] = [];
+      const admissionStatuses: number[] = [];
       target.on("response", (response) => {
-        const request = response.request();
         const pathname = new URL(response.url()).pathname;
         if (pathname === creationPath) creationStatuses.push(response.status());
-        if (pathname === "/api/ask") {
-          const { conversationId, question } = request.postDataJSON() as {
-            conversationId: string;
-            question: string;
-          };
-          admissions.push({
-            conversationId,
-            question,
-            status: response.status(),
-          });
-        }
+        if (pathname === "/api/ask") admissionStatuses.push(response.status());
       });
-      return { creationStatuses, admissions };
+      return { creationStatuses, admissionStatuses };
     };
 
     const homeResponses = observeResponses(page);
@@ -217,6 +206,12 @@ test.describe("platform end-to-end", () => {
       (response) =>
         response.request().method() === "POST" &&
         new URL(response.url()).pathname === creationPath,
+      { timeout: 10_000 },
+    );
+    const homeAdmissionPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/api/ask",
       { timeout: 10_000 },
     );
     await page.getByLabel("Your message").fill(homeQuestion, {
@@ -232,16 +227,40 @@ test.describe("platform end-to-end", () => {
     await expect(
       page.getByTestId("conversation-turns").getByTestId("turn-question"),
     ).toContainText(homeQuestion, { timeout: 10_000 });
+    const homeAdmission = await homeAdmissionPromise;
+    expect(homeAdmission.status()).toBe(201);
+    const homeTurn = globalConversationTurnSchema.parse(
+      await homeAdmission.json(),
+    );
+    expect(homeTurn.conversationId).toBe(homeConversationId);
+    expect(homeTurn.question).toBe(homeQuestion);
     await expect
-      .poll(() => homeResponses.admissions, { timeout: 10_000 })
-      .toEqual([
-        {
-          conversationId: homeConversationId,
-          question: homeQuestion,
-          status: 201,
-        },
-      ]);
+      .poll(() => homeResponses.admissionStatuses, { timeout: 10_000 })
+      .toEqual([201]);
     expect(homeResponses.creationStatuses).toEqual([201]);
+    const waitForCommittedAnswer = async (
+      target: Page,
+      conversationId: string,
+      runId: string,
+    ) => {
+      await expect
+        .poll(
+          async () => {
+            const response = await target.request.get(
+              `/api/ask/conversations/${conversationId}`,
+            );
+            if (response.status() !== 200) return false;
+            const detail = tutorConversationDetailSchema.parse(
+              await response.json(),
+            );
+            const turn = detail.turns.find((entry) => entry.runId === runId);
+            return turn?.status === "succeeded" && turn.answer !== null;
+          },
+          { timeout: 60_000, intervals: [250, 500, 1000, 2000] },
+        )
+        .toBe(true);
+    };
+    await waitForCommittedAnswer(page, homeConversationId, homeTurn.id);
 
     const agentContext = await browser.newContext({
       storageState: await page.context().storageState(),
@@ -265,6 +284,12 @@ test.describe("platform end-to-end", () => {
           new URL(response.url()).pathname === creationPath,
         { timeout: 10_000 },
       );
+      const agentAdmissionPromise = agentPage.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === "/api/ask",
+        { timeout: 10_000 },
+      );
       await agentPage.keyboard.press("Enter");
       const agentCreation = await agentCreationPromise;
       expect(agentCreation.status()).toBe(201);
@@ -277,16 +302,22 @@ test.describe("platform end-to-end", () => {
           .getByTestId("conversation-turns")
           .getByTestId("turn-question"),
       ).toContainText(agentQuestion, { timeout: 10_000 });
+      const agentAdmission = await agentAdmissionPromise;
+      expect(agentAdmission.status()).toBe(201);
+      const agentTurn = globalConversationTurnSchema.parse(
+        await agentAdmission.json(),
+      );
+      expect(agentTurn.conversationId).toBe(agentConversationId);
+      expect(agentTurn.question).toBe(agentQuestion);
       await expect
-        .poll(() => agentResponses.admissions, { timeout: 10_000 })
-        .toEqual([
-          {
-            conversationId: agentConversationId,
-            question: agentQuestion,
-            status: 201,
-          },
-        ]);
+        .poll(() => agentResponses.admissionStatuses, { timeout: 10_000 })
+        .toEqual([201]);
       expect(agentResponses.creationStatuses).toEqual([201]);
+      await waitForCommittedAnswer(
+        agentPage,
+        agentConversationId,
+        agentTurn.id,
+      );
     } finally {
       await agentContext.close();
     }
