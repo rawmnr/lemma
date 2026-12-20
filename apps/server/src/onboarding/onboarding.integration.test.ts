@@ -428,7 +428,7 @@ describe.skipIf(!superUrl)(
       const response = await app.request(path, {
         method,
         headers: {
-          "content-type": "application/json",
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
           origin: "http://localhost:3000",
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -920,6 +920,26 @@ describe.skipIf(!superUrl)(
         expect(viaOnboarding.status).toBe(201);
         expect(viaOnboarding.body["subject"]).toEqual({ kind, id });
       }
+      const extraField = await http(
+        "POST",
+        "/api/onboarding/learning-conversation",
+        { subject: { kind: "domain", id: domainId }, extra: true },
+      );
+      expect(extraField.status).toBe(400);
+      expect(extraField.body["error"]).toBe("VALIDATION_ERROR");
+      const whitespaceBody = await app.request(
+        "/api/onboarding/learning-conversation",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            origin: "http://localhost:3000",
+          },
+          body: " ",
+        },
+      );
+      expect(whitespaceBody.status).toBe(400);
+      expect((await whitespaceBody.json())["error"]).toBe("INVALID_JSON");
 
       // Unknown entity: 404 ENTITY_NOT_FOUND — existence is database-checked
       // by the composite owner FK, never a client label decision.

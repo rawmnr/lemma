@@ -177,6 +177,119 @@ test.describe("platform end-to-end", () => {
     }
   });
 
+  test("Home and Agent admit exactly one first turn after bodyless creation", async ({
+    page,
+  }) => {
+    const creates: string[] = [];
+    const asks: { conversationId: string; question: string }[] = [];
+    const creationStatuses: number[] = [];
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (request.method() !== "POST") return;
+      if (url.pathname === "/api/onboarding/learning-conversation")
+        creates.push(request.postData() ?? "");
+      if (url.pathname === "/api/ask")
+        asks.push(request.postDataJSON() as {
+          conversationId: string;
+          question: string;
+        });
+    });
+    page.on("response", (response) => {
+      if (
+        new URL(response.url()).pathname ===
+        "/api/onboarding/learning-conversation"
+      )
+        creationStatuses.push(response.status());
+    });
+
+    await page.goto("/");
+    await signIn(page, learnerA, learnerPassword);
+    const composer = page.getByLabel("Your message");
+    await composer.fill("Explain one learning domain and one assessable skill.");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByTestId("conversation-turns").getByTestId("turn-question"))
+      .toContainText("Explain one learning domain");
+    await expect.poll(() => creates.length).toBe(1);
+    await expect.poll(() => creationStatuses).toEqual([201]);
+    await expect.poll(() => asks.length).toBe(1);
+
+    await page.getByRole("link", { name: "New conversation" }).click();
+    await expect(composer).toHaveValue("");
+    await composer.fill("Describe another assessable skill.");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(
+      page.getByTestId("conversation-turns").getByTestId("turn-question"),
+    ).toContainText("Describe another assessable skill.");
+    await expect.poll(() => creates.length).toBe(2);
+    await expect.poll(() => creationStatuses).toEqual([201, 201]);
+    await expect.poll(() => asks.length).toBe(2);
+    expect(creates).toEqual(["", ""]);
+    expect(asks.map(({ question }) => question)).toEqual([
+      "Explain one learning domain and one assessable skill.",
+      "Describe another assessable skill.",
+    ]);
+    expect(new Set(asks.map(({ conversationId }) => conversationId)).size).toBe(
+      2,
+    );
+    expect(asks.every(({ conversationId }) => conversationId.length > 0)).toBe(
+      true,
+    );
+  });
+
+  test("Atlas subject creation preserves the typed subject on the real server", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await signIn(page, learnerA, learnerPassword);
+    const seeded = await page.request.post("/api/graph/domains", {
+      headers: { origin: new URL(page.url()).origin },
+      data: { name: `HTTP contract ${randomUUID()}` },
+    });
+    expect(seeded.status()).toBe(200);
+    const {
+      domain,
+    } = (await seeded.json()) as { domain: { id: string; name: string } };
+
+    const creations: { body: unknown; status: number }[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname ===
+          "/api/onboarding/learning-conversation"
+      )
+        creations.push({ body: request.postDataJSON(), status: 0 });
+    });
+    page.on("response", (response) => {
+      if (
+        new URL(response.url()).pathname ===
+          "/api/onboarding/learning-conversation" &&
+        creations.length > 0
+      )
+        creations[creations.length - 1]!.status = response.status();
+    });
+
+    await page.goto(`/#/atlas/domains/${domain.id}`);
+    await page.getByRole("button", { name: "Explore", exact: true }).click();
+    await expect(page).toHaveURL(/#\/agent\/[0-9a-f-]{36}$/i);
+    await expect.poll(() => creations).toHaveLength(1);
+    expect(creations[0]).toMatchObject({
+      body: { subject: { kind: "domain", id: domain.id } },
+      status: 201,
+    });
+    const conversationId = new URL(page.url()).hash.split("/").at(-1);
+    const detail = await page.request.get(
+      `/api/ask/conversations/${conversationId}`,
+    );
+    expect(detail.status()).toBe(200);
+    expect((await detail.json()).conversation.subject).toEqual({
+      kind: "domain",
+      id: domain.id,
+    });
+    await expect(page.getByLabel("Your message")).toHaveValue(
+      /Explore.*HTTP contract/,
+    );
+  });
+
   test("a learner runs a private diagnostic and recovers it after a restart", async ({
     page,
   }) => {

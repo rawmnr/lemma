@@ -88,7 +88,11 @@ export function onboardingApi(ctx: AppContext): Hono<AppEnv> {
     // P2.0-F: the subject body is optional; a body-less start (the pre-F
     // Home/Agent first send) keeps working unchanged.
     let subject: ConversationSubject | undefined;
-    if (c.req.raw.body) {
+    const hasBody =
+      c.req.header("content-type") !== undefined ||
+      Number(c.req.header("content-length")) > 0 ||
+      c.req.header("transfer-encoding") !== undefined;
+    if (hasBody) {
       const body = await parseBody(c, startLearningConversationRequestSchema);
       if (!body.ok) return body.response;
       subject = body.value.subject;
