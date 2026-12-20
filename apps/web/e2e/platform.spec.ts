@@ -178,82 +178,118 @@ test.describe("platform end-to-end", () => {
   });
 
   test("Home and Agent admit exactly one first turn after bodyless creation", async ({
+    browser,
     page,
   }) => {
-    const creates: string[] = [];
-    const asks: { conversationId: string; question: string }[] = [];
-    const creationStatuses: number[] = [];
-    const admissionStatuses: number[] = [];
-    page.on("request", (request) => {
-      const url = new URL(request.url());
-      if (request.method() !== "POST") return;
-      if (url.pathname === "/api/onboarding/learning-conversation")
-        creates.push(request.postData() ?? "");
-      if (url.pathname === "/api/ask")
-        asks.push(
-          request.postDataJSON() as {
+    const creationPath = "/api/onboarding/learning-conversation";
+    const observeResponses = (target: Page) => {
+      const creationStatuses: number[] = [];
+      const admissions: {
+        conversationId: string;
+        question: string;
+        status: number;
+      }[] = [];
+      target.on("response", (response) => {
+        const request = response.request();
+        const pathname = new URL(response.url()).pathname;
+        if (pathname === creationPath) creationStatuses.push(response.status());
+        if (pathname === "/api/ask") {
+          const { conversationId, question } = request.postDataJSON() as {
             conversationId: string;
             question: string;
-          },
-        );
-    });
-    page.on("response", (response) => {
-      const pathname = new URL(response.url()).pathname;
-      if (pathname === "/api/onboarding/learning-conversation")
-        creationStatuses.push(response.status());
-      if (pathname === "/api/ask") admissionStatuses.push(response.status());
-    });
+          };
+          admissions.push({
+            conversationId,
+            question,
+            status: response.status(),
+          });
+        }
+      });
+      return { creationStatuses, admissions };
+    };
 
+    const homeResponses = observeResponses(page);
     await page.goto("/", { timeout: 10_000 });
     await signIn(page, learnerA, learnerPassword);
-    const composer = page.getByLabel("Your message");
-    await composer.fill(
-      "Explain one learning domain and one assessable skill.",
+    const homeQuestion =
+      "Explain one learning domain and one assessable skill.";
+    const homeCreationPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === creationPath,
       { timeout: 10_000 },
     );
-    await page.getByRole("button", { name: "Send" }).click({ timeout: 10_000 });
-    await expect(
-      page.getByTestId("conversation-turns").getByTestId("turn-question"),
-    ).toContainText("Explain one learning domain", { timeout: 10_000 });
-    await expect.poll(() => creates.length, { timeout: 10_000 }).toBe(1);
-    await expect
-      .poll(() => creationStatuses, { timeout: 10_000 })
-      .toEqual([201]);
-    await expect.poll(() => asks.length, { timeout: 10_000 }).toBe(1);
-    await expect
-      .poll(() => admissionStatuses, { timeout: 10_000 })
-      .toEqual([201]);
-
-    await page
-      .getByRole("link", { name: "New conversation" })
-      .click({ timeout: 10_000 });
-    await expect(composer).toHaveValue("");
-    await composer.fill("Describe another assessable skill.", {
+    await page.getByLabel("Your message").fill(homeQuestion, {
       timeout: 10_000,
     });
     await page.getByRole("button", { name: "Send" }).click({ timeout: 10_000 });
+    const homeCreation = await homeCreationPromise;
+    expect(homeCreation.status()).toBe(201);
+    expect(homeCreation.request().postData() ?? "").toBe("");
+    const { id: homeConversationId } = (await homeCreation.json()) as {
+      id: string;
+    };
     await expect(
       page.getByTestId("conversation-turns").getByTestId("turn-question"),
-    ).toContainText("Describe another assessable skill.", { timeout: 10_000 });
-    await expect.poll(() => creates.length, { timeout: 10_000 }).toBe(2);
+    ).toContainText(homeQuestion, { timeout: 10_000 });
     await expect
-      .poll(() => creationStatuses, { timeout: 10_000 })
-      .toEqual([201, 201]);
-    await expect.poll(() => asks.length, { timeout: 10_000 }).toBe(2);
-    await expect
-      .poll(() => admissionStatuses, { timeout: 10_000 })
-      .toEqual([201, 201]);
-    expect(creates).toEqual(["", ""]);
-    expect(asks.map(({ question }) => question)).toEqual([
-      "Explain one learning domain and one assessable skill.",
-      "Describe another assessable skill.",
-    ]);
-    expect(new Set(asks.map(({ conversationId }) => conversationId)).size).toBe(
-      2,
-    );
-    expect(asks.every(({ conversationId }) => conversationId.length > 0)).toBe(
-      true,
-    );
+      .poll(() => homeResponses.admissions, { timeout: 10_000 })
+      .toEqual([
+        {
+          conversationId: homeConversationId,
+          question: homeQuestion,
+          status: 201,
+        },
+      ]);
+    expect(homeResponses.creationStatuses).toEqual([201]);
+
+    const agentContext = await browser.newContext({
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const agentPage = await agentContext.newPage();
+      await agentPage.setViewportSize({ width: 992, height: 510 });
+      const agentResponses = observeResponses(agentPage);
+      await agentPage.goto("/#/agent", { timeout: 10_000 });
+      await expect(agentPage).toHaveURL(/#\/agent$/, { timeout: 10_000 });
+      const composer = agentPage.getByLabel("Your message");
+      const agentQuestion = "Describe another assessable skill.";
+      await composer.fill(agentQuestion, { timeout: 10_000 });
+      await composer.focus();
+      await agentPage.keyboard.press("Tab");
+      const sendButton = agentPage.getByRole("button", { name: "Send" });
+      await expect(sendButton).toBeFocused({ timeout: 10_000 });
+      const agentCreationPromise = agentPage.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === creationPath,
+        { timeout: 10_000 },
+      );
+      await agentPage.keyboard.press("Enter");
+      const agentCreation = await agentCreationPromise;
+      expect(agentCreation.status()).toBe(201);
+      expect(agentCreation.request().postData() ?? "").toBe("");
+      const { id: agentConversationId } = (await agentCreation.json()) as {
+        id: string;
+      };
+      await expect(
+        agentPage
+          .getByTestId("conversation-turns")
+          .getByTestId("turn-question"),
+      ).toContainText(agentQuestion, { timeout: 10_000 });
+      await expect
+        .poll(() => agentResponses.admissions, { timeout: 10_000 })
+        .toEqual([
+          {
+            conversationId: agentConversationId,
+            question: agentQuestion,
+            status: 201,
+          },
+        ]);
+      expect(agentResponses.creationStatuses).toEqual([201]);
+    } finally {
+      await agentContext.close();
+    }
   });
 
   test("Atlas subject creation preserves the typed subject on the real server", async ({
@@ -271,27 +307,39 @@ test.describe("platform end-to-end", () => {
     };
 
     const creations: { body: unknown; status: number }[] = [];
+    const askRequests: string[] = [];
+    page.on("response", (response) => {
+      const request = response.request();
+      if (
+        request.method() === "POST" &&
+        new URL(response.url()).pathname ===
+          "/api/onboarding/learning-conversation"
+      )
+        creations.push({
+          body: request.postDataJSON(),
+          status: response.status(),
+        });
+    });
     page.on("request", (request) => {
       if (
         request.method() === "POST" &&
-        new URL(request.url()).pathname ===
-          "/api/onboarding/learning-conversation"
+        new URL(request.url()).pathname === "/api/ask"
       )
-        creations.push({ body: request.postDataJSON(), status: 0 });
-    });
-    page.on("response", (response) => {
-      if (
-        new URL(response.url()).pathname ===
-          "/api/onboarding/learning-conversation" &&
-        creations.length > 0
-      )
-        creations[creations.length - 1]!.status = response.status();
+        askRequests.push(request.postData() ?? "");
     });
 
     await page.goto(`/#/atlas/domains/${domain.id}`);
     await page.getByRole("button", { name: "Explore", exact: true }).click();
     await expect(page).toHaveURL(/#\/agent\/[0-9a-f-]{36}$/i);
-    await expect.poll(() => creations).toHaveLength(1);
+    await expect(page.getByLabel("Your message")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByLabel("Your message")).toHaveValue(
+      /Explore.*HTTP contract/,
+      { timeout: 10_000 },
+    );
+    await expect.poll(() => creations, { timeout: 10_000 }).toHaveLength(1);
+    expect(askRequests).toEqual([]);
     expect(creations[0]).toMatchObject({
       body: { subject: { kind: "domain", id: domain.id } },
       status: 201,
@@ -305,9 +353,6 @@ test.describe("platform end-to-end", () => {
       kind: "domain",
       id: domain.id,
     });
-    await expect(page.getByLabel("Your message")).toHaveValue(
-      /Explore.*HTTP contract/,
-    );
   });
 
   test("a learner runs a private diagnostic and recovers it after a restart", async ({
