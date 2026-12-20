@@ -277,18 +277,47 @@ test("revalidated account switch removes the previous account's downloads and re
     page.getByText(meLearner.name, { exact: true }),
   ).toBeVisible();
   await context.unroute("**/api/me");
-  await context.route("**/api/me", (route) =>
-    route.fulfill({
+  const {
+    promise: oldResponseGate,
+    resolve: releaseOldResponse,
+  } = Promise.withResolvers<void>();
+  let meRequests = 0;
+  await context.route("**/api/me", async (route) => {
+    meRequests += 1;
+    if (meRequests === 1) {
+      await oldResponseGate;
+      await route.fulfill({ json: meLearner });
+      return;
+    }
+    await route.fulfill({
       json: { ...meLearner, id: "another-learner", name: "Another learner" },
-    }),
-  );
-  const revalidated = page.waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/api/me" &&
-      response.status() === 200,
+    });
+  });
+  const oldResponse = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/me",
   );
   await page.evaluate(() => dispatchEvent(new Event("online")));
-  await revalidated;
+  await expect.poll(() => meRequests).toBe(1);
+  // A second reconnect while /api/me is pending coalesces with that flight.
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  expect(meRequests).toBe(1);
+  releaseOldResponse();
+  await oldResponse;
+  // Let the first verification's completion handlers clear the in-flight slot.
+  await page.evaluate(
+    () => new Promise<void>((resolve) => window.setTimeout(resolve, 0)),
+  );
+
+  const newOwnerResponse = page.waitForResponse(async (response) => {
+    if (
+      new URL(response.url()).pathname !== "/api/me" ||
+      response.status() !== 200
+    )
+      return false;
+    return (await response.json()).id === "another-learner";
+  });
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await newOwnerResponse;
   await expect(
     page.getByText("Another learner", { exact: true }),
   ).toBeVisible();
