@@ -84,26 +84,57 @@ export function firstZodIssueMessage(
 }
 
 /**
- * Parses a JSON request body against a shared Zod schema (strict by default).
- * The body is streamed under a hard byte cap and deadline and only parsed once
- * fully read, so oversized uploads are rejected with 413 before JSON.parse.
+ * Parses a required JSON body against a shared Zod schema (strict by default).
+ * Request bytes are streamed under a hard cap and deadline before JSON.parse.
  */
-export async function parseBody<S extends z.ZodTypeAny>(
+export function parseBody<S extends z.ZodTypeAny>(
   c: Context,
   schema: S,
   maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<ParseResult<z.infer<S>>> {
+  return parseJsonBody(c, schema, maxBytes, false);
+}
+
+/** Like parseBody, but an absent or zero-byte body is represented as undefined. */
+export function parseOptionalBody<S extends z.ZodTypeAny>(
+  c: Context,
+  schema: S,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<ParseResult<z.infer<S> | undefined>> {
+  return parseJsonBody(c, schema, maxBytes, true);
+}
+
+function parseJsonBody<S extends z.ZodTypeAny>(
+  c: Context,
+  schema: S,
+  maxBytes: number,
+  optional: false,
+): Promise<ParseResult<z.infer<S>>>;
+function parseJsonBody<S extends z.ZodTypeAny>(
+  c: Context,
+  schema: S,
+  maxBytes: number,
+  optional: true,
+): Promise<ParseResult<z.infer<S> | undefined>>;
+async function parseJsonBody<S extends z.ZodTypeAny>(
+  c: Context,
+  schema: S,
+  maxBytes: number,
+  optional: boolean,
+): Promise<ParseResult<z.infer<S> | undefined>> {
   const stream = c.req.raw.body;
   if (!stream) {
-    return {
-      ok: false,
-      response: httpError(
-        c,
-        400,
-        "INVALID_JSON",
-        "Request body must be valid JSON.",
-      ),
-    };
+    return optional
+      ? { ok: true, value: undefined }
+      : {
+          ok: false,
+          response: httpError(
+            c,
+            400,
+            "INVALID_JSON",
+            "Request body must be valid JSON.",
+          ),
+        };
   }
   let bytes: Uint8Array;
   try {
@@ -149,6 +180,7 @@ export async function parseBody<S extends z.ZodTypeAny>(
     }
     throw err;
   }
+  if (optional && bytes.byteLength === 0) return { ok: true, value: undefined };
   let raw: unknown;
   try {
     raw = JSON.parse(Buffer.from(bytes).toString("utf8")) as unknown;

@@ -920,6 +920,30 @@ describe.skipIf(!superUrl)(
         expect(viaOnboarding.status).toBe(201);
         expect(viaOnboarding.body["subject"]).toEqual({ kind, id });
       }
+      const noContentType = await app.request(
+        new Request("http://localhost/api/onboarding/learning-conversation", {
+          method: "POST",
+          headers: { origin: "http://localhost:3000" },
+          body: new TextEncoder().encode(
+            JSON.stringify({ subject: { kind: "domain", id: domainId } }),
+          ),
+        }),
+      );
+      expect(noContentType.status).toBe(201);
+      expect((await noContentType.json()).subject).toEqual({
+        kind: "domain",
+        id: domainId,
+      });
+      const malformedNoContentType = await app.request(
+        new Request("http://localhost/api/onboarding/learning-conversation", {
+          method: "POST",
+          headers: { origin: "http://localhost:3000" },
+          body: new Uint8Array([0x7b]),
+        }),
+      );
+      expect(malformedNoContentType.status).toBe(400);
+      expect((await malformedNoContentType.json()).error).toBe("INVALID_JSON");
+
       const extraField = await http(
         "POST",
         "/api/onboarding/learning-conversation",
