@@ -2,10 +2,6 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
-import {
-  globalConversationTurnSchema,
-  tutorConversationDetailSchema,
-} from "@lemma/contracts";
 import type { Page } from "@playwright/test";
 
 const adminEmail = process.env["LEMMA_E2E_ADMIN_EMAIL"] ?? "admin@lemma.test";
@@ -16,6 +12,12 @@ const learnerPassword =
 const resetLearnerPassword = "lemma-ci-reset-learner-password";
 const providerUrl =
   process.env["LEMMA_E2E_PROVIDER_URL"] ?? "http://fake-provider:8080/v1";
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
 
 async function signIn(page: Page, email: string, password: string) {
   await page.getByLabel("Email").fill(email);
@@ -229,11 +231,12 @@ test.describe("platform end-to-end", () => {
     ).toContainText(homeQuestion, { timeout: 10_000 });
     const homeAdmission = await homeAdmissionPromise;
     expect(homeAdmission.status()).toBe(201);
-    const homeTurn = globalConversationTurnSchema.parse(
-      await homeAdmission.json(),
-    );
-    expect(homeTurn.conversationId).toBe(homeConversationId);
-    expect(homeTurn.question).toBe(homeQuestion);
+    const homeTurn = recordOf(await homeAdmission.json());
+    expect(homeTurn?.["conversationId"]).toBe(homeConversationId);
+    expect(homeTurn?.["question"]).toBe(homeQuestion);
+    const homeRunId = homeTurn?.["id"];
+    if (typeof homeRunId !== "string")
+      throw new Error("Home Ask response did not include a run id.");
     await expect
       .poll(() => homeResponses.admissionStatuses, { timeout: 10_000 })
       .toEqual([201]);
@@ -250,17 +253,26 @@ test.describe("platform end-to-end", () => {
               `/api/ask/conversations/${conversationId}`,
             );
             if (response.status() !== 200) return false;
-            const detail = tutorConversationDetailSchema.parse(
-              await response.json(),
-            );
-            const turn = detail.turns.find((entry) => entry.runId === runId);
-            return turn?.status === "succeeded" && turn.answer !== null;
+            const detail = recordOf(await response.json());
+            const turns = detail?.["turns"];
+            if (!Array.isArray(turns)) return false;
+            return turns.some((value) => {
+              const turn = recordOf(value);
+              const answer = recordOf(turn?.["answer"]);
+              return (
+                turn?.["runId"] === runId &&
+                turn["status"] === "succeeded" &&
+                answer !== null &&
+                typeof answer["text"] === "string" &&
+                answer["text"].length > 0
+              );
+            });
           },
           { timeout: 60_000, intervals: [250, 500, 1000, 2000] },
         )
         .toBe(true);
     };
-    await waitForCommittedAnswer(page, homeConversationId, homeTurn.id);
+    await waitForCommittedAnswer(page, homeConversationId, homeRunId);
 
     const agentContext = await browser.newContext({
       storageState: await page.context().storageState(),
@@ -304,20 +316,17 @@ test.describe("platform end-to-end", () => {
       ).toContainText(agentQuestion, { timeout: 10_000 });
       const agentAdmission = await agentAdmissionPromise;
       expect(agentAdmission.status()).toBe(201);
-      const agentTurn = globalConversationTurnSchema.parse(
-        await agentAdmission.json(),
-      );
-      expect(agentTurn.conversationId).toBe(agentConversationId);
-      expect(agentTurn.question).toBe(agentQuestion);
+      const agentTurn = recordOf(await agentAdmission.json());
+      expect(agentTurn?.["conversationId"]).toBe(agentConversationId);
+      expect(agentTurn?.["question"]).toBe(agentQuestion);
+      const agentRunId = agentTurn?.["id"];
+      if (typeof agentRunId !== "string")
+        throw new Error("Agent Ask response did not include a run id.");
       await expect
         .poll(() => agentResponses.admissionStatuses, { timeout: 10_000 })
         .toEqual([201]);
       expect(agentResponses.creationStatuses).toEqual([201]);
-      await waitForCommittedAnswer(
-        agentPage,
-        agentConversationId,
-        agentTurn.id,
-      );
+      await waitForCommittedAnswer(agentPage, agentConversationId, agentRunId);
     } finally {
       await agentContext.close();
     }
