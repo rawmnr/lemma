@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "campaign": "P2.0-Q2 UX acceptance",
+  "owner": "WP-U",
+  "candidate": {
+    "branch": "p2/q2-ux",
+    "commit": "c5cce5aa0b1deb0de654ce5950ca226f754aebe3",
+    "imageId": "sha256:c5f56168a44eab59b57dc9286b3d9a6a9b6982da57a50a75b5dc7ddc5404e319",
+    "appUrl": "http://127.0.0.1:31402/",
+    "composeProject": "lemma-q2-ux"
+  },
+  "runtime": {
+    "os": "Windows 10 x64 (10.0.26300)",
+    "browser": "Chromium 159.0.0.0",
+    "profiles": {
+      "D": { "viewportCss": [1440, 1000], "dpr": 1 },
+      "B": { "viewportCss": [992, 1225], "dpr": 1 },
+      "K": { "viewportCss": [992, 510], "dpr": 1 },
+      "N": { "viewportCss": [320, 800], "dpr": 1 }
+    },
+    "databaseHostPortPublished": false
+  },
+  "titleContract": {
+    "decision": "Preserve #61 generated title after first successful answer, fail-soft Learning conversation fallback, and clickable typed Atlas subject badge; earlier F0 no-generated-title text is superseded.",
+    "fallbackObserved": true,
+    "generatedTitleObserved": false,
+    "remainingDecision": null,
+    "f0LeadingEdgeAlignment": "Remains in scope; not declared satisfied."
+  },
+  "issues": [
+    { "id": 64, "url": "https://github.com/rawmnr/lemma/issues/64", "scenario": "U-02/U-03", "status": "open", "finding": "First-send HTTP 400; same endpoint fingerprint also observed from Agent K." },
+    { "id": 65, "url": "https://github.com/rawmnr/lemma/issues/65", "scenario": "U-05", "status": "open", "finding": "Sign-in labels/input/button below F0 typography/target-size expectations across D/B/K/N." }
+  ],
+  "records": [
+    { "scenario": "U-01", "variant": "D", "profile": "D", "status": "PASS", "fixture": "synthetic learner A; admin denial", "artifacts": ["U-01-D-home.png", "U-01-D-atlas.png", "U-01-D-library.png", "U-01-D-agent.png", "U-01-D-settings.png", "U-01-D-memory.png", "U-01-D-diagnostics.png", "U-01-D-history.png", "U-01-D-run-detail.png", "U-01-D-admin-as-learner.png", "U-01-D-admin.png"], "observation": "Primary/secondary routes and safe missing-run/Admin-denial states observed." },
+    { "scenario": "U-01", "variant": "B", "profile": "B", "status": "PASS", "fixture": "synthetic learner A; admin denial", "artifacts": ["U-01-B-home.png", "U-01-B-atlas.png", "U-01-B-library.png", "U-01-B-agent.png", "U-01-B-settings.png", "U-01-B-memory.png", "U-01-B-diagnostics.png", "U-01-B-history.png", "U-01-B-run-detail.png", "U-01-B-admin-as-learner.png"], "observation": "Direct route/reload and learner-denied Admin state observed." },
+    { "scenario": "U-02", "variant": "D-first-send", "profile": "D", "status": "FAIL", "fixture": "synthetic learner A; empty Home", "artifacts": ["U-02-D-empty-home.png", "U-02-D-first-send-unconfirmed.png"], "issue": 64, "observation": "POST /api/onboarding/learning-conversation HTTP 400; no /api/ask; UI reported unconfirmed creation." },
+    { "scenario": "U-02", "variant": "B-returning", "profile": "B", "status": "PARTIAL", "fixture": "controlled typed Atlas subject conversation", "artifacts": ["U-02-B-empty-home.png", "U-02-B-returning-conversation.png"], "observation": "Returning item visible after actual Atlas Learn flow; D first-send failure remains open." },
+    { "scenario": "U-03", "variant": "D-empty-agent", "profile": "D", "status": "PARTIAL", "fixture": "synthetic learner A", "artifacts": ["U-03-D-new-agent.png", "U-03-D-history-open.png", "U-03-D-history-closed-multiline.png"], "observation": "New Agent/history layout observed; no successful answer or long transcript." },
+    { "scenario": "U-03", "variant": "B-subject-and-failed-turn", "profile": "B", "status": "PARTIAL", "fixture": "synthetic learner B; supported Atlas graph seed", "artifacts": ["U-03-B-subject-conversation-fallback.png", "U-03-B-subject-draft-fallback.png", "U-03-B-subject-badge-navigate.png", "U-03-B-subject-send-failure.png"], "observation": "Atlas Learn returned 201; fallback and clickable Domain badge observed. Ask returned 201 then UI showed Failed · ROUTE_NOT_CONFIGURED; no answer or generated title." },
+    { "scenario": "U-03", "variant": "K-keyboard-first-send", "profile": "K", "status": "FAIL", "fixture": "synthetic learner A", "artifacts": ["U-03-K-new-agent.png", "U-03-K-history-open.png", "U-03-K-history-closed-multiline.png", "U-03-K-first-send-unconfirmed.png"], "issue": 64, "observation": "Send focused visibly at 48 px and in viewport; Enter reproduced the HTTP 400/no-Ask first-send failure." },
+    { "scenario": "U-04", "variant": "B-seeded-graph", "profile": "B", "status": "PASS", "fixture": "supported API seed: domain/concept/four skills; one unknown, three declared corrections", "artifacts": ["U-04-B-atlas-seeded-index.png", "U-04-B-domain-seeded.png", "U-04-B-concept-seeded.png", "U-04-B-skill-unknown.png", "U-04-B-skill-acquired-declared.png", "U-04-B-skill-not-acquired-declared.png", "U-04-B-skill-partial-declared.png", "U-04-B-atlas-empty.png", "U-04-B-atlas-search-no-result.png", "U-04-B-atlas-invalid-detail.png"], "observation": "Hierarchy, depth, declared state/provenance, unknown and safe empty/invalid states observed; no independent evidence claim." },
+    { "scenario": "U-05", "variant": "D-sign-in", "profile": "D", "status": "FAIL", "fixture": "sign-in", "artifacts": ["U-05-D-signin.png"], "issue": 65, "observation": "13 px labels/input text; 400×38 px input and 400×42 px button." },
+    { "scenario": "U-05", "variant": "B-sign-in", "profile": "B", "status": "FAIL", "fixture": "sign-in", "artifacts": ["U-05-B-signin.png"], "issue": 65, "observation": "13 px labels/input text; 400×38 px input and 400×42 px button." },
+    { "scenario": "U-05", "variant": "K-sign-in", "profile": "K", "status": "FAIL", "fixture": "sign-in", "artifacts": ["U-05-K-signin.png"], "issue": 65, "observation": "13 px labels/input text; 400×38 px input and 400×42 px button; page scroll height 625 px." },
+    { "scenario": "U-05", "variant": "N-sign-in", "profile": "N", "status": "FAIL", "fixture": "sign-in", "artifacts": ["U-05-N-signin.png", "U-05-N-focus-first.png"], "issue": 65, "observation": "13 px labels; 288×38 px inputs and 288×42 px button; no horizontal overflow." },
+    { "scenario": "U-06", "variant": "D-library-empty", "profile": "D", "status": "BLOCKED", "fixture": "empty library", "artifacts": ["U-06-D-library-empty.png"], "observation": "Distinct Published lessons/downloads/drafts empty states and Generate lesson action; no published lesson for reader/generation checks." },
+    { "scenario": "U-06", "variant": "B-library-empty", "profile": "B", "status": "BLOCKED", "fixture": "empty library", "artifacts": ["U-06-B-library-empty.png"], "observation": "Same empty-state coverage; content-dependent checks blocked." },
+    { "scenario": "U-07", "variant": "B-onboarding-memory", "profile": "B", "status": "PASS", "fixture": "synthetic learner B", "artifacts": ["U-07-B-onboarding-completed.png", "U-07-B-memory-user-empty.png", "U-07-B-memory-soul-empty.png", "U-07-B-memory-user-saved.png", "U-07-B-memory-soul-saved.png"], "observation": "Resume/complete plus USER.md/SOUL.md save and revision 1 observed." },
+{ "scenario": "U-07", "variant": "N-onboarding-start", "profile": "N", "status": "PASS", "fixture": "synthetic learner B", "artifacts": ["U-07-N-onboarding-start.png"], "observation": "Visible onboarding start/resume action observed at N viewport." },
+    { "scenario": "U-07", "variant": "A-onboarding-skip", "profile": "D", "status": "PASS", "fixture": "synthetic learner A", "artifacts": ["U-07-A-onboarding-skipped.png"], "observation": "Visible Skip onboarding action succeeded." },
+    { "scenario": "U-08", "variant": "D-answer-format", "profile": "D", "status": "BLOCKED", "fixture": "no published lesson/successful answer", "artifacts": [], "observation": "Formatting/math/malformed TeX/scientific notation not observed." },
+    { "scenario": "U-08", "variant": "B-answer-format", "profile": "B", "status": "BLOCKED", "fixture": "no published lesson/successful answer", "artifacts": [], "observation": "Formatting/math/malformed TeX/scientific notation not observed." },
+    { "scenario": "U-09", "variant": "D-cold-offline", "profile": "D", "status": "PARTIAL", "fixture": "cold service-worker shell; no downloaded lesson", "artifacts": ["U-09-D-cold-offline-shell.png"], "observation": "Offline shell and marker observed; lesson cache/update/position blocked." },
+    { "scenario": "U-10", "variant": "N-composer", "profile": "N", "status": "PARTIAL", "fixture": "long Japanese/French/physics composer text", "artifacts": ["U-10-N-japanese-french-composer.png"], "observation": "Textarea internal scrolling observed; no reader/answer rendering." },
+    { "scenario": "U-10", "variant": "D-composer", "profile": "D", "status": "PARTIAL", "fixture": "long Japanese/French/physics composer text", "artifacts": ["U-10-D-japanese-french-composer.png"], "observation": "No horizontal page overflow; no reader/answer rendering." },
+    { "scenario": "U-10", "variant": "B-composer", "profile": "B", "status": "PARTIAL", "fixture": "long Japanese/French/physics composer text", "artifacts": ["U-10-B-japanese-french-composer.png"], "observation": "No horizontal page overflow; no reader/answer rendering." }
+  ],
+  "setupLimitations": [
+    "The fake provider test did not measure endpoint connectivity: Admin reported that an enabled model must be added before testing. No model or route was configured; temporary endpoint was stopped.",
+    "An isolated provider record remains enabled without a model and cannot serve conversation turns. An attempt to disable it returned Authentication required.",
+    "No published lesson or download existed, so U-06 reader and U-08 formatting remain blocked."
+  ],
+  "report": "ux-report.md",
+  "evidence": "ux-evidence.md"
+}
