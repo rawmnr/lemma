@@ -167,12 +167,12 @@ button {
   cursor: pointer;
 }
 .login label {
-  font-size: 16px;
+  font-size: 1rem;
 }
 .login input,
 .login button {
   min-height: 48px;
-  font-size: 16px;
+  font-size: 1rem;
 }
 
 button:hover:not(:disabled) {

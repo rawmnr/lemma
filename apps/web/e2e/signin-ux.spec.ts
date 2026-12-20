@@ -7,6 +7,7 @@ const profiles = [
   { name: "B", width: 992, height: 1225 },
   { name: "K", width: 992, height: 510 },
   { name: "N", width: 320, height: 800 },
+  { name: "D-large-root", width: 1440, height: 1000, rootFontSize: 20 },
 ] as const;
 
 for (const profile of profiles) {
@@ -18,6 +19,17 @@ for (const profile of profiles) {
       height: profile.height,
     });
     await page.goto("/");
+    if (profile.rootFontSize) {
+      await page.addStyleTag({
+        content: `:root { font-size: ${profile.rootFontSize}px !important; }`,
+      });
+      expect(
+        await page.evaluate(
+          () => getComputedStyle(document.documentElement).fontSize,
+        ),
+      ).toBe(`${profile.rootFontSize}px`);
+    }
+    const expectedFontSize = `${profile.rootFontSize ?? 16}px`;
     const email = page.getByLabel("Email");
     const password = page.getByLabel("Password");
     const submit = page.getByRole("button", { name: "Sign in" });
@@ -43,12 +55,12 @@ for (const profile of profiles) {
     ]) {
       expect(
         await label.evaluate((element) => getComputedStyle(element).fontSize),
-      ).toBe("16px");
+      ).toBe(expectedFontSize);
     }
     for (const control of [email, password, submit]) {
       expect(
         await control.evaluate((element) => getComputedStyle(element).fontSize),
-      ).toBe("16px");
+      ).toBe(expectedFontSize);
       const box = await control.boundingBox();
       expect(box, `${profile.name}: sign-in control has a box`).not.toBeNull();
       expect(
