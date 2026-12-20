@@ -1,3 +1,4 @@
+import type { BrowserContextOptions } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -72,6 +73,7 @@ async function restartAppAndWorker(page: Page) {
 test.describe("platform end-to-end", () => {
   let learnerA: string;
   let learnerB: string;
+  let adminStorage: BrowserContextOptions["storageState"];
   let runId = "";
   let documentUrl = "";
 
@@ -171,7 +173,7 @@ test.describe("platform end-to-end", () => {
         marginRouteRow.getByText(`currently ${modelName}`),
       ).toBeVisible();
 
-      await page.getByRole("button", { name: "Sign out" }).click();
+      adminStorage = await page.context().storageState();
     } finally {
       await page.close();
     }
@@ -338,6 +340,103 @@ test.describe("platform end-to-end", () => {
     await expect(
       page.getByText("Nothing here yet — start your first diagnostic above."),
     ).toBeVisible();
+  });
+
+  test("account disable revokes access and reset does not re-enable it", async ({
+    browser,
+    page,
+  }) => {
+    await page.goto("/");
+    await signIn(page, learnerB, resetLearnerPassword);
+    await openHash(page, "/history");
+    await expect(
+      page.getByText("Nothing here yet — start your first diagnostic above."),
+    ).toBeVisible();
+
+    const passwordAfterDisable = "lemma-ci-disabled-reset-password";
+    await test.step("disable revokes the existing learner session", async () => {
+      const admin = await browser.newPage({
+        storageState: adminStorage,
+        trace: "off",
+      });
+      try {
+        await admin.goto("/");
+        await openAdmin(admin);
+        const account = admin.getByRole("row").filter({ hasText: learnerB });
+        await expect(
+          account.getByText("Active", { exact: true }),
+        ).toBeVisible();
+        const [disabled] = await Promise.all([
+          admin.waitForResponse(
+            (response) =>
+              response.request().method() === "POST" &&
+              /^\/api\/admin\/users\/[^/]+\/disable$/.test(
+                new URL(response.url()).pathname,
+              ),
+          ),
+          account.getByRole("button", { name: "Disable", exact: true }).click(),
+        ]);
+        expect(disabled.status()).toBe(200);
+        await expect(
+          account.getByText("Disabled", { exact: true }),
+        ).toBeVisible();
+        expect((await page.request.get("/api/me")).status()).toBe(401);
+        await page.reload();
+        await expect(
+          page.getByRole("button", { name: "Sign in" }),
+        ).toBeVisible();
+
+        await account.getByRole("button", { name: "Reset password" }).click();
+        await admin
+          .getByPlaceholder("Your administrator password")
+          .fill(adminPassword);
+        await admin.getByPlaceholder("New password").fill(passwordAfterDisable);
+        const [reset] = await Promise.all([
+          admin.waitForResponse(
+            (response) =>
+              response.request().method() === "POST" &&
+              /^\/api\/admin\/users\/[^/]+\/reset-password$/.test(
+                new URL(response.url()).pathname,
+              ),
+          ),
+          admin.getByRole("button", { name: "Save", exact: true }).click(),
+        ]);
+        expect(reset.status()).toBe(200);
+        await expect(admin.getByPlaceholder("New password")).toHaveCount(0);
+        await expect(
+          account.getByText("Disabled", { exact: true }),
+        ).toBeVisible();
+        await admin.getByRole("button", { name: "Sign out" }).click();
+      } finally {
+        await admin.close();
+      }
+    });
+
+    await test.step("neither credential can sign in after reset", async () => {
+      for (const password of [resetLearnerPassword, passwordAfterDisable]) {
+        const fresh = await browser.newPage({ trace: "off" });
+        try {
+          await fresh.goto("/");
+          await fresh.getByLabel("Email").fill(learnerB);
+          await fresh.getByLabel("Password").fill(password);
+          const [denial] = await Promise.all([
+            fresh.waitForResponse(
+              (response) =>
+                response.request().method() === "POST" &&
+                new URL(response.url()).pathname === "/api/auth/sign-in/email",
+            ),
+            fresh.getByRole("button", { name: "Sign in" }).click(),
+          ]);
+          expect([401, 403]).toContain(denial.status());
+          await expect(
+            fresh.getByRole("button", { name: "Sign in" }),
+          ).toBeVisible();
+          expect((await fresh.request.get("/api/me")).status()).toBe(401);
+        } finally {
+          await fresh.close();
+        }
+      }
+    });
   });
 });
 
