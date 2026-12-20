@@ -4,9 +4,8 @@ import {
   onboardingStateSchema,
   startLearningConversationRequestSchema,
   tutorConversationSchema,
-  type ConversationSubject,
 } from "@lemma/contracts";
-import { parseBody } from "../http/errors.js";
+import { parseOptionalBody } from "../http/errors.js";
 import type { AppContext } from "../app.js";
 import type { AppEnv, SessionUser } from "../http/env.js";
 import { makeRequireUser } from "../http/middleware.js";
@@ -87,12 +86,12 @@ export function onboardingApi(ctx: AppContext): Hono<AppEnv> {
   app.post("/learning-conversation", async (c) => {
     // P2.0-F: the subject body is optional; a body-less start (the pre-F
     // Home/Agent first send) keeps working unchanged.
-    let subject: ConversationSubject | undefined;
-    if (c.req.raw.body) {
-      const body = await parseBody(c, startLearningConversationRequestSchema);
-      if (!body.ok) return body.response;
-      subject = body.value.subject;
-    }
+    const body = await parseOptionalBody(
+      c,
+      startLearningConversationRequestSchema,
+    );
+    if (!body.ok) return body.response;
+    const subject = body.value?.subject;
     const user = c.get("user");
     return c.json(
       tutorConversationSchema.parse(

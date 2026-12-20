@@ -14,6 +14,12 @@ const resetLearnerPassword = "lemma-ci-reset-learner-password";
 const providerUrl =
   process.env["LEMMA_E2E_PROVIDER_URL"] ?? "http://fake-provider:8080/v1";
 
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 async function signIn(page: Page, email: string, password: string) {
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(password);
@@ -75,7 +81,6 @@ test.describe("platform end-to-end", () => {
   let learnerB: string;
   let adminStorage: BrowserContextOptions["storageState"];
   let runId = "";
-  let documentUrl = "";
 
   test.beforeAll(async ({ browser }) => {
     const runSuffix = randomUUID().slice(0, 8);
@@ -177,6 +182,218 @@ test.describe("platform end-to-end", () => {
     } finally {
       await page.close();
     }
+  });
+
+  test("Home and Agent admit exactly one first turn after bodyless creation", async ({
+    browser,
+    page,
+  }) => {
+    const creationPath = "/api/onboarding/learning-conversation";
+    const observeResponses = (target: Page) => {
+      const creationStatuses: number[] = [];
+      const admissionStatuses: number[] = [];
+      target.on("response", (response) => {
+        const pathname = new URL(response.url()).pathname;
+        if (pathname === creationPath) creationStatuses.push(response.status());
+        if (pathname === "/api/ask") admissionStatuses.push(response.status());
+      });
+      return { creationStatuses, admissionStatuses };
+    };
+
+    const homeResponses = observeResponses(page);
+    await page.goto("/", { timeout: 10_000 });
+    await signIn(page, learnerA, learnerPassword);
+    const homeQuestion =
+      "Explain one learning domain and one assessable skill.";
+    const homeCreationPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === creationPath,
+      { timeout: 10_000 },
+    );
+    const homeAdmissionPromise = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/api/ask",
+      { timeout: 10_000 },
+    );
+    await page.getByLabel("Your message").fill(homeQuestion, {
+      timeout: 10_000,
+    });
+    await page.getByRole("button", { name: "Send" }).click({ timeout: 10_000 });
+    const homeCreation = await homeCreationPromise;
+    expect(homeCreation.status()).toBe(201);
+    expect(homeCreation.request().postData() ?? "").toBe("");
+    const { id: homeConversationId } = (await homeCreation.json()) as {
+      id: string;
+    };
+    await expect(
+      page.getByTestId("conversation-turns").getByTestId("turn-question"),
+    ).toContainText(homeQuestion, { timeout: 10_000 });
+    const homeAdmission = await homeAdmissionPromise;
+    expect(homeAdmission.status()).toBe(201);
+    const homeTurn = recordOf(await homeAdmission.json());
+    expect(homeTurn?.["conversationId"]).toBe(homeConversationId);
+    expect(homeTurn?.["question"]).toBe(homeQuestion);
+    const homeRunId = homeTurn?.["id"];
+    if (typeof homeRunId !== "string")
+      throw new Error("Home Ask response did not include a run id.");
+    await expect
+      .poll(() => homeResponses.admissionStatuses, { timeout: 10_000 })
+      .toEqual([201]);
+    expect(homeResponses.creationStatuses).toEqual([201]);
+    const waitForCommittedAnswer = async (
+      target: Page,
+      conversationId: string,
+      runId: string,
+    ) => {
+      await expect
+        .poll(
+          async () => {
+            const response = await target.request.get(
+              `/api/ask/conversations/${conversationId}`,
+            );
+            if (response.status() !== 200) return false;
+            const detail = recordOf(await response.json());
+            const turns = detail?.["turns"];
+            if (!Array.isArray(turns)) return false;
+            return turns.some((value) => {
+              const turn = recordOf(value);
+              const answer = recordOf(turn?.["answer"]);
+              return (
+                turn?.["runId"] === runId &&
+                turn["status"] === "succeeded" &&
+                answer !== null &&
+                typeof answer["text"] === "string" &&
+                answer["text"].length > 0
+              );
+            });
+          },
+          { timeout: 60_000, intervals: [250, 500, 1000, 2000] },
+        )
+        .toBe(true);
+    };
+    await waitForCommittedAnswer(page, homeConversationId, homeRunId);
+
+    const agentContext = await browser.newContext({
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const agentPage = await agentContext.newPage();
+      await agentPage.setViewportSize({ width: 992, height: 510 });
+      const agentResponses = observeResponses(agentPage);
+      await agentPage.goto("/#/agent", { timeout: 10_000 });
+      await expect(agentPage).toHaveURL(/#\/agent$/, { timeout: 10_000 });
+      const composer = agentPage.getByLabel("Your message");
+      const agentQuestion = "Describe another assessable skill.";
+      await composer.fill(agentQuestion, { timeout: 10_000 });
+      await composer.focus();
+      await agentPage.keyboard.press("Tab");
+      const sendButton = agentPage.getByRole("button", { name: "Send" });
+      await expect(sendButton).toBeFocused({ timeout: 10_000 });
+      const agentCreationPromise = agentPage.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === creationPath,
+        { timeout: 10_000 },
+      );
+      const agentAdmissionPromise = agentPage.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          new URL(response.url()).pathname === "/api/ask",
+        { timeout: 10_000 },
+      );
+      await agentPage.keyboard.press("Enter");
+      const agentCreation = await agentCreationPromise;
+      expect(agentCreation.status()).toBe(201);
+      expect(agentCreation.request().postData() ?? "").toBe("");
+      const { id: agentConversationId } = (await agentCreation.json()) as {
+        id: string;
+      };
+      await expect(
+        agentPage
+          .getByTestId("conversation-turns")
+          .getByTestId("turn-question"),
+      ).toContainText(agentQuestion, { timeout: 10_000 });
+      const agentAdmission = await agentAdmissionPromise;
+      expect(agentAdmission.status()).toBe(201);
+      const agentTurn = recordOf(await agentAdmission.json());
+      expect(agentTurn?.["conversationId"]).toBe(agentConversationId);
+      expect(agentTurn?.["question"]).toBe(agentQuestion);
+      const agentRunId = agentTurn?.["id"];
+      if (typeof agentRunId !== "string")
+        throw new Error("Agent Ask response did not include a run id.");
+      await expect
+        .poll(() => agentResponses.admissionStatuses, { timeout: 10_000 })
+        .toEqual([201]);
+      expect(agentResponses.creationStatuses).toEqual([201]);
+      await waitForCommittedAnswer(agentPage, agentConversationId, agentRunId);
+    } finally {
+      await agentContext.close();
+    }
+  });
+
+  test("Atlas subject creation preserves the typed subject on the real server", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await signIn(page, learnerA, learnerPassword);
+    const seeded = await page.request.post("/api/graph/domains", {
+      headers: { origin: new URL(page.url()).origin },
+      data: { name: `HTTP contract ${randomUUID()}` },
+    });
+    expect(seeded.status()).toBe(200);
+    const { domain } = (await seeded.json()) as {
+      domain: { id: string; name: string };
+    };
+
+    const creations: { body: unknown; status: number }[] = [];
+    const askRequests: string[] = [];
+    page.on("response", (response) => {
+      const request = response.request();
+      if (
+        request.method() === "POST" &&
+        new URL(response.url()).pathname ===
+          "/api/onboarding/learning-conversation"
+      )
+        creations.push({
+          body: request.postDataJSON(),
+          status: response.status(),
+        });
+    });
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/ask"
+      )
+        askRequests.push(request.postData() ?? "");
+    });
+
+    await page.goto(`/#/atlas/domains/${domain.id}`);
+    await page.getByRole("button", { name: "Explore", exact: true }).click();
+    await expect(page).toHaveURL(/#\/agent\/[0-9a-f-]{36}$/i);
+    await expect(page.getByLabel("Your message")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByLabel("Your message")).toHaveValue(
+      /Explore.*HTTP contract/,
+      { timeout: 10_000 },
+    );
+    await expect.poll(() => creations, { timeout: 10_000 }).toHaveLength(1);
+    expect(askRequests).toEqual([]);
+    expect(creations[0]).toMatchObject({
+      body: { subject: { kind: "domain", id: domain.id } },
+      status: 201,
+    });
+    const conversationId = new URL(page.url()).hash.split("/").at(-1);
+    const detail = await page.request.get(
+      `/api/ask/conversations/${conversationId}`,
+    );
+    expect(detail.status()).toBe(200);
+    expect((await detail.json()).conversation.subject).toEqual({
+      kind: "domain",
+      id: domain.id,
+    });
   });
 
   test("a learner runs a private diagnostic and recovers it after a restart", async ({
@@ -308,11 +525,20 @@ test.describe("platform end-to-end", () => {
       resumedPanel.getByTestId(/ask-conversation-(open|item)/).first(),
     ).toBeVisible();
     // The panel auto-opens the active conversation after reload, but not
-    // always — retry whichever representation is present.
+    // always. The auto-open lands asynchronously and flips the list button's
+    // testid between item and open, so click the stable button element and
+    // require the open representation to settle instead of assuming a fixed
+    // one at check time.
     await expect(async () => {
       if ((await resumedPanel.getByTestId("ask-conversation-open").count()) > 0)
         return;
-      await resumedPanel.getByTestId("ask-conversation-item").first().click();
+      await resumedPanel
+        .locator(".ask-conversations .ask-history-item")
+        .first()
+        .click();
+      expect(
+        await resumedPanel.getByTestId("ask-conversation-open").count(),
+      ).toBe(1);
     }).toPass();
     await expect(resumedPanel.getByTestId("ask-turn")).toHaveCount(2);
     await expect(
@@ -323,13 +549,37 @@ test.describe("platform end-to-end", () => {
     ).toContainText("Margin tutor answer");
     await resumedPanel.getByRole("button", { name: "Close" }).click();
     await expect(page.getByTestId("ask-panel")).toHaveCount(0);
-    documentUrl = page.url();
     await page.getByRole("button", { name: "Sign out" }).click();
   });
 
   test("a second learner cannot see the first learner's data", async ({
+    browser,
     page,
   }) => {
+    // Resolve learner A's private document here instead of depending on the
+    // preceding test assigning a shared URL at its end, so an earlier failure
+    // cannot cascade into this isolation check. Opening the lesson as its
+    // owner also proves the URL below points at an existing private document.
+    let documentUrl: string;
+    const ownerContext = await browser.newContext();
+    try {
+      const ownerPage = await ownerContext.newPage();
+      await ownerPage.goto("/");
+      await signIn(ownerPage, learnerA, learnerPassword);
+      await ownerPage.getByRole("link", { name: "Library" }).click();
+      const lessonLink = ownerPage.getByRole("link", {
+        name: /Energy conservation/,
+      });
+      await expect(lessonLink).toBeVisible();
+      await lessonLink.click();
+      await expect(
+        ownerPage.getByRole("heading", { name: "Energy conservation" }),
+      ).toBeVisible();
+      documentUrl = ownerPage.url();
+    } finally {
+      await ownerContext.close();
+    }
+
     await page.goto("/");
     await signIn(page, learnerB, resetLearnerPassword);
     await page.goto(documentUrl);
