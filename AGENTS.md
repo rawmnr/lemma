@@ -37,7 +37,7 @@ A roadmap item alone is not authorization.
 
 ## Local toolchain
 
-CI pins Node 24.23.0 and pnpm 12.26.0; check `package.json` and `.github/workflows/platform.yml` for current versions and scripts. In this Windows workspace, the shell tool runs Bash: use POSIX syntax there, and invoke PowerShell explicitly for PowerShell syntax. Check `node --version` and `corepack pnpm --version` before long runs. If the Windows `corepack` shim fails under Bash, invoke the pinned Node and pnpm executables from PowerShell.
+CI pins Node 24.23.0 and pnpm 12.26.0; check `package.json` and `.github/workflows/platform.yml` for current versions and scripts. In this Windows workspace, the shell tool runs Bash: use POSIX syntax there, and invoke PowerShell explicitly for PowerShell syntax. Check `node --version` and `corepack pnpm --version` before long runs. If the Windows `corepack` shim fails under Bash, use the pinned native pnpm executable for direct workspace commands (for example, build contracts and run `pnpm -r typecheck`) or invoke the pinned Node and pnpm executables from PowerShell. For DB-backed integration files, use `pnpm --filter @lemma/server test -- <file> --maxWorkers=1` so the default+JSON reporters and DB-skip guard remain active; do not use direct `vitest --reporter=dot` for recovery suites.
 
 ## Agent skills
 
@@ -59,4 +59,4 @@ Every new durable `run_type` must be qualified against the six adversarial famil
 
 ### Pre-commit hook
 
-Install once per clone with `git config core.hooksPath scripts/hooks`. The hook runs EOL, prettier, eslint, and affected unit tests (only test files corresponding to staged source files) on staged files. Full typecheck and full test suite stay in CI.
+Install once per clone with `git config core.hooksPath scripts/hooks`. The hook runs EOL, prettier, eslint, and affected unit tests on staged files. Test files correspond to staged TS/TSX source files; staged `skills/**/SKILL.md` files also trigger the instruction-contract suite. Full typecheck and full test suite stay in CI.

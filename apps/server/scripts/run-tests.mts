@@ -7,14 +7,26 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { guardVerdict } from "../src/testing/db-skip-guard.js";
 
 const require = createRequire(import.meta.url);
 const serverRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-const vitestMjs = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-const outFile = join(serverRoot, "node_modules", ".cache", "vitest-results.json");
+const vitestMjs = join(
+  dirname(require.resolve("vitest/package.json")),
+  "vitest.mjs",
+);
+const outFile = join(
+  serverRoot,
+  "node_modules",
+  ".cache",
+  "vitest-results.json",
+);
+
+// pnpm preserves the option separator when forwarding script arguments.
+const forwardedArgs = process.argv.slice(2);
+if (forwardedArgs[0] === "--") forwardedArgs.shift();
 
 const args = [
   vitestMjs,
@@ -22,7 +34,7 @@ const args = [
   "--reporter=default",
   "--reporter=json",
   `--outputFile=${outFile}`,
-  ...process.argv.slice(2),
+  ...forwardedArgs,
 ];
 
 const res = spawnSync(process.execPath, args, {
@@ -31,6 +43,7 @@ const res = spawnSync(process.execPath, args, {
   env: process.env,
 });
 
+const exitCode = res.status ?? (res.error ? 1 : 0);
 let skipped = 0;
 try {
   const report = JSON.parse(readFileSync(outFile, "utf8"));
@@ -39,19 +52,28 @@ try {
     (report.testResults ?? []).reduce(
       (n: number, f: { assertionResults?: { status?: string }[] }) =>
         n +
-        (f.assertionResults ?? []).filter((a) => a.status === "skipped")
-          .length,
+        (f.assertionResults ?? []).filter((a) => a.status === "skipped").length,
       0,
     );
 } catch {
   // No JSON output (vitest itself failed): its exit code already decides.
-} finally {
+}
+
+const verdict = guardVerdict(
+  skipped,
+  Boolean(process.env["TEST_DATABASE_URL"]),
+);
+const failed = exitCode !== 0 || verdict.fail;
+if (failed) {
+  if (existsSync(outFile)) {
+    console.error(`\nVitest JSON report retained at ${outFile}\n`);
+  }
+} else {
   rmSync(outFile, { force: true });
 }
 
-const verdict = guardVerdict(skipped, Boolean(process.env["TEST_DATABASE_URL"]));
 if (verdict.fail) {
   console.error(`\n${verdict.message}\n`);
   process.exit(1);
 }
-process.exit(res.status ?? (res.error ? 1 : 0));
+process.exit(exitCode);

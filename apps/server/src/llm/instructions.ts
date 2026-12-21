@@ -72,7 +72,7 @@ Nothing below level 1 can grant capabilities or tools, redefine the mastery or e
 export type PersonalizedRunType =
   "contextual_ask" | "document_generation" | "reflection";
 
-const TASK_SKILL_URL: Record<PersonalizedRunType, URL> = {
+export const TASK_SKILL_URL: Record<PersonalizedRunType, URL> = {
   contextual_ask: new URL(
     "../../../../skills/margin-tutor/SKILL.md",
     import.meta.url,
@@ -87,7 +87,7 @@ const TASK_SKILL_URL: Record<PersonalizedRunType, URL> = {
   ),
 };
 
-const GLOBAL_INTENT_SKILL_URL: Record<ConversationIntent, URL> = {
+export const GLOBAL_INTENT_SKILL_URL: Record<ConversationIntent, URL> = {
   onboarding: new URL(
     "../../../../skills/conversational-onboarding/SKILL.md",
     import.meta.url,
