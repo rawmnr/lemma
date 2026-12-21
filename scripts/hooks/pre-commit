@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Zero-dependency pre-commit hook. Install once per clone:
 #   git config core.hooksPath scripts/hooks
-# Runs the fast mechanical checks (EOL, prettier, eslint) on staged files only.
-# Typecheck and tests stay in CI — they are too slow for a commit hook.
+# Runs the fast mechanical checks (EOL, prettier, eslint) on staged files only,
+# plus affected unit tests (only test files corresponding to staged source files).
+# Full typecheck and full test suite stay in CI.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -46,6 +47,69 @@ if [ -n "$ts_files" ]; then
     echo "ERROR: eslint failed on staged files:" >&2
     pnpm exec eslint $ts_files 2>&1 | sed 's/^/  /' >&2 || true
     fail=1
+  fi
+fi
+
+# 4. Affected unit tests: run test files corresponding to staged source files.
+# Map each staged source file to its test file(s) and run only those.
+# Pattern: Foo.tsx -> Foo.test.tsx, Foo.test.ts, or __tests__/Foo.test.tsx
+affected_tests=""
+while IFS= read -r f; do
+  # Skip test files themselves (they are the tests, not the source)
+  case "$f" in
+    *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx) continue ;;
+  esac
+  # Only handle TS/TSX source files
+  case "$f" in
+    *.ts|*.tsx) ;;
+    *) continue ;;
+  esac
+  # Derive base name without extension
+  base="${f%.*}"
+  dir="$(dirname "$f")"
+  name="$(basename "$base")"
+  # Candidate test file paths
+  for candidate in \
+    "$dir/$name.test.tsx" \
+    "$dir/$name.test.ts" \
+    "$dir/__tests__/$name.test.tsx" \
+    "$dir/__tests__/$name.test.ts"; do
+    if [ -f "$candidate" ]; then
+      affected_tests="$affected_tests $candidate"
+    fi
+  done
+done <<< "$staged"
+
+# Deduplicate and run affected tests
+affected_tests=$(printf '%s\n' $affected_tests | sort -u)
+if [ -n "$affected_tests" ]; then
+  echo "Running affected unit tests..." >&2
+  # Run vitest on the affected test files
+  # Determine which workspace each test belongs to
+  web_tests=$(printf '%s\n' $affected_tests | grep '^apps/web/' || true)
+  server_tests=$(printf '%s\n' $affected_tests | grep '^apps/server/' || true)
+  contracts_tests=$(printf '%s\n' $affected_tests | grep '^packages/contracts/' || true)
+
+  if [ -n "$web_tests" ]; then
+    if ! (cd apps/web && pnpm exec vitest run $web_tests) >/dev/null 2>&1; then
+      echo "ERROR: affected unit tests failed (web):" >&2
+      (cd apps/web && pnpm exec vitest run $web_tests) 2>&1 | tail -20 | sed 's/^/  /' >&2 || true
+      fail=1
+    fi
+  fi
+  if [ -n "$server_tests" ]; then
+    if ! (cd apps/server && pnpm exec vitest run $server_tests) >/dev/null 2>&1; then
+      echo "ERROR: affected unit tests failed (server):" >&2
+      (cd apps/server && pnpm exec vitest run $server_tests) 2>&1 | tail -20 | sed 's/^/  /' >&2 || true
+      fail=1
+    fi
+  fi
+  if [ -n "$contracts_tests" ]; then
+    if ! (cd packages/contracts && pnpm exec vitest run $contracts_tests) >/dev/null 2>&1; then
+      echo "ERROR: affected unit tests failed (contracts):" >&2
+      (cd packages/contracts && pnpm exec vitest run $contracts_tests) 2>&1 | tail -20 | sed 's/^/  /' >&2 || true
+      fail=1
+    fi
   fi
 fi
 
