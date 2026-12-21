@@ -134,21 +134,142 @@ function MathExpression({
 }
 
 /**
- * Inline token precedence (#74 R2): code spans > inline math > emphasis >
- * scientific notation. A single-pass tokenizer scans left to right; at each
- * position it tries code, then math, then emphasis. Code and math content are
- * literal (never re-processed); emphasis content is recursively tokenized so
- * code and math can nest inside bold/italic runs.
+ * Inline math `$…$`: one line, escaped `\$` never opens or closes, content has
+ * no leading or trailing space, and the closing `$` neither starts a `$$` pair
+ * nor precedes a digit (so "$5 and $10" stays literal). Single capture group:
+ * split() emits the math content at odd indexes.
  */
-type InlineToken =
+const INLINE_MATH_RE = /(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/g;
+/**
+ * Emphasis (#53): `**bold**` then `*italic*`, rendered as React elements, never
+ * as raw HTML. Bold's longer marker is tried first. Italic content must be
+ * non-empty and not whitespace-padded, so "5 * 3 * 2" stays literal instead of
+ * formatting multiplication.
+ */
+const EMPHASIS_RE = /(\*\*[^*]+\*\*|\*[^*\s](?:[^*]*[^*\s])?\*)/g;
+
+export function TextWithMath({ text }: { text: string }) {
+  // Display math $$...$$ is extracted first (it may span line breaks); inline
+  // $...$ is then resolved within the remaining plain-text segments. A display
+  // segment needs at least one real char: "$$x$$" renders, degenerate "$$\n$$"
+  // and "$$$$" stay literal, and anything malformed falls back safely.
+  const segments = text.split(/(\$\$[\s\S]+?\$\$)/g);
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.length >= 5 &&
+        segment.startsWith("$$") &&
+        segment.endsWith("$$") &&
+        /[^\s$]/.test(segment.slice(2, -2)) ? (
+          <MathExpression key={index} source={segment.slice(2, -2)} display />
+        ) : (
+          <InlineTextWithMath key={index} text={segment} />
+        ),
+      )}
+    </>
+  );
+}
+
+function InlineTextWithMath({ text }: { text: string }) {
+  // Emphasis (#53) first, so math (#54) and scientific (#55) markers can sit
+  // inside bold/italic runs; the plain runs between markers fall through to
+  // math. Everything renders as React nodes, so any HTML-looking source text
+  // stays literal.
+  const emphasized = text.split(EMPHASIS_RE);
+  return (
+    <>
+      {emphasized.map((part, index) => {
+        if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+          return (
+            <strong key={index}>
+              <InlineMathText text={part.slice(2, -2)} />
+            </strong>
+          );
+        }
+        if (part.startsWith("*") && part.endsWith("*") && part.length >= 2) {
+          return (
+            <em key={index}>
+              <InlineMathText text={part.slice(1, -1)} />
+            </em>
+          );
+        }
+        return <InlineMathText key={index} text={part} />;
+      })}
+    </>
+  );
+}
+
+/** Inline math `$…$` plus scientific typography for the remaining text. */
+function InlineMathText({ text }: { text: string }) {
+  const parts = text.split(INLINE_MATH_RE);
+  return (
+    <>
+      {parts.map((part, index) =>
+        index % 2 === 1 ? (
+          <MathExpression key={index} source={part} />
+        ) : (
+          <Fragment key={index}>
+            {formatScientificText(part.replace(/\\\$/g, "$"))}
+          </Fragment>
+        ),
+      )}
+    </>
+  );
+}
+
+/**
+ * AnswerInline: inline renderer for answer text with code span support.
+ * Uses a single-pass tokenizer with correct precedence: code > math > emphasis
+ * > scientific. Emphasis closing delimiters skip over protected code/math
+ * tokens (R2 fix). Content within code and math is literal, never re-processed.
+ */
+type AnswerToken =
   | { kind: "code"; content: string }
   | { kind: "math"; content: string }
   | { kind: "bold"; content: string }
   | { kind: "italic"; content: string }
   | { kind: "text"; content: string };
 
-function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
-  const tokens: InlineToken[] = [];
+/**
+ * Finds the closing delimiter for emphasis, skipping over protected code and
+ * math spans (R2). A delimiter inside a code span or math span is ignored.
+ */
+function findEmphasisClose(
+  text: string,
+  start: number,
+  delimiter: "**" | "*",
+): number {
+  let i = start;
+  while (i < text.length) {
+    // Skip code spans
+    if (text[i] === "`") {
+      const codeClose = text.indexOf("`", i + 1);
+      if (codeClose !== -1) {
+        i = codeClose + 1;
+        continue;
+      }
+    }
+    // Skip inline math spans
+    if (text[i] === "$" && text[i - 1] !== "\\" && !text.startsWith("$$", i)) {
+      const mathMatch = /^\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/.exec(
+        text.slice(i),
+      );
+      if (mathMatch) {
+        i += mathMatch[0].length;
+        continue;
+      }
+    }
+    // Check for the delimiter
+    if (text.startsWith(delimiter, i)) {
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function tokenizeAnswerInline(text: string): AnswerToken[] {
+  const tokens: AnswerToken[] = [];
   let i = 0;
   let textStart = 0;
 
@@ -160,7 +281,7 @@ function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
 
   while (i < text.length) {
     // Code span: `...` (highest priority, content is literal)
-    if (enableCode && text[i] === "`") {
+    if (text[i] === "`") {
       const close = text.indexOf("`", i + 1);
       if (close !== -1 && close > i + 1) {
         flushText(i);
@@ -171,8 +292,7 @@ function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
       }
     }
 
-    // Inline math: $...$ (escaped \$ never opens; no leading/trailing space;
-    // closing $ neither starts $$ nor precedes a digit)
+    // Inline math: $...$ (escaped \$ never opens; no leading/trailing space)
     if (text[i] === "$" && text[i - 1] !== "\\" && !text.startsWith("$$", i)) {
       const match = /^\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/.exec(
         text.slice(i),
@@ -186,9 +306,9 @@ function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
       }
     }
 
-    // Bold: **...** (content recursively tokenized)
+    // Bold: **...** (closing delimiter skips protected tokens — R2)
     if (text.startsWith("**", i)) {
-      const close = text.indexOf("**", i + 2);
+      const close = findEmphasisClose(text, i + 2, "**");
       if (close !== -1 && close > i + 2) {
         const inner = text.slice(i + 2, close);
         if (
@@ -205,16 +325,17 @@ function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
       }
     }
 
-    // Italic: *...* (content recursively tokenized; not whitespace-padded)
+    // Italic: *...* (closing delimiter skips protected tokens — R2).
+    // No inner.includes("*") check needed: findEmphasisClose already skips
+    // over code/math spans, so a * inside a code span won't match as closing.
     if (text[i] === "*" && !text.startsWith("**", i)) {
-      const close = text.indexOf("*", i + 1);
+      const close = findEmphasisClose(text, i + 1, "*");
       if (close !== -1 && close > i + 1) {
         const inner = text.slice(i + 1, close);
         if (
           inner.trim() !== "" &&
           !inner.startsWith(" ") &&
-          !inner.endsWith(" ") &&
-          !inner.includes("*")
+          !inner.endsWith(" ")
         ) {
           flushText(i);
           tokens.push({ kind: "italic", content: inner });
@@ -231,9 +352,8 @@ function tokenizeInline(text: string, enableCode: boolean): InlineToken[] {
   return tokens;
 }
 
-function renderInlineTokens(
-  tokens: InlineToken[],
-  enableCode: boolean,
+function renderAnswerTokens(
+  tokens: AnswerToken[],
   keyPrefix: string,
 ): ReactNode[] {
   return tokens.map((token, index) => {
@@ -250,9 +370,8 @@ function renderInlineTokens(
       case "bold":
         return (
           <strong key={key}>
-            {renderInlineTokens(
-              tokenizeInline(token.content, enableCode),
-              enableCode,
+            {renderAnswerTokens(
+              tokenizeAnswerInline(token.content),
               `${key}-b`,
             )}
           </strong>
@@ -260,9 +379,8 @@ function renderInlineTokens(
       case "italic":
         return (
           <em key={key}>
-            {renderInlineTokens(
-              tokenizeInline(token.content, enableCode),
-              enableCode,
+            {renderAnswerTokens(
+              tokenizeAnswerInline(token.content),
               `${key}-i`,
             )}
           </em>
@@ -277,46 +395,8 @@ function renderInlineTokens(
   });
 }
 
-export function TextWithMath({
-  text,
-  enableCode = false,
-}: {
-  text: string;
-  enableCode?: boolean;
-}) {
-  // Display math $$...$$ is extracted first (it may span line breaks); inline
-  // content is then tokenized with proper precedence: code > math > emphasis >
-  // scientific. A display segment needs at least one real char: "$$x$$"
-  // renders, degenerate "$$\n$$" and "$$$$" stay literal, and anything
-  // malformed falls back safely. enableCode defaults to false to preserve the
-  // scientific reader contract (R5); AnswerRenderer passes true.
-  const segments = text.split(/(\$\$[\s\S]+?\$\$)/g);
-  return (
-    <>
-      {segments.map((segment, index) =>
-        segment.length >= 5 &&
-        segment.startsWith("$$") &&
-        segment.endsWith("$$") &&
-        /[^\s$]/.test(segment.slice(2, -2)) ? (
-          <MathExpression key={index} source={segment.slice(2, -2)} display />
-        ) : (
-          <InlineContent key={index} text={segment} enableCode={enableCode} />
-        ),
-      )}
-    </>
-  );
-}
-
-function InlineContent({
-  text,
-  enableCode,
-}: {
-  text: string;
-  enableCode: boolean;
-}) {
-  return (
-    <>{renderInlineTokens(tokenizeInline(text, enableCode), enableCode, "t")}</>
-  );
+function AnswerInline({ text }: { text: string }) {
+  return <>{renderAnswerTokens(tokenizeAnswerInline(text), "a")}</>;
 }
 
 /**
@@ -324,11 +404,13 @@ function InlineContent({
  * Parses headings (`#`–`######`), ordered/unordered lists, fenced code blocks
  * (``` … ```), display math (`$$…$$`, `\[…\]`), and paragraphs from raw model
  * output. Display math is extracted as atomic blocks BEFORE markdown block
- * parsing (R1) so multi-line equations are never split by block boundaries.
- * Inline content within each block uses proper token precedence (#74 R2):
- * code > inline math > emphasis > scientific. Everything renders as controlled
- * React elements — no raw HTML injection, no executable SVG, no remote
- * resources. Malformed or unsupported syntax falls back to readable text.
+ * parsing (R1) so multi-line equations are never split by block boundaries,
+ * and display math extraction never inspects code content (R1 fix).
+ * Inline content uses AnswerInline with correct token precedence and
+ * protected-token-aware emphasis delimiters (R2 fix). Everything renders as
+ * controlled React elements — no raw HTML injection, no executable SVG, no
+ * remote resources. Malformed or unsupported syntax falls back to readable
+ * text.
  *
  * Known limitations (documented, R4): nested lists are not supported —
  * indented list items are rendered as separate top-level items.
@@ -344,7 +426,7 @@ export function AnswerRenderer({ text }: { text: string }) {
               "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
             return (
               <Tag key={index} className="answer-heading">
-                <TextWithMath text={block.content} enableCode />
+                <AnswerInline text={block.content} />
               </Tag>
             );
           }
@@ -353,7 +435,7 @@ export function AnswerRenderer({ text }: { text: string }) {
               <ol key={index} className="answer-list" start={block.start}>
                 {block.items.map((item, itemIndex) => (
                   <li key={itemIndex}>
-                    <TextWithMath text={item} enableCode />
+                    <AnswerInline text={item} />
                   </li>
                 ))}
               </ol>
@@ -363,7 +445,7 @@ export function AnswerRenderer({ text }: { text: string }) {
               <ul key={index} className="answer-list">
                 {block.items.map((item, itemIndex) => (
                   <li key={itemIndex}>
-                    <TextWithMath text={item} enableCode />
+                    <AnswerInline text={item} />
                   </li>
                 ))}
               </ul>
@@ -384,7 +466,7 @@ export function AnswerRenderer({ text }: { text: string }) {
           default:
             return (
               <p key={index} className="answer-paragraph">
-                <TextWithMath text={block.content} enableCode />
+                <AnswerInline text={block.content} />
               </p>
             );
         }
@@ -407,9 +489,85 @@ type AnswerBlock =
  * segments: plain text segments are parsed into markdown blocks, display math
  * segments become dedicated display-math blocks. This prevents multi-line
  * equations from being split by blank lines or markdown block boundaries.
+ *
+ * R1 fix: display math extraction never inspects fenced code block content.
+ * Fenced code block ranges are identified first, and display math matches
+ * that fall within those ranges are ignored.
  */
 function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
-  // First pass: extract display math spans and split into segments.
+  // First, identify fenced code block character ranges (R1).
+  // We scan line by line to find code block boundaries.
+  const lines = text.split("\n");
+  const codeRanges: Array<{ start: number; end: number }> = [];
+  let charOffset = 0;
+  let inCodeBlock = false;
+  let codeBlockStart = 0;
+  let openFenceLength = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fence = parseFenceDelimiter(line);
+    if (!inCodeBlock && fence) {
+      // Potential opening fence — check if there's a matching closing fence
+      let hasClose = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        const closeFence = parseFenceDelimiter(lines[j]!);
+        if (
+          closeFence &&
+          closeFence.length === fence.length &&
+          closeFence.language === ""
+        ) {
+          hasClose = true;
+          break;
+        }
+      }
+      if (hasClose) {
+        inCodeBlock = true;
+        codeBlockStart = charOffset;
+        openFenceLength = fence.length;
+      }
+    } else if (
+      inCodeBlock &&
+      fence &&
+      fence.length === openFenceLength &&
+      fence.language === ""
+    ) {
+      // Closing fence found — record the code block range
+      const lineEnd = charOffset + line.length + 1; // +1 for newline
+      codeRanges.push({ start: codeBlockStart, end: lineEnd });
+      inCodeBlock = false;
+      openFenceLength = 0;
+    }
+    charOffset += line.length + 1; // +1 for newline
+  }
+  // If still in a code block at end of input, the range extends to end
+  if (inCodeBlock) {
+    codeRanges.push({ start: codeBlockStart, end: text.length });
+  }
+
+  // Helper: check if a position falls within a code block range
+  const isInCodeRange = (pos: number): boolean =>
+    codeRanges.some((range) => pos >= range.start && pos < range.end);
+
+  // Helper: check if a position falls within an inline code span (R1).
+  // Scans the text for backtick-delimited spans and checks if pos is inside.
+  const isInInlineCode = (pos: number): boolean => {
+    let i = 0;
+    while (i < text.length) {
+      if (text[i] === "`") {
+        const close = text.indexOf("`", i + 1);
+        if (close !== -1) {
+          if (pos > i && pos < close) return true;
+          i = close + 1;
+          continue;
+        }
+      }
+      i++;
+    }
+    return false;
+  };
+
+  // Second pass: extract display math spans, skipping code ranges (R1).
   const segments: Array<
     | { kind: "text"; content: string }
     | { kind: "display-math"; content: string }
@@ -423,6 +581,11 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
   while ((match = displayMathRe.exec(remaining)) !== null) {
     const full = match[0];
     const start = match.index;
+    // R1: skip display math matches that fall inside code block ranges
+    // or inline code spans
+    if (isInCodeRange(start) || isInInlineCode(start)) {
+      continue;
+    }
     // Extract content between delimiters
     let content: string;
     if (full.startsWith("$$")) {
@@ -446,7 +609,7 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
     segments.push({ kind: "text", content: remaining.slice(lastIndex) });
   }
 
-  // Second pass: parse each text segment into markdown blocks.
+  // Third pass: parse each text segment into markdown blocks.
   const blocks: AnswerBlock[] = [];
   for (const segment of segments) {
     if (segment.kind === "display-math") {
@@ -459,12 +622,35 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
 }
 
 /**
+ * Counts leading backticks on a line and validates it as a fence delimiter.
+ * Returns the fence length (number of backticks) if the line is a valid fence
+ * (only backticks, optionally followed by a language tag), or 0 if not.
+ * R3: exact delimiter validation — opening and closing fences must match in
+ * length, and the fence line must contain only backticks (plus optional
+ * language tag for opening fences).
+ */
+function parseFenceDelimiter(
+  line: string,
+): { length: number; language: string } | null {
+  const trimmed = line.trim();
+  const match = /^(`{3,})([^`]*)$/.exec(trimmed);
+  if (!match) return null;
+  const backticks = match[1]!;
+  const rest = match[2]!.trim();
+  // Closing fence: only backticks, no other content
+  // Opening fence: backticks followed by optional language tag
+  // For simplicity, we accept both forms; the caller validates matching length
+  return { length: backticks.length, language: rest };
+}
+
+/**
  * Splits plain text into block-level markdown constructs. Lines are processed
  * sequentially: fenced code blocks are extracted first (only if a closing
- * fence exists — R3), then headings, then list items (consecutive list lines
- * group into one list, preserving start number — R4), and remaining non-empty
- * lines become paragraphs. Blank lines separate blocks. Unclosed fences are
- * rendered as literal paragraph text, never silently discarding content (R3).
+ * fence with matching length exists — R3), then headings, then list items
+ * (consecutive list lines group into one list, preserving start number — R4),
+ * and remaining non-empty lines become paragraphs. Blank lines separate
+ * blocks. Unclosed fences are rendered as literal paragraph text, never
+ * silently discarding content (R3).
  */
 function parseAnswerBlocks(text: string): AnswerBlock[] {
   const lines = text.split("\n");
@@ -481,14 +667,18 @@ function parseAnswerBlocks(text: string): AnswerBlock[] {
       continue;
     }
 
-    // Fenced code block: ``` ... ``` — only if a closing fence exists (R3).
-    // If unclosed, the opening fence line is preserved as literal paragraph
-    // text so no source content is silently discarded.
-    if (trimmed.startsWith("```")) {
-      // Look ahead for a closing fence
+    // Fenced code block — exact delimiter validation (R3).
+    const openFence = parseFenceDelimiter(line);
+    if (openFence) {
+      // Look ahead for a closing fence with matching length
       let closeIndex = -1;
       for (let j = i + 1; j < lines.length; j++) {
-        if (lines[j]!.trim().startsWith("```")) {
+        const closeFence = parseFenceDelimiter(lines[j]!);
+        if (
+          closeFence &&
+          closeFence.length === openFence.length &&
+          closeFence.language === ""
+        ) {
           closeIndex = j;
           break;
         }
@@ -499,7 +689,8 @@ function parseAnswerBlocks(text: string): AnswerBlock[] {
         i = closeIndex + 1;
         continue;
       }
-      // No closing fence: preserve the opening fence line as paragraph text (R3)
+      // No matching closing fence: preserve the opening fence line as
+      // paragraph text (R3) so no source content is silently discarded.
       blocks.push({ type: "paragraph", content: line });
       i++;
       continue;
@@ -557,7 +748,7 @@ function parseAnswerBlocks(text: string): AnswerBlock[] {
       const paraTrimmed = paraLine.trim();
       if (
         paraTrimmed === "" ||
-        paraTrimmed.startsWith("```") ||
+        parseFenceDelimiter(paraLine) !== null ||
         /^(#{1,6})\s+/.test(paraTrimmed) ||
         /^\d+\.\s+/.test(paraTrimmed) ||
         /^[-*+]\s+/.test(paraTrimmed)

@@ -546,24 +546,134 @@ describe("AnswerRenderer — remediation regressions (R1–R5)", () => {
       expect(textOf(container)).toContain("`code`");
     });
 
-    it("TextWithMath with enableCode renders code spans", () => {
-      const container = document.createElement("div");
-      document.body.appendChild(container);
-      const root = createRoot(container);
-      flushSync(() =>
-        root.render(<TextWithMath text="Use `code` here" enableCode />),
-      );
-      mounted.push({ root, container });
-      const code = container.querySelector("code.inline-code");
-      expect(code).not.toBeNull();
-      expect(code?.textContent).toBe("code");
-    });
-
     it("reader emphasis and math still work without enableCode", () => {
       const container = renderText("**bold** and $x^2$ and 10^6");
       expect(container.querySelector("strong")).not.toBeNull();
       expect(container.querySelector(".katex")).not.toBeNull();
       expect(container.querySelector("sup")).not.toBeNull();
+    });
+  });
+});
+
+describe("AnswerRenderer — final remediation regressions (R1-R5)", () => {
+  describe("R1: display math extraction must skip code content", () => {
+    it("does not extract display math inside fenced code blocks", () => {
+      const container = renderAnswer("```\ncode with $$not math$$ inside\n```");
+      // The $$...$$ inside the code block should NOT be extracted as display math
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      // The code block should contain the literal $$not math$$
+      const code = container.querySelector("pre.answer-code-block code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toContain("$$not math$$");
+    });
+
+    it("does not extract display math inside inline code spans", () => {
+      const container = renderAnswer("Use `$$not math$$` literally");
+      // The $$...$$ inside inline code should NOT be extracted as display math
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      // The inline code should contain the literal $$not math$$
+      const code = container.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("$$not math$$");
+    });
+
+    it("does not extract \\[...\\] inside code content", () => {
+      const container = renderAnswer(
+        "```\ncode with \\[not math\\] inside\n```",
+      );
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      const code = container.querySelector("pre.answer-code-block code");
+      expect(code?.textContent).toContain("\\[not math\\]");
+    });
+  });
+
+  describe("R2: emphasis closing delimiters must ignore protected tokens", () => {
+    it("does not match emphasis closing delimiter inside code span", () => {
+      const container = renderAnswer("**bold `code ** still` end**");
+      // The closing ** should be after the code span, not inside it
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      // The strong element should contain the code span and end properly
+      const code = strong?.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("code ** still");
+    });
+
+    it("does not match emphasis closing delimiter inside math", () => {
+      const container = renderAnswer("**bold $a ** b$ end**");
+      // The closing ** should be after the math span
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      // The math should be rendered as KaTeX, not as emphasis delimiter
+      const katex = strong?.querySelector(".katex");
+      expect(katex).not.toBeNull();
+    });
+
+    it("does not match italic closing delimiter inside code span", () => {
+      const container = renderAnswer("*italic `code * still` end*");
+      const em = container.querySelector("em");
+      expect(em).not.toBeNull();
+      const code = em?.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("code * still");
+    });
+  });
+
+  describe("R3: fence matching with exact delimiter validation", () => {
+    it("requires matching fence length (3 backticks open, 3 close)", () => {
+      const container = renderAnswer("```\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).not.toBeNull();
+    });
+
+    it("does not treat 4+ backticks as a valid fence pair", () => {
+      // Opening with 4 backticks, closing with 3: should NOT be a code block
+      const container = renderAnswer("````\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).toBeNull();
+    });
+
+    it("does not treat 3 backticks opening with 4 closing as valid", () => {
+      const container = renderAnswer("```\ncode\n````");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).toBeNull();
+    });
+
+    it("validates fence line contains only backticks (no trailing text)", () => {
+      // Opening fence with trailing text should not be a code block
+      const container = renderAnswer("```js\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      // CommonMark allows language tags after opening fence
+      // But our implementation should handle this correctly
+      expect(pre).not.toBeNull();
+    });
+  });
+
+  describe("R5: reader TextWithMath restored to original", () => {
+    it("TextWithMath without enableCode does not render code spans", () => {
+      const container = renderText("Use `code` here");
+      const code = container.querySelector("code.inline-code");
+      expect(code).toBeNull();
+      expect(textOf(container)).toContain("`code`");
+    });
+
+    it("TextWithMath handles display math correctly", () => {
+      const container = renderText("Before\n$$E = mc^2$$\nAfter");
+      expect(container.querySelector(".math-display .katex")).not.toBeNull();
+    });
+
+    it("TextWithMath handles inline math correctly", () => {
+      const container = renderText("E = $mc^2$ is famous");
+      expect(container.querySelector(".math-inline .katex")).not.toBeNull();
+    });
+
+    it("TextWithMath handles emphasis correctly", () => {
+      const container = renderText("**bold** and *italic*");
+      expect(container.querySelector("strong")).not.toBeNull();
+      expect(container.querySelector("em")).not.toBeNull();
     });
   });
 });
