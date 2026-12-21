@@ -1,4 +1,4 @@
-import type { BrowserContextOptions } from "@playwright/test";
+import type { StorageState } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -41,6 +41,11 @@ async function openAdmin(page: Page) {
   await page.getByRole("link", { name: "Admin" }).click();
 }
 
+/** Admin session captured in beforeAll and reused by the keyless-provider
+ * test, which sits outside the describe block and cannot sign in again
+ * without exceeding the sign-in rate limit (10/min per client address). */
+let adminStorage: StorageState;
+
 async function restartAppAndWorker(page: Page) {
   const repoRoot = resolve(process.cwd(), "../..");
   execFileSync(
@@ -79,7 +84,6 @@ async function restartAppAndWorker(page: Page) {
 test.describe("platform end-to-end", () => {
   let learnerA: string;
   let learnerB: string;
-  let adminStorage: BrowserContextOptions["storageState"];
   let runId = "";
 
   test.beforeAll(async ({ browser }) => {
@@ -656,7 +660,9 @@ test.describe("platform end-to-end", () => {
         await expect(
           account.getByText("Disabled", { exact: true }),
         ).toBeVisible();
-        await admin.getByRole("button", { name: "Sign out" }).click();
+        // Keep the admin session alive: the keyless-provider test below reuses
+        // this storage state instead of a fresh sign-in, because this file
+        // otherwise exceeds the sign-in rate limit (10/min per client address).
       } finally {
         await admin.close();
       }
@@ -697,8 +703,11 @@ test("admin probes an explicit keyless provider without any API key", async ({
   const providerName = `CI keyless provider ${runSuffix}`;
   const modelName = `LEMMA CI keyless model ${runSuffix}`;
 
+  // Reuse the beforeAll admin session rather than signing in again: this file
+  // already reaches the sign-in rate limit (10/min per client address) when
+  // every test authenticates from scratch.
+  await page.context().addCookies(adminStorage.cookies);
   await page.goto("/");
-  await signIn(page, adminEmail, adminPassword);
   await openAdmin(page);
   await page.getByRole("button", { name: "Providers" }).click();
 

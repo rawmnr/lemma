@@ -1028,6 +1028,86 @@ describe.skipIf(!superUrl)(
       expect(Number((answers[0] as { n: number }).n)).toBe(0);
     });
 
+    it("a provider outage fails the turn closed and the same conversation stays unreadable for new turns; a fresh conversation recovers", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      // Same model route, but the provider endpoint is unreachable: a pure
+      // outage with no route or model change (Q2 R-08 scenario).
+      await asAdmin(
+        `UPDATE app.provider_connections SET base_url = 'http://127.0.0.1:1/v1' WHERE name = 'tutor-fake'`,
+      );
+      const turn = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Will fail?",
+        conversation.id,
+      );
+      await handleOwn(turn.run.id, 2);
+      await asAdmin(
+        `UPDATE app.provider_connections SET base_url = '${fake.url}/v1' WHERE name = 'tutor-fake'`,
+      );
+      const failed = await readRun(turn.run.id, owner);
+      expect(failed).toMatchObject({
+        status: "failed",
+        error_code: "PROVIDER_ERROR",
+      });
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail!.turns).toHaveLength(1);
+      expect(detail!.turns[0]!.answer).toBeNull();
+
+      // The failed turn's placed native entries have no committed PostgreSQL
+      // answer, so the next turn in the same conversation fails closed before
+      // any provider call; the conversation stays readable but inconsistent.
+      const callsBefore = marginBodies().length;
+      const retry = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Retry after outage?",
+        conversation.id,
+      );
+      await handleOwn(retry.run.id);
+      expect(await readRun(retry.run.id, owner)).toMatchObject({
+        status: "failed",
+        error_code: "SESSION_INCONSISTENT",
+      });
+      expect(marginBodies()).toHaveLength(callsBefore);
+      const inconsistent = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(inconsistent!.conversation.state).toBe("inconsistent");
+
+      // F-23 recovery: a fresh conversation succeeds once the route is restored.
+      const fresh = await startConversation(repo, principalOf(owner), {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const recovered = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Fresh conversation after outage?",
+        fresh.id,
+      );
+      await handleOwn(recovered.run.id);
+      expect((await readRun(recovered.run.id, owner)).status).toBe("succeeded");
+    }, 60_000);
+
     // DiagnosticModelRef matching the seeded fake provider route, for
     // driving the Pi Durable layer directly (simulates a worker that
     // completed the durable turn but crashed before the SQL fence).

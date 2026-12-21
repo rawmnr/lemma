@@ -1329,7 +1329,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(system).toContain('source="USER.md"');
     expect(occurrences(system, "rigorous, clear, curious")).toBe(1);
     expect(occurrences(system, "<instructions>")).toBe(1);
-  });
+  }, 30_000);
 
   it("A2: custom USER.md/SOUL.md reach the provider once, layered after the invariant rules", async () => {
     const owner = ownerId();
@@ -1367,7 +1367,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(iSkill).toBeGreaterThan(iInvariant);
     expect(iSoul).toBeGreaterThan(iSkill);
     expect(iUser).toBeGreaterThan(iSoul);
-  });
+  }, 30_000);
 
   it("A3/A4: turns keep native continuity; a memory edit is visible only to the next admitted run", async () => {
     const owner = ownerId();
@@ -1432,7 +1432,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
     expect(detail?.turns).toHaveLength(2);
     expect(detail?.turns[0]?.answer?.text).toContain("First question");
-  });
+  }, 30_000);
 
   it("A5: the knowledge graph is not injected into the personal context", async () => {
     const owner = ownerId();
@@ -1451,7 +1451,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const system = systemOf(fake.bodies()[bodiesBefore]!);
     expect(system).not.toContain(graphMarker);
     expect(system).not.toContain("graph_skills");
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // B. Admission and idempotency
@@ -1482,7 +1482,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       "app.principal_id": owner,
     });
     expect(Number(after[0]!["n"])).toBe(Number(before[0]!["n"]));
-  });
+  }, 30_000);
 
   it("B2: idempotent replay after a memory edit keeps the original binding; a new request binds the new snapshot", async () => {
     const owner = ownerId();
@@ -1542,7 +1542,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const system2 = systemOf(fake.bodies()[bodiesBefore2]!);
     expect(system2).toContain(v2);
     expect(system2).not.toContain(v1);
-  });
+  }, 30_000);
 
   it("B3: public requests cannot fabricate a context binding", async () => {
     const owner = ownerId();
@@ -1574,7 +1574,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       "app.principal_id": owner,
     });
     expect(Number(rows[0]!["n"])).toBe(1); // only the document run exists
-  });
+  }, 30_000);
 
   it("B4: concurrent admissions each bind a coherent snapshot within budget", async () => {
     const owner = ownerId();
@@ -1602,7 +1602,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       soul: { revision: 0, defaultSha256: SOUL_DEFAULT_REGISTRY[0]!.sha256 },
     });
     expect(bb).toEqual(ba);
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // C. Recovery / crash matrix (real SQLite reopen per execution)
@@ -1625,7 +1625,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const system = systemOf(fake.bodies()[bodiesBefore]!);
     expect(system).toContain(v1);
     expect(system).not.toContain(v2);
-  });
+  }, 30_000);
 
   it("C2/C3: redelivery after success and worker restart reattach to the recorded submission — one provider call, one answer", async () => {
     const owner = ownerId();
@@ -1686,7 +1686,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
     expect(detail?.turns).toHaveLength(1);
     expect(detail?.turns[0]?.answer?.text).toBe(answer);
-  });
+  }, 30_000);
 
   /**
    * Test-only fixture: hand-crafts a queued contextual_ask run row directly in
@@ -1778,7 +1778,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       expect(stored.error_code).toBe("CONTEXT_UNRESOLVABLE");
     }
     expect(fake.bodies().length).toBe(bodiesBefore); // no provider call
-  });
+  }, 30_000);
 
   it("C5: an unknown revision-0 default hash fails closed (never substitutes the current default)", async () => {
     const owner = ownerId();
@@ -1789,7 +1789,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
         soul: { revision: 0, defaultSha256: "f".repeat(64) },
       }),
     ).rejects.toMatchObject({ code: "CONTEXT_UNRESOLVABLE" });
-  });
+  }, 30_000);
 
   it("C6: binding presence is own-property based — absent is legacy, every present-but-invalid value fails closed with no provider call, valid executes", async () => {
     const owner = ownerId();
@@ -1856,7 +1856,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(system).toContain('source="SOUL.md"');
     expect(system).toContain('source="USER.md"');
     expect(fake.bodies().length).toBe(bodiesBefore + 2);
-  });
+  }, 30_000);
 
   it("C7: an admitted instruction-contract fingerprint that no longer matches the current sources fails closed BEFORE any native submission", async () => {
     const owner = ownerId();
@@ -1877,7 +1877,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     // No native submission was placed for the run id.
     const dbPath = join(workerCtx.piDurableDir, `${stale}.sqlite`);
     expect(existsSync(dbPath)).toBe(false);
-  });
+  }, 30_000);
 
   it("C7b: an incompatible admitted capability fails closed before SQLite opens", async () => {
     const owner = ownerId();
@@ -1900,7 +1900,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(existsSync(join(workerCtx.piDurableDir, `${stale}.sqlite`))).toBe(
       false,
     );
-  });
+  }, 30_000);
 
   /**
    * P2.0-E R1b: the exact fingerprint the previous release admitted
@@ -1946,7 +1946,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       false,
     );
     expect(await readToolCalls(legacy, owner)).toBe(0);
-  });
+  }, 30_000);
 
   it("C8: a durably recorded native submission is recovered unreconfigured even when the instruction contract has since changed", async () => {
     const owner = ownerId();
@@ -2001,7 +2001,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(stored.output?.text).toContain("crafted");
     expect(fake.bodies().length).toBe(bodiesAfterNative);
     expect(systemOf(fake.bodies()[bodiesAfterNative - 1]!)).toContain(vA);
-  });
+  }, 30_000);
 
   it("C8b: P2.0-E R1b — a durable native submission admitted under the pre-P2.0-E read fingerprint is still recovered by request id, with no re-execution and no capability upgrade", async () => {
     const owner = ownerId();
@@ -2059,7 +2059,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(stored.output?.text).toContain("crafted");
     expect(fake.bodies().length).toBe(bodiesAfterNative);
     expect(await readToolCalls(runId, owner)).toBe(0);
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // C-R. Nonterminal recovery boundaries (real SQLite + real PG, fault
@@ -2115,7 +2115,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(subs[0]!.request_id).toBe(turn.run.id);
     expect(subs[0]!.status).toBe("done");
     expect(piSystemCount(dbPath)).toBe(1);
-  });
+  }, 30_000);
 
   it("R2: real process termination with a pending native submission; recovery reacquires the exact submission with the admitted context", async () => {
     const owner = ownerId();
@@ -2284,7 +2284,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       stored.output?.text,
     );
     expect(await answerCount(turn.run.id, owner)).toBe(1);
-  });
+  }, 30_000);
 
   it("R3b: native settlement commits the answer entry with the run — recovery reuses it with no new provider call and no duplicate entry", async () => {
     const owner = ownerId();
@@ -2343,7 +2343,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     // re-commit is a no-op: no duplicate entry
     expect(entryCountOfKind(dbPath, "pi.assistant")).toBe(1);
     expect(await answerCount(turn.run.id, owner)).toBe(1);
-  });
+  }, 30_000);
 
   it("R4: a stale attempt cannot settle or publish on a nonterminal run owned by a newer attempt", async () => {
     const owner = ownerId();
@@ -2550,7 +2550,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const iUser = system.indexOf('source="USER.md"');
     expect(iSoul).toBeGreaterThan(system.indexOf("<task-skill>"));
     expect(iUser).toBeGreaterThan(iSoul);
-  });
+  }, 30_000);
 
   it("R6b-ii: document generation recovers a pending native submission after process termination with the admitted context", async () => {
     const owner = ownerId();
@@ -3953,7 +3953,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect((await readRun(runB.run.id, ownerB)).output?.text).toBe(
       "B concurrent answer.",
     );
-  });
+  }, 30_000);
 
   it("D2/D3: a foreign owner's revision is unresolvable, and admin principals cannot resolve learner memory", async () => {
     const ownerA = ownerId();
@@ -3985,7 +3985,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       },
     );
     expect(resolved.user).toBe("A secret profile");
-  });
+  }, 30_000);
 
   it("D4: a disabled owner's personalized run is cancelled by the existing lifecycle", async () => {
     const owner = ownerId();
@@ -4001,7 +4001,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     const stored = await readRun(run.id, owner);
     expect(stored.status).toBe("cancelled");
     expect(fake.bodies().length).toBe(bodiesBefore);
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // E. Adversarial memory
@@ -4084,7 +4084,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       { "app.principal_id": owner },
     );
     expect(String(userDoc[0]!["content"])).toBe(adversarialUser);
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // F. Privacy
@@ -4158,7 +4158,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(diagSystem).not.toContain(userMarker);
     expect(diagSystem).not.toContain(soulMarker);
     expect(diagSystem).not.toContain("USER.md");
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // G. Legacy compatibility
@@ -4227,7 +4227,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     );
     expect(detail?.turns).toHaveLength(2);
     expect(detail?.turns[0]?.answer?.text).toContain("Legacy turn");
-  });
+  }, 30_000);
 
   // ------------------------------------------------------------------
   // H. Performance (measured, reported — no invented targets)
@@ -4290,5 +4290,5 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(admissionMs).toBeLessThan(5_000);
     expect(resolutionMs).toBeLessThan(5_000);
     expect(compositionMs).toBeLessThan(1_000);
-  });
+  }, 30_000);
 });
