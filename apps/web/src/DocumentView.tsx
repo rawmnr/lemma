@@ -170,11 +170,33 @@ export function TextWithMath({ text }: { text: string }) {
   );
 }
 
+/** Inline code `` `…` ``: content is rendered literally, never processed for
+ * math, emphasis or scientific typography (#74). */
+const INLINE_CODE_RE = /`([^`\n]+)`/g;
+
 function InlineTextWithMath({ text }: { text: string }) {
-  // Emphasis (#53) first, so math (#54) and scientific (#55) markers can sit
-  // inside bold/italic runs; the plain runs between markers fall through to
-  // math. Everything renders as React nodes, so any HTML-looking source text
-  // stays literal.
+  // Inline code (#74) is extracted first so its content stays literal; then
+  // emphasis (#53), so math (#54) and scientific (#55) markers can sit inside
+  // bold/italic runs; the plain runs between markers fall through to math.
+  // Everything renders as React nodes, so any HTML-looking source text stays
+  // literal.
+  const codeSpanned = text.split(INLINE_CODE_RE);
+  return (
+    <>
+      {codeSpanned.map((part, codeIndex) =>
+        codeIndex % 2 === 1 ? (
+          <code key={codeIndex} className="inline-code">
+            {part}
+          </code>
+        ) : (
+          <InlineEmphasis key={codeIndex} text={part} />
+        ),
+      )}
+    </>
+  );
+}
+
+function InlineEmphasis({ text }: { text: string }) {
   const emphasized = text.split(EMPHASIS_RE);
   return (
     <>
@@ -215,6 +237,183 @@ function InlineMathText({ text }: { text: string }) {
       )}
     </>
   );
+}
+
+/**
+ * AnswerRenderer (#74): block-level markdown renderer for agent answers.
+ * Parses headings (`#`–`######`), ordered/unordered lists, fenced code blocks
+ * (``` … ```), and paragraphs from raw model output. Inline content within
+ * each block (emphasis, inline/display math, inline code, scientific
+ * notation) is delegated to TextWithMath. Everything renders as controlled
+ * React elements — no raw HTML injection, no executable SVG, no remote
+ * resources. Malformed or unsupported syntax falls back to readable text.
+ */
+export function AnswerRenderer({ text }: { text: string }) {
+  const blocks = parseAnswerBlocks(text);
+  return (
+    <>
+      {blocks.map((block, index) => {
+        switch (block.type) {
+          case "heading": {
+            const Tag = `h${block.level}` as
+              "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+            return (
+              <Tag key={index} className="answer-heading">
+                <TextWithMath text={block.content} />
+              </Tag>
+            );
+          }
+          case "ordered-list":
+            return (
+              <ol key={index} className="answer-list">
+                {block.items.map((item, itemIndex) => (
+                  <li key={itemIndex}>
+                    <TextWithMath text={item} />
+                  </li>
+                ))}
+              </ol>
+            );
+          case "unordered-list":
+            return (
+              <ul key={index} className="answer-list">
+                {block.items.map((item, itemIndex) => (
+                  <li key={itemIndex}>
+                    <TextWithMath text={item} />
+                  </li>
+                ))}
+              </ul>
+            );
+          case "code-block":
+            return (
+              <pre key={index} className="answer-code-block">
+                <code>{block.content}</code>
+              </pre>
+            );
+          case "paragraph":
+          default:
+            return (
+              <p key={index} className="answer-paragraph">
+                <TextWithMath text={block.content} />
+              </p>
+            );
+        }
+      })}
+    </>
+  );
+}
+
+type AnswerBlock =
+  | { type: "heading"; level: number; content: string }
+  | { type: "ordered-list"; items: string[] }
+  | { type: "unordered-list"; items: string[] }
+  | { type: "code-block"; content: string }
+  | { type: "paragraph"; content: string };
+
+/**
+ * Splits raw answer text into block-level markdown constructs. Lines are
+ * processed sequentially: fenced code blocks are extracted first (their
+ * content is literal), then headings, then list items (consecutive list lines
+ * group into one list), and remaining non-empty lines become paragraphs.
+ * Blank lines separate blocks. Unsupported or malformed syntax degrades to
+ * paragraph text rather than failing.
+ */
+function parseAnswerBlocks(text: string): AnswerBlock[] {
+  const lines = text.split("\n");
+  const blocks: AnswerBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    // Blank line: skip (acts as a block separator).
+    if (trimmed === "") {
+      i++;
+      continue;
+    }
+
+    // Fenced code block: ``` ... ``` (content is literal, language tag ignored)
+    if (trimmed.startsWith("```")) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i]!.trim().startsWith("```")) {
+        codeLines.push(lines[i]!);
+        i++;
+      }
+      // Consume the closing fence if present.
+      if (i < lines.length) i++;
+      blocks.push({ type: "code-block", content: codeLines.join("\n") });
+      continue;
+    }
+
+    // Heading: # .. ######
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({
+        type: "heading",
+        level: headingMatch[1]!.length,
+        content: headingMatch[2]!,
+      });
+      i++;
+      continue;
+    }
+
+    // Ordered list item: "1. ", "2. ", etc.
+    const orderedMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+    if (orderedMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const itemLine = lines[i]!.trim();
+        const m = /^\d+\.\s+(.+)$/.exec(itemLine);
+        if (!m) break;
+        items.push(m[1]!);
+        i++;
+      }
+      blocks.push({ type: "ordered-list", items });
+      continue;
+    }
+
+    // Unordered list item: "- ", "* ", "+ "
+    const unorderedMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
+    if (unorderedMatch) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const itemLine = lines[i]!.trim();
+        const m = /^[-*+]\s+(.+)$/.exec(itemLine);
+        if (!m) break;
+        items.push(m[1]!);
+        i++;
+      }
+      blocks.push({ type: "unordered-list", items });
+      continue;
+    }
+
+    // Paragraph: accumulate consecutive non-blank, non-special lines.
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const paraLine = lines[i]!;
+      const paraTrimmed = paraLine.trim();
+      if (
+        paraTrimmed === "" ||
+        paraTrimmed.startsWith("```") ||
+        /^(#{1,6})\s+/.test(paraTrimmed) ||
+        /^\d+\.\s+/.test(paraTrimmed) ||
+        /^[-*+]\s+/.test(paraTrimmed)
+      ) {
+        break;
+      }
+      paraLines.push(paraLine);
+      i++;
+    }
+    if (paraLines.length > 0) {
+      blocks.push({ type: "paragraph", content: paraLines.join("\n") });
+    } else {
+      // Safety: if no progress was made, skip this line to avoid infinite loop.
+      i++;
+    }
+  }
+
+  return blocks;
 }
 
 function BlockView({ block }: { block: Block }) {

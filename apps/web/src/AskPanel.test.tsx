@@ -109,10 +109,10 @@ vi.mock("./snapshotSign", () => ({
   }),
 }));
 
-// Only TextWithMath is used from the reader view; keep the test independent of
+// Only AnswerRenderer is used from the reader view; keep the test independent of
 // katex/ink-bridge module side effects.
 vi.mock("./DocumentView", () => ({
-  TextWithMath: ({ text }: { text: string }) => <span>{text}</span>,
+  AnswerRenderer: ({ text }: { text: string }) => <span>{text}</span>,
 }));
 
 import { AskPanel } from "./AskPanel";

@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { TextWithMath } from "./DocumentView";
+import { AnswerRenderer, TextWithMath } from "./DocumentView";
 
 // Drive React synchronously by hand (flushSync) instead of via act().
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = false;
@@ -24,6 +24,15 @@ function renderText(text: string): HTMLElement {
   document.body.appendChild(container);
   const root = createRoot(container);
   flushSync(() => root.render(<TextWithMath text={text} />));
+  mounted.push({ root, container });
+  return container;
+}
+
+function renderAnswer(text: string): HTMLElement {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  flushSync(() => root.render(<AnswerRenderer text={text} />));
   mounted.push({ root, container });
   return container;
 }
@@ -219,5 +228,172 @@ describe("emphasis (#53)", () => {
     expect(container.querySelector("script, img")).toBeNull();
     expect(textOf(container)).toContain("<script>alert(1)</script>");
     expect(textOf(container)).toContain("<img>");
+  });
+});
+
+describe("AnswerRenderer — block-level markdown (#74)", () => {
+  it("renders ATX headings as heading elements", () => {
+    const container = renderAnswer("## Titre principal\n### Sous-titre");
+    const h2 = container.querySelector("h2");
+    const h3 = container.querySelector("h3");
+    expect(h2).not.toBeNull();
+    expect(h3).not.toBeNull();
+    expect(h2?.textContent).toBe("Titre principal");
+    expect(h3?.textContent).toBe("Sous-titre");
+  });
+
+  it("renders unordered lists as ul/li elements", () => {
+    const container = renderAnswer("- premier\n- deuxième\n- troisième");
+    const ul = container.querySelector("ul");
+    const items = container.querySelectorAll("li");
+    expect(ul).not.toBeNull();
+    expect(items).toHaveLength(3);
+    expect(items[0]!.textContent).toBe("premier");
+    expect(items[1]!.textContent).toBe("deuxième");
+  });
+
+  it("renders ordered lists as ol/li elements", () => {
+    const container = renderAnswer("1. première\n2. deuxième\n3. troisième");
+    const ol = container.querySelector("ol");
+    const items = container.querySelectorAll("li");
+    expect(ol).not.toBeNull();
+    expect(items).toHaveLength(3);
+    expect(items[0]!.textContent).toBe("première");
+  });
+
+  it("renders fenced code blocks as pre/code elements", () => {
+    const container = renderAnswer("```\nconst x = 1;\nconsole.log(x);\n```");
+    const pre = container.querySelector("pre");
+    const code = container.querySelector("pre code");
+    expect(pre).not.toBeNull();
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("const x = 1;");
+  });
+
+  it("renders paragraphs for plain text", () => {
+    const container = renderAnswer("Ceci est un paragraphe simple.");
+    const p = container.querySelector("p");
+    expect(p).not.toBeNull();
+    expect(p?.textContent).toBe("Ceci est un paragraphe simple.");
+  });
+
+  it("renders inline code as code elements", () => {
+    const container = renderAnswer("Utilisez `npm install` pour installer.");
+    const code = container.querySelector("code.inline-code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toBe("npm install");
+  });
+});
+
+describe("AnswerRenderer — mixed markdown and math (#74)", () => {
+  it("renders headings with inline math", () => {
+    const container = renderAnswer("## Équation de $E = mc^2$");
+    const h2 = container.querySelector("h2");
+    expect(h2).not.toBeNull();
+    expect(h2?.querySelector(".katex")).not.toBeNull();
+  });
+
+  it("renders list items with emphasis and math", () => {
+    const container = renderAnswer(
+      "- **gras** avec $x^2$\n- *italique* avec 10^6",
+    );
+    const items = container.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    expect(items[0]!.querySelector("strong")).not.toBeNull();
+    expect(items[0]!.querySelector(".katex")).not.toBeNull();
+    expect(items[1]!.querySelector("em")).not.toBeNull();
+    expect(items[1]!.querySelector("sup")).not.toBeNull();
+  });
+
+  it("renders display math inside paragraphs", () => {
+    const container = renderAnswer(
+      "Voici l'équation:\n$$p + \\frac{1}{2}\\rho v^2 = \\text{constante}$$\nCQFD.",
+    );
+    expect(container.querySelector(".math-display .katex")).not.toBeNull();
+    const p = container.querySelector("p");
+    expect(p).not.toBeNull();
+    expect(p?.textContent).toContain("Voici l'équation");
+    expect(p?.textContent).toContain("CQFD");
+  });
+
+  it("renders a realistic Bernoulli equation answer", () => {
+    const container = renderAnswer(
+      "## Équations de Bernoulli\n\nPour un écoulement **stationnaire, incompressible et non visqueux** :\n\n$$p + \\frac{1}{2}\\rho v^2 + \\rho g h = \\text{constante}$$\n\nOù $p$ est la pression, $\\rho$ la masse volumique, $v$ la vitesse et $h$ l'altitude.",
+    );
+    const h2 = container.querySelector("h2");
+    expect(h2).not.toBeNull();
+    expect(h2?.textContent).toContain("Équations de Bernoulli");
+    expect(container.querySelector("strong")).not.toBeNull();
+    expect(container.querySelector(".math-display .katex")).not.toBeNull();
+    expect(
+      container.querySelectorAll(".math-inline .katex").length,
+    ).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("AnswerRenderer — malformed and malicious input (#74)", () => {
+  it("keeps unclosed fenced code block as readable text", () => {
+    const container = renderAnswer("```\nsans fermeture");
+    // No closing fence: the content should still be in a code block or paragraph
+    const pre = container.querySelector("pre");
+    const p = container.querySelector("p");
+    expect(pre || p).not.toBeNull();
+  });
+
+  it("keeps malformed heading markers as literal text", () => {
+    const container = renderAnswer("##Pas d'espace après ##");
+    // No space after ##, should be a paragraph, not a heading
+    const h2 = container.querySelector("h2");
+    const p = container.querySelector("p");
+    expect(h2).toBeNull();
+    expect(p).not.toBeNull();
+    expect(p?.textContent).toContain("##Pas d'espace");
+  });
+
+  it("keeps malformed list markers as literal text", () => {
+    const container = renderAnswer("-pas d'espace\n1.pas d'espace");
+    const ul = container.querySelector("ul");
+    const ol = container.querySelector("ol");
+    expect(ul).toBeNull();
+    expect(ol).toBeNull();
+  });
+
+  it("renders HTML/script tags as literal text, never as elements", () => {
+    const container = renderAnswer(
+      "<script>alert('xss')</script>\n<img src=x onerror=alert(1)>\n<iframe src='http://evil.com'></iframe>",
+    );
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(textOf(container)).toContain("<script>");
+    expect(textOf(container)).toContain("<img");
+    expect(textOf(container)).toContain("<iframe");
+  });
+
+  it("renders KaTeX with trust:false — no executable content in math", () => {
+    const container = renderAnswer("$\\href{http://evil.com}{clic}$");
+    // KaTeX with trust:false should not render the href as a link
+    const katex = container.querySelector(".katex");
+    expect(katex).not.toBeNull();
+    const link = container.querySelector("a");
+    expect(link).toBeNull();
+  });
+
+  it("handles empty input gracefully", () => {
+    const container = renderAnswer("");
+    expect(container.children.length).toBe(0);
+  });
+
+  it("handles whitespace-only input gracefully", () => {
+    const container = renderAnswer("   \n\n   ");
+    expect(container.children.length).toBe(0);
+  });
+
+  it("handles mixed malformed syntax without crashing", () => {
+    const container = renderAnswer(
+      "## Titre\n- item **non fermé\n```code sans fin\n$math non fermé\n**gras non fermé",
+    );
+    // Should render something readable without crashing
+    expect(textOf(container).length).toBeGreaterThan(0);
   });
 });

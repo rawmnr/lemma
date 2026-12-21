@@ -37,7 +37,7 @@ import {
   type PrepState,
 } from "./attachmentPrep";
 
-import { TextWithMath } from "./DocumentView";
+import { AnswerRenderer } from "./DocumentView";
 
 import { ErrorBox, Spinner } from "./ui";
 
@@ -1015,7 +1015,7 @@ export function AskPanel({
           </p>
           {pendingTurn.run.status === "succeeded" && pendingTurn.run.result ? (
             <div className="ask-answer-body" data-testid="ask-answer-text">
-              <TextWithMath text={pendingTurn.run.result.text} />
+              <AnswerRenderer text={pendingTurn.run.result.text} />
             </div>
           ) : pendingTurn.run.status === "failed" ? (
             <p className="error">
@@ -1088,7 +1088,7 @@ export function AskPanel({
                     className="ask-answer-body"
                     data-testid="ask-turn-answer"
                   >
-                    <TextWithMath text={turn.answer.text} />
+                    <AnswerRenderer text={turn.answer.text} />
                   </div>
                 ) : turn.status === "failed" ? (
                   <p className="error">Failed: {turn.errorCode}</p>
@@ -1146,7 +1146,7 @@ export function AskPanel({
                         className="ask-answer-body"
                         data-testid="ask-history-answer"
                       >
-                        <TextWithMath text={item.answer.text} />
+                        <AnswerRenderer text={item.answer.text} />
                       </div>
                     ) : item.status === "failed" ? (
                       <p className="error">Failed: {item.errorCode}</p>

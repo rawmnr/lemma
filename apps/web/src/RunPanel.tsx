@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { RunDetail } from "@lemma/contracts";
 import { isCancelable, isTerminal, runsApi } from "./api";
+import { AnswerRenderer } from "./DocumentView";
 import { formatDate, shortId } from "./format";
 import { navigate } from "./router";
 import { Card, ErrorBox, RunStatusBadge, Spinner } from "./ui";
@@ -207,9 +208,9 @@ function ResultBody({ run }: { run: RunDetail }) {
   if (run.result?.text) {
     return (
       <div className="stack">
-        <pre className="result mono" data-testid="run-result">
-          {run.result.text}
-        </pre>
+        <div className="result" data-testid="run-result">
+          <AnswerRenderer text={run.result.text} />
+        </div>
         {run.usage &&
           (run.usage.inputTokens !== null ||
             run.usage.outputTokens !== null) && (
