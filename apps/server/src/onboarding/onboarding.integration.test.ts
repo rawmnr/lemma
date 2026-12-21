@@ -96,7 +96,8 @@ function connString(
 type Reply =
   | { text: string }
   | { toolCalls: { id: string; name: string; args: unknown }[] }
-  | { error: true };
+  | { error: true }
+  | { reasoning: { tokens: number; text: string } };
 
 /**
  * Deterministic wire-capturing fake provider. Replies are scripted per
@@ -125,6 +126,7 @@ function startScriptedProvider(): Promise<{
     let raw = "";
     for await (const chunk of req) raw += chunk;
     const payload = JSON.parse(raw) as {
+      max_tokens?: number;
       messages?: { role: string; content?: unknown }[];
     };
     bodies.push(payload);
@@ -192,6 +194,28 @@ function startScriptedProvider(): Promise<{
         completion_tokens: 5,
         total_tokens: 15,
       });
+    } else if ("reasoning" in reply) {
+      // Issue #82 provider contract: the model spends reasoning tokens
+      // before emitting any text. A max_tokens budget that cannot cover
+      // reasoning + title truncates with finish_reason "length" and no
+      // content — the exact OpenRouter evidence behind TITLE_EMPTY.
+      const budget =
+        typeof payload.max_tokens === "number" ? payload.max_tokens : 0;
+      chunk({ reasoning: "I need respond title only <=80 chars..." }, null);
+      if (budget <= reply.reasoning.tokens) {
+        chunk({}, "length", {
+          prompt_tokens: 10,
+          completion_tokens: budget,
+          total_tokens: 10 + budget,
+        });
+      } else {
+        chunk({ content: reply.reasoning.text }, null);
+        chunk({}, "stop", {
+          prompt_tokens: 10,
+          completion_tokens: reply.reasoning.tokens + 5,
+          total_tokens: 15 + reply.reasoning.tokens,
+        });
+      }
     } else {
       chunk({ content: reply.text }, null);
       chunk({}, "stop", {
@@ -1216,6 +1240,65 @@ describe.skipIf(!superUrl)(
         items.conversations.find((c) => c.id === conversationId)?.title,
       ).toBe("Vent solaire");
     });
+
+    it("P2.0-Q6 (#82): a reasoning-model title call succeeds within the raised output budget and persists", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+
+      // The routed model's output_limit is 128 in this suite, so the title
+      // cap is min(128, MAX_CONVERSATION_TITLE_OUTPUT_TOKENS). The scripted
+      // reasoning model spends 100 tokens before emitting text: at the old
+      // 64-token title cap the provider truncated with finish_reason
+      // "length" and no content (TITLE_EMPTY, title NULL, fail-soft); with
+      // the raised cap the title is emitted and persisted.
+      const question = "What is the solar wind?";
+      fake.script(question, [
+        { text: "The solar wind is a stream of charged particles." },
+      ]);
+      fake.script(
+        `The learner's first question in the conversation:\n${question}`,
+        [{ reasoning: { tokens: 100, text: "Vent solaire" } }],
+      );
+
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      expect(created.status).toBe(201);
+      const conversationId = created.body["id"] as string;
+      const bodiesBefore = fake.bodies().length;
+      const turn = await http("POST", "/api/ask", {
+        idempotencyKey: randomUUID(),
+        conversationId,
+        intent: "learning",
+        question,
+      });
+      expect(turn.status).toBe(201);
+      await handleOwn(turn.body["id"] as string);
+
+      const run = await readRun(turn.body["id"] as string, owner);
+      expect(run.status).toBe("succeeded");
+      const detail = await getConversationDetail(
+        askRepo,
+        principalOf(owner),
+        conversationId,
+      );
+      // The committed turn is unaffected either way (fail-soft contract).
+      expect(detail?.turns[0]?.answer?.text).toBe(
+        "The solar wind is a stream of charged particles.",
+      );
+      expect(detail?.conversation.title).toBe("Vent solaire");
+
+      // Exactly one title provider call for this turn: no retry loop was
+      // added, and the wire carried the route-bounded cap
+      // (min(128, title cap)), never an unbounded value.
+      const titleCalls = fake
+        .bodies()
+        .slice(bodiesBefore)
+        .filter(isTitleGenerationBody);
+      expect(titleCalls).toHaveLength(1);
+      expect((titleCalls[0] as { max_tokens?: number }).max_tokens).toBe(128);
+    }, 60_000);
 
     it("P2.0-F: fail-soft title generation leaves title NULL and the turn succeeded", async () => {
       const owner = ownerId();
