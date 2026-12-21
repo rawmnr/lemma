@@ -4,8 +4,12 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  CONVERSATION_TITLE_SYSTEM_PROMPT,
+  MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
+  MAX_CONVERSATION_TITLE_PROMPT_CHARS,
   MAX_OUTPUT_CHARS,
   diagnosticAnswer,
+  runConversationTitleCompletion,
   runDiagnosticCompletion,
   type DiagnosticModelRef,
 } from "./pi.js";
@@ -564,6 +568,266 @@ describe("runDiagnosticCompletion — provider reasoning separation", () => {
       });
       expect(outcome.text).toBe("Voici l'essentiel.");
       expect(outcome.text).not.toContain("Staged");
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+interface TitleRequestPayload {
+  max_tokens?: number;
+  messages?: { role: string; content?: unknown }[];
+}
+
+/**
+ * Starts a fake provider for the bounded title call: captures the request
+ * wire shape (max_tokens, messages) and lets each test script the reply.
+ */
+async function startTitleCall(
+  respond: (payload: TitleRequestPayload, res: ServerResponse) => void,
+): Promise<
+  FakeServer & { lastRequest: () => TitleRequestPayload; calls: () => number }
+> {
+  const state: { last: TitleRequestPayload | undefined; calls: number } = {
+    last: undefined,
+    calls: 0,
+  };
+  const fake = await startSse((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      state.calls += 1;
+      const payload = JSON.parse(body) as TitleRequestPayload;
+      state.last = payload;
+      respond(payload, res);
+    });
+  });
+  return Object.assign(fake, {
+    lastRequest: () => {
+      if (state.last === undefined) throw new Error("no request captured");
+      return state.last;
+    },
+    calls: () => state.calls,
+  });
+}
+
+/**
+ * Scripts the issue #82 provider contract (OpenRouter reasoning models such
+ * as mistralai/mistral-5-flash): the model spends `reasoningTokens` reasoning
+ * tokens before emitting any text. When the request's max_tokens budget
+ * cannot cover reasoning + title, the provider truncates with
+ * finish_reason "length" and no content — the exact TITLE_EMPTY evidence.
+ * With a sufficient budget it emits the reasoning trace, then the title,
+ * and finishes "stop".
+ */
+function reasoningTitleReply(reasoningTokens: number, title: string) {
+  return (payload: TitleRequestPayload, res: ServerResponse): void => {
+    const budget = payload.max_tokens ?? 0;
+    beginSse(res);
+    res.write(
+      frame(REASONING_CHUNK("I need respond title only <=80 chars...")),
+    );
+    if (budget <= reasoningTokens) {
+      res.write(
+        frame(
+          CHUNK(undefined, "length", {
+            prompt_tokens: 20,
+            completion_tokens: budget,
+            total_tokens: 20 + budget,
+            completion_tokens_details: { reasoning_tokens: budget },
+          }),
+        ),
+      );
+    } else {
+      res.write(frame(CHUNK(title, null)));
+      res.write(
+        frame(
+          CHUNK(undefined, "stop", {
+            prompt_tokens: 20,
+            completion_tokens: reasoningTokens + 11,
+            total_tokens: 31 + reasoningTokens,
+            completion_tokens_details: { reasoning_tokens: reasoningTokens },
+          }),
+        ),
+      );
+    }
+    res.end("data: [DONE]\n\n");
+  };
+}
+
+describe("runConversationTitleCompletion — #82 reasoning-model output budget", () => {
+  const REASONING_TITLE = "One Dimensional Momentum Worked Example";
+
+  it("#82 regression: a reasoning model emits its title once the output budget covers reasoning (TITLE_EMPTY at the old 64-token cap)", async () => {
+    const fake = await startTitleCall(
+      reasoningTitleReply(137, REASONING_TITLE),
+    );
+    try {
+      const outcome = await runConversationTitleCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+        "What is one-dimensional momentum?",
+        { signal: signal() },
+      );
+      expect(outcome.title).toBe(REASONING_TITLE);
+      expect(fake.lastRequest().max_tokens).toBe(
+        MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
+      );
+      expect(fake.calls()).toBe(1);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("keeps non-reasoning title generation unchanged", async () => {
+    const fake = await startTitleCall((payload, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(
+          CHUNK("Vent solaire", null),
+          CHUNK(undefined, "stop", {
+            prompt_tokens: 20,
+            completion_tokens: 3,
+            total_tokens: 23,
+          }),
+        ),
+      );
+    });
+    try {
+      const outcome = await runConversationTitleCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+        "What is the solar wind?",
+        { signal: signal() },
+      );
+      expect(outcome.title).toBe("Vent solaire");
+      expect(fake.lastRequest().max_tokens).toBe(
+        Math.min(4096, MAX_CONVERSATION_TITLE_OUTPUT_TOKENS),
+      );
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("never exceeds the routed model's own output limit", async () => {
+    // Route limit 128 is below the title cap: the wire must carry 128, and
+    // a reasoning model needing 100 tokens still finishes within it.
+    const fake = await startTitleCall(reasoningTitleReply(100, "Vent solaire"));
+    try {
+      const outcome = await runConversationTitleCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 128 }),
+        "What is the solar wind?",
+        { signal: signal() },
+      );
+      expect(fake.lastRequest().max_tokens).toBe(128);
+      expect(outcome.title).toBe("Vent solaire");
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("raises TITLE_EMPTY when the provider returns no text", async () => {
+    const fake = await startTitleCall((payload, res) => {
+      beginSse(res);
+      res.end(completionStream(CHUNK(undefined, "stop")));
+    });
+    try {
+      await expect(
+        runConversationTitleCompletion(
+          ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+          "What is the solar wind?",
+          { signal: signal() },
+        ),
+      ).rejects.toMatchObject({
+        name: "ProviderCallError",
+        code: "TITLE_EMPTY",
+      });
+      expect(fake.calls()).toBe(1);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("extracts a partial title from a length-finished stream without retrying", async () => {
+    const fake = await startTitleCall((payload, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(
+          CHUNK("One Dimensional", null),
+          CHUNK(undefined, "length"),
+        ),
+      );
+    });
+    try {
+      const outcome = await runConversationTitleCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+        "What is one-dimensional momentum?",
+        { signal: signal() },
+      );
+      expect(outcome.title).toBe("One Dimensional");
+      expect(fake.calls()).toBe(1);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("maps provider HTTP errors to PROVIDER_ERROR", async () => {
+    const fake = await startTitleCall((payload, res) => {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "do-not-expose-this" } }));
+    });
+    try {
+      await expect(
+        runConversationTitleCompletion(
+          ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+          "What is the solar wind?",
+          { signal: signal() },
+        ),
+      ).rejects.toMatchObject({
+        name: "ProviderCallError",
+        code: "PROVIDER_ERROR",
+      });
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("raises REQUEST_ABORTED when the caller signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      runConversationTitleCompletion(
+        ref("http://127.0.0.1:1/v1", { maxOutputTokens: 4096 }),
+        "What is the solar wind?",
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({
+      name: "ProviderCallError",
+      code: "REQUEST_ABORTED",
+    });
+  });
+
+  it("sends the bounded title prompts and caps the question excerpt", async () => {
+    const fake = await startTitleCall((payload, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(CHUNK("Vent solaire", null), CHUNK(undefined, "stop")),
+      );
+    });
+    try {
+      await runConversationTitleCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputTokens: 4096 }),
+        "x".repeat(1000),
+        { signal: signal() },
+      );
+      const messages = fake.lastRequest().messages ?? [];
+      const system = messages.find((m) => m.role === "system");
+      const user = messages.find((m) => m.role === "user");
+      expect(system?.content).toBe(CONVERSATION_TITLE_SYSTEM_PROMPT);
+      expect(user?.content).toBe(
+        `The learner's first question in the conversation:\n${"x".repeat(MAX_CONVERSATION_TITLE_PROMPT_CHARS)}`,
+      );
     } finally {
       await fake.close();
     }

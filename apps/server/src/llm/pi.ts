@@ -68,8 +68,16 @@ export const PROBE_USER_PROMPT = "Reply with the single word pong.";
  */
 export const CONVERSATION_TITLE_SYSTEM_PROMPT =
   "You are the LEMMA conversation-title assistant. From the learner's first question in a conversation, write ONE short plain-text title of at most 80 characters that names the topic. Rules: plain text only — no Markdown, no symbols, no quotes, no emojis, no line breaks, no trailing period. Reply with the title only.";
-/** Hard cap on one title-generation output (tokens). */
-export const MAX_CONVERSATION_TITLE_OUTPUT_TOKENS = 64;
+/**
+ * Hard cap on one title-generation output (tokens). Sized so reasoning-capable
+ * models can finish their reasoning trace and still emit the title within the
+ * budget (#82): at 64 tokens the reasoning consumed the entire cap and the
+ * provider returned finish_reason "length" with null content (TITLE_EMPTY).
+ * The cap never exceeds the routed model's own output limit (the caller takes
+ * the min), and the visible title length stays bounded separately by
+ * MAX_CONVERSATION_TITLE_LENGTH at persistence time.
+ */
+export const MAX_CONVERSATION_TITLE_OUTPUT_TOKENS = 512;
 /** Hard cap on the question excerpt sent for title generation (chars). */
 export const MAX_CONVERSATION_TITLE_PROMPT_CHARS = 400;
 /** Hard cap on one title-generation attempt (wall-clock). */
