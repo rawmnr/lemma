@@ -1,0 +1,28 @@
+{
+  "candidate": "9ef93f32dc3f3158cc9eb3f9ac5f3c097cc06b33",
+  "provider": "openrouter",
+  "model": "mistralai/mistral-5-flash",
+  "F-06": {
+    "runId": "fccebd61-4e17-4b5b-ae79-06ca80b03584",
+    "runStatus": "succeeded",
+    "route": "openrouter / mistralai/mistral-5-flash",
+    "draftReadyMs": 20316,
+    "rubric": "PASS (100 J gain, 10 m/s final speed, SI units, distinct worked-example block, distinct friction exercise, no invented references)",
+    "publishedExplicitly": true,
+    "openedFromPublishedLessons": true
+  },
+  "F-08": {
+    "readerPages": 3,
+    "positionBeforeReload": "page 3 of 3",
+    "positionAfterReload": "page 3 of 3",
+    "workedExampleBlockId": "bdd16614-6132-4ce1-8cc5-4effcc3758d9",
+    "blockIdStableAcrossReload": true
+  },
+  "F-09": {
+    "blockId": "bdd16614-6132-4ce1-8cc5-4effcc3758d9",
+    "answerMs": 8045,
+    "rubric": "PASS (200 J, 10 m/s, explicit mass cancellation v=sqrt(2gh), no-friction and rest conditions used)",
+    "threadReopenedAfterReload": true,
+    "persistedAnswerByteIdentical": true
+  }
+}

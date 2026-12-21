@@ -1,0 +1,13 @@
+{
+  "askMs": 8045,
+  "blockId": "bdd16614-6132-4ce1-8cc5-4effcc3758d9",
+  "sameAnswer": true,
+  "beforeReload": {
+    "page": 3,
+    "of": 3
+  },
+  "afterReload": {
+    "page": 3,
+    "of": 3
+  }
+}

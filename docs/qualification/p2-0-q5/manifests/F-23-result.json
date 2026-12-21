@@ -1,0 +1,48 @@
+{
+  "steps": [
+    {
+      "name": "baseline-prior-thread-readable",
+      "blockId": "bdd16614-6132-4ce1-8cc5-4effcc3758d9",
+      "priorAnswerChars": 1116,
+      "has200J": true
+    },
+    {
+      "name": "provider-disabled",
+      "rowText": "openrouter | openai_compatible · https://openrouter.ai/api/v1 | Disabled · API key set · health ok · 30000ms timeout | Last test Dec 21, 2026, 09:31 PM | Test | Edit | Enable",
+      "providerDisabled": true
+    },
+    {
+      "name": "outage-new-conversation",
+      "runId": "90fffc05-2959-480c-bede-f9c58207dafd",
+      "runStatus": "failed",
+      "answerCommitted": false,
+      "errorVisible": true
+    },
+    {
+      "name": "same-conversation-retry",
+      "attempted": true,
+      "inputPresent": true,
+      "inputDisabled": false,
+      "turnsBefore": 1,
+      "turnsAfter": 2,
+      "sessionInconsistent": false,
+      "noNewAnswer": false
+    },
+    {
+      "name": "prior-content-during-outage",
+      "priorReadable": true,
+      "items": 3
+    },
+    {
+      "name": "provider-restored",
+      "rowText": "openrouter | openai_compatible · https://openrouter.ai/api/v1 | Enabled · API key set · health ok · 30000ms timeout | Last test Dec 21, 2026, 09:31 PM | Test | Edit | Disable"
+    },
+    {
+      "name": "fresh-conversation-after-restore",
+      "recoveredMs": 8109,
+      "has200J": true,
+      "has10ms": true,
+      "answerChars": 1104
+    }
+  ]
+}
