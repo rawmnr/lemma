@@ -1,12 +1,15 @@
+import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { canonicalJson, DEFAULT_SOUL_CONTENT } from "@lemma/contracts";
 import {
   CONTEXT_COMPOSITION_VERSION,
+  GLOBAL_INTENT_SKILL_URL,
   INVARIANT_AGENT_INSTRUCTIONS,
   composePersonalizedInstructions,
   instructionContractSha256,
   readTaskSkill,
   sha256Hex,
+  TASK_SKILL_URL,
 } from "./instructions.js";
 
 /**
@@ -155,8 +158,7 @@ describe("INVARIANT_AGENT_INSTRUCTIONS trust hierarchy (P2.0-D1 review fix)", ()
 });
 
 describe("learner-facing output contract (#75)", () => {
-  const requiredPhrases = [
-    "final assistant text is displayed directly to the learner",
+  const commonPhrases = [
     "internal planning",
     "staging commentary",
     "self-instructions",
@@ -164,47 +166,57 @@ describe("learner-facing output contract (#75)", () => {
     "dedicated thinking blocks",
     "pedagogical explanations",
     "mathematical derivations",
+    "HTML",
+    "diagram",
   ];
+  const allSkillUrls = [
+    ...Object.values(TASK_SKILL_URL),
+    ...Object.values(GLOBAL_INTENT_SKILL_URL),
+  ];
+  const textSkillUrls = allSkillUrls.filter(
+    (url) => url !== TASK_SKILL_URL.document_generation,
+  );
+  const reflectionUrl = TASK_SKILL_URL.reflection;
 
-  it("pins the prohibition and reasoning separation in the invariant and every learner-facing task skill", async () => {
-    const skills = await Promise.all([
-      readTaskSkill("contextual_ask"),
-      readTaskSkill("contextual_ask", "learning"),
-      readTaskSkill("contextual_ask", "onboarding"),
-      readTaskSkill("reflection"),
-    ]);
+  async function readSkills(urls: readonly URL[]): Promise<string[]> {
+    return Promise.all(urls.map((url) => readFile(url, "utf8")));
+  }
 
-    for (const text of [INVARIANT_AGENT_INSTRUCTIONS, ...skills]) {
-      for (const phrase of requiredPhrases) {
+  it("covers every registered task skill with the reasoning-separation contract", async () => {
+    const skills = await readSkills(allSkillUrls);
+    for (const text of skills) {
+      for (const phrase of commonPhrases) {
         expect(text).toContain(phrase);
       }
-      expect(text).toContain("AnswerRenderer");
-      expect(text).toContain("HTML");
-      expect(text).toContain("diagram");
+    }
+  });
+
+  it("pins learner-facing text rules and preserves task-specific Socratic policy", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of [INVARIANT_AGENT_INSTRUCTIONS, ...skills]) {
+      for (const phrase of [
+        "final assistant text is displayed directly to the learner",
+        "AnswerRenderer",
+        ...commonPhrases,
+      ]) {
+        expect(text).toContain(phrase);
+      }
     }
 
-    for (const text of [
+    const socraticSkills = [
       INVARIANT_AGENT_INSTRUCTIONS,
-      skills[0],
-      skills[1],
-      skills[2],
-    ]) {
+      ...skills.filter((_, index) => textSkillUrls[index] !== reflectionUrl),
+    ];
+    for (const text of socraticSkills) {
       expect(text).toContain("Socratic questioning");
     }
-    expect(skills[3]).not.toContain("Socratic questioning");
+    const reflection = skills[textSkillUrls.indexOf(reflectionUrl)];
+    expect(reflection).not.toContain("Socratic questioning");
   });
 
   it("pins reasoning separation for schema-defined JSON tasks", async () => {
-    const skill = await readTaskSkill("document_generation");
-    for (const phrase of [
-      "internal planning",
-      "staging commentary",
-      "self-instructions",
-      "internal reasoning traces",
-      "dedicated thinking blocks",
-      "schema-defined JSON object",
-      "diagram",
-    ]) {
+    const [skill] = await readSkills([TASK_SKILL_URL.document_generation]);
+    for (const phrase of [...commonPhrases, "schema-defined JSON object"]) {
       expect(skill).toContain(phrase);
     }
   });

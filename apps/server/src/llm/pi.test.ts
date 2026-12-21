@@ -61,6 +61,20 @@ const CHUNK = (
   ...(usage === undefined ? {} : { usage }),
 });
 
+const REASONING_CHUNK = (reasoning: string) => ({
+  id: "chatcmpl-test",
+  object: "chat.completion.chunk",
+  created: 0,
+  model: "lemma-fake-model",
+  choices: [
+    {
+      index: 0,
+      delta: { reasoning },
+      finish_reason: null,
+    },
+  ],
+});
+
 /** One SSE data frame (no [DONE]); for streams kept open across writes. */
 function frame(payload: Record<string, unknown>): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
@@ -523,5 +537,35 @@ describe("diagnosticAnswer — #75 extraction boundary", () => {
       "Staged. Next, I'll answer the question.\n\nVoici l'essentiel.",
     );
     expect(outcome.text).not.toContain("internal reasoning trace");
+  });
+});
+
+describe("runDiagnosticCompletion — provider reasoning separation", () => {
+  it("excludes SSE reasoning deltas from learner-facing text", async () => {
+    const fake = await startSse((req, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(
+          REASONING_CHUNK("Staged. Next, I'll answer internally."),
+          CHUNK("Voici l'essentiel.", null),
+          CHUNK(undefined, "stop", {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            total_tokens: 12,
+          }),
+        ),
+      );
+    });
+
+    try {
+      const outcome = await runDiagnosticCompletion(ref(`${fake.baseUrl}/v1`), {
+        signal: signal(),
+        probeMode: true,
+      });
+      expect(outcome.text).toBe("Voici l'essentiel.");
+      expect(outcome.text).not.toContain("Staged");
+    } finally {
+      await fake.close();
+    }
   });
 });
