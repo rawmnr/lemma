@@ -6,7 +6,7 @@
 
 Issue #75 reported that the final assistant `text` block began with `Staged. Next, I'll answer…`, so the reasoning appeared in the learner-facing Agent answer. The audit confirmed that `diagnosticAnswer` already excludes dedicated `thinking` blocks; the defect was the model writing reasoning into the final text block, not an extraction bug.
 
-This increment changes instruction composition only. It does not change the renderer, schemas, provider routing, Android code, or durable-run identity/recovery logic. No regex filtering, heuristic truncation, or provider-specific text cleanup was added.
+The #75 fix changes instruction composition only. It does not change the renderer, schemas, provider routing, Android code, or durable-run identity/recovery logic. No regex filtering, heuristic truncation, or provider-specific text cleanup was added. The follow-up retro guardrails change CI/test tooling and documentation, not runtime behavior.
 
 ## Contract changes
 
@@ -28,8 +28,8 @@ An initial combined dot-reporter integration invocation was stopped because it d
 
 | Check | Result |
 | --- | --- |
-| `pnpm --filter @lemma/server test:unit` | 23 files, 238 tests passed |
-| Pi, Pi context probes, and instruction-contract tests | 3 files, 33 tests passed |
+| `pnpm --filter @lemma/server test:unit` | 23 files, 240 tests passed |
+| Pi, Pi context probes, and instruction-contract tests | 3 files, 35 tests passed |
 | `src/ask/tutor.integration.test.ts` | 19 tests passed |
 | `src/onboarding/onboarding.integration.test.ts` | 28 tests passed |
 | `src/memory/personal-context.integration.test.ts` | 48 tests passed, including C7/C8 fingerprint mismatch and recorded-submission recovery |
@@ -37,7 +37,14 @@ An initial combined dot-reporter integration invocation was stopped because it d
 | `src/DocumentView.test.tsx` (AnswerRenderer regression) | 75 tests passed |
 | Typecheck, ESLint, Prettier check, and LF-only check | Passed |
 
-The new unit tests cover the rule in the invariant and every learner-facing text skill, the document-author JSON rule, composition, fingerprint sensitivity to invariant changes, thinking-block exclusion, and the synthetic #75 reproduction. Existing C7/C8 integration coverage verifies fail-closed mismatch behavior and recovery of durably completed submissions.
+The unit tests cover the rule in the invariant and every registered task skill, the document-author JSON rule, composition, fingerprint sensitivity to invariant changes, thinking-block exclusion, the synthetic #75 reproduction, and an SSE response with a provider `reasoning` delta. Existing C7/C8 integration coverage verifies fail-closed mismatch behavior and recovery of durably completed submissions.
+
+## Shift-left guardrails
+
+- A `windows-toolchain` Platform CI job runs the root `pnpm typecheck` and `pnpm test:unit` scripts with the pinned Node and pnpm versions.
+- `apps/server/scripts/run-tests.mts` strips pnpm's leading `--` when forwarding arguments and retains the JSON report on failed or guarded runs. The documented command `pnpm --filter @lemma/server test -- <file> --maxWorkers=1` was verified to run only the named file.
+- The pre-commit hook maps staged `skills/**/SKILL.md` files to the instruction-contract suite. Contract tests enumerate the exported task-skill registries instead of maintaining a separate manual list.
+- `CODING_STANDARDS.md` separates mechanical contract checks from reviewer judgement about contradictory pedagogy and tests that would enshrine known-corrupt output.
 
 ## LIVE validation and limitations
 

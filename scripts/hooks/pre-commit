@@ -2,8 +2,9 @@
 # Zero-dependency pre-commit hook. Install once per clone:
 #   git config core.hooksPath scripts/hooks
 # Runs the fast mechanical checks (EOL, prettier, eslint) on staged files only,
-# plus affected unit tests (only test files corresponding to staged source files).
-# Full typecheck and full test suite stay in CI.
+# plus affected unit tests (test files corresponding to staged source files and
+# instruction-contract tests for staged skill files). Full typecheck and full
+# test suite stay in CI.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -55,6 +56,13 @@ fi
 # Pattern: Foo.tsx -> Foo.test.tsx, Foo.test.ts, or __tests__/Foo.test.tsx
 affected_tests=""
 while IFS= read -r f; do
+  # Skills are behavior-bearing instruction contracts, not documentation only.
+  case "$f" in
+    skills/*/SKILL.md)
+      affected_tests="$affected_tests apps/server/src/llm/instructions.test.ts"
+      continue
+      ;;
+  esac
   # Skip test files themselves (they are the tests, not the source)
   case "$f" in
     *.test.ts|*.test.tsx|*.spec.ts|*.spec.tsx) continue ;;

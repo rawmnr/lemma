@@ -57,3 +57,16 @@ require custom parsing:
 
 If you find yourself considering a markdown library, stop and use the existing
 custom parser infrastructure instead.
+
+## Learner-facing output contracts
+
+When reviewing changes to `INVARIANT_AGENT_INSTRUCTIONS` or `skills/**/SKILL.md`:
+
+- Required prohibitions and supported syntax are mechanical: cover them with
+  deterministic contract tests rather than prose-only review.
+- Preserve task-specific pedagogy. Do not introduce contradictory directives
+  (for example, requiring Socratic questioning while banning all questions), and
+  do not weaken a task's questioning policy without explicit authorization.
+- Tests must describe desired behavior. Do not assert that known-corrupt
+  learner-facing text is correct merely to preserve an extraction boundary; use
+  a separate reproduction fixture or comment instead.
