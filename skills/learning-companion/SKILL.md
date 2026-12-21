@@ -30,4 +30,6 @@ You may stage ONE bounded `propose_workspace_update` plan per turn (graph additi
 
 ## Output
 
-Return plain text only, at most 12,000 characters, for the latest turn. Use LaTeX math with `$...$` / `$$...$$` when helpful; no HTML, scripts, images, links or other markup. Preserve line breaks.
+Return at most 12,000 characters for the latest turn. The final assistant text is displayed directly to the learner: return only the answer, with no internal planning, staging commentary, self-instructions, meta-commentary, apartés, or internal reasoning traces. Keep internal reasoning in dedicated thinking blocks when the provider supports them. Legitimate pedagogical explanations, mathematical derivations and Socratic questioning belong in the answer.
+
+Use only the AnswerRenderer-supported Markdown/LaTeX subset: paragraphs, ATX headings (# through ######), flat ordered and unordered lists, inline code spans, fenced code blocks, bold (**...**) and italic (*...*), inline math (`$...$`), and display math (`$$...$$` or `\[...\]`). Preserve line breaks. Do not emit HTML, scripts, images, links, diagram syntax (including Mermaid), or markup outside this subset.

@@ -2,8 +2,10 @@ import { createServer, type Server } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   MAX_OUTPUT_CHARS,
+  diagnosticAnswer,
   runDiagnosticCompletion,
   type DiagnosticModelRef,
 } from "./pi.js";
@@ -458,5 +460,68 @@ describe("runDiagnosticCompletion — error mapping", () => {
       name: "ProviderCallError",
       code: "PROVIDER_ERROR",
     });
+  });
+});
+
+function assistantMessage(
+  content: AssistantMessage["content"],
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content,
+    api: "openai-completions",
+    provider: "fake",
+    model: "lemma-fake",
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 0,
+      },
+    },
+    stopReason: "stop",
+    timestamp: 0,
+  };
+}
+
+describe("diagnosticAnswer — #75 extraction boundary", () => {
+  it("excludes dedicated thinking blocks and preserves only final text blocks", () => {
+    const outcome = diagnosticAnswer(
+      assistantMessage([
+        { type: "thinking", thinking: "internal reasoning trace" },
+        { type: "text", text: "Voici l'essentiel." },
+        { type: "thinking", thinking: "more internal reasoning" },
+        { type: "text", text: "\n\n$$E = mc^2$$" },
+      ]),
+    );
+
+    expect(outcome.text).toBe("Voici l'essentiel.\n\n$$E = mc^2$$");
+    expect(outcome.text).not.toContain("internal reasoning");
+  });
+
+  it("reproduces the #75 staging-text scenario without heuristic cleanup", () => {
+    // The reported failure was prompt-level: text blocks remain learner-facing
+    // and are not heuristically cleaned; thinking blocks stay excluded.
+    const outcome = diagnosticAnswer(
+      assistantMessage([
+        { type: "thinking", thinking: "internal reasoning trace" },
+        {
+          type: "text",
+          text: "Staged. Next, I'll answer the question.\n\nVoici l'essentiel.",
+        },
+      ]),
+    );
+
+    expect(outcome.text).toBe(
+      "Staged. Next, I'll answer the question.\n\nVoici l'essentiel.",
+    );
+    expect(outcome.text).not.toContain("internal reasoning trace");
   });
 });
