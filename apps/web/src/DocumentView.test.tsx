@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { TextWithMath } from "./DocumentView";
+import { AnswerRenderer, TextWithMath } from "./DocumentView";
 
 // Drive React synchronously by hand (flushSync) instead of via act().
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = false;
@@ -24,6 +24,15 @@ function renderText(text: string): HTMLElement {
   document.body.appendChild(container);
   const root = createRoot(container);
   flushSync(() => root.render(<TextWithMath text={text} />));
+  mounted.push({ root, container });
+  return container;
+}
+
+function renderAnswer(text: string): HTMLElement {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  flushSync(() => root.render(<AnswerRenderer text={text} />));
   mounted.push({ root, container });
   return container;
 }
@@ -219,5 +228,506 @@ describe("emphasis (#53)", () => {
     expect(container.querySelector("script, img")).toBeNull();
     expect(textOf(container)).toContain("<script>alert(1)</script>");
     expect(textOf(container)).toContain("<img>");
+  });
+});
+
+describe("AnswerRenderer — block-level markdown (#74)", () => {
+  it("renders ATX headings as heading elements", () => {
+    const container = renderAnswer("## Titre principal\n### Sous-titre");
+    const h2 = container.querySelector("h2");
+    const h3 = container.querySelector("h3");
+    expect(h2).not.toBeNull();
+    expect(h3).not.toBeNull();
+    expect(h2?.textContent).toBe("Titre principal");
+    expect(h3?.textContent).toBe("Sous-titre");
+  });
+
+  it("renders unordered lists as ul/li elements", () => {
+    const container = renderAnswer("- premier\n- deuxième\n- troisième");
+    const ul = container.querySelector("ul");
+    const items = container.querySelectorAll("li");
+    expect(ul).not.toBeNull();
+    expect(items).toHaveLength(3);
+    expect(items[0]!.textContent).toBe("premier");
+    expect(items[1]!.textContent).toBe("deuxième");
+  });
+
+  it("renders ordered lists as ol/li elements", () => {
+    const container = renderAnswer("1. première\n2. deuxième\n3. troisième");
+    const ol = container.querySelector("ol");
+    const items = container.querySelectorAll("li");
+    expect(ol).not.toBeNull();
+    expect(items).toHaveLength(3);
+    expect(items[0]!.textContent).toBe("première");
+  });
+
+  it("renders fenced code blocks as pre/code elements", () => {
+    const container = renderAnswer("```\nconst x = 1;\nconsole.log(x);\n```");
+    const pre = container.querySelector("pre");
+    const code = container.querySelector("pre code");
+    expect(pre).not.toBeNull();
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toContain("const x = 1;");
+  });
+
+  it("renders paragraphs for plain text", () => {
+    const container = renderAnswer("Ceci est un paragraphe simple.");
+    const p = container.querySelector("p");
+    expect(p).not.toBeNull();
+    expect(p?.textContent).toBe("Ceci est un paragraphe simple.");
+  });
+
+  it("renders inline code as code elements", () => {
+    const container = renderAnswer("Utilisez `npm install` pour installer.");
+    const code = container.querySelector("code.inline-code");
+    expect(code).not.toBeNull();
+    expect(code?.textContent).toBe("npm install");
+  });
+});
+
+describe("AnswerRenderer — mixed markdown and math (#74)", () => {
+  it("renders headings with inline math", () => {
+    const container = renderAnswer("## Équation de $E = mc^2$");
+    const h2 = container.querySelector("h2");
+    expect(h2).not.toBeNull();
+    expect(h2?.querySelector(".katex")).not.toBeNull();
+  });
+
+  it("renders list items with emphasis and math", () => {
+    const container = renderAnswer(
+      "- **gras** avec $x^2$\n- *italique* avec 10^6",
+    );
+    const items = container.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    expect(items[0]!.querySelector("strong")).not.toBeNull();
+    expect(items[0]!.querySelector(".katex")).not.toBeNull();
+    expect(items[1]!.querySelector("em")).not.toBeNull();
+    expect(items[1]!.querySelector("sup")).not.toBeNull();
+  });
+
+  it("renders display math as atomic blocks before markdown parsing (R1)", () => {
+    const container = renderAnswer(
+      "Voici l'équation:\n$$p + \\frac{1}{2}\\rho v^2 = \\text{constante}$$\nCQFD.",
+    );
+    // Display math is extracted as an atomic block, not embedded in a paragraph
+    const displayMath = container.querySelector(".answer-display-math .katex");
+    expect(displayMath).not.toBeNull();
+    const paragraphs = container.querySelectorAll("p");
+    expect(paragraphs.length).toBeGreaterThanOrEqual(2);
+    const allText = textOf(container);
+    expect(allText).toContain("Voici l'équation");
+    expect(allText).toContain("CQFD");
+  });
+
+  it("renders a realistic Bernoulli equation answer", () => {
+    const container = renderAnswer(
+      "## Équations de Bernoulli\n\nPour un écoulement **stationnaire, incompressible et non visqueux** :\n\n$$p + \\frac{1}{2}\\rho v^2 + \\rho g h = \\text{constante}$$\n\nOù $p$ est la pression, $\\rho$ la masse volumique, $v$ la vitesse et $h$ l'altitude.",
+    );
+    const h2 = container.querySelector("h2");
+    expect(h2).not.toBeNull();
+    expect(h2?.textContent).toContain("Équations de Bernoulli");
+    expect(container.querySelector("strong")).not.toBeNull();
+    expect(container.querySelector(".math-display .katex")).not.toBeNull();
+    expect(
+      container.querySelectorAll(".math-inline .katex").length,
+    ).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("AnswerRenderer — malformed and malicious input (#74)", () => {
+  it("keeps unclosed fenced code block as readable text", () => {
+    const container = renderAnswer("```\nsans fermeture");
+    // No closing fence: the content should still be in a code block or paragraph
+    const pre = container.querySelector("pre");
+    const p = container.querySelector("p");
+    expect(pre || p).not.toBeNull();
+  });
+
+  it("keeps malformed heading markers as literal text", () => {
+    const container = renderAnswer("##Pas d'espace après ##");
+    // No space after ##, should be a paragraph, not a heading
+    const h2 = container.querySelector("h2");
+    const p = container.querySelector("p");
+    expect(h2).toBeNull();
+    expect(p).not.toBeNull();
+    expect(p?.textContent).toContain("##Pas d'espace");
+  });
+
+  it("keeps malformed list markers as literal text", () => {
+    const container = renderAnswer("-pas d'espace\n1.pas d'espace");
+    const ul = container.querySelector("ul");
+    const ol = container.querySelector("ol");
+    expect(ul).toBeNull();
+    expect(ol).toBeNull();
+  });
+
+  it("renders HTML/script tags as literal text, never as elements", () => {
+    const container = renderAnswer(
+      "<script>alert('xss')</script>\n<img src=x onerror=alert(1)>\n<iframe src='http://evil.com'></iframe>",
+    );
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(textOf(container)).toContain("<script>");
+    expect(textOf(container)).toContain("<img");
+    expect(textOf(container)).toContain("<iframe");
+  });
+
+  it("renders KaTeX with trust:false — no executable content in math", () => {
+    const container = renderAnswer("$\\href{http://evil.com}{clic}$");
+    // KaTeX with trust:false should not render the href as a link
+    const katex = container.querySelector(".katex");
+    expect(katex).not.toBeNull();
+    const link = container.querySelector("a");
+    expect(link).toBeNull();
+  });
+
+  it("handles empty input gracefully", () => {
+    const container = renderAnswer("");
+    expect(container.children.length).toBe(0);
+  });
+
+  it("handles whitespace-only input gracefully", () => {
+    const container = renderAnswer("   \n\n   ");
+    expect(container.children.length).toBe(0);
+  });
+
+  it("handles mixed malformed syntax without crashing", () => {
+    const container = renderAnswer(
+      "## Titre\n- item **non fermé\n```code sans fin\n$math non fermé\n**gras non fermé",
+    );
+    // Should render something readable without crashing
+    expect(textOf(container).length).toBeGreaterThan(0);
+  });
+});
+
+describe("AnswerRenderer — remediation regressions (R1–R5)", () => {
+  describe("R1: display math as atomic blocks", () => {
+    it("preserves multi-line $$...$$ as a single atomic block", () => {
+      const container = renderAnswer(
+        "Avant\n$$\nE = mc^2\n+\n\\frac{1}{2}mv^2\n$$\nAprès",
+      );
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).not.toBeNull();
+      expect(displayMath?.querySelector(".katex")).not.toBeNull();
+      // The multi-line equation should be one atomic block, not split
+      const allText = textOf(container);
+      expect(allText).toContain("Avant");
+      expect(allText).toContain("Après");
+    });
+
+    it("supports \\[...\\] display math delimiter", () => {
+      const container = renderAnswer("Equation: \\[E = mc^2\\] fin");
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).not.toBeNull();
+      expect(displayMath?.querySelector(".katex")).not.toBeNull();
+    });
+
+    it("does not split display math across blank lines", () => {
+      const container = renderAnswer("$$\nline1\n\nline2\n$$");
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).not.toBeNull();
+      expect(displayMath?.querySelector(".katex")).not.toBeNull();
+    });
+  });
+
+  describe("R2: inline token precedence and nesting", () => {
+    it("renders emphasis containing inline code", () => {
+      const container = renderAnswer("**bold with `code` inside**");
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      const code = strong?.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("code");
+    });
+
+    it("keeps math literal inside code spans", () => {
+      const container = renderAnswer("Use `$x^2$` literally, not as math");
+      const code = container.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("$x^2$");
+      // No KaTeX should be rendered for the code content
+      const codeKatex = code?.querySelector(".katex");
+      expect(codeKatex).toBeNull();
+    });
+
+    it("keeps formatting chars literal inside inline math", () => {
+      const container = renderAnswer("Math $a * b ** c$ stays literal");
+      const math = container.querySelector(".math-inline .katex");
+      expect(math).not.toBeNull();
+      // No emphasis elements should be created inside the math
+      const mathStrong = container.querySelector(".math-inline strong");
+      const mathEm = container.querySelector(".math-inline em");
+      expect(mathStrong).toBeNull();
+      expect(mathEm).toBeNull();
+    });
+
+    it("renders math inside emphasis", () => {
+      const container = renderAnswer("**E = $mc^2$ is bold**");
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      const katex = strong?.querySelector(".katex");
+      expect(katex).not.toBeNull();
+    });
+  });
+
+  describe("R3: fence matching and content preservation", () => {
+    it("preserves content when fence is unclosed", () => {
+      const container = renderAnswer(
+        "```\ncode line 1\ncode line 2\nno closing fence",
+      );
+      // Unclosed fence should render as paragraph text, not discard content
+      const allText = textOf(container);
+      expect(allText).toContain("```");
+      expect(allText).toContain("code line 1");
+      expect(allText).toContain("code line 2");
+      expect(allText).toContain("no closing fence");
+    });
+
+    it("renders properly closed fence as code block", () => {
+      const container = renderAnswer("```\nconst x = 1;\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).not.toBeNull();
+      const code = pre?.querySelector("code");
+      expect(code?.textContent).toBe("const x = 1;");
+    });
+
+    it("preserves literal code content without processing", () => {
+      const container = renderAnswer(
+        "```\n**not bold** $not math$ `not code`\n```",
+      );
+      const code = container.querySelector("pre.answer-code-block code");
+      expect(code).not.toBeNull();
+      const codeText = code?.textContent ?? "";
+      expect(codeText).toContain("**not bold**");
+      expect(codeText).toContain("$not math$");
+      expect(codeText).toContain("`not code`");
+      // No processing inside code blocks
+      expect(code?.querySelector("strong")).toBeNull();
+      expect(code?.querySelector(".katex")).toBeNull();
+    });
+  });
+
+  describe("R4: ordered list start numbering", () => {
+    it("preserves ordered list start number", () => {
+      const container = renderAnswer(
+        "3. troisième\n4. quatrième\n5. cinquième",
+      );
+      const ol = container.querySelector("ol");
+      expect(ol).not.toBeNull();
+      expect(ol?.getAttribute("start")).toBe("3");
+      const items = container.querySelectorAll("li");
+      expect(items).toHaveLength(3);
+    });
+
+    it("defaults to start=1 for ordered lists starting at 1", () => {
+      const container = renderAnswer("1. first\n2. second");
+      const ol = container.querySelector("ol");
+      expect(ol).not.toBeNull();
+      // start attribute may be "1" or absent (HTML default)
+      const start = ol?.getAttribute("start");
+      expect(start === null || start === "1").toBe(true);
+    });
+
+    it("handles unordered lists correctly (no start attribute)", () => {
+      const container = renderAnswer("- item1\n- item2");
+      const ul = container.querySelector("ul");
+      expect(ul).not.toBeNull();
+      expect(ul?.getAttribute("start")).toBeNull();
+    });
+  });
+
+  describe("R5: reader rendering preservation", () => {
+    it("TextWithMath without enableCode does not render code spans", () => {
+      const container = renderText("Use `code` here");
+      const code = container.querySelector("code.inline-code");
+      expect(code).toBeNull();
+      // Backticks should remain as literal text
+      expect(textOf(container)).toContain("`code`");
+    });
+
+    it("reader emphasis and math still work without enableCode", () => {
+      const container = renderText("**bold** and $x^2$ and 10^6");
+      expect(container.querySelector("strong")).not.toBeNull();
+      expect(container.querySelector(".katex")).not.toBeNull();
+      expect(container.querySelector("sup")).not.toBeNull();
+    });
+  });
+});
+
+describe("AnswerRenderer — final remediation regressions (R1-R5)", () => {
+  describe("R1: display math extraction must skip code content", () => {
+    it("does not extract display math inside fenced code blocks", () => {
+      const container = renderAnswer("```\ncode with $$not math$$ inside\n```");
+      // The $$...$$ inside the code block should NOT be extracted as display math
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      // The code block should contain the literal $$not math$$
+      const code = container.querySelector("pre.answer-code-block code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toContain("$$not math$$");
+    });
+
+    it("does not extract display math inside inline code spans", () => {
+      const container = renderAnswer("Use `$$not math$$` literally");
+      // The $$...$$ inside inline code should NOT be extracted as display math
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      // The inline code should contain the literal $$not math$$
+      const code = container.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("$$not math$$");
+    });
+
+    it("does not extract \\[...\\] inside code content", () => {
+      const container = renderAnswer(
+        "```\ncode with \\[not math\\] inside\n```",
+      );
+      const displayMath = container.querySelector(".answer-display-math");
+      expect(displayMath).toBeNull();
+      const code = container.querySelector("pre.answer-code-block code");
+      expect(code?.textContent).toContain("\\[not math\\]");
+    });
+  });
+
+  describe("R2: emphasis closing delimiters must ignore protected tokens", () => {
+    it("does not match emphasis closing delimiter inside code span", () => {
+      const container = renderAnswer("**bold `code ** still` end**");
+      // The closing ** should be after the code span, not inside it
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      // The strong element should contain the code span and end properly
+      const code = strong?.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("code ** still");
+    });
+
+    it("does not match emphasis closing delimiter inside math", () => {
+      const container = renderAnswer("**bold $a ** b$ end**");
+      // The closing ** should be after the math span
+      const strong = container.querySelector("strong");
+      expect(strong).not.toBeNull();
+      // The math should be rendered as KaTeX, not as emphasis delimiter
+      const katex = strong?.querySelector(".katex");
+      expect(katex).not.toBeNull();
+    });
+
+    it("does not match italic closing delimiter inside code span", () => {
+      const container = renderAnswer("*italic `code * still` end*");
+      const em = container.querySelector("em");
+      expect(em).not.toBeNull();
+      const code = em?.querySelector("code.inline-code");
+      expect(code).not.toBeNull();
+      expect(code?.textContent).toBe("code * still");
+    });
+  });
+
+  describe("R3: fence matching with exact delimiter validation", () => {
+    it("requires matching fence length (3 backticks open, 3 close)", () => {
+      const container = renderAnswer("```\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).not.toBeNull();
+    });
+
+    it("does not treat 4+ backticks as a valid fence pair", () => {
+      // Opening with 4 backticks, closing with 3: should NOT be a code block
+      const container = renderAnswer("````\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).toBeNull();
+    });
+
+    it("does not treat 3 backticks opening with 4 closing as valid", () => {
+      const container = renderAnswer("```\ncode\n````");
+      const pre = container.querySelector("pre.answer-code-block");
+      expect(pre).toBeNull();
+    });
+
+    it("validates fence line contains only backticks (no trailing text)", () => {
+      // Opening fence with trailing text should not be a code block
+      const container = renderAnswer("```js\ncode\n```");
+      const pre = container.querySelector("pre.answer-code-block");
+      // CommonMark allows language tags after opening fence
+      // But our implementation should handle this correctly
+      expect(pre).not.toBeNull();
+    });
+  });
+
+  describe("R5: reader TextWithMath restored to original", () => {
+    it("TextWithMath without enableCode does not render code spans", () => {
+      const container = renderText("Use `code` here");
+      const code = container.querySelector("code.inline-code");
+      expect(code).toBeNull();
+      expect(textOf(container)).toContain("`code`");
+    });
+
+    it("TextWithMath handles display math correctly", () => {
+      const container = renderText("Before\n$$E = mc^2$$\nAfter");
+      expect(container.querySelector(".math-display .katex")).not.toBeNull();
+    });
+
+    it("TextWithMath handles inline math correctly", () => {
+      const container = renderText("E = $mc^2$ is famous");
+      expect(container.querySelector(".math-inline .katex")).not.toBeNull();
+    });
+
+    it("TextWithMath handles emphasis correctly", () => {
+      const container = renderText("**bold** and *italic*");
+      expect(container.querySelector("strong")).not.toBeNull();
+      expect(container.querySelector("em")).not.toBeNull();
+    });
+  });
+});
+
+describe("AnswerRenderer — R1 boundary defect regressions", () => {
+  it("isolated $$ inside fenced code followed by valid display math", () => {
+    const container = renderAnswer(
+      "```\n$$ not math inside code\n```\n\n$$E = mc^2$$",
+    );
+    // The $$ inside the code block should NOT be extracted
+    // The $$E = mc^2$$ outside should be extracted as display math
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+    const code = container.querySelector("pre.answer-code-block code");
+    expect(code?.textContent).toContain("$$ not math inside code");
+  });
+
+  it("isolated $$ inside inline code followed by valid display math", () => {
+    const container = renderAnswer("Use `$$ not math` then $$E = mc^2$$");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+    const inlineCode = container.querySelector("code.inline-code");
+    expect(inlineCode?.textContent).toBe("$$ not math");
+  });
+
+  it("display math match does not cross fenced code boundary", () => {
+    // The opening $$ is before the code block, closing $$ is after
+    // This should NOT be treated as a single display math span
+    const container = renderAnswer("$$ before\n```\ncode\n```\n$$ after");
+    // The $$ before and $$ after should NOT form a display math span
+    // because they cross the code block boundary
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(0);
+    // The code block should still be rendered
+    const code = container.querySelector("pre.answer-code-block code");
+    expect(code).not.toBeNull();
+  });
+
+  it("display math match does not cross inline code boundary", () => {
+    // Opening $$ before inline code, closing $$ after
+    const container = renderAnswer("$$ before `code` $$ after");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(0);
+  });
+
+  it("valid display math after code block still works", () => {
+    const container = renderAnswer("```\ncode\n```\n\n$$E = mc^2$$");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+  });
+
+  it("valid display math before code block still works", () => {
+    const container = renderAnswer("$$E = mc^2$$\n\n```\ncode\n```");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
   });
 });

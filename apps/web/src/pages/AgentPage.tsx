@@ -17,6 +17,7 @@ import { formatDate } from "../format";
 import { getRouteVisit, navigate, useRoute } from "../router";
 import { Card, EmptyState, ErrorBox } from "../ui";
 import { Composer } from "../Composer";
+import { AnswerRenderer } from "../DocumentView";
 import { NewLearningComposer, useAgentTurnWorkspace } from "../learningSession";
 import { atlasLink } from "./atlas/ui";
 import "../agent.css";
@@ -854,9 +855,9 @@ function TurnStatus({
   if (turn.status === "succeeded") {
     // Answers render only from the authoritative committed turn.
     return turn.answer ? (
-      <p className="turn-answer" data-testid="turn-answer">
-        {turn.answer}
-      </p>
+      <div className="turn-answer" data-testid="turn-answer">
+        <AnswerRenderer text={turn.answer} />
+      </div>
     ) : (
       <div
         className="turn-status"
