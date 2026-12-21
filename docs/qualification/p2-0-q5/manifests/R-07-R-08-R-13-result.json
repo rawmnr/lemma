@@ -1,0 +1,45 @@
+{
+  "documents": [
+    {
+      "id": "0e71d004-25e2-4370-b517-e5a4437d6770",
+      "title": "Energy conservation"
+    }
+  ],
+  "anchor": {
+    "docId": "0e71d004-25e2-4370-b517-e5a4437d6770",
+    "revId": "7675cbc8-93dc-4b62-a935-97a7b43a7132",
+    "blockId": "d90e1192-66d9-44db-bcef-cb20775044d8",
+    "detailKeys": ["id", "revisionId", "publishedAt", "ast"]
+  },
+  "R13": {
+    "runsBefore": 8,
+    "targetRun": "38b052d5-4d2c-4b7b-ae2e-cc995acdef9f",
+    "healthyAfterRestart": true,
+    "runAfterRestart": {
+      "status": 200,
+      "body": "{\"id\":\"38b052d5-4d2c-4b7b-ae2e-cc995acdef9f\",\"status\":\"succeeded\",\"runType\":\"reflection\",\"createdAt\":\"2026-12-21T20:58:19.161Z\",\"providerName\":\"CI local provider a2a947e8\",\"modelName\":\"lemma-fake-mode"
+    },
+    "runsAfter": 8
+  },
+  "R08": {
+    "conversationDuringOutage": {
+      "status": 400,
+      "body": "{\"error\":\"VALIDATION_ERROR\",\"message\":\"body: Unrecognized key: \\\"idempotencyKey\\\"\"}"
+    },
+    "turnDuringOutage": {
+      "status": 201,
+      "body": "{\"id\":\"d26d6f0b-6185-4e02-9166-05b039245514\",\"documentId\":\"0e71d004-25e2-4370-b517-e5a4437d6770\",\"revisionId\":\"7675cbc8-93dc-4b62-a935-97a7b43a7132\",\"blockId\":\"d90e1192-66d9-44db-bcef-cb20775044d8\",\"q"
+    },
+    "runDuringOutage": {
+      "runId": "d26d6f0b-6185-4e02-9166-05b039245514",
+      "terminal": "failed",
+      "body": "{\"id\":\"d26d6f0b-6185-4e02-9166-05b039245514\",\"status\":\"failed\",\"runType\":\"contextual_ask\",\"createdAt\":\"2026-12-21T21:00:27.156Z\",\"providerName\":null,\"modelName\":null,\"startedAt\":\"2026-12-21T21:00:28.405Z\",\"completedAt\":\"2026-12-21T21:00:36.911Z\",\"res"
+    },
+    "priorContentReadable": 200,
+    "runAfterRestore": {
+      "runId": "3848dbdb-2cdf-44df-9dce-3f39e1440c30",
+      "terminal": "succeeded",
+      "body": "{\"id\":\"3848dbdb-2cdf-44df-9dce-3f39e1440c30\",\"status\":\"succeeded\",\"runType\":\"contextual_ask\",\"createdAt\":\"2026-12-21T21:00:41.815Z\",\"providerName\":\"CI local provider a2a947e8\",\"modelName\":\"lemma-fake-model\",\"startedAt\":\"2026-12-21T21:00:42.941Z\",\"com"
+    }
+  }
+}

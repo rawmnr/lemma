@@ -1,0 +1,90 @@
+{
+  "F22": [
+    {
+      "method": "DELETE",
+      "path": "/api/admin/users/00000000-0000-0000-0000-000000000000",
+      "status": 404,
+      "body": "404 Not Found"
+    },
+    {
+      "method": "GET",
+      "path": "/api/admin/users/00000000-0000-0000-0000-000000000000/export",
+      "status": 404,
+      "body": "{\"error\":\"NOT_FOUND\",\"message\":\"Not found.\"}"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/users/00000000-0000-0000-0000-000000000000/enable",
+      "status": 404,
+      "body": "404 Not Found"
+    },
+    {
+      "method": "GET",
+      "path": "/api/documents/export",
+      "status": 404,
+      "body": "{\"error\":\"DOCUMENT_NOT_FOUND\",\"message\":\"Document not found.\"}"
+    },
+    {
+      "method": "POST",
+      "path": "/api/documents/import",
+      "status": 404,
+      "body": "404 Not Found"
+    },
+    {
+      "method": "GET",
+      "path": "/api/account/export",
+      "status": 404,
+      "body": "{\"error\":\"NOT_FOUND\",\"message\":\"Not found.\"}"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/account",
+      "status": 404,
+      "body": "404 Not Found"
+    }
+  ],
+  "F03": {
+    "skillId": "c0c18aa7-3019-40c4-8ac0-bfe384ade86b",
+    "probes": [
+      {
+        "path": "/api/mastery/skills/c0c18aa7-3019-40c4-8ac0-bfe384ade86b",
+        "status": 404,
+        "body": "{\"error\":\"NOT_FOUND\",\"message\":\"Skill not found.\"}"
+      },
+      {
+        "path": "/api/graph/skills/c0c18aa7-3019-40c4-8ac0-bfe384ade86b",
+        "status": 404,
+        "body": "{\"error\":\"NOT_FOUND\",\"message\":\"Skill not found.\"}"
+      },
+      {
+        "path": "/api/graph/neighbors/skill/c0c18aa7-3019-40c4-8ac0-bfe384ade86b",
+        "status": 400,
+        "body": "{\"error\":\"INVALID_REQUEST\",\"message\":\"A neighbor page needs a known kind and a uuid source id.\"}"
+      }
+    ],
+    "documentsVisibleToOther": 200
+  },
+  "F05": {
+    "modelFound": true,
+    "probes": [
+      {
+        "method": "PATCH",
+        "path": "/api/admin/models/8a8d3f2c-061d-4fc0-8935-1a6fa2d5b26a",
+        "status": 404,
+        "body": "404 Not Found"
+      },
+      {
+        "method": "POST",
+        "path": "/api/admin/models/8a8d3f2c-061d-4fc0-8935-1a6fa2d5b26a/disable",
+        "status": 404,
+        "body": "404 Not Found"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/admin/models/8a8d3f2c-061d-4fc0-8935-1a6fa2d5b26a",
+        "status": 404,
+        "body": "404 Not Found"
+      }
+    ]
+  }
+}

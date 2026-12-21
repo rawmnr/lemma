@@ -1,0 +1,162 @@
+{
+  "D-signin": {
+    "viewport": {
+      "w": 1440,
+      "h": 1000
+    },
+    "scrollWidth": 1440,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "D-home": {
+    "viewport": {
+      "w": 1440,
+      "h": 1000
+    },
+    "scrollWidth": 1440,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "D-reader": {
+    "viewport": {
+      "w": 1440,
+      "h": 1000
+    },
+    "scrollWidth": 1440,
+    "horizontalOverflow": false,
+    "smallTargets": [
+      {
+        "tag": "BUTTON",
+        "text": "Back to library",
+        "w": 130,
+        "h": 41
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Download for offline",
+        "w": 175,
+        "h": 41
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Previous page",
+        "w": 129,
+        "h": 44
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Next page",
+        "w": 126,
+        "h": 44
+      }
+    ],
+    "smallTargetCount": 4
+  },
+  "D-atlas-index": {
+    "viewport": {
+      "w": 1440,
+      "h": 1000
+    },
+    "scrollWidth": 1440,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "D-agent": {
+    "viewport": {
+      "w": 1440,
+      "h": 1000
+    },
+    "scrollWidth": 1440,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "B-home": {
+    "viewport": {
+      "w": 992,
+      "h": 1225
+    },
+    "scrollWidth": 992,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "B-reader": {
+    "viewport": {
+      "w": 992,
+      "h": 1225
+    },
+    "scrollWidth": 992,
+    "horizontalOverflow": false,
+    "smallTargets": [
+      {
+        "tag": "BUTTON",
+        "text": "Back to library",
+        "w": 130,
+        "h": 41
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Download for offline",
+        "w": 175,
+        "h": 41
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Previous page",
+        "w": 129,
+        "h": 44
+      },
+      {
+        "tag": "BUTTON",
+        "text": "Next page",
+        "w": 126,
+        "h": 44
+      }
+    ],
+    "smallTargetCount": 4
+  },
+  "K-home": {
+    "viewport": {
+      "w": 992,
+      "h": 510
+    },
+    "scrollWidth": 992,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "N-home": {
+    "viewport": {
+      "w": 320,
+      "h": 800
+    },
+    "scrollWidth": 320,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "N-atlas": {
+    "viewport": {
+      "w": 320,
+      "h": 800
+    },
+    "scrollWidth": 320,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  },
+  "N-signin": {
+    "viewport": {
+      "w": 320,
+      "h": 800
+    },
+    "scrollWidth": 320,
+    "horizontalOverflow": false,
+    "smallTargets": [],
+    "smallTargetCount": 0
+  }
+}
