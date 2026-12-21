@@ -85,10 +85,11 @@ affected_tests=$(printf '%s\n' $affected_tests | sort -u)
 if [ -n "$affected_tests" ]; then
   echo "Running affected unit tests..." >&2
   # Run vitest on the affected test files
-  # Determine which workspace each test belongs to
-  web_tests=$(printf '%s\n' $affected_tests | grep '^apps/web/' || true)
-  server_tests=$(printf '%s\n' $affected_tests | grep '^apps/server/' || true)
-  contracts_tests=$(printf '%s\n' $affected_tests | grep '^packages/contracts/' || true)
+  # Determine which workspace each test belongs to and strip the workspace
+  # prefix so paths are relative to the workspace directory.
+  web_tests=$(printf '%s\n' $affected_tests | grep '^apps/web/' | sed 's|^apps/web/||' || true)
+  server_tests=$(printf '%s\n' $affected_tests | grep '^apps/server/' | sed 's|^apps/server/||' || true)
+  contracts_tests=$(printf '%s\n' $affected_tests | grep '^packages/contracts/' | sed 's|^packages/contracts/||' || true)
 
   if [ -n "$web_tests" ]; then
     if ! (cd apps/web && pnpm exec vitest run $web_tests) >/dev/null 2>&1; then
