@@ -24,6 +24,7 @@ The authorized increment is the one explicitly named in the current maintainer t
 - Prefer the minimum dependencies needed for the current phase; pin verified versions when introduced.
 - The repo is LF-only (`.gitattributes` `eol=lf`, prettier `endOfLine: lf`, CI runs `pnpm check:eol`). Never commit CRLF and never "fix" formatting with a repo-wide `prettier --write` from a CRLF worktree; set `core.autocrlf false` and re-checkout instead.
 - Update documentation when decisions change. Do not mark a phase complete until its exit gate is met.
+- **Rendering constraints**: This repo uses custom parsers for markdown/math rendering. Do not add markdown parsing libraries (react-markdown, remark, etc.). When adding rendering behavior for a new surface, create a separate component — do not modify shared reader renderers. See [CODING_STANDARDS.md](CODING_STANDARDS.md).
 
 ## Working method
 
@@ -58,4 +59,4 @@ Every new durable `run_type` must be qualified against the six adversarial famil
 
 ### Pre-commit hook
 
-Install once per clone with `git config core.hooksPath scripts/hooks`. The hook runs EOL, prettier and eslint on staged files only; typecheck and tests stay in CI.
+Install once per clone with `git config core.hooksPath scripts/hooks`. The hook runs EOL, prettier, eslint, and affected unit tests (only test files corresponding to staged source files) on staged files. Full typecheck and full test suite stay in CI.
