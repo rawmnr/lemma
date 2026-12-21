@@ -1,0 +1,19 @@
+{
+  "stemSkillList": {
+    "conversationIds": ["a5302156-d0aa-47b8-a5fc-4c3d3a416047"],
+    "containsStemConversation": true,
+    "homeConversationMisfiled": false,
+    "containsArtsConversation": false
+  },
+  "artsSkillList": {
+    "conversationIds": [
+      "98f418a6-96d4-445d-9363-ae37623243c9",
+      "c1500c6f-5e5e-4b72-8cc1-fec97a2e89d7"
+    ],
+    "containsArtsConversation": true
+  },
+  "crossOwner": {
+    "artsSeesStemSkillConversations": 0,
+    "artsReadsStemConversationStatus": 404
+  }
+}

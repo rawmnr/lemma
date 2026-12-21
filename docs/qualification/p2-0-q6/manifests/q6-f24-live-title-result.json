@@ -1,0 +1,92 @@
+{
+  "campaign": "P2.0-Q6 final web acceptance remediation (issue #82)",
+  "candidate": "rawmnr/lemma-platform:q6f-425e573 (commit 425e573aabcfe140ba38534e72f97e18169f1087)",
+  "stack": "lemma-q5f @ http://127.0.0.1:31500 (app/worker re-imaged to the Q6 candidate; PostgreSQL volume, Pi Durable directory and encrypted OpenRouter provider config preserved from Q5)",
+  "provider": "openrouter / mistralai/mistral-5-flash (reasoning model, output_limit 262144, all three roles routed)",
+  "dateUtc": "2026-12-21",
+  "scenarios": [
+    {
+      "name": "STEM",
+      "learner": "live-stem@q5f.lemma.test",
+      "conversationId": "a5302156-d0aa-47b8-a5fc-4c3d3a416047",
+      "runId": "0f8b89f1-2fc4-4866-b3e5-3652b1678055",
+      "subject": {
+        "kind": "skill",
+        "id": "de1fb342-16bc-433b-854a-53aa647e694d"
+      },
+      "question": "Peux-tu me rappeler ce qu'est la quantité de mouvement en une dimension, et comment elle se calcule à partir de la masse et de la vitesse signée ?",
+      "turnStatus": "succeeded",
+      "answerChars": 837,
+      "title": "Quantité de mouvement en une dimension et son calcul",
+      "titleValidPerIsValidGeneratedTitle": true,
+      "isFailSoftFallback": false,
+      "subjectLink": {
+        "listedUnderSubject": true,
+        "listedTitle": "Quantité de mouvement en une dimension et son calcul",
+        "detailSubject": {
+          "kind": "skill",
+          "id": "de1fb342-16bc-433b-854a-53aa647e694d"
+        }
+      },
+      "persistenceAfterReload": {
+        "freshSignInSameTitle": true,
+        "answerStillThere": true,
+        "browserTitleVisibleBeforeReload": true,
+        "browserTitleVisibleAfterReload": true
+      }
+    },
+    {
+      "name": "ARTS",
+      "learner": "live-arts@q5f.lemma.test",
+      "conversationId": "98f418a6-96d4-445d-9363-ae37623243c9",
+      "runId": "065243ff-c059-440d-a8d6-fa75d1b645db",
+      "subject": {
+        "kind": "skill",
+        "id": "39e3d4b0-777a-4e70-9dcb-fdecbabee96b"
+      },
+      "question": "Peux-tu me montrer un exemple d'allitération dans un court extrait de poésie et m'expliquer l'effet produit par les sons répétés ?",
+      "turnStatus": "succeeded",
+      "answerChars": 989,
+      "title": "Allitération en poésie et effet des sons répétés",
+      "titleValidPerIsValidGeneratedTitle": true,
+      "isFailSoftFallback": false,
+      "subjectLink": {
+        "listedUnderSubject": true,
+        "listedTitle": "Allitération en poésie et effet des sons répétés",
+        "detailSubject": {
+          "kind": "skill",
+          "id": "39e3d4b0-777a-4e70-9dcb-fdecbabee96b"
+        }
+      },
+      "persistenceAfterReload": {
+        "freshSignInSameTitle": true,
+        "answerStillThere": true,
+        "browserTitleVisibleBeforeReload": true,
+        "browserTitleVisibleAfterReload": true
+      }
+    },
+    {
+      "name": "Home",
+      "learner": "live-stem@q5f.lemma.test",
+      "conversationId": "5e5964f2-de5d-4d9a-b8d6-db0602b46dd4",
+      "runId": "923f543c-ba9b-4a89-8d3c-f16cf1f0740b",
+      "subject": null,
+      "question": "Je voudrais réviser la quantité de mouvement : par où est-ce que je commence ?",
+      "turnStatus": "succeeded",
+      "answerChars": 1244,
+      "title": "Réviser la quantité de mouvement",
+      "titleValidPerIsValidGeneratedTitle": true,
+      "isFailSoftFallback": false,
+      "globalList": {
+        "listed": true,
+        "listedTitle": "Réviser la quantité de mouvement"
+      },
+      "persistenceAfterReload": {
+        "freshSignInSameTitle": true,
+        "answerStillThere": true,
+        "browserTitleVisibleBeforeReload": true,
+        "browserTitleVisibleAfterReload": true
+      }
+    }
+  ]
+}
