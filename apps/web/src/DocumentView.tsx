@@ -545,19 +545,21 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
     codeRanges.push({ start: codeBlockStart, end: text.length });
   }
 
-  // Helper: check if a position falls within a code block range
-  const isInCodeRange = (pos: number): boolean =>
-    codeRanges.some((range) => pos >= range.start && pos < range.end);
-
-  // Helper: check if a position falls within an inline code span (R1).
-  // Scans the text for backtick-delimited spans and checks if pos is inside.
-  const isInInlineCode = (pos: number): boolean => {
+  // R1 boundary fix: check if a match range [start, end) overlaps ANY
+  // protected range (fenced code block or inline code span). A match is
+  // rejected if any part of it crosses into protected content.
+  const overlapsProtected = (start: number, end: number): boolean => {
+    // Check fenced code block ranges
+    for (const range of codeRanges) {
+      if (start < range.end && end > range.start) return true;
+    }
+    // Check inline code spans
     let i = 0;
     while (i < text.length) {
       if (text[i] === "`") {
         const close = text.indexOf("`", i + 1);
         if (close !== -1) {
-          if (pos > i && pos < close) return true;
+          if (start < close + 1 && end > i) return true;
           i = close + 1;
           continue;
         }
@@ -567,46 +569,59 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
     return false;
   };
 
-  // Second pass: extract display math spans, skipping code ranges (R1).
+  // Second pass: extract display math spans using manual scanning (R1).
+  // On rejection (overlap with protected range), advance by 1 character
+  // instead of consuming the full match, so delimiters are not lost.
   const segments: Array<
     | { kind: "text"; content: string }
     | { kind: "display-math"; content: string }
   > = [];
-  const remaining = text;
-  let match: RegExpExecArray | null;
-
-  // Match $$...$$ (multi-line) or \[...\] (multi-line)
-  const displayMathRe = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g;
   let lastIndex = 0;
-  while ((match = displayMathRe.exec(remaining)) !== null) {
-    const full = match[0];
-    const start = match.index;
-    // R1: skip display math matches that fall inside code block ranges
-    // or inline code spans
-    if (isInCodeRange(start) || isInInlineCode(start)) {
+  let i = 0;
+
+  while (i < text.length) {
+    // Try to find a display math opener at position i
+    let openLen = 0;
+    let closeDelim = "";
+    if (text.startsWith("$$", i)) {
+      openLen = 2;
+      closeDelim = "$$";
+    } else if (text.startsWith("\\[", i)) {
+      openLen = 2;
+      closeDelim = "\\]";
+    }
+
+    if (openLen === 0) {
+      i++;
       continue;
     }
-    // Extract content between delimiters
-    let content: string;
-    if (full.startsWith("$$")) {
-      content = full.slice(2, -2);
-    } else {
-      content = full.slice(2, -2); // \[ ... \]
+
+    // Find the closing delimiter
+    const closeStart = text.indexOf(closeDelim, i + openLen);
+    if (closeStart === -1) {
+      i += openLen;
+      continue;
     }
-    // Only treat as display math if it has real content
-    if (content.trim() !== "" && /[^\s$\]\\]/.test(content)) {
-      if (start > lastIndex) {
-        segments.push({
-          kind: "text",
-          content: remaining.slice(lastIndex, start),
-        });
+    const end = closeStart + closeDelim.length;
+    const content = text.slice(i + openLen, closeStart);
+
+    // Only treat as display math if it has real content and doesn't overlap
+    // protected ranges
+    const hasContent = content.trim() !== "" && /[^\s$\]\\]/.test(content);
+    if (hasContent && !overlapsProtected(i, end)) {
+      if (i > lastIndex) {
+        segments.push({ kind: "text", content: text.slice(lastIndex, i) });
       }
       segments.push({ kind: "display-math", content });
-      lastIndex = start + full.length;
+      lastIndex = end;
+      i = end;
+    } else {
+      // Rejected: advance by 1 character to avoid consuming delimiters
+      i++;
     }
   }
-  if (lastIndex < remaining.length) {
-    segments.push({ kind: "text", content: remaining.slice(lastIndex) });
+  if (lastIndex < text.length) {
+    segments.push({ kind: "text", content: text.slice(lastIndex) });
   }
 
   // Third pass: parse each text segment into markdown blocks.

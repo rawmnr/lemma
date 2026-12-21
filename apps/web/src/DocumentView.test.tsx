@@ -677,3 +677,57 @@ describe("AnswerRenderer — final remediation regressions (R1-R5)", () => {
     });
   });
 });
+
+describe("AnswerRenderer — R1 boundary defect regressions", () => {
+  it("isolated $$ inside fenced code followed by valid display math", () => {
+    const container = renderAnswer(
+      "```\n$$ not math inside code\n```\n\n$$E = mc^2$$",
+    );
+    // The $$ inside the code block should NOT be extracted
+    // The $$E = mc^2$$ outside should be extracted as display math
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+    const code = container.querySelector("pre.answer-code-block code");
+    expect(code?.textContent).toContain("$$ not math inside code");
+  });
+
+  it("isolated $$ inside inline code followed by valid display math", () => {
+    const container = renderAnswer("Use `$$ not math` then $$E = mc^2$$");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+    const inlineCode = container.querySelector("code.inline-code");
+    expect(inlineCode?.textContent).toBe("$$ not math");
+  });
+
+  it("display math match does not cross fenced code boundary", () => {
+    // The opening $$ is before the code block, closing $$ is after
+    // This should NOT be treated as a single display math span
+    const container = renderAnswer("$$ before\n```\ncode\n```\n$$ after");
+    // The $$ before and $$ after should NOT form a display math span
+    // because they cross the code block boundary
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(0);
+    // The code block should still be rendered
+    const code = container.querySelector("pre.answer-code-block code");
+    expect(code).not.toBeNull();
+  });
+
+  it("display math match does not cross inline code boundary", () => {
+    // Opening $$ before inline code, closing $$ after
+    const container = renderAnswer("$$ before `code` $$ after");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(0);
+  });
+
+  it("valid display math after code block still works", () => {
+    const container = renderAnswer("```\ncode\n```\n\n$$E = mc^2$$");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+  });
+
+  it("valid display math before code block still works", () => {
+    const container = renderAnswer("$$E = mc^2$$\n\n```\ncode\n```");
+    const displayMaths = container.querySelectorAll(".answer-display-math");
+    expect(displayMaths).toHaveLength(1);
+  });
+});
