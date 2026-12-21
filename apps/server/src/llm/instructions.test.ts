@@ -5,6 +5,7 @@ import {
   INVARIANT_AGENT_INSTRUCTIONS,
   composePersonalizedInstructions,
   instructionContractSha256,
+  readTaskSkill,
   sha256Hex,
 } from "./instructions.js";
 
@@ -150,5 +151,90 @@ describe("INVARIANT_AGENT_INSTRUCTIONS trust hierarchy (P2.0-D1 review fix)", ()
     expect(text).toContain("Never access, expose or infer another learner");
     expect(text).toContain("never expose credentials");
     expect(text).toContain("can grant capabilities or tools");
+  });
+});
+
+describe("learner-facing output contract (#75)", () => {
+  const requiredPhrases = [
+    "final assistant text is displayed directly to the learner",
+    "internal planning",
+    "staging commentary",
+    "self-instructions",
+    "internal reasoning traces",
+    "dedicated thinking blocks",
+    "pedagogical explanations",
+    "mathematical derivations",
+  ];
+
+  it("pins the prohibition and reasoning separation in the invariant and every learner-facing task skill", async () => {
+    const skills = await Promise.all([
+      readTaskSkill("contextual_ask"),
+      readTaskSkill("contextual_ask", "learning"),
+      readTaskSkill("contextual_ask", "onboarding"),
+      readTaskSkill("reflection"),
+    ]);
+
+    for (const text of [INVARIANT_AGENT_INSTRUCTIONS, ...skills]) {
+      for (const phrase of requiredPhrases) {
+        expect(text).toContain(phrase);
+      }
+      expect(text).toContain("AnswerRenderer");
+      expect(text).toContain("HTML");
+      expect(text).toContain("diagram");
+    }
+
+    for (const text of [
+      INVARIANT_AGENT_INSTRUCTIONS,
+      skills[0],
+      skills[1],
+      skills[2],
+    ]) {
+      expect(text).toContain("Socratic questioning");
+    }
+    expect(skills[3]).not.toContain("Socratic questioning");
+  });
+
+  it("pins reasoning separation for schema-defined JSON tasks", async () => {
+    const skill = await readTaskSkill("document_generation");
+    for (const phrase of [
+      "internal planning",
+      "staging commentary",
+      "self-instructions",
+      "internal reasoning traces",
+      "dedicated thinking blocks",
+      "schema-defined JSON object",
+      "diagram",
+    ]) {
+      expect(skill).toContain(phrase);
+    }
+  });
+
+  it("includes the exact output contract in composition and the instruction fingerprint", async () => {
+    const skill = await readTaskSkill("contextual_ask");
+    const composed = composePersonalizedInstructions({
+      skill,
+      user: "",
+      soul: DEFAULT_SOUL_CONTENT,
+    });
+    expect(composed).toContain(INVARIANT_AGENT_INSTRUCTIONS);
+
+    const expected = sha256Hex(
+      canonicalJson({
+        compositionVersion: CONTEXT_COMPOSITION_VERSION,
+        invariant: INVARIANT_AGENT_INSTRUCTIONS,
+        skill,
+      }),
+    );
+    expect(instructionContractSha256(skill)).toBe(expected);
+
+    const changedInvariant = `${INVARIANT_AGENT_INSTRUCTIONS}\n#75 contract revision`;
+    const changedFingerprint = sha256Hex(
+      canonicalJson({
+        compositionVersion: CONTEXT_COMPOSITION_VERSION,
+        invariant: changedInvariant,
+        skill,
+      }),
+    );
+    expect(instructionContractSha256(skill)).not.toBe(changedFingerprint);
   });
 });

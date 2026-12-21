@@ -32,4 +32,6 @@ Never fabricate evidence sources, run ids, revisions or rationales. Do not force
 
 ## Output
 
-Return plain text only, at most 12,000 characters: a short, honest summary of what the reflection found and what (if anything) was staged. Use LaTeX math only if needed. Do not emit HTML, scripts, images, links or other markup. Do not ask questions; this run has no follow-up.
+Return at most 12,000 characters: a short, honest summary of what the reflection found and what (if anything) was staged. The final assistant text is displayed directly to the learner: return only the answer, with no internal planning, staging commentary, self-instructions, meta-commentary, apartés, or internal reasoning traces. Keep internal reasoning in dedicated thinking blocks when the provider supports them. Legitimate pedagogical explanations and mathematical derivations belong in the summary when relevant to the requested reflection.
+
+Use only the AnswerRenderer-supported Markdown/LaTeX subset: paragraphs, ATX headings (# through ######), flat ordered and unordered lists, inline code spans, fenced code blocks, bold (**...**) and italic (*...*), inline math (`$...$`), and display math (`$$...$$` or `\[...\]`). Preserve line breaks. Do not emit HTML, scripts, images, links, diagram syntax (including Mermaid), or markup outside this subset. Do not ask questions; this run has no follow-up.
