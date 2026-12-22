@@ -1253,7 +1253,30 @@ describe.skipIf(!superUrl)(
       fake.script(`reflect:${sources[0]}`, [
         { text: "Nothing durable to change." },
       ]);
-      await handleOwn(reflectionRunId);
+      await asAdmin(
+        `UPDATE app.models SET output_limit = 16384
+         WHERE model_id = 'probe-model'
+           AND provider_connection_id = (
+             SELECT id FROM app.provider_connections WHERE name = 'd4-fake'
+           )`,
+      );
+      const providerBodiesBefore = fake.bodies().length;
+      try {
+        await handleOwn(reflectionRunId);
+      } finally {
+        await asAdmin(
+          `UPDATE app.models SET output_limit = 512
+           WHERE model_id = 'probe-model'
+             AND provider_connection_id = (
+               SELECT id FROM app.provider_connections WHERE name = 'd4-fake'
+             )`,
+        );
+      }
+      const reflectionBodies = fake.bodies().slice(providerBodiesBefore);
+      expect(reflectionBodies).not.toHaveLength(0);
+      expect(reflectionBodies).toMatchObject(
+        reflectionBodies.map(() => ({ max_tokens: 4_096 })),
+      );
 
       const run = await readRun(reflectionRunId, owner);
       expect(run.status).toBe("succeeded");

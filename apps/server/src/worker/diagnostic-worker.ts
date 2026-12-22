@@ -37,12 +37,14 @@ import {
 } from "../db/principal.js";
 import {
   CONVERSATION_TITLE_TIMEOUT_MS,
+  MAX_LEARNER_OUTPUT_TOKENS,
   ProviderCallError,
   runConversationTitleCompletion,
   type DiagnosticModelRef,
   type DiagnosticOutcome,
 } from "../llm/pi.js";
 import {
+  DurableOutputValidationError,
   runDurableAsk,
   runDurableConversationTurn,
   runDurableDiagnostic,
@@ -76,6 +78,7 @@ import {
   lockUserBanned,
   readRun,
   settleDiagnosticJob,
+  type FinalizeOptions,
   type LifecycleContext,
 } from "./lifecycle.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
@@ -255,12 +258,30 @@ async function isCancellationRequested(
   });
 }
 
+function failedGenerationUsage(
+  outcome: DiagnosticOutcome,
+  provider: { id: string; name: string },
+  model: { id: string; modelId: string },
+): NonNullable<FinalizeOptions["failureUsage"]> {
+  return {
+    providerConnectionId: provider.id,
+    modelId: model.id,
+    providerName: provider.name,
+    modelName: model.modelId,
+    inputTokens: outcome.inputTokens,
+    outputTokens: outcome.outputTokens,
+    costUsd: outcome.costUsd,
+    durationMs: outcome.durationMs,
+  };
+}
+
 async function finalizePostClaim(
   ctx: WorkerContext,
   job: Job<unknown>,
   owner: Principal,
   runId: string,
   code: string | null,
+  failureUsage?: FinalizeOptions["failureUsage"],
 ): Promise<void> {
   await withPrincipal(ctx.db, owner, async (tx) => {
     const banned = await lockUserBanned(tx, owner.id);
@@ -283,6 +304,7 @@ async function finalizePostClaim(
       jobId: job.id,
       jobRetryCount: job.retryCount,
       requireClaim: true,
+      ...(failureUsage === undefined ? {} : { failureUsage }),
     });
   });
 }
@@ -456,7 +478,7 @@ export async function handleDiagnosticJob(
     block: DocumentAst["blocks"][number] | null;
     conversationId: string | null;
     committedAnswers: { runId: string; text: string }[];
-    cancelledRunIds: string[];
+    withdrawnRunIds: string[];
     ink: unknown;
     image: { dataBase64: string; mimeType: string } | null;
     contextBlocks: { id: string; excerpt: string }[];
@@ -473,7 +495,7 @@ export async function handleDiagnosticJob(
       if (!conversationId)
         return {
           committedAnswers: [] as { runId: string; text: string }[],
-          cancelledRunIds: [] as string[],
+          withdrawnRunIds: [] as string[],
         };
       const answers = await tx.execute<{ run_id: string; text: string }>(sql`
         SELECT run_id, text
@@ -482,13 +504,13 @@ export async function handleDiagnosticJob(
           AND role = 'answer'
         ORDER BY created_at, id
       `);
-      const cancelled = await tx.execute<{ run_id: string }>(sql`
+      const withdrawn = await tx.execute<{ run_id: string }>(sql`
         SELECT q.run_id
         FROM app.tutor_messages q
         JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
         WHERE q.conversation_id = ${conversationId}
           AND q.role = 'question'
-          AND r.status = 'cancelled'
+          AND r.status IN ('cancelled', 'failed')
         ORDER BY q.created_at, q.id
       `);
       return {
@@ -496,7 +518,7 @@ export async function handleDiagnosticJob(
           runId: run_id,
           text,
         })),
-        cancelledRunIds: cancelled.rows.map(({ run_id }) => run_id),
+        withdrawnRunIds: withdrawn.rows.map(({ run_id }) => run_id),
       };
     });
     askContext = {
@@ -505,7 +527,7 @@ export async function handleDiagnosticJob(
       block: null,
       conversationId,
       committedAnswers: committedAnswers.committedAnswers,
-      cancelledRunIds: committedAnswers.cancelledRunIds,
+      withdrawnRunIds: committedAnswers.withdrawnRunIds,
       ink: null,
       image: null,
       contextBlocks: [],
@@ -526,7 +548,7 @@ export async function handleDiagnosticJob(
       );
       if (block.kind !== "ok") return block;
       let committedAnswers: { runId: string; text: string }[] = [];
-      let cancelledRunIds: string[] = [];
+      let withdrawnRunIds: string[] = [];
       const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
         const answers = await tx.execute<{ run_id: string; text: string }>(sql`
@@ -540,16 +562,16 @@ export async function handleDiagnosticJob(
           runId: run_id,
           text,
         }));
-        const cancelled = await tx.execute<{ run_id: string }>(sql`
+        const withdrawn = await tx.execute<{ run_id: string }>(sql`
           SELECT q.run_id
           FROM app.tutor_messages q
           JOIN app.agent_runs r ON r.id = q.run_id AND r.owner_id = q.owner_id
           WHERE q.conversation_id = ${conversationId}
             AND q.role = 'question'
-            AND r.status = 'cancelled'
+            AND r.status IN ('cancelled', 'failed')
           ORDER BY q.created_at, q.id
         `);
-        cancelledRunIds = cancelled.rows.map(({ run_id }) => run_id);
+        withdrawnRunIds = withdrawn.rows.map(({ run_id }) => run_id);
       }
       // P1.2-D2: load only the attachments belonging to this accepted turn
       // (revalidated here: the run must still be owner-authorized). The loaded
@@ -587,7 +609,7 @@ export async function handleDiagnosticJob(
         ...block,
         conversationId,
         committedAnswers,
-        cancelledRunIds,
+        withdrawnRunIds,
         ink: ink?.payload ?? null,
         contextBlocks,
         image:
@@ -627,7 +649,7 @@ export async function handleDiagnosticJob(
       block: resolved.block,
       conversationId: resolved.conversationId,
       committedAnswers: resolved.committedAnswers,
-      cancelledRunIds: resolved.cancelledRunIds,
+      withdrawnRunIds: resolved.withdrawnRunIds,
       ink: resolved.ink,
       image: resolved.image,
       intent: undefined,
@@ -928,7 +950,9 @@ export async function handleDiagnosticJob(
     maxOutputTokens:
       model.outputLimit && model.outputLimit > 0
         ? model.outputLimit
-        : ctx.diagnosticMaxOutputTokens,
+        : askRun
+          ? MAX_LEARNER_OUTPUT_TOKENS
+          : ctx.diagnosticMaxOutputTokens,
     vision: visionCapable,
     ...(readControl === undefined
       ? {}
@@ -1138,6 +1162,7 @@ export async function handleDiagnosticJob(
           jobId: job.id,
           jobRetryCount: job.retryCount,
           requireClaim: true,
+          failureUsage: failedGenerationUsage(outcome, provider, model),
         });
         return;
       }
@@ -1322,16 +1347,18 @@ export async function handleDiagnosticJob(
     }
   } catch (err) {
     let code =
-      err instanceof ProviderCallError
+      err instanceof DurableOutputValidationError
         ? err.code
-        : err instanceof ApiError
+        : err instanceof ProviderCallError
           ? err.code
-          : err instanceof Error &&
-              (err.message === "INVALID_OUTPUT" ||
-                err.message === "MUTATION_LINEAGE_INVALID" ||
-                err.message === "REFLECTION_SOURCE_BINDING_INVALID")
-            ? err.message
-            : "PROVIDER_FAILED";
+          : err instanceof ApiError
+            ? err.code
+            : err instanceof Error &&
+                (err.message === "INVALID_OUTPUT" ||
+                  err.message === "MUTATION_LINEAGE_INVALID" ||
+                  err.message === "REFLECTION_SOURCE_BINDING_INVALID")
+              ? err.message
+              : "PROVIDER_FAILED";
     if (shutdownSignal.aborted && code === "REQUEST_ABORTED") throw err;
     if (!shutdownSignal.aborted && controller.signal.aborted) {
       const expired = await withPrincipal(ctx.db, owner, async (tx) => {
@@ -1345,7 +1372,16 @@ export async function handleDiagnosticJob(
       });
       if (expired) code = "RUN_TIMEOUT";
     }
-    await finalizePostClaim(ctx, job, owner, runId, code);
+    await finalizePostClaim(
+      ctx,
+      job,
+      owner,
+      runId,
+      code,
+      err instanceof DurableOutputValidationError
+        ? failedGenerationUsage(err.outcome, provider, model)
+        : undefined,
+    );
   } finally {
     cleanup();
   }

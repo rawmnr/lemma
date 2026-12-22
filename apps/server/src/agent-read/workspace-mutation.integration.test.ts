@@ -1514,9 +1514,22 @@ describe.skipIf(!superUrl)(
     it("keeps document generation read-only (no mutation tool offered)", async () => {
       const owner = ownerId();
       await createUser(owner);
+      await asAdmin(
+        `UPDATE app.models SET output_limit = 16384 WHERE id = '${modelId}'`,
+      );
       const bodiesBefore = fake.bodies().length;
-      await generateAndPublish(owner);
+      try {
+        await generateAndPublish(owner);
+      } finally {
+        await asAdmin(
+          `UPDATE app.models SET output_limit = 512 WHERE id = '${modelId}'`,
+        );
+      }
       const docBodies = fake.bodies().slice(bodiesBefore);
+      expect(docBodies).not.toHaveLength(0);
+      expect(docBodies).toMatchObject(
+        docBodies.map(() => ({ max_tokens: 4_096 })),
+      );
       const toolNames = new Set(
         docBodies.flatMap((b) =>
           ((b as { tools?: { function: { name: string } }[] }).tools ?? []).map(

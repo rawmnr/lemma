@@ -7,8 +7,11 @@ import {
   CONVERSATION_TITLE_SYSTEM_PROMPT,
   MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
   MAX_CONVERSATION_TITLE_PROMPT_CHARS,
+  MAX_INTERNAL_OUTPUT_TOKENS,
+  MAX_LEARNER_OUTPUT_TOKENS,
   MAX_OUTPUT_CHARS,
   diagnosticAnswer,
+  diagnosticModel,
   runConversationTitleCompletion,
   runDiagnosticCompletion,
   type DiagnosticModelRef,
@@ -154,7 +157,10 @@ describe("runDiagnosticCompletion — keyed and keyless wire behavior", () => {
     });
     try {
       const outcome = await runDiagnosticCompletion(
-        ref(`${fake.baseUrl}/v1`, { apiKey: "sk-test-123" }),
+        ref(`${fake.baseUrl}/v1`, {
+          apiKey: "sk-test-123",
+          maxOutputTokens: MAX_LEARNER_OUTPUT_TOKENS,
+        }),
         { signal: signal(), probeMode: true },
       );
       expect(outcome.text).toBe("pong");
@@ -165,6 +171,7 @@ describe("runDiagnosticCompletion — keyed and keyless wire behavior", () => {
       expect(fake.requests[0]?.authorization).toBe("Bearer sk-test-123");
       expect(requestBody).toMatchObject({
         stream: true,
+        max_tokens: MAX_INTERNAL_OUTPUT_TOKENS,
         messages: [
           {
             role: "user",
@@ -763,6 +770,25 @@ function reasoningTitleReply(reasoningTokens: number, title: string) {
     res.end("data: [DONE]\n\n");
   };
 }
+
+describe("diagnosticModel — known native catalog output capacity", () => {
+  it("keeps the learner cap at the catalogued native model capacity", () => {
+    const { model } = diagnosticModel(
+      {
+        protocol: "pi_native",
+        providerName: "openai",
+        modelId: "gpt-4o",
+        baseUrl: null,
+        allowPrivateNetwork: false,
+        apiKey: null,
+        timeoutMs: 5_000,
+        maxOutputTokens: 1_000_000,
+      },
+      "learner",
+    );
+    expect(model.maxTokens).toBe(16_384);
+  });
+});
 
 describe("runConversationTitleCompletion — #82 reasoning-model output budget", () => {
   const REASONING_TITLE = "One Dimensional Momentum Worked Example";
