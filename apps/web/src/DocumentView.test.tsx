@@ -731,3 +731,96 @@ describe("AnswerRenderer — R1 boundary defect regressions", () => {
     expect(displayMaths).toHaveLength(1);
   });
 });
+
+describe("AnswerRenderer — inline math \\(...\\) (#85)", () => {
+  it("renders the issue reproduction examples without literal delimiters", () => {
+    const container = renderAnswer(
+      "La durée \\(D\\), le calcul \\(1 + 1 = 2\\) et l'angle \\(23{,}4^\\circ\\) du midi solaire.",
+    );
+    expect(container.querySelectorAll(".math-inline .katex")).toHaveLength(3);
+    expect(textOf(container)).not.toContain("\\(");
+    expect(textOf(container)).not.toContain("\\)");
+    expect(textOf(container)).toContain("La durée");
+    expect(textOf(container)).toContain("midi solaire");
+  });
+
+  it("renders \\(...\\) in headings, list items and emphasis", () => {
+    const container = renderAnswer(
+      "## Midi solaire \\(D\\)\n- calcul \\(1 + 1 = 2\\)\n- **gras \\(x^2\\)** et *ital \\(y\\)*",
+    );
+    const h2 = container.querySelector("h2");
+    expect(h2?.querySelector(".math-inline .katex")).not.toBeNull();
+    const items = container.querySelectorAll("li");
+    expect(items).toHaveLength(2);
+    expect(items[0]!.querySelector(".math-inline .katex")).not.toBeNull();
+    const strong = container.querySelector("strong");
+    expect(strong?.querySelector(".math-inline .katex")).not.toBeNull();
+    const em = container.querySelector("em");
+    expect(em?.querySelector(".math-inline .katex")).not.toBeNull();
+  });
+
+  it("keeps emphasis delimiters from closing inside \\(...\\) spans (R2)", () => {
+    const container = renderAnswer("*\\(a*b\\)* puis \\(c\\)");
+    const em = container.querySelector("em");
+    expect(em).not.toBeNull();
+    expect(em?.querySelector(".math-inline .katex")).not.toBeNull();
+    // Without the protected-span skip, the * inside the math span would close
+    // the italic early and leave the opener as literal text inside the <em>.
+    expect(em?.textContent).not.toContain("\\(");
+  });
+
+  it("keeps $...$, $$...$$ and \\[...]\\ working alongside \\(...\\)", () => {
+    const container = renderAnswer(
+      "inline $x$ et \\(y\\) puis $$z$$ et \\[w\\]",
+    );
+    expect(container.querySelectorAll(".math-inline .katex")).toHaveLength(2);
+    expect(
+      container.querySelectorAll(".answer-display-math .katex"),
+    ).toHaveLength(2);
+  });
+
+  it("keeps code spans and fenced code blocks literal", () => {
+    const container = renderAnswer(
+      "Utilisez `\\(x\\)` ici.\n```\n\\(y\\)\n```",
+    );
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("code.inline-code")?.textContent).toBe(
+      "\\(x\\)",
+    );
+    expect(
+      container.querySelector("pre.answer-code-block code")?.textContent,
+    ).toContain("\\(y\\)");
+  });
+
+  it("keeps unclosed, empty, spaced or multi-line \\(...\\) readable and literal", () => {
+    const unclosed = renderAnswer("La valeur \\(D reste lisible.");
+    expect(unclosed.querySelector(".katex")).toBeNull();
+    expect(textOf(unclosed)).toContain("\\(D reste lisible");
+
+    const empty = renderAnswer("Vide \\(\\) ici.");
+    expect(empty.querySelector(".katex")).toBeNull();
+    expect(textOf(empty)).toContain("\\(\\)");
+
+    const spaced = renderAnswer("Espacé \\( D\\) ici.");
+    expect(spaced.querySelector(".katex")).toBeNull();
+    expect(textOf(spaced)).toContain("\\( D\\)");
+
+    const multiline = renderAnswer("Ligne \\(a\nb\\) suite.");
+    expect(multiline.querySelector(".katex")).toBeNull();
+    expect(textOf(multiline)).toContain("\\(a");
+  });
+
+  it("shows KaTeX-rejected \\(...\\) content as readable math-error text", () => {
+    const container = renderAnswer("Avant \\(\\frac{1}{\\) après.");
+    expect(container.querySelector(".math-error")).not.toBeNull();
+    expect(textOf(container)).toContain("Avant");
+    expect(textOf(container)).toContain("après");
+    expect(textOf(container)).toContain("\\frac{1}{");
+  });
+
+  it("keeps an escaped double-backslash opener literal", () => {
+    const container = renderAnswer("Double \\\\(x\\\\) littéral.");
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(textOf(container)).toContain("\\\\(x\\\\)");
+  });
+});

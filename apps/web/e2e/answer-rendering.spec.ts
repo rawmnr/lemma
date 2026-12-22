@@ -37,6 +37,14 @@ def bernoulli(p, rho, v, h):
 
 Utilisez \`bernoulli()\` pour calculer.`;
 
+/** Answer using \(...\) inline math (#85 reproduction). */
+const PAREN_MATH_ANSWER = `## Midi solaire
+
+La durée \\(D\\) et le calcul \\(1 + 1 = 2\\) donnent l'angle \\(23{,}4^\\circ\\).
+
+- Premier point \\(x\\)
+- Deuxième point \\(y\\)`;
+
 /** Non-STEM answer with emphasis, lists, inline code. */
 const NON_STEM_ANSWER = `## Machiavel appliqué à l'entreprise
 
@@ -250,6 +258,27 @@ for (const [profile, viewport] of [
       await expect(page.locator("code.inline-code").first()).toBeVisible();
 
       await capture(page, `agent-stem-${profile}`);
+    });
+
+    test("Agent page renders \\(...\\) inline math (#85)", async ({
+      page,
+      context,
+    }) => {
+      await meRoute(context);
+      await conversationDetailRoute(context, PAREN_MATH_ANSWER);
+      await page.setViewportSize(viewport);
+      await page.goto(`/#/agent/${CONVERSATION_ID}`);
+
+      // Every math span renders through KaTeX; no literal delimiter remains.
+      await expect(page.locator(".math-inline .katex")).toHaveCount(5);
+      await expect(page.locator(".answer-paragraph").first()).not.toContainText(
+        "\\(",
+      );
+      await expect(
+        page.getByRole("heading", { name: "Midi solaire" }),
+      ).toBeVisible();
+
+      await capture(page, `agent-paren-math-${profile}`);
     });
 
     test("Agent page renders non-STEM answer with emphasis and ordered list", async ({
