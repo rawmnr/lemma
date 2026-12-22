@@ -444,4 +444,74 @@ describe("tutor conversation contracts", () => {
       }).success,
     ).toBe(true);
   });
+
+  it("#87: tutorTurnSchema accepts startedAt and usage (nullable, backward-compatible)", () => {
+    const baseTurn = {
+      runId: "70000000-0000-4000-8000-000000000001",
+      question: "What is energy?",
+      attachments: [],
+      answer: { text: "Energy is conserved." },
+      status: "succeeded",
+      errorCode: null,
+      createdAt: "2026-12-08T10:00:00.000Z",
+      completedAt: "2026-12-08T10:00:05.000Z",
+    };
+
+    // Backward compatible: fields absent entirely.
+    expect(tutorTurnSchema.safeParse(baseTurn).success).toBe(true);
+
+    // Fields present as null.
+    expect(
+      tutorTurnSchema.safeParse({
+        ...baseTurn,
+        startedAt: null,
+        usage: null,
+      }).success,
+    ).toBe(true);
+
+    // Fields present with data.
+    const withMetadata = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      startedAt: "2026-12-08T10:00:01.000Z",
+      usage: { inputTokens: 1500, outputTokens: 3000 },
+    });
+    expect(withMetadata.success).toBe(true);
+    if (withMetadata.success) {
+      expect(withMetadata.data.startedAt).toBe("2026-12-08T10:00:01.000Z");
+      expect(withMetadata.data.usage).toEqual({
+        inputTokens: 1500,
+        outputTokens: 3000,
+      });
+    }
+
+    // Partial usage: one direction null.
+    expect(
+      tutorTurnSchema.safeParse({
+        ...baseTurn,
+        usage: { inputTokens: 1500, outputTokens: null },
+      }).success,
+    ).toBe(true);
+    expect(
+      tutorTurnSchema.safeParse({
+        ...baseTurn,
+        usage: { inputTokens: null, outputTokens: 3000 },
+      }).success,
+    ).toBe(true);
+
+    // Invalid: negative token counts are rejected.
+    expect(
+      tutorTurnSchema.safeParse({
+        ...baseTurn,
+        usage: { inputTokens: -1, outputTokens: 3000 },
+      }).success,
+    ).toBe(false);
+
+    // Invalid: non-integer token counts are rejected.
+    expect(
+      tutorTurnSchema.safeParse({
+        ...baseTurn,
+        usage: { inputTokens: 1.5, outputTokens: 3000 },
+      }).success,
+    ).toBe(false);
+  });
 });

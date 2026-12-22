@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from "react";
+import type { TurnUsage } from "@lemma/contracts";
 
 /**
  * Block-level tags that produce a line break in the extracted plain text.
@@ -82,10 +83,144 @@ export function extractDisplayedText(root: HTMLElement): string {
     .trim();
 }
 
+/* ------------------------------------------------------------------ */
+/* #87: turn stats formatting                                          */
+/* ------------------------------------------------------------------ */
+
+/** Formats a duration in milliseconds as a compact human string. */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return `${minutes}m ${seconds}s`;
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  return `${hours}h ${remainingMinutes}m`;
+}
+
+/** Formats a token count compactly: 464 → "464", 464000 → "464K". */
+export function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "";
+  if (count >= 1_000_000) {
+    const millions = count / 1_000_000;
+    return `${millions % 1 === 0 ? millions : millions.toFixed(1)}M`;
+  }
+  if (count >= 1_000) {
+    const thousands = count / 1_000;
+    return `${thousands % 1 === 0 ? thousands : thousands.toFixed(1)}K`;
+  }
+  return String(count);
+}
+
+/** Formats a throughput as tok/s with one decimal place. */
+export function formatThroughput(tokensPerSecond: number): string {
+  if (!Number.isFinite(tokensPerSecond) || tokensPerSecond < 0) return "";
+  return `${tokensPerSecond.toFixed(1)} tok/s`;
+}
+
+/** Formats an ISO timestamp as a local time string (e.g. "11:10 AM"). */
+export function formatLocalTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+export interface TurnStats {
+  duration: string | null;
+  totalTokens: string | null;
+  throughput: string | null;
+  completedAtLocal: string | null;
+}
+
+/**
+ * Computes the display stats for one turn (#87).
+ *
+ * - Duration derives from `startedAt`/`completedAt`; absent or inverted
+ *   timestamps yield no duration (never a negative or NaN value).
+ * - Total tokens = input + output when both are present; when only one is
+ *   present, that one is shown; when neither is present, no token count.
+ * - Throughput = output tokens / duration seconds; requires both output
+ *   tokens and a positive duration. Zero duration yields no throughput
+ *   (never Infinity).
+ * - Completion time is the `completedAt` timestamp in the user's local
+ *   timezone.
+ *
+ * Every field is independently nullable: an unavailable metric is omitted
+ * without affecting the others or the Copy action.
+ */
+export function computeTurnStats(
+  startedAt: string | null,
+  completedAt: string | null,
+  usage: TurnUsage | null,
+): TurnStats {
+  // Duration from startedAt → completedAt.
+  let durationMs: number | null = null;
+  if (startedAt !== null && completedAt !== null) {
+    const start = new Date(startedAt).getTime();
+    const end = new Date(completedAt).getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+      durationMs = end - start;
+    }
+  }
+
+  // Total tokens: sum when both present, single value when only one present.
+  let totalTokens: number | null = null;
+  if (usage !== null) {
+    const { inputTokens, outputTokens } = usage;
+    if (inputTokens !== null && outputTokens !== null) {
+      totalTokens = inputTokens + outputTokens;
+    } else if (inputTokens !== null) {
+      totalTokens = inputTokens;
+    } else if (outputTokens !== null) {
+      totalTokens = outputTokens;
+    }
+  }
+
+  // Throughput: output tokens / duration seconds. Requires positive duration.
+  let throughput: number | null = null;
+  if (
+    usage !== null &&
+    usage.outputTokens !== null &&
+    durationMs !== null &&
+    durationMs > 0
+  ) {
+    throughput = usage.outputTokens / (durationMs / 1000);
+  }
+
+  return {
+    duration: durationMs !== null ? formatDuration(durationMs) || null : null,
+    totalTokens:
+      totalTokens !== null ? formatTokenCount(totalTokens) || null : null,
+    throughput:
+      throughput !== null ? formatThroughput(throughput) || null : null,
+    completedAtLocal:
+      completedAt !== null ? formatLocalTime(completedAt) || null : null,
+  };
+}
+
+/**
+ * Renders the stats parts joined by " · ", skipping null fields. Returns
+ * null when every metric is unavailable so nothing is rendered.
+ */
+export function formatStatsLine(stats: TurnStats): string | null {
+  const parts = [
+    stats.duration,
+    stats.totalTokens !== null ? `${stats.totalTokens} tok` : null,
+    stats.throughput,
+    stats.completedAtLocal,
+  ].filter((part): part is string => part !== null && part !== "");
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 type CopyFeedback = "idle" | "success" | "error";
 
 /**
- * Discreet action bar for a succeeded Agent transcript answer (#86).
+ * Discreet action bar for a succeeded Agent transcript answer (#86, #87).
  *
  * Desktop: hidden until the surrounding `.turn` is hovered or contains
  * keyboard focus (`:focus-within`), so it never interferes with text
@@ -96,11 +231,21 @@ type CopyFeedback = "idle" | "success" | "error";
  * duplication) via the async clipboard API. Success and failure both surface
  * as readable status text; a clipboard failure never affects the answer
  * rendering itself.
+ *
+ * #87: a compact stats line (duration · tokens · throughput · completion
+ * time) sits alongside the Copy button. Each metric is independently
+ * optional — missing data is omitted, never invented.
  */
 export function TurnActions({
   answerRef,
+  startedAt,
+  completedAt,
+  usage,
 }: {
   answerRef: RefObject<HTMLDivElement | null>;
+  startedAt: string | null;
+  completedAt: string | null;
+  usage: TurnUsage | null;
 }) {
   const [feedback, setFeedback] = useState<CopyFeedback>("idle");
   const resetTimer = useRef<number | null>(null);
@@ -132,6 +277,10 @@ export function TurnActions({
         ? "Copy failed"
         : "Copy";
 
+  const statsLine = formatStatsLine(
+    computeTurnStats(startedAt, completedAt, usage),
+  );
+
   return (
     <div className="turn-actions" data-testid="turn-actions">
       <button
@@ -143,6 +292,11 @@ export function TurnActions({
       >
         {label}
       </button>
+      {statsLine !== null && (
+        <span className="turn-stats" data-testid="turn-stats">
+          {statsLine}
+        </span>
+      )}
       {feedback !== "idle" && (
         <span
           role="status"

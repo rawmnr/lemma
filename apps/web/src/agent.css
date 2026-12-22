@@ -236,6 +236,16 @@
   color: var(--danger);
 }
 
+/* #87: compact stats line — duration · tokens · throughput · completion time.
+   Muted and small so it stays discreet next to the Copy button. */
+.turn-stats {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* #86: on touch devices and in the Android/BOOX shell there is no hover —
    the bar stays permanently visible in compact form with 48px targets. */
 @media (pointer: coarse) {

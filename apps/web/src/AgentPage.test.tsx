@@ -1156,6 +1156,55 @@ describe("P2.0-E/F1 AgentPage", () => {
     expect(button.textContent).toBe("Copied");
   });
 
+  it("#87: a succeeded turn with metadata shows the stats line in the action bar", async () => {
+    state.conversationList = [conv("conv-stats", "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv("conv-stats", "learning"),
+        turns: [
+          {
+            runId: "run-stats",
+            question: "stats question",
+            answer: { text: "the answer" },
+            status: "succeeded",
+            errorCode: null,
+            createdAt: "2026-12-10T10:00:00.000Z",
+            completedAt: "2026-12-10T10:02:28.000Z",
+            startedAt: "2026-12-10T10:00:00.000Z",
+            usage: { inputTokens: 200_000, outputTokens: 264_000 },
+          },
+        ],
+      });
+    await renderPage("conv-stats");
+
+    const stats = byTestId("turn-stats");
+    expect(stats).not.toBeNull();
+    const text = stats!.textContent ?? "";
+    expect(text).toContain("2m 28s");
+    expect(text).toContain("464K tok");
+    expect(text).toContain("tok/s");
+  });
+
+  it("#87: a succeeded turn without metadata shows only completion time, keeping the copy action", async () => {
+    await renderTurn("conv-no-stats", {
+      status: "succeeded",
+      question: "plain question",
+      answer: { text: "plain answer" },
+      runId: "run-no-stats",
+    });
+
+    // renderTurn always includes completedAt, so only the local completion
+    // time appears — no duration, tokens, or throughput.
+    const stats = byTestId("turn-stats");
+    expect(stats).not.toBeNull();
+    const text = stats!.textContent ?? "";
+    expect(text).not.toContain("tok");
+    expect(text).not.toContain("m ");
+    expect(text).not.toContain("NaN");
+    expect(text).not.toContain("Infinity");
+    expect(byTestId("turn-copy")).not.toBeNull();
+  });
+
   it("F1: cancellation is confirmed through the existing runs API for a known run", async () => {
     await renderTurn("conv-cancel", {
       status: "queued",

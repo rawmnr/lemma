@@ -5,6 +5,7 @@ import type {
   RunStatus,
   TutorConversation,
   TutorConversationDetail,
+  TurnUsage,
 } from "@lemma/contracts";
 import {
   ApiError,
@@ -39,6 +40,9 @@ interface DisplayTurn {
   answer: string | null;
   status: RunStatus;
   errorCode: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  usage: TurnUsage | null;
 }
 
 /**
@@ -198,6 +202,9 @@ export function AgentPage({
       answer: t.status === "succeeded" ? (t.answer?.text ?? null) : null,
       status: latest.status,
       errorCode: latest.errorCode,
+      startedAt: t.startedAt ?? null,
+      completedAt: t.completedAt,
+      usage: t.usage ?? null,
     });
   }
   let terminalReceipt: string | undefined;
@@ -209,7 +216,14 @@ export function AgentPage({
     )
       terminalReceipt = receipt.runId;
     if (!turns.some((turn) => turn.runId === receipt.runId))
-      turns.push({ ...receipt, key: receipt.runId, answer: null });
+      turns.push({
+        ...receipt,
+        key: receipt.runId,
+        answer: null,
+        startedAt: null,
+        completedAt: null,
+        usage: null,
+      });
   }
 
   // A replay can already be terminal, so polling won't reconcile its receipt.
@@ -841,18 +855,34 @@ export function AgentPage({
 }
 
 /**
- * A succeeded turn's answer plus its discreet action bar (#86). The answer
+ * A succeeded turn's answer plus its discreet action bar (#86, #87). The answer
  * ref lets the copy action read the rendered DOM (displayed text, not the
- * Markdown/LaTeX source) without touching the live selection.
+ * Markdown/LaTeX source) without touching the live selection. Turn metadata
+ * (startedAt, completedAt, usage) feeds the stats line in the action bar.
  */
-function TurnAnswer({ text }: { text: string }) {
+function TurnAnswer({
+  text,
+  startedAt,
+  completedAt,
+  usage,
+}: {
+  text: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  usage: TurnUsage | null;
+}) {
   const answerRef = useRef<HTMLDivElement>(null);
   return (
     <div className="turn-answer-wrapper">
       <div className="turn-answer" data-testid="turn-answer" ref={answerRef}>
         <AnswerRenderer text={text} />
       </div>
-      <TurnActions answerRef={answerRef} />
+      <TurnActions
+        answerRef={answerRef}
+        startedAt={startedAt}
+        completedAt={completedAt}
+        usage={usage}
+      />
     </div>
   );
 }
@@ -873,7 +903,12 @@ function TurnStatus({
   if (turn.status === "succeeded") {
     // Answers render only from the authoritative committed turn.
     return turn.answer ? (
-      <TurnAnswer text={turn.answer} />
+      <TurnAnswer
+        text={turn.answer}
+        startedAt={turn.startedAt}
+        completedAt={turn.completedAt}
+        usage={turn.usage}
+      />
     ) : (
       <div
         className="turn-status"

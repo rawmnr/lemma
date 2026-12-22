@@ -362,9 +362,22 @@ export const tutorConversationSchema = z
   });
 
 /**
+ * Token usage for one turn (#87): nullable input/output counts as persisted
+ * on the run. Absent values are never invented — a null field means the
+ * provider did not report it.
+ */
+export const turnUsageSchema = z.strictObject({
+  inputTokens: z.number().int().nonnegative().nullable(),
+  outputTokens: z.number().int().nonnegative().nullable(),
+});
+
+/**
  * One committed turn: the question (possibly empty for a handwritten-only
  * turn, which then always carries attachments), the answer only when
  * succeeded, and the content fingerprints of the accepted attachments.
+ * #87: `startedAt` and `usage` expose the run metadata already persisted on
+ * `app.agent_runs` so the Agent action bar can show duration, token totals
+ * and throughput. All new fields are nullable for backward compatibility.
  */
 export const tutorTurnSchema = z
   .strictObject({
@@ -383,6 +396,8 @@ export const tutorTurnSchema = z
     errorCode: z.string().max(80).nullable(),
     createdAt: z.iso.datetime(),
     completedAt: z.iso.datetime().nullable(),
+    startedAt: z.iso.datetime().nullish(),
+    usage: turnUsageSchema.nullish(),
   })
   .superRefine((turn, ctx) => {
     if (turn.question.length === 0 && turn.attachments.length === 0) {
@@ -503,6 +518,7 @@ export type StartLearningConversationRequest = z.input<
 >;
 export type TutorConversation = z.infer<typeof tutorConversationSchema>;
 export type TutorTurn = z.infer<typeof tutorTurnSchema>;
+export type TurnUsage = z.infer<typeof turnUsageSchema>;
 export type TutorConversationDetail = z.infer<
   typeof tutorConversationDetailSchema
 >;
