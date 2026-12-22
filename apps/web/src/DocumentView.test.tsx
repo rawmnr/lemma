@@ -824,3 +824,84 @@ describe("AnswerRenderer — inline math \\(...\\) (#85)", () => {
     expect(textOf(container)).toContain("\\\\(x\\\\)");
   });
 });
+
+describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
+  const VALID_SVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><title>Test</title><circle cx="50" cy="50" r="40"/></svg>';
+
+  it("renders a ```svg fence as an AnswerDiagram (img+Blob)", () => {
+    const container = renderAnswer(
+      `Voici un schéma :\n\n\`\`\`svg\n${VALID_SVG}\n\`\`\`\n\nEt voilà.`,
+    );
+    const img = container.querySelector("img.answer-diagram-image");
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute("src")).toMatch(/^blob:/);
+    expect(textOf(container)).toContain("Voici un schéma");
+    expect(textOf(container)).toContain("Et voilà");
+  });
+
+  it("renders non-svg fences as regular code blocks", () => {
+    const container = renderAnswer("```python\nprint('hello')\n```");
+    const pre = container.querySelector("pre.answer-code-block");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("print('hello')");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("renders untagged fences as regular code blocks", () => {
+    const container = renderAnswer("```\nsome code\n```");
+    const pre = container.querySelector("pre.answer-code-block");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("some code");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("falls back to <pre> for malformed SVG in a svg fence", () => {
+    const container = renderAnswer("```svg\nnot valid svg at all\n```");
+    const pre = container.querySelector("pre.answer-diagram-fallback");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("not valid svg at all");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("falls back to <pre> for malicious SVG in a svg fence", () => {
+    const malicious =
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><a href="javascript:alert(2)"><rect/></a></svg>';
+    const container = renderAnswer(`\`\`\`svg\n${malicious}\n\`\`\``);
+    // javascript: URL causes rejection → fallback
+    const pre = container.querySelector("pre");
+    expect(pre).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("enforces maximum 3 diagrams per answer; excess fall back to <pre>", () => {
+    const svg = (n: number) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>D${n}</title><rect width="10" height="10"/></svg>`;
+    const text = [1, 2, 3, 4, 5]
+      .map((n) => `\`\`\`svg\n${svg(n)}\n\`\`\``)
+      .join("\n\n");
+    const container = renderAnswer(text);
+    const imgs = container.querySelectorAll("img.answer-diagram-image");
+    expect(imgs).toHaveLength(3);
+    const fallbacks = container.querySelectorAll("pre.answer-code-block");
+    expect(fallbacks.length).toBe(2);
+  });
+
+  it("does not treat svg fence content as math or markdown", () => {
+    const svgWithDollars =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text x="10" y="20">$not math$ and **not bold**</text></svg>';
+    const container = renderAnswer(`\`\`\`svg\n${svgWithDollars}\n\`\`\``);
+    // Should render as diagram (img), not parse $...$ as math
+    const img = container.querySelector("img");
+    expect(img).not.toBeNull();
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("strong")).toBeNull();
+  });
+
+  it("renders SVG with title as figcaption", () => {
+    const container = renderAnswer(`\`\`\`svg\n${VALID_SVG}\n\`\`\``);
+    const caption = container.querySelector("figcaption");
+    expect(caption).not.toBeNull();
+    expect(caption!.textContent).toBe("Test");
+  });
+});

@@ -227,6 +227,22 @@ describe("learner-facing output contract (#75)", () => {
     );
   });
 
+  it("documents the accepted svg fenced block syntax for diagrams (#76/#88)", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of skills) {
+      // SKILL.md files are read verbatim.
+      expect(text).toContain("`svg` fenced code blocks");
+      expect(text).toContain("Diagrams (svg fenced blocks)");
+    }
+    // The invariant template literal escapes backticks (\`), which produce
+    // literal backtick characters in the string value.
+    expect(INVARIANT_AGENT_INSTRUCTIONS).toContain("`svg` fenced blocks");
+    // The schema-defined JSON task skill (document-author) must NOT mention
+    // svg fences — JSON tasks remain unchanged per #88.
+    const [jsonSkill] = await readSkills([TASK_SKILL_URL.document_generation]);
+    expect(jsonSkill).not.toContain("svg");
+  });
+
   it("pins reasoning separation for schema-defined JSON tasks", async () => {
     const [skill] = await readSkills([TASK_SKILL_URL.document_generation]);
     for (const phrase of [...commonPhrases, "schema-defined JSON object"]) {

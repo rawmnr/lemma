@@ -20,6 +20,8 @@ const BLOCK_TAGS = new Set([
   "h5",
   "h6",
   "blockquote",
+  "figure",
+  "figcaption",
 ]);
 
 /**
@@ -31,6 +33,10 @@ const BLOCK_TAGS = new Set([
  * `.katex-mathml` MathML tree alongside the visible `.katex-html` tree. We
  * clone the subtree, drop every `.katex-mathml`, then walk what remains,
  * emitting newlines at block boundaries so the copied text stays readable.
+ *
+ * SVG diagrams (ADR 0009/#76/#88) are rendered as `<img>` inside a `<figure>`.
+ * The `<img>` contributes its `alt` text (from the SVG `<title>`/`<desc>`);
+ * no SVG markup is ever copied. The `<figcaption>` text is included.
  *
  * The clone means the live DOM (and any in-progress text selection) is never
  * touched.
@@ -51,6 +57,19 @@ export function extractDisplayedText(root: HTMLElement): string {
 
     if (tag === "br") {
       parts.push("\n");
+      return;
+    }
+
+    // SVG diagram images: emit alt text, never SVG markup (#76/#88, #86)
+    if (tag === "img") {
+      const alt = el.getAttribute("alt");
+      if (alt) {
+        if (parts.length > 0 && !parts[parts.length - 1]!.endsWith("\n")) {
+          parts.push("\n");
+        }
+        parts.push(`[Diagram: ${alt}]`);
+        parts.push("\n");
+      }
       return;
     }
 
