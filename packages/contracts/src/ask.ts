@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { identifierSchema, inkStrokeSchema, pageScopeSchema } from "./ink.js";
+import { MAX_LEARNER_ANSWER_LENGTH } from "./limits.js";
 
 const uuid = z.uuid();
 
@@ -383,7 +384,9 @@ export const tutorTurnSchema = z
   .strictObject({
     runId: uuid,
     question: z.string().max(4000),
-    answer: z.strictObject({ text: z.string().min(1).max(12_000) }).nullable(),
+    answer: z
+      .strictObject({ text: z.string().min(1).max(MAX_LEARNER_ANSWER_LENGTH) })
+      .nullable(),
     attachments: z.array(askAttachmentSummarySchema),
     status: z.enum([
       "queued",
@@ -452,7 +455,9 @@ export const globalConversationTurnSchema = z
       "cancellation_requested",
       "cancelled",
     ]),
-    answer: z.strictObject({ text: z.string().min(1).max(12_000) }).nullable(),
+    answer: z
+      .strictObject({ text: z.string().min(1).max(MAX_LEARNER_ANSWER_LENGTH) })
+      .nullable(),
     errorCode: z.string().max(80).nullable(),
     createdAt: z.iso.datetime(),
     completedAt: z.iso.datetime().nullable(),
@@ -489,7 +494,9 @@ export const askInteractionSchema = z
       "cancellation_requested",
       "cancelled",
     ]),
-    answer: z.strictObject({ text: z.string().min(1).max(12_000) }).nullable(),
+    answer: z
+      .strictObject({ text: z.string().min(1).max(MAX_LEARNER_ANSWER_LENGTH) })
+      .nullable(),
     errorCode: z.string().max(80).nullable(),
     createdAt: z.iso.datetime(),
     completedAt: z.iso.datetime().nullable(),

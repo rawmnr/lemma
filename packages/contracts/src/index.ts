@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { runDetailReflectionSchema } from "./agent-reflection.js";
+import {
+  codePointLength,
+  MAX_INTERNAL_RUN_RESULT_LENGTH,
+  MAX_LEARNER_ANSWER_LENGTH,
+} from "./limits.js";
 
 export const roleSchema = z.enum(["admin", "learner"]);
 export const runStatusSchema = z.enum([
@@ -40,7 +45,19 @@ export const diagnosticRequestSchema = z
   .strict();
 export const diagnosticResultSchema = z
   .object({
-    text: z.string().min(1).max(12_000),
+    text: z.string().min(1).max(MAX_INTERNAL_RUN_RESULT_LENGTH),
+  })
+  .strict();
+/**
+ * Result of a learner-facing run (contextual ask, tutor or global
+ * conversation turn): the pedagogical answer shown to the learner, bounded
+ * by MAX_LEARNER_ANSWER_LENGTH code points. Diagnostic and reflection runs
+ * keep diagnosticResultSchema (MAX_INTERNAL_RUN_RESULT_LENGTH); document
+ * generation runs persist a document AST, not a text result.
+ */
+export const learnerAnswerResultSchema = z
+  .object({
+    text: z.string().min(1).max(MAX_LEARNER_ANSWER_LENGTH),
   })
   .strict();
 
@@ -253,7 +270,14 @@ export const runDetailSchema = runSummarySchema
   .extend({
     startedAt: z.string().datetime().nullable(),
     completedAt: z.string().datetime().nullable(),
-    result: diagnosticResultSchema.nullable(),
+    /**
+     * The run's text result. The structural ceiling is the learner answer
+     * budget; the superRefine below enforces the tighter internal budget on
+     * the run types that own one, so a stored result is validated against
+     * the budget of ITS run type — a long learner answer stays readable
+     * while an oversized diagnostic or reflection result never validates.
+     */
+    result: learnerAnswerResultSchema.nullable(),
     errorCode: z.string().max(80).nullable(),
     usage: usageSchema.nullable(),
     /**
@@ -263,7 +287,21 @@ export const runDetailSchema = runSummarySchema
      */
     reflection: runDetailReflectionSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((detail, ctx) => {
+    if (detail.result === null) return;
+    const budget =
+      detail.runType === "contextual_ask"
+        ? MAX_LEARNER_ANSWER_LENGTH
+        : MAX_INTERNAL_RUN_RESULT_LENGTH;
+    if (codePointLength(detail.result.text) > budget) {
+      ctx.addIssue({
+        code: "custom",
+        message: `A ${detail.runType} run result exceeds its ${budget} code point budget.`,
+        path: ["result", "text"],
+      });
+    }
+  });
 
 export const apiErrorSchema = z
   .object({
@@ -286,6 +324,7 @@ export type ProviderModelCatalogOption = z.infer<
 export type RunSummary = z.infer<typeof runSummarySchema>;
 export type RunDetail = z.infer<typeof runDetailSchema>;
 export type DiagnosticResult = z.infer<typeof diagnosticResultSchema>;
+export type LearnerAnswerResult = z.infer<typeof learnerAnswerResultSchema>;
 export type UserIdentity = z.infer<typeof learnerSchema>;
 export type AccountSummary = z.infer<typeof accountSummarySchema>;
 export type ProviderCapabilities = z.infer<typeof providerCapabilitiesSchema>;
@@ -313,3 +352,4 @@ export * from "./agent-context.js";
 export * from "./agent-reflection.js";
 export * from "./onboarding.js";
 export * from "./json.js";
+export * from "./limits.js";
