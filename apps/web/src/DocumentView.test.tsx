@@ -10,11 +10,14 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { AnswerRenderer, TextWithMath } from "./DocumentView";
 
 // Drive React synchronously by hand (flushSync) instead of via act().
+// SVG diagram tests use act() separately because the Blob URL is created
+// in useEffect (R1) which flushSync does not flush.
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = false;
 
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
@@ -33,6 +36,26 @@ function renderAnswer(text: string): HTMLElement {
   document.body.appendChild(container);
   const root = createRoot(container);
   flushSync(() => root.render(<AnswerRenderer text={text} />));
+  mounted.push({ root, container });
+  return container;
+}
+
+/**
+ * Renders an answer with act() so that useEffect (Blob URL creation in
+ * AnswerDiagram, R1) is flushed before assertions. Used only for SVG
+ * diagram tests.
+ */
+function renderAnswerWithEffects(text: string): HTMLElement {
+  const prevActEnv = (globalThis as Record<string, unknown>)[
+    "IS_REACT_ACT_ENVIRONMENT"
+  ];
+  (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => root.render(<AnswerRenderer text={text} />));
+  (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] =
+    prevActEnv;
   mounted.push({ root, container });
   return container;
 }
@@ -822,5 +845,94 @@ describe("AnswerRenderer — inline math \\(...\\) (#85)", () => {
     const container = renderAnswer("Double \\\\(x\\\\) littéral.");
     expect(container.querySelector(".katex")).toBeNull();
     expect(textOf(container)).toContain("\\\\(x\\\\)");
+  });
+});
+
+describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
+  const VALID_SVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><title>Test</title><circle cx="50" cy="50" r="40"/></svg>';
+
+  it("renders a ```svg fence as an AnswerDiagram (img+Blob)", () => {
+    const container = renderAnswerWithEffects(
+      `Voici un schéma :\n\n\`\`\`svg\n${VALID_SVG}\n\`\`\`\n\nEt voilà.`,
+    );
+    const img = container.querySelector("img.answer-diagram-image");
+    expect(img).not.toBeNull();
+    expect(img!.getAttribute("src")).toMatch(/^blob:/);
+    expect(textOf(container)).toContain("Voici un schéma");
+    expect(textOf(container)).toContain("Et voilà");
+  });
+
+  it("renders non-svg fences as regular code blocks", () => {
+    const container = renderAnswer("```python\nprint('hello')\n```");
+    const pre = container.querySelector("pre.answer-code-block");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("print('hello')");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("renders untagged fences as regular code blocks", () => {
+    const container = renderAnswer("```\nsome code\n```");
+    const pre = container.querySelector("pre.answer-code-block");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("some code");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("falls back to <pre> for malformed SVG in a svg fence", () => {
+    const container = renderAnswerWithEffects(
+      "```svg\nnot valid svg at all\n```",
+    );
+    const pre = container.querySelector("pre.answer-diagram-fallback");
+    expect(pre).not.toBeNull();
+    expect(pre!.textContent).toBe("not valid svg at all");
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("falls back to <pre> for malicious SVG in a svg fence", () => {
+    const malicious =
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><a href="javascript:alert(2)"><rect/></a></svg>';
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${malicious}\n\`\`\``,
+    );
+    // javascript: URL causes rejection → fallback
+    const pre = container.querySelector("pre");
+    expect(pre).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("enforces maximum 3 diagrams per answer; excess fall back to <pre>", () => {
+    const svg = (n: number) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>D${n}</title><rect width="10" height="10"/></svg>`;
+    const text = [1, 2, 3, 4, 5]
+      .map((n) => `\`\`\`svg\n${svg(n)}\n\`\`\``)
+      .join("\n\n");
+    const container = renderAnswerWithEffects(text);
+    const imgs = container.querySelectorAll("img.answer-diagram-image");
+    expect(imgs).toHaveLength(3);
+    const fallbacks = container.querySelectorAll("pre.answer-code-block");
+    expect(fallbacks.length).toBe(2);
+  });
+
+  it("does not treat svg fence content as math or markdown", () => {
+    const svgWithDollars =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="10" y="20">$not math$ and **not bold**</text></svg>';
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${svgWithDollars}\n\`\`\``,
+    );
+    // Should render as diagram (img), not parse $...$ as math
+    const img = container.querySelector("img");
+    expect(img).not.toBeNull();
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("strong")).toBeNull();
+  });
+
+  it("renders SVG with title as figcaption", () => {
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${VALID_SVG}\n\`\`\``,
+    );
+    const caption = container.querySelector("figcaption");
+    expect(caption).not.toBeNull();
+    expect(caption!.textContent).toBe("Test");
   });
 });

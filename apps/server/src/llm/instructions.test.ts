@@ -227,6 +227,63 @@ describe("learner-facing output contract (#75)", () => {
     );
   });
 
+  it("documents the accepted svg fenced block syntax for diagrams (#76/#88)", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of skills) {
+      // SKILL.md files are read verbatim.
+      expect(text).toContain("`svg` fenced code blocks");
+      expect(text).toContain("Diagrams (svg fenced blocks)");
+    }
+    // The invariant template literal escapes backticks (\`), which produce
+    // literal backtick characters in the string value.
+    expect(INVARIANT_AGENT_INSTRUCTIONS).toContain("`svg` fenced blocks");
+    // The schema-defined JSON task skill (document-author) must NOT mention
+    // svg fences — JSON tasks remain unchanged per #88.
+    const [jsonSkill] = await readSkills([TASK_SKILL_URL.document_generation]);
+    expect(jsonSkill).not.toContain("svg");
+  });
+
+  // R8: Pedagogical contract — the skills must encode discernment, not
+  // just syntax permission.
+  it("encodes pedagogical discernment for diagram generation (R8)", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of skills) {
+      // Explicit request → generate
+      expect(text).toContain("explicitly requested");
+      // Proactive generation when it reduces cognitive load
+      expect(text).toContain("reduces cognitive load");
+      // Avoid decorative/systematic diagrams
+      expect(text).toContain("decorative");
+      // E-ink readability constraints
+      expect(text).toContain("grayscale");
+      expect(text).toContain("color alone");
+      // Maximum diagrams per answer
+      expect(text).toContain("Maximum 3 diagrams");
+      // title and desc required for accessibility
+      expect(text).toContain("<title>");
+      expect(text).toContain("<desc>");
+    }
+  });
+
+  it("aligns contract: no href in skills, url(#id) only (R6)", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of skills) {
+      // Skills must NOT tell the model to use href="#..." as a reference
+      // mechanism (href is not in SVG_ALLOWED_ATTRS). Mentioning href in
+      // a prohibition ("Never use `href` attributes") is fine.
+      expect(text).not.toContain('href="#');
+      expect(text).not.toContain('`href="#');
+      // Skills must document url(#id) as the reference mechanism
+      expect(text).toContain("url(#id)");
+      // Skills must state that svg fence is the ONLY permitted diagram format
+      expect(text).toContain("only permitted diagram format");
+    }
+    // Invariant instructions must also clarify the exception
+    expect(INVARIANT_AGENT_INSTRUCTIONS).toContain(
+      "only permitted diagram format",
+    );
+  });
+
   it("pins reasoning separation for schema-defined JSON tasks", async () => {
     const [skill] = await readSkills([TASK_SKILL_URL.document_generation]);
     for (const phrase of [...commonPhrases, "schema-defined JSON object"]) {

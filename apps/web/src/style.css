@@ -617,6 +617,31 @@ h4 {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
+
+/* ADR 0009/#76/#88: sanitized SVG diagram rendered via <img>+Blob. */
+.answer-diagram {
+  margin: 13px 0;
+  padding: 0;
+  border: 0;
+  text-align: center;
+}
+.answer-diagram-image {
+  max-width: 100%;
+  height: auto;
+  display: inline-block;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #fff;
+}
+.answer-diagram-caption {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.answer-diagram-fallback {
+  /* Same styling as answer-code-block; kept as a distinct class for tests. */
+}
 .block-example {
   margin: 13px 0;
   padding: 12px 15px;

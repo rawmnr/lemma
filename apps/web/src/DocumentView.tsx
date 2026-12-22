@@ -36,6 +36,8 @@ import {
 import { startInkSyncTransport } from "./inkSyncTransport";
 import { renderSelectionCrop, type CropResult } from "./selectionCrop";
 import { fencePageKey, sanitizePageKeyComponent } from "./attachmentPrep";
+import { AnswerDiagram } from "./AnswerDiagram";
+import { MAX_DIAGRAMS_PER_ANSWER } from "./svgPolicy";
 
 /** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
 const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
@@ -431,7 +433,8 @@ function AnswerInline({ text }: { text: string }) {
 /**
  * AnswerRenderer (#74): block-level markdown renderer for agent answers.
  * Parses headings (`#`–`######`), ordered/unordered lists, fenced code blocks
- * (``` … ```), display math (`$$…$$`, `\[…\]`) and inline math (`$…$`,
+ * (``` … ```, with ```svg fences rendered as sanitized SVG diagrams per
+ * ADR 0009/#76/#88), display math (`$$…$$`, `\[…\]`) and inline math (`$…$`,
  * `\(…\)` #85), and paragraphs from raw model output. Display math is
  * extracted as atomic blocks BEFORE markdown block
  * parsing (R1) so multi-line equations are never split by block boundaries,
@@ -447,6 +450,9 @@ function AnswerInline({ text }: { text: string }) {
  */
 export function AnswerRenderer({ text }: { text: string }) {
   const blocks = parseAnswerBlocksWithMath(text);
+  // Enforce maximum diagrams per answer (ADR 0009); excess svg blocks
+  // fall back to readable code blocks.
+  let diagramCount = 0;
   return (
     <>
       {blocks.map((block, index) => {
@@ -486,6 +492,21 @@ export function AnswerRenderer({ text }: { text: string }) {
                 <code>{block.content}</code>
               </pre>
             );
+          case "svg-diagram": {
+            diagramCount++;
+            if (diagramCount > MAX_DIAGRAMS_PER_ANSWER) {
+              return (
+                <pre
+                  key={index}
+                  className="answer-code-block answer-diagram-fallback"
+                  data-diagram-fallback="true"
+                >
+                  <code>{block.content}</code>
+                </pre>
+              );
+            }
+            return <AnswerDiagram key={index} source={block.content} />;
+          }
           case "display-math":
             return (
               <div key={index} className="answer-display-math">
@@ -509,7 +530,8 @@ type AnswerBlock =
   | { type: "heading"; level: number; content: string }
   | { type: "ordered-list"; start: number; items: string[] }
   | { type: "unordered-list"; items: string[] }
-  | { type: "code-block"; content: string }
+  | { type: "code-block"; content: string; language: string }
+  | { type: "svg-diagram"; content: string }
   | { type: "display-math"; content: string }
   | { type: "paragraph"; content: string };
 
@@ -730,7 +752,16 @@ function parseAnswerBlocks(text: string): AnswerBlock[] {
       }
       if (closeIndex !== -1) {
         const codeLines = lines.slice(i + 1, closeIndex);
-        blocks.push({ type: "code-block", content: codeLines.join("\n") });
+        const content = codeLines.join("\n");
+        if (openFence.language === "svg") {
+          blocks.push({ type: "svg-diagram", content });
+        } else {
+          blocks.push({
+            type: "code-block",
+            content,
+            language: openFence.language,
+          });
+        }
         i = closeIndex + 1;
         continue;
       }
