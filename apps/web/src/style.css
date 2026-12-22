@@ -661,14 +661,26 @@ h4 {
   min-height: 54px;
   margin: 0 auto 12px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: center;
+  gap: 8px;
 }
 .reader-controls button {
-  min-width: 126px;
-  min-height: 44px;
+  flex: 1 1 112px;
+  min-width: 48px;
+  min-height: 48px;
 }
+.reader-controls .reader-page-indicator {
+  flex-basis: 180px;
+}
+.reader-paper-scroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
 .reader-page {
   display: flow-root;
   width: 676px;
@@ -687,6 +699,121 @@ h4 {
 .reader-page-block[data-geometry="null"] {
   min-height: 100%;
 }
+.exercise-actions,
+.ask-exercise-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.exercise-actions button,
+.ask-exercise-actions button {
+  flex: 1 1 132px;
+  min-width: 48px;
+  min-height: 48px;
+}
+.ask-exercise-actions {
+  margin: 0;
+}
+
+.reader-navigation {
+  position: fixed;
+  z-index: 30;
+  top: 8px;
+  right: 8px;
+  bottom: 8px;
+  width: min(360px, calc(100vw - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid var(--border);
+  background: #fff;
+  box-shadow: 0 2px 8px #24231f12;
+}
+.reader-navigation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.reader-navigation-head h2,
+.reader-navigation section h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.reader-navigation button {
+  min-height: 48px;
+  min-width: 48px;
+}
+.reader-progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 14px;
+  accent-color: var(--accent);
+}
+.reader-progress-label {
+  margin: 4px 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.reader-page-jump {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.reader-page-jump label {
+  flex: 1 1 100%;
+}
+.reader-page-jump input {
+  flex: 1 1 100px;
+  min-width: 0;
+  height: 48px;
+}
+.reader-page-jump button {
+  flex: 0 0 72px;
+}
+.reader-navigation-filter {
+  margin: 12px 0;
+}
+.reader-navigation-filter[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.reader-toc {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.reader-toc button {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 8px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.reader-toc-page {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+@media (max-width: 400px) {
+  .reader-navigation {
+    right: 8px;
+    left: 8px;
+    width: auto;
+  }
+}
+
 .reader-measure {
   position: fixed;
   top: 0;

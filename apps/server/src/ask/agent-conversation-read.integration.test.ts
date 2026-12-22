@@ -13,6 +13,7 @@ import {
 } from "@lemma/contracts";
 import {
   listOwnedTutorConversations,
+  listMarkedAskBlockIds,
   readCommittedTutorMessages,
   type AskRepo,
 } from "./ask-service.js";
@@ -594,6 +595,81 @@ describe.skipIf(!superUrl)(
             }),
           ).rejects.toMatchObject({ status: 400, code: "INVALID_CURSOR" });
         }
+      });
+    });
+
+    describe("reader Ask markers", () => {
+      it("returns only blocks with Ask questions in the exact owner and revision scope", async () => {
+        const owner = ownerId();
+        const otherOwner = ownerId();
+        await seedUser(owner);
+        await seedUser(otherOwner);
+        const doc = await seedDocument(owner, "Ask marker scope");
+
+        const standaloneBlockId = randomUUID();
+        const standaloneRunId = randomUUID();
+        await superDb.query(
+          `INSERT INTO app.agent_runs
+             (id, owner_id, run_type, status, idempotency_key, request)
+           VALUES ($1, $2, 'contextual_ask', 'succeeded', $3, $4::jsonb)`,
+          [
+            standaloneRunId,
+            owner,
+            randomUUID(),
+            {
+              runType: "contextual_ask",
+              documentId: doc.id,
+              revisionId: doc.revisionId,
+              blockId: standaloneBlockId,
+              question: "Standalone question",
+            },
+          ],
+        );
+        await superDb.query(
+          `INSERT INTO app.ask_interactions
+             (run_id, owner_id, document_id, revision_id, block_id, question)
+           VALUES ($1, $2, $3, $4, $5, 'Standalone question')`,
+          [standaloneRunId, owner, doc.id, doc.revisionId, standaloneBlockId],
+        );
+
+        const persistentConversation = await seedConversation(owner, doc, T0);
+        await seedTurn(owner, persistentConversation, doc, {
+          runId: randomUUID(),
+          question: "Persistent question",
+          status: "failed",
+        });
+        const emptyBlockId = randomUUID();
+        await superDb.query(
+          `INSERT INTO app.tutor_conversations
+             (owner_id, document_id, revision_id, block_id)
+           VALUES ($1, $2, $3, $4)`,
+          [owner, doc.id, doc.revisionId, emptyBlockId],
+        );
+
+        expect(
+          await listMarkedAskBlockIds(
+            repo,
+            principalOf(owner),
+            doc.id,
+            doc.revisionId,
+          ),
+        ).toEqual([standaloneBlockId, doc.blockId].sort());
+        expect(
+          await listMarkedAskBlockIds(
+            repo,
+            principalOf(owner),
+            doc.id,
+            randomUUID(),
+          ),
+        ).toEqual([]);
+        expect(
+          await listMarkedAskBlockIds(
+            repo,
+            principalOf(otherOwner),
+            doc.id,
+            doc.revisionId,
+          ),
+        ).toEqual([]);
       });
     });
 

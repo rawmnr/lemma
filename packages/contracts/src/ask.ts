@@ -5,6 +5,8 @@ import { MAX_LEARNER_ANSWER_LENGTH } from "./limits.js";
 
 const uuid = z.uuid();
 
+export const askMarkedBlockIdsSchema = z.array(uuid).max(10_000);
+
 const hex64 = z
   .string()
   .regex(/^[0-9a-f]{64}$/, "Expected a sha256 hex digest");

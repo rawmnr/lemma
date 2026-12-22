@@ -100,6 +100,8 @@ export function AskPanel({
   offline,
   inkSnapshot,
   renderCrop,
+  initialQuestion = "",
+  onExerciseAction,
   onClose,
 }: {
   documentId: string;
@@ -110,6 +112,8 @@ export function AskPanel({
   inkSnapshot?: SelectionSnapshotMsg | null;
   /** P1.2-D2: renders the deterministic visual crop for a snapshot. */
   renderCrop?: (snapshot: SelectionSnapshotMsg) => Promise<CropResult | null>;
+  initialQuestion?: string;
+  onExerciseAction?: (action: "hint" | "evaluate") => void;
   onClose: () => void;
 }) {
   // The panel is keyed by the full anchor (document/revision/block) in the
@@ -117,7 +121,7 @@ export function AskPanel({
   const answerEndRef = useRef<HTMLDivElement | null>(null);
   const previousTurnCountRef = useRef(0);
   const anchorKey = `${documentId}/${revisionId}/${block.id}`;
-  const [question, setQuestion] = useState("");
+  const [question, setQuestion] = useState(initialQuestion);
   // P1.2-D2 review fix — atomic attachment preparation: the handwriting
   // attachment is a lifecycle (none → preparing → ready | failed) bound to the
   // exact selection scope (full PageKey + stroke ids). Vectors, signature and
@@ -795,6 +799,24 @@ export function AskPanel({
       <blockquote className="ask-preview" data-testid="ask-preview">
         {blockExcerpt(block)}
       </blockquote>
+      {block.type === "exercise" &&
+        onExerciseAction &&
+        initialQuestion === "" && (
+          <div className="ask-exercise-actions" aria-label="Exercise actions">
+            <button
+              className="secondary"
+              onClick={() => onExerciseAction("hint")}
+            >
+              Demander un indice
+            </button>
+            <button
+              className="secondary"
+              onClick={() => onExerciseAction("evaluate")}
+            >
+              Soumettre ma résolution
+            </button>
+          </div>
+        )}
       {offline && (
         <p className="muted small" data-testid="ask-offline-note">
           Ask needs a connection — this increment does not queue questions
