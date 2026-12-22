@@ -87,6 +87,19 @@ export const CONVERSATION_TITLE_SYSTEM_PROMPT =
  * MAX_CONVERSATION_TITLE_LENGTH at persistence time.
  */
 export const MAX_CONVERSATION_TITLE_OUTPUT_TOKENS = 512;
+export const MAX_LEARNER_OUTPUT_TOKENS = 16_384;
+export const MAX_INTERNAL_OUTPUT_TOKENS = 4_096;
+/** Task ceilings; configured output and known native capacity may lower them. */
+export type GenerationTaskProfile =
+  "learner" | "diagnostic" | "reflection" | "document" | "title";
+const GENERATION_OUTPUT_TOKEN_CEILINGS: Record<GenerationTaskProfile, number> =
+  {
+    learner: MAX_LEARNER_OUTPUT_TOKENS,
+    diagnostic: MAX_INTERNAL_OUTPUT_TOKENS,
+    reflection: MAX_INTERNAL_OUTPUT_TOKENS,
+    document: MAX_INTERNAL_OUTPUT_TOKENS,
+    title: MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
+  };
 /** Hard cap on the question excerpt sent for title generation (chars). */
 export const MAX_CONVERSATION_TITLE_PROMPT_CHARS = 400;
 /** Hard cap on one title-generation attempt (wall-clock). */
@@ -99,10 +112,10 @@ export const CONVERSATION_TITLE_TIMEOUT_MS = 10_000;
  * path override it through DiagnosticModelRef.maxOutputChars.
  *
  * When a stream exceeds the cap the provider request is aborted early (cost
- * bound) and the terminal message carries stopReason "length" with the FULL
- * collected text — never a silently sliced prefix — so the downstream length
- * validation rejects the outcome fail-closed instead of persisting a
- * truncated answer.
+ * bound), and the terminal message carries stopReason "length", the FULL
+ * collected text, and one fixed internal sentinel. Durable learner validation
+ * distinguishes this application ceiling from provider finish_reason "length"
+ * and rejects both without persisting the partial answer.
  */
 export const MAX_OUTPUT_CHARS = 12_000;
 
@@ -128,6 +141,9 @@ const NOOP_API_KEY_AUTH = {
 
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const OPENAI_ORIGIN = "https://api.openai.com";
+
+/** Safe internal metadata for an application character-limit abort. */
+export const OUTPUT_LIMIT_EXCEEDED_SENTINEL = "LEMMA_OUTPUT_LIMIT_EXCEEDED";
 
 function baseModel(
   providerName: string,
@@ -157,12 +173,18 @@ function baseModel(
   };
 }
 
-function resolveModel(ref: DiagnosticModelRef): {
+function resolveModel(
+  ref: DiagnosticModelRef,
+  taskProfile: GenerationTaskProfile,
+): {
   models: ReturnType<typeof createModels>;
   model: Model<string>;
 } {
   const models = createModels();
-  const cap = Math.min(Math.max(ref.maxOutputTokens, 16), 4096);
+  const cap = Math.min(
+    ref.maxOutputTokens,
+    GENERATION_OUTPUT_TOKEN_CEILINGS[taskProfile],
+  );
   if (ref.protocol === "openai_compatible") {
     const providerId = `compat-${ref.providerName}`;
     const model = baseModel(
@@ -240,8 +262,11 @@ function isLowSurrogate(codeUnit: number): boolean {
   return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
 }
 
-export function diagnosticModel(ref: DiagnosticModelRef) {
-  const { models, model } = resolveModel(ref);
+export function diagnosticModel(
+  ref: DiagnosticModelRef,
+  taskProfile: GenerationTaskProfile = "diagnostic",
+) {
+  const { models, model } = resolveModel(ref, taskProfile);
   const allowedOrigins =
     ref.protocol === "pi_native"
       ? [OPENAI_ORIGIN]
@@ -325,6 +350,7 @@ export function diagnosticModel(ref: DiagnosticModelRef) {
             safeAssistantMessage(message, {
               content: [{ type: "text", text }],
               stopReason: "length",
+              errorMessage: OUTPUT_LIMIT_EXCEEDED_SENTINEL,
             }),
           );
         } else if (
@@ -445,13 +471,10 @@ export async function runConversationTitleCompletion(
     allowPrivateNetwork: ref.allowPrivateNetwork,
     apiKey: ref.apiKey,
     timeoutMs: ref.timeoutMs,
-    maxOutputTokens: Math.min(
-      ref.maxOutputTokens,
-      MAX_CONVERSATION_TITLE_OUTPUT_TOKENS,
-    ),
+    maxOutputTokens: ref.maxOutputTokens,
     vision: false,
   };
-  const { models, model } = diagnosticModel(titleRef);
+  const { models, model } = diagnosticModel(titleRef, "title");
   // The user turn states the role of the excerpt explicitly (and stays
   // distinguishable from the conversation turn wire on the same route).
   const prompt = `The learner's first question in the conversation:\n${question

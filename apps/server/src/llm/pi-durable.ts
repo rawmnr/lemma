@@ -47,6 +47,7 @@ import {
 } from "@lemma/contracts";
 import {
   ProviderCallError,
+  OUTPUT_LIMIT_EXCEEDED_SENTINEL,
   diagnosticAnswer,
   diagnosticModel,
   DIAGNOSTIC_SYSTEM_PROMPT,
@@ -332,7 +333,19 @@ type NativeStorage = Awaited<ReturnType<typeof openNodeSqliteStorage>>;
 type NativeInput = Extract<SubmissionRecord, { type: "input" }>;
 type NativeAnswer = Extract<NativeInput, { status: "done" }>;
 type CommittedAnswer = { runId: string; text: string };
+// Retain this native marker value so existing durable conversations can be resumed.
 const CANCELLED_TURN_WITHDRAWAL_KIND = "lemma.cancelled-turn-withdrawal";
+
+export class DurableOutputValidationError extends Error {
+  constructor(
+    public readonly code:
+      "INVALID_OUTPUT" | "OUTPUT_TOO_LARGE" | "OUTPUT_TRUNCATED",
+    public readonly outcome: DiagnosticOutcome,
+  ) {
+    super(code);
+    this.name = "DurableOutputValidationError";
+  }
+}
 
 function sessionInconsistent(): ProviderCallError {
   return new ProviderCallError(
@@ -441,16 +454,16 @@ async function nativeLineageMatches(
     : !placed && index === ranges.length;
 }
 
-async function withdrawCancelledTurn(
+async function withdrawUncommittedTurns(
   storage: NativeStorage,
   harness: Harness,
   conversation: Conversation,
   committedAnswers: readonly CommittedAnswer[],
   current: SubmissionRecord | undefined,
-  cancelledRunIds: readonly string[],
+  withdrawnRunIds: readonly string[],
   context: Context,
 ): Promise<ReadonlySet<EntryId>> {
-  if (cancelledRunIds.length === 0) return new Set();
+  if (withdrawnRunIds.length === 0) return new Set();
   const submissions: Extract<SubmissionRecord, { type: "input" }>[] = [];
   const committedInputs = new Set<EntryId>();
   for (const { runId } of committedAnswers) {
@@ -468,7 +481,7 @@ async function withdrawCancelledTurn(
     (current.status === "placed" || current.status === "done")
   )
     committedInputs.add(current.entry);
-  for (const runId of cancelledRunIds) {
+  for (const runId of withdrawnRunIds) {
     const submission = await storage.submissionByRequest(
       conversation.id,
       runId,
@@ -504,10 +517,10 @@ async function withdrawCancelledTurn(
   }
   const start = view.entries.findIndex(({ id }) => id === first);
   if (start < 0) throw sessionInconsistent();
-  const cancelledEntries = new Set(
+  const withdrawnEntries = new Set(
     submissions.flatMap(({ entry }) => (entry === undefined ? [] : [entry])),
   );
-  const cancelledAnswers = new Set(
+  const withdrawnAnswers = new Set(
     submissions.flatMap((submission) =>
       submission.status === "done" ? [submission.answer] : [],
     ),
@@ -515,7 +528,7 @@ async function withdrawCancelledTurn(
   const tail = view.entries.slice(start);
   const targets = new Set<EntryId>();
   const markers = [];
-  let inCancelledTurn = false;
+  let inWithdrawnTurn = false;
   for (const entry of tail) {
     if (entry.kind === CANCELLED_TURN_WITHDRAWAL_KIND) {
       markers.push(entry);
@@ -524,21 +537,21 @@ async function withdrawCancelledTurn(
     if (SystemEntry.is(entry)) continue;
     if (entry.edits?.length) throw sessionInconsistent();
     if (UserEntry.is(entry)) {
-      if (cancelledEntries.has(entry.id)) {
-        inCancelledTurn = true;
+      if (withdrawnEntries.has(entry.id)) {
+        inWithdrawnTurn = true;
         targets.add(entry.id);
         continue;
       }
       if (committedInputs.has(entry.id)) {
-        inCancelledTurn = false;
+        inWithdrawnTurn = false;
         continue;
       }
       throw sessionInconsistent();
     }
     if (!AssistantEntry.is(entry) && !ToolResultEntry.is(entry))
       throw sessionInconsistent();
-    if (!inCancelledTurn) continue;
-    if (cancelledAnswers.has(entry.id)) {
+    if (!inWithdrawnTurn) continue;
+    if (withdrawnAnswers.has(entry.id)) {
       const message = entry.model?.[0];
       if (
         !AssistantEntry.is(entry) ||
@@ -571,7 +584,7 @@ async function withdrawCancelledTurn(
   return targets;
 }
 
-async function cancelledNativeTargets(
+async function withdrawnNativeTargets(
   storage: NativeStorage,
   conversation: Conversation,
   submissions: readonly Extract<SubmissionRecord, { type: "input" }>[],
@@ -652,7 +665,10 @@ async function readNativeOutcome(
   settled: NativeAnswer,
   aggregateUsage: boolean,
   context: Context,
-): Promise<DiagnosticOutcome> {
+): Promise<{
+  outcome: DiagnosticOutcome;
+  applicationOutputLimitExceeded: boolean;
+}> {
   const record = (await storage.entry(settled.answer, context))?.entry;
   const message = record?.model?.[0];
   if (
@@ -664,7 +680,9 @@ async function readNativeOutcome(
     throw new Error("INVALID_OUTPUT");
   }
   const outcome = diagnosticAnswer(message);
-  if (!aggregateUsage) return outcome;
+  const applicationOutputLimitExceeded =
+    message.errorMessage === OUTPUT_LIMIT_EXCEEDED_SENTINEL;
+  if (!aggregateUsage) return { outcome, applicationOutputLimitExceeded };
 
   outcome.inputTokens = null;
   outcome.outputTokens = null;
@@ -697,7 +715,7 @@ async function readNativeOutcome(
     }
     cursor = page.next;
   } while (cursor !== undefined);
-  return outcome;
+  return { outcome, applicationOutputLimitExceeded };
 }
 
 export async function runDurableConversationTurn(
@@ -706,7 +724,7 @@ export async function runDurableConversationTurn(
   databasePath: string,
   input: AskRunInput & {
     committedAnswers: readonly CommittedAnswer[];
-    cancelledRunIds?: readonly string[];
+    withdrawnRunIds?: readonly string[];
   },
   signal: AbortSignal,
   personal?: PersonalContextInput,
@@ -756,10 +774,13 @@ export async function runDurableConversationTurn(
   // Learner-facing path (conversation turn): the stream budget is the
   // learner answer budget in code points, enforced fail-closed by the
   // outcome checks below — never a silently truncated answer.
-  const { models, model } = diagnosticModel({
-    ...ref,
-    maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
-  });
+  const { models, model } = diagnosticModel(
+    {
+      ...ref,
+      maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
+    },
+    "learner",
+  );
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
@@ -807,27 +828,27 @@ export async function runDurableConversationTurn(
       (prior.requestId !== runId || prior.conversationId !== conversation.id)
     )
       throw sessionInconsistent();
-    const cancelledRunIds = input.cancelledRunIds ?? [];
-    const cancelledSubmissions = [];
-    for (const cancelledRunId of cancelledRunIds) {
-      const cancelled = await storage.submissionByRequest(
+    const withdrawnRunIds = input.withdrawnRunIds ?? [];
+    const withdrawnSubmissions = [];
+    for (const withdrawnRunId of withdrawnRunIds) {
+      const withdrawn = await storage.submissionByRequest(
         conversation.id,
-        cancelledRunId,
+        withdrawnRunId,
         context,
       );
       if (
-        cancelled !== undefined &&
-        (cancelled.type !== "input" ||
-          cancelled.requestId !== cancelledRunId ||
-          cancelled.conversationId !== conversation.id)
+        withdrawn !== undefined &&
+        (withdrawn.type !== "input" ||
+          withdrawn.requestId !== withdrawnRunId ||
+          withdrawn.conversationId !== conversation.id)
       )
         throw sessionInconsistent();
-      if (cancelled?.type === "input") cancelledSubmissions.push(cancelled);
+      if (withdrawn?.type === "input") withdrawnSubmissions.push(withdrawn);
     }
     const { submissions } = await harness.inspect(context);
     const knownIds = new Set([
       ...(prior === undefined ? [] : [prior.id]),
-      ...cancelledSubmissions.map(({ id }) => id),
+      ...withdrawnSubmissions.map(({ id }) => id),
     ]);
     const live = (await harness.snapshot(LiveDoc, conversation.id, context))
       ?.run;
@@ -881,10 +902,10 @@ export async function runDurableConversationTurn(
         throw sessionInconsistent();
     }
 
-    const preflightTargets = await cancelledNativeTargets(
+    const preflightTargets = await withdrawnNativeTargets(
       storage,
       conversation,
-      cancelledSubmissions,
+      withdrawnSubmissions,
       context,
     );
     if (
@@ -900,13 +921,13 @@ export async function runDurableConversationTurn(
       throw sessionInconsistent();
 
     const firstTurn = input.committedAnswers.length === 0;
-    const withdrawnEntries = await withdrawCancelledTurn(
+    const withdrawnEntries = await withdrawUncommittedTurns(
       storage,
       harness,
       conversation,
       input.committedAnswers,
       prior,
-      cancelledRunIds,
+      withdrawnRunIds,
       context,
     );
     if (
@@ -923,19 +944,17 @@ export async function runDurableConversationTurn(
     }
 
     const readAnswer = async (answer: NativeAnswer) => {
-      const outcome = await readNativeOutcome(
+      const native = await readNativeOutcome(
         storage,
         conversation,
         answer,
         workspace.extension !== undefined,
         context,
       );
-      if (
-        !outcome.text ||
-        codePointLength(outcome.text) > MAX_LEARNER_ANSWER_LENGTH
-      )
-        throw new Error("INVALID_OUTPUT");
-      return outcome;
+      return validateLearnerOutcome(
+        native.outcome,
+        native.applicationOutputLimitExceeded,
+      );
     };
 
     if (prior?.type === "input" && prior.status === "done")
@@ -1005,6 +1024,21 @@ export async function runDurableConversationTurn(
   }
 }
 
+function validateLearnerOutcome(
+  outcome: DiagnosticOutcome,
+  applicationOutputLimitExceeded: boolean,
+): DiagnosticOutcome {
+  if (applicationOutputLimitExceeded)
+    throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
+  if (outcome.stopReason === "length")
+    throw new DurableOutputValidationError("OUTPUT_TRUNCATED", outcome);
+  if (codePointLength(outcome.text) > MAX_LEARNER_ANSWER_LENGTH)
+    throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
+  if (!outcome.text.trim())
+    throw new DurableOutputValidationError("INVALID_OUTPUT", outcome);
+  return outcome;
+}
+
 /**
  * P2.0-D4 deferred reflection: one durable run over a bounded, server-bound
  * batch of newly committed learner interactions. The run gets its own native
@@ -1059,11 +1093,14 @@ export async function runDurableReflection(
       : [workspace.mutationExtension]),
   ];
   // Internal path (reflection): the stream budget is the internal run
-  // result budget in code points.
-  const { models, model } = diagnosticModel({
-    ...ref,
-    maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
-  });
+  // result budget in code points; its provider output ceiling remains 4096.
+  const { models, model } = diagnosticModel(
+    {
+      ...ref,
+      maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
+    },
+    "reflection",
+  );
   const registry = createRegistry();
   registry.install(workspaceReflection);
   if (workspace.extension) registry.install(workspace.extension);
@@ -1122,19 +1159,22 @@ export async function runDurableReflection(
         "The reflection provider request failed.",
       );
     }
-    const outcome = await readNativeOutcome(
+    const native = await readNativeOutcome(
       storage,
       root,
       settled,
       workspace.extension !== undefined,
       context,
     );
+    const { outcome } = native;
     if (
-      !outcome.text ||
+      native.applicationOutputLimitExceeded ||
       codePointLength(outcome.text) > MAX_INTERNAL_RUN_RESULT_LENGTH
     ) {
-      throw new Error("INVALID_OUTPUT");
+      throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
     }
+    if (!outcome.text.trim())
+      throw new DurableOutputValidationError("INVALID_OUTPUT", outcome);
     return outcome;
   } catch (error) {
     if (signal.aborted) {
@@ -1157,11 +1197,14 @@ export async function runDurableDiagnostic(
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
   // Internal path (diagnostic): the stream budget is the internal run
-  // result budget in code points.
-  const { models, model } = diagnosticModel({
-    ...ref,
-    maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
-  });
+  // result budget in code points; its provider output ceiling remains 4096.
+  const { models, model } = diagnosticModel(
+    {
+      ...ref,
+      maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
+    },
+    "diagnostic",
+  );
   const registry = createRegistry();
   registry.install(diagnostic);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
@@ -1211,12 +1254,12 @@ export async function runDurableDiagnostic(
       throw new Error("INVALID_OUTPUT");
     }
     const outcome = diagnosticAnswer(message);
-    if (
-      !outcome.text ||
-      codePointLength(outcome.text) > MAX_INTERNAL_RUN_RESULT_LENGTH
-    ) {
-      throw new Error("INVALID_OUTPUT");
-    }
+    if (message.errorMessage === OUTPUT_LIMIT_EXCEEDED_SENTINEL)
+      throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
+    if (codePointLength(outcome.text) > MAX_INTERNAL_RUN_RESULT_LENGTH)
+      throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
+    if (!outcome.text.trim())
+      throw new DurableOutputValidationError("INVALID_OUTPUT", outcome);
     return outcome;
   } catch (error) {
     if (signal.aborted) {
@@ -1273,7 +1316,8 @@ export async function runDurableDocument(
       ? []
       : [workspace.mutationExtension]),
   ];
-  const { models, model } = diagnosticModel(ref);
+  // Document generation retains its historical 4096-token provider cap.
+  const { models, model } = diagnosticModel(ref, "document");
   const registry = createRegistry();
   registry.install(documentAuthor);
   if (workspace.extension) registry.install(workspace.extension);
@@ -1335,21 +1379,25 @@ export async function runDurableDocument(
         "The document provider request failed.",
       );
     }
-    const outcome = await readNativeOutcome(
+    const native = await readNativeOutcome(
       storage,
       root,
       settled,
       workspace.extension !== undefined,
       context,
     );
+    const { outcome } = native;
+    if (native.applicationOutputLimitExceeded)
+      throw new DurableOutputValidationError("OUTPUT_TOO_LARGE", outcome);
     let value: unknown;
     try {
       value = JSON.parse(outcome.text);
     } catch {
-      throw new Error("INVALID_OUTPUT");
+      throw new DurableOutputValidationError("INVALID_OUTPUT", outcome);
     }
     const result = generatedDocumentSchema.safeParse(value);
-    if (!result.success) throw new Error("INVALID_OUTPUT");
+    if (!result.success)
+      throw new DurableOutputValidationError("INVALID_OUTPUT", outcome);
     return { document: result.data, ...outcome };
   } catch (error) {
     if (signal.aborted) {
@@ -1369,7 +1417,7 @@ export async function runDurableDocument(
  * block. The block content is resolved server-side from the immutable
  * revision by the caller; this function only renders the durable request.
  * The answer is plain text (LaTeX math allowed) validated against the shared
- * 12k result bound, same as the diagnostic outcome.
+ * 65,536-code-point learner answer bound.
  */
 export async function runDurableAsk(
   ref: DiagnosticModelRef,
@@ -1416,10 +1464,13 @@ export async function runDurableAsk(
   // Learner-facing path (contextual ask): the stream budget is the learner
   // answer budget in code points, enforced fail-closed by the outcome check
   // below — never a silently truncated answer.
-  const { models, model } = diagnosticModel({
-    ...ref,
-    maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
-  });
+  const { models, model } = diagnosticModel(
+    {
+      ...ref,
+      maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
+    },
+    "learner",
+  );
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
@@ -1478,20 +1529,17 @@ export async function runDurableAsk(
         "The ask provider request failed.",
       );
     }
-    const outcome = await readNativeOutcome(
+    const native = await readNativeOutcome(
       storage,
       root,
       settled,
       workspace.extension !== undefined,
       context,
     );
-    if (
-      !outcome.text ||
-      codePointLength(outcome.text) > MAX_LEARNER_ANSWER_LENGTH
-    ) {
-      throw new Error("INVALID_OUTPUT");
-    }
-    return outcome;
+    return validateLearnerOutcome(
+      native.outcome,
+      native.applicationOutputLimitExceeded,
+    );
   } catch (error) {
     if (signal.aborted) {
       throw new ProviderCallError(

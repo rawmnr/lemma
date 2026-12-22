@@ -27,7 +27,11 @@ import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
-import { diagnosticModel, type DiagnosticModelRef } from "../llm/pi.js";
+import {
+  diagnosticModel,
+  MAX_LEARNER_OUTPUT_TOKENS,
+  type DiagnosticModelRef,
+} from "../llm/pi.js";
 import { runDurableConversationTurn } from "../llm/pi-durable.js";
 import type { DocumentAst } from "@lemma/contracts";
 import { publishDocument } from "../documents/documents.js";
@@ -765,6 +769,40 @@ describe.skipIf(!superUrl)(
       expect(listed.map((c) => c.id)).toContain(conversation.id);
     });
 
+    it("uses the learner output ceiling for standalone contextual Ask", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      await asAdmin(`UPDATE app.models SET output_limit = $1 WHERE id = $2`, [
+        MAX_LEARNER_OUTPUT_TOKENS,
+        fastModelId,
+      ]);
+      try {
+        const before = fake.bodies().length;
+        const turn = await askTurn(
+          owner,
+          document,
+          block.id,
+          "Explain inertia without a persistent conversation.",
+        );
+        await handleOwn(turn.run.id);
+
+        expect(await readRun(turn.run.id, owner)).toMatchObject({
+          status: "succeeded",
+          error_code: null,
+        });
+        expect(fake.bodies().slice(before)).toMatchObject([
+          { max_tokens: MAX_LEARNER_OUTPUT_TOKENS },
+        ]);
+      } finally {
+        await asAdmin(
+          `UPDATE app.models SET output_limit = 128 WHERE id = $1`,
+          [fastModelId],
+        );
+      }
+    });
+
     it("resends after streaming cancellation without exposing the cancelled turn", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -1028,7 +1066,7 @@ describe.skipIf(!superUrl)(
       expect(Number((answers[0] as { n: number }).n)).toBe(0);
     });
 
-    it("a provider outage fails the turn closed and the same conversation stays unreadable for new turns; a fresh conversation recovers", async () => {
+    it("a provider outage fails closed but a later explicit turn recovers the same conversation", async () => {
       const owner = ownerId();
       await createUser(owner);
       const document = await generateAndPublish(owner);
@@ -1067,31 +1105,40 @@ describe.skipIf(!superUrl)(
       expect(detail!.turns).toHaveLength(1);
       expect(detail!.turns[0]!.answer).toBeNull();
 
-      // The failed turn's placed native entries have no committed PostgreSQL
-      // answer, so the next turn in the same conversation fails closed before
-      // any provider call; the conversation stays readable but inconsistent.
+      // The failed turn has no committed PostgreSQL answer. A later explicit
+      // turn withdraws its native question before resuming the same session.
       const callsBefore = marginBodies().length;
-      const retry = await askTurn(
+      const followUp = await askTurn(
         owner,
         document,
         block.id,
         "Retry after outage?",
         conversation.id,
       );
-      await handleOwn(retry.run.id);
-      expect(await readRun(retry.run.id, owner)).toMatchObject({
-        status: "failed",
-        error_code: "SESSION_INCONSISTENT",
+      await handleOwn(followUp.run.id);
+      expect(await readRun(followUp.run.id, owner)).toMatchObject({
+        status: "succeeded",
+        error_code: null,
       });
-      expect(marginBodies()).toHaveLength(callsBefore);
-      const inconsistent = await getConversationDetail(
+      const followUpBodies = marginBodies();
+      expect(followUpBodies).toHaveLength(callsBefore + 1);
+      expect(
+        JSON.stringify(
+          (followUpBodies.at(-1) as { messages?: unknown[] }).messages,
+        ),
+      ).not.toContain("Will fail?");
+      const recoveredDetail = await getConversationDetail(
         repo,
         principalOf(owner),
         conversation.id,
       );
-      expect(inconsistent!.conversation.state).toBe("inconsistent");
+      expect(recoveredDetail!.turns).toHaveLength(2);
+      expect(recoveredDetail!.turns[0]!.status).toBe("failed");
+      expect(recoveredDetail!.turns[0]!.answer).toBeNull();
+      expect(recoveredDetail!.turns[1]!.status).toBe("succeeded");
+      expect(recoveredDetail!.turns[1]!.answer).not.toBeNull();
 
-      // F-23 recovery: a fresh conversation succeeds once the route is restored.
+      // A fresh conversation also succeeds once the route is restored.
       const fresh = await startConversation(repo, principalOf(owner), {
         documentId: document.id,
         revisionId: document.revisionId,
@@ -1136,7 +1183,7 @@ describe.skipIf(!superUrl)(
       documentTitle: string,
       question: string,
       committedAnswers: readonly { runId: string; text: string }[],
-      cancelledRunIds?: readonly string[],
+      withdrawnRunIds?: readonly string[],
       ref = tutorRef(),
     ) =>
       runDurableConversationTurn(
@@ -1148,7 +1195,7 @@ describe.skipIf(!superUrl)(
           documentTitle,
           block,
           committedAnswers,
-          ...(cancelledRunIds === undefined ? {} : { cancelledRunIds }),
+          ...(withdrawnRunIds === undefined ? {} : { withdrawnRunIds }),
         },
         AbortSignal.timeout(10_000),
       );

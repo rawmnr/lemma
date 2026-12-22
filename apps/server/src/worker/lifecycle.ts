@@ -3,6 +3,7 @@ import { fromDrizzle } from "pg-boss";
 import type { Boss } from "./boss.js";
 import { DIAGNOSTIC_QUEUE } from "./queue.js";
 import type { DbExecutor } from "../db/principal.js";
+import { usageEvents } from "../db/domain-schema.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
 import { reserveFailedReflectionBatchTx } from "../reflection/reflection-service.js";
 
@@ -121,6 +122,16 @@ export async function settleDiagnosticJob(
 }
 
 export interface FinalizeOptions {
+  failureUsage?: {
+    providerConnectionId: string;
+    modelId: string;
+    providerName: string;
+    modelName: string;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    costUsd: number | null;
+    durationMs: number;
+  };
   /** Exact pg-boss job the run row must be fenced to (never ``null`` in flow). */
   jobId: string | null;
   /** Attempt the settled pg-boss job was fetched at. */
@@ -210,6 +221,38 @@ export async function finalizeFailedRunTx(
   );
   if (finalized) {
     await reserveFailedReflectionBatchTx(tx, ownerId, runId);
+    if (options.failureUsage) {
+      const usage = options.failureUsage;
+      await tx.execute(sql`
+        UPDATE app.agent_runs
+        SET usage = ${JSON.stringify({
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          costUsd: usage.costUsd,
+        })}::jsonb,
+            provider_name = ${usage.providerName},
+            model_name = ${usage.modelName},
+            updated_at = now()
+        WHERE id = ${runId}
+          AND owner_id = ${ownerId}
+          AND status = 'failed'
+          AND job_id IS NOT DISTINCT FROM ${options.jobId}
+          AND attempt = ${options.jobRetryCount}
+      `);
+      await tx
+        .insert(usageEvents)
+        .values({
+          runId,
+          ownerId,
+          providerConnectionId: usage.providerConnectionId,
+          modelId: usage.modelId,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          costUsd: usage.costUsd === null ? null : String(usage.costUsd),
+          durationMs: usage.durationMs,
+        })
+        .onConflictDoNothing();
+    }
   }
   return finalized;
 }
