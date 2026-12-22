@@ -11,6 +11,7 @@ import {
   diagnosticResultSchema,
   documentAstSchema,
   hasPersonalContextField,
+  learnerAnswerResultSchema,
   PERSONAL_CONTEXT_MUTATION_BINDING_VERSION,
   personalContextOfRequest,
   providerCapabilitiesSchema,
@@ -1116,10 +1117,21 @@ export async function handleDiagnosticJob(
         });
         return;
       }
-      const validated = documentAst
+      // PR #128 R1: the result budget follows the run type. Learner-facing
+      // runs (contextual asks, tutor and global conversation turns) validate
+      // against the learner answer budget; diagnostics and reflections keep
+      // the internal bound; document generation persists a document AST, not
+      // a text result.
+      const resultSchema = documentRun
         ? null
-        : diagnosticResultSchema.safeParse({ text: outcome.text.trim() });
-      if (!documentAst && !validated?.success) {
+        : askRun
+          ? learnerAnswerResultSchema
+          : diagnosticResultSchema;
+      const validated =
+        resultSchema === null
+          ? null
+          : resultSchema.safeParse({ text: outcome.text.trim() });
+      if (resultSchema !== null && !validated?.success) {
         // R12: shared fenced failure finalizer (reserves the reflection
         // batch atomically with the failed transition).
         await finalizeFailedRunTx(ctx, tx, ownerId, runId, "INVALID_OUTPUT", {

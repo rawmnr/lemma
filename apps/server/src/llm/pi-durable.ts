@@ -38,6 +38,7 @@ import {
   type WorkspaceMutationControl,
 } from "../agent-read/workspace-mutation.js";
 import {
+  codePointLength,
   generatedDocumentSchema,
   MAX_LEARNER_ANSWER_LENGTH,
   MAX_INTERNAL_RUN_RESULT_LENGTH,
@@ -752,7 +753,13 @@ export async function runDurableConversationTurn(
       ? []
       : [workspace.mutationExtension]),
   ];
-  const { models, model } = diagnosticModel(ref);
+  // Learner-facing path (conversation turn): the stream budget is the
+  // learner answer budget in code points, enforced fail-closed by the
+  // outcome checks below — never a silently truncated answer.
+  const { models, model } = diagnosticModel({
+    ...ref,
+    maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
+  });
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
@@ -923,7 +930,10 @@ export async function runDurableConversationTurn(
         workspace.extension !== undefined,
         context,
       );
-      if (!outcome.text || outcome.text.length > MAX_LEARNER_ANSWER_LENGTH)
+      if (
+        !outcome.text ||
+        codePointLength(outcome.text) > MAX_LEARNER_ANSWER_LENGTH
+      )
         throw new Error("INVALID_OUTPUT");
       return outcome;
     };
@@ -1048,7 +1058,12 @@ export async function runDurableReflection(
       ? []
       : [workspace.mutationExtension]),
   ];
-  const { models, model } = diagnosticModel(ref);
+  // Internal path (reflection): the stream budget is the internal run
+  // result budget in code points.
+  const { models, model } = diagnosticModel({
+    ...ref,
+    maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
+  });
   const registry = createRegistry();
   registry.install(workspaceReflection);
   if (workspace.extension) registry.install(workspace.extension);
@@ -1114,7 +1129,10 @@ export async function runDurableReflection(
       workspace.extension !== undefined,
       context,
     );
-    if (!outcome.text || outcome.text.length > MAX_INTERNAL_RUN_RESULT_LENGTH) {
+    if (
+      !outcome.text ||
+      codePointLength(outcome.text) > MAX_INTERNAL_RUN_RESULT_LENGTH
+    ) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;
@@ -1138,7 +1156,12 @@ export async function runDurableDiagnostic(
   signal: AbortSignal,
 ): Promise<DiagnosticOutcome> {
   await mkdir(dirname(databasePath), { recursive: true, mode: 0o700 });
-  const { models, model } = diagnosticModel(ref);
+  // Internal path (diagnostic): the stream budget is the internal run
+  // result budget in code points.
+  const { models, model } = diagnosticModel({
+    ...ref,
+    maxOutputChars: MAX_INTERNAL_RUN_RESULT_LENGTH,
+  });
   const registry = createRegistry();
   registry.install(diagnostic);
   const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
@@ -1188,7 +1211,10 @@ export async function runDurableDiagnostic(
       throw new Error("INVALID_OUTPUT");
     }
     const outcome = diagnosticAnswer(message);
-    if (!outcome.text || outcome.text.length > MAX_INTERNAL_RUN_RESULT_LENGTH) {
+    if (
+      !outcome.text ||
+      codePointLength(outcome.text) > MAX_INTERNAL_RUN_RESULT_LENGTH
+    ) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;
@@ -1387,7 +1413,13 @@ export async function runDurableAsk(
       ? []
       : [workspace.mutationExtension]),
   ];
-  const { models, model } = diagnosticModel(ref);
+  // Learner-facing path (contextual ask): the stream budget is the learner
+  // answer budget in code points, enforced fail-closed by the outcome check
+  // below — never a silently truncated answer.
+  const { models, model } = diagnosticModel({
+    ...ref,
+    maxOutputChars: MAX_LEARNER_ANSWER_LENGTH,
+  });
   const registry = createRegistry();
   registry.install(marginTutor);
   if (workspace.extension) registry.install(workspace.extension);
@@ -1453,7 +1485,10 @@ export async function runDurableAsk(
       workspace.extension !== undefined,
       context,
     );
-    if (!outcome.text || outcome.text.length > MAX_LEARNER_ANSWER_LENGTH) {
+    if (
+      !outcome.text ||
+      codePointLength(outcome.text) > MAX_LEARNER_ANSWER_LENGTH
+    ) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;

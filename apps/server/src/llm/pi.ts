@@ -26,6 +26,15 @@ export interface DiagnosticModelRef {
    * are forwarded to the provider instead of being dropped.
    */
   vision?: boolean;
+  /**
+   * Hard cap on collected stream text, in Unicode code points (shared
+   * metric, see MAX_OUTPUT_CHARS). Defaults to MAX_OUTPUT_CHARS (the
+   * internal diagnostic/reflection budget); learner-facing durable paths
+   * pass MAX_LEARNER_ANSWER_LENGTH. Exceeding the cap aborts the provider
+   * stream early and fails the outcome validation closed — the collected
+   * text is never silently truncated.
+   */
+  maxOutputChars?: number;
   beforeProviderSend?: () => Promise<void>;
 }
 
@@ -83,8 +92,18 @@ export const MAX_CONVERSATION_TITLE_PROMPT_CHARS = 400;
 /** Hard cap on one title-generation attempt (wall-clock). */
 export const CONVERSATION_TITLE_TIMEOUT_MS = 10_000;
 
-/** Hard cap on collected text; equals the shared result schema max (12k), so
- * a bounded completion always validates when persisted. */
+/**
+ * Default hard cap on collected stream text, in Unicode code points (the
+ * shared metric — see codePointLength in @lemma/contracts): the internal
+ * diagnostic/reflection result budget. Callers running a learner-facing
+ * path override it through DiagnosticModelRef.maxOutputChars.
+ *
+ * When a stream exceeds the cap the provider request is aborted early (cost
+ * bound) and the terminal message carries stopReason "length" with the FULL
+ * collected text — never a silently sliced prefix — so the downstream length
+ * validation rejects the outcome fail-closed instead of persisting a
+ * truncated answer.
+ */
 export const MAX_OUTPUT_CHARS = 12_000;
 
 /**
@@ -213,6 +232,14 @@ function resolveModel(ref: DiagnosticModelRef): {
   return { models, model: fabricated };
 }
 
+function isHighSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+}
+
+function isLowSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
 export function diagnosticModel(ref: DiagnosticModelRef) {
   const { models, model } = resolveModel(ref);
   const allowedOrigins =
@@ -235,6 +262,7 @@ export function diagnosticModel(ref: DiagnosticModelRef) {
   });
 
   const stream = models.streamSimple.bind(models);
+  const maxChars = ref.maxOutputChars ?? MAX_OUTPUT_CHARS;
   models.streamSimple = (selected, context, opts) => {
     const output = createAssistantMessageEventStream();
     const limit = new AbortController();
@@ -262,24 +290,40 @@ export function diagnosticModel(ref: DiagnosticModelRef) {
     void (async () => {
       try {
         let text = "";
-        let chars = 0;
+        // Code points collected so far (the shared length metric). A
+        // surrogate pair split across two deltas is counted once: a delta
+        // ending on a high surrogate defers that unit until the next delta.
+        let codePoints = 0;
+        let pendingHighSurrogate = false;
         for await (const event of source) {
           if (event.type === "text_delta") {
-            text += event.delta;
-            chars += event.delta.length;
+            const delta = event.delta;
+            text += delta;
+            if (delta.length > 0) {
+              let deltaPoints = [...delta].length;
+              if (pendingHighSurrogate && isLowSurrogate(delta.charCodeAt(0))) {
+                // The pair started in the previous delta: already counted.
+                deltaPoints -= 1;
+              }
+              pendingHighSurrogate = isHighSurrogate(
+                delta.charCodeAt(delta.length - 1),
+              );
+              codePoints += deltaPoints;
+            }
           }
-          if (chars >= MAX_OUTPUT_CHARS) {
+          if (codePoints > maxChars) {
             limit.abort();
             break;
           }
         }
         const message = await source.result();
         if (limit.signal.aborted && !opts?.signal?.aborted) {
+          // Over the cap: abort bound the cost, and the FULL collected text
+          // (never a sliced prefix) is delivered with stopReason "length" so
+          // the downstream budget validation rejects the outcome closed.
           output.end(
             safeAssistantMessage(message, {
-              content: [
-                { type: "text", text: text.slice(0, MAX_OUTPUT_CHARS) },
-              ],
+              content: [{ type: "text", text }],
               stopReason: "length",
             }),
           );

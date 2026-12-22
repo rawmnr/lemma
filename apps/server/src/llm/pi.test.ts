@@ -389,7 +389,7 @@ describe("runDiagnosticCompletion — abort and output bounds", () => {
     }
   });
 
-  it("bounds oversized output at the char cap and aborts the wire", async () => {
+  it("aborts the wire over the char cap and delivers the full collected text, never a sliced prefix", async () => {
     const state = { ended: false, closedEarly: false, chunks: 0 };
     const fake = await startSse((req, res) => {
       beginSse(res);
@@ -415,8 +415,12 @@ describe("runDiagnosticCompletion — abort and output bounds", () => {
       const outcome = await runDiagnosticCompletion(ref(`${fake.baseUrl}/v1`), {
         signal: signal(),
       });
-      expect(outcome.text.length).toBe(MAX_OUTPUT_CHARS);
+      // Fail-closed: the outcome carries the FULL collected text (over the
+      // cap) with stopReason "length" so downstream budget validation
+      // rejects it — the answer is never silently truncated to the cap.
       expect(outcome.stopReason).toBe("length");
+      expect(outcome.text.length).toBeGreaterThan(MAX_OUTPUT_CHARS);
+      expect(outcome.text.length).toBe(state.chunks * 200);
       // The wire was aborted: the server saw the socket close before the
       // stream ended and never got to write every planned chunk.
       await vi.waitFor(() => expect(state.closedEarly).toBe(true), {
@@ -425,6 +429,108 @@ describe("runDiagnosticCompletion — abort and output bounds", () => {
       expect(state.chunks).toBeLessThan(200);
     } finally {
       await fake.close();
+    }
+  });
+
+  it("counts the stream cap in code points: an exactly-at-cap astral answer finishes normally", async () => {
+    // 5 astral emojis = 5 code points but 10 UTF-16 code units. A UTF-16
+    // metric would abort this stream; the shared code point metric accepts
+    // it exactly at the cap.
+    const fake = await startSse((req, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(CHUNK("😀".repeat(5), null), CHUNK(undefined, "stop")),
+      );
+    });
+    try {
+      const outcome = await runDiagnosticCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputChars: 5 }),
+        { signal: signal() },
+      );
+      expect(outcome.stopReason).toBe("stop");
+      expect(outcome.text).toBe("😀".repeat(5));
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("counts the stream cap in code points: one code point over the cap aborts fail-closed", async () => {
+    const fake = await startSse((req, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(CHUNK("😀".repeat(6), null), CHUNK(undefined, "stop")),
+      );
+    });
+    try {
+      const outcome = await runDiagnosticCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputChars: 5 }),
+        { signal: signal() },
+      );
+      expect(outcome.stopReason).toBe("length");
+      // Full collected text, not a slice: 6 code points (12 UTF-16 units).
+      expect(outcome.text).toBe("😀".repeat(6));
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("counts a surrogate pair split across two deltas as one code point", async () => {
+    // "\uD83D" + "\uDE00" is one emoji split across deltas. With a cap of 1
+    // code point the pair alone must NOT trip the cap; the following "x"
+    // (second code point) does.
+    const fake = await startSse((req, res) => {
+      beginSse(res);
+      res.write(frame(CHUNK("\uD83D", null)));
+      res.write(frame(CHUNK("\uDE00", null)));
+      res.write(frame(CHUNK("x", null)));
+      res.end("data: [DONE]\n\n");
+    });
+    try {
+      const outcome = await runDiagnosticCompletion(
+        ref(`${fake.baseUrl}/v1`, { maxOutputChars: 1 }),
+        { signal: signal() },
+      );
+      expect(outcome.stopReason).toBe("length");
+      expect(outcome.text).toBe("😀x");
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it("counts CJK text in code points at the stream cap", async () => {
+    // CJK characters are BMP: one code unit and one code point each. Three
+    // characters exactly at a cap of 3 finish normally; four abort.
+    const atCap = await startSse((req, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(CHUNK("你好你", null), CHUNK(undefined, "stop")),
+      );
+    });
+    try {
+      const outcome = await runDiagnosticCompletion(
+        ref(`${atCap.baseUrl}/v1`, { maxOutputChars: 3 }),
+        { signal: signal() },
+      );
+      expect(outcome.stopReason).toBe("stop");
+      expect(outcome.text).toBe("你好你");
+    } finally {
+      await atCap.close();
+    }
+    const overCap = await startSse((req, res) => {
+      beginSse(res);
+      res.end(
+        completionStream(CHUNK("你好你好", null), CHUNK(undefined, "stop")),
+      );
+    });
+    try {
+      const outcome = await runDiagnosticCompletion(
+        ref(`${overCap.baseUrl}/v1`, { maxOutputChars: 3 }),
+        { signal: signal() },
+      );
+      expect(outcome.stopReason).toBe("length");
+      expect(outcome.text).toBe("你好你好");
+    } finally {
+      await overCap.close();
     }
   });
 });

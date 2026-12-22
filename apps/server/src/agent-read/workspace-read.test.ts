@@ -32,6 +32,21 @@ const PRE_P2_0_E_FINGERPRINT =
 const PRE_F2A_FINGERPRINT =
   "6f52cdb2e40f800dadff393e431d8585f836553001afe2e19e822765f919c63b";
 
+/**
+ * The exact post-PR #128 capability fingerprint. PR #128 R4 raises the
+ * read_conversation result text ceiling from 12_000 to
+ * MAX_LEARNER_ANSWER_LENGTH so a committed learner answer longer than 12K
+ * remains readable through the agent history tools instead of failing result
+ * validation; the independent page byte budget (MAX_AGENT_READ_RESULT_BYTES)
+ * is unchanged. This intentionally changes the admitted native contract, so
+ * the fingerprint drifts by design: runs admitted under any superseded
+ * fingerprint fail closed at the capability gate, exactly like the P2.0-E
+ * drift above. Pinned as a data literal so any further accidental change to
+ * the admitted native contract fails here.
+ */
+const POST_PR128_READ_FINGERPRINT =
+  "9ac3e6c5f7e828a158af420f6839344eaf838d6b35e727fa3335d724712fc0d7";
+
 function strictObjectSchemas(value: unknown): {
   found: boolean;
   strict: boolean;
@@ -121,12 +136,18 @@ it("P2.0-E R1b: only the current read fingerprint is executable — a superseded
   expect(isCurrentWorkspaceReadSha256("0".repeat(64))).toBe(false);
 });
 
-it("P2.0-F2a R1: the admitted native read capability fingerprint is unchanged from pre-F2a main", () => {
-  // F2a scopes cursors only on the learner-facing HTTP Atlas surface with a
-  // separate MAX_GRAPH_SCOPED_CURSOR_LENGTH; the native agent input/result
-  // schemas keep MAX_GRAPH_CURSOR_LENGTH = 4088, so the fingerprint pinned
-  // from merged main must still be the executable one. Any drift fails closed
-  // here, exactly like a superseded fingerprint at the run gate.
-  expect(workspaceReadCapabilitySha256).toBe(PRE_F2A_FINGERPRINT);
-  expect(isCurrentWorkspaceReadSha256(PRE_F2A_FINGERPRINT)).toBe(true);
+it("P2.0-F2a R1: the pre-F2a read fingerprint is superseded, not executable", () => {
+  // F2a kept the native agent input/result schemas byte-identical to pre-F2a
+  // main, so its fingerprint equalled PRE_F2A_FINGERPRINT. PR #128 R4 then
+  // deliberately changed the read_conversation result contract (message text
+  // ceiling raised to the learner answer budget), which supersedes that
+  // fingerprint: a run admitted under it must fail closed at the capability
+  // gate rather than execute the current contract.
+  expect(workspaceReadCapabilitySha256).not.toBe(PRE_F2A_FINGERPRINT);
+  expect(isCurrentWorkspaceReadSha256(PRE_F2A_FINGERPRINT)).toBe(false);
+});
+
+it("PR #128 R4: the current read fingerprint is the post-PR128 one, pinned as a data literal", () => {
+  expect(workspaceReadCapabilitySha256).toBe(POST_PR128_READ_FINGERPRINT);
+  expect(isCurrentWorkspaceReadSha256(POST_PR128_READ_FINGERPRINT)).toBe(true);
 });

@@ -4,6 +4,7 @@ import {
   MAX_AGENT_READ_PAGE_SIZE,
 } from "./agent-read.js";
 import { conversationIntentSchema, conversationKindSchema } from "./ask.js";
+import { MAX_LEARNER_ANSWER_LENGTH } from "./limits.js";
 
 const uuid = z.uuid();
 
@@ -33,16 +34,18 @@ const uuid = z.uuid();
 export const MAX_AGENT_CONVERSATION_CURSOR_LENGTH = 128;
 
 /**
- * Hard ceiling on one committed message's characters (mirrors the run output
- * cap; a committed question is at most 4000). The byte ceiling of a whole
- * read page is the framework-wide MAX_AGENT_READ_RESULT_BYTES (32768).
- *
- * This is an independent agent-tool budget, deliberately decoupled from
- * MAX_LEARNER_ANSWER_LENGTH: agent read pages are byte-bounded by
- * MAX_AGENT_READ_RESULT_BYTES and paginated, so a single message ceiling
- * of 12_000 keeps individual tool responses within the page budget.
+ * Hard ceiling on one committed message's characters, in code points.
+ * Aligned on MAX_LEARNER_ANSWER_LENGTH so a committed learner answer never
+ * fails this schema: the independent agent-tool budget is the byte ceiling
+ * of a whole read page (MAX_AGENT_READ_RESULT_BYTES, 32768), enforced by the
+ * server's page assembly — a message that cannot fit an otherwise empty
+ * page is omitted explicitly ("too_large"), never truncated, dropped or
+ * rejected. The maximum text the page machinery can deliver is bounded by
+ * that byte ceiling (at most 32_768 ASCII code points), which stays within
+ * this ceiling, so every delivered message validates. A committed question
+ * is at most 4_000 code points.
  */
-export const MAX_AGENT_CONVERSATION_MESSAGE_TEXT = 12_000;
+export const MAX_AGENT_CONVERSATION_MESSAGE_TEXT = MAX_LEARNER_ANSWER_LENGTH;
 
 const discoveryLimit = z
   .number()

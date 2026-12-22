@@ -8,10 +8,25 @@
  */
 
 /**
- * Maximum length of a learner-facing answer text, enforced via Zod's
- * `.max()` which counts Unicode code points (not UTF-16 code units, not
- * bytes). For ASCII text these are equivalent; for emoji/surrogate pairs
- * the UTF-16 byte footprint can be up to 2× the code point count.
+ * The single length metric shared by every limit in this file and by the
+ * runtime enforcement points (Pi Durable stream caps, pi-durable outcome
+ * checks): Unicode code points, counted exactly like Zod 4's `.max()` on
+ * strings. JavaScript's `string.length` counts UTF-16 code units instead —
+ * for astral characters (emoji, some CJK extensions) one code point is two
+ * code units — so runtime code must use this helper, never `.length`, when
+ * comparing a text against one of these limits.
+ */
+export function codePointLength(text: string): number {
+  return [...text].length;
+}
+
+/**
+ * Maximum length of a learner-facing answer text, in Unicode code points
+ * (see codePointLength). Enforced via Zod's `.max()` in the contracts and
+ * via codePointLength at the runtime enforcement points.
+ * For ASCII text code points and UTF-16 code units are equivalent; for
+ * emoji/surrogate pairs the UTF-16 footprint can be up to 2× the code point
+ * count.
  *
  * Applies to answers shown to learners in:
  * - Tutor (learning) conversations
@@ -33,8 +48,8 @@
 export const MAX_LEARNER_ANSWER_LENGTH = 65_536;
 
 /**
- * Maximum length (in UTF-16 code units) of an internal diagnostic or
- * reflection run result. These are system-internal outputs, not shown
- * directly to learners.
+ * Maximum length (in Unicode code points, see codePointLength) of an
+ * internal diagnostic or reflection run result. These are system-internal
+ * outputs, not shown directly to learners.
  */
 export const MAX_INTERNAL_RUN_RESULT_LENGTH = 12_000;

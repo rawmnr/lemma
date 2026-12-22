@@ -7,7 +7,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import type { Pool } from "pg";
 import { createDb, createPool } from "../db/pool.js";
-import { MAX_AGENT_READ_RESULT_BYTES } from "@lemma/contracts";
+import {
+  agentReadConversationResultSchema,
+  MAX_AGENT_READ_RESULT_BYTES,
+} from "@lemma/contracts";
 import {
   listOwnedTutorConversations,
   readCommittedTutorMessages,
@@ -775,6 +778,164 @@ describe.skipIf(!superUrl)(
         expect(
           Buffer.byteLength(JSON.stringify(result), "utf8"),
         ).toBeLessThanOrEqual(MAX_AGENT_READ_RESULT_BYTES);
+      });
+
+      it("PR #128 R4: reads a committed answer longer than the old 12_000 ceiling in full", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const doc = await seedDocument(owner, "Long answers");
+        const conv = await seedConversation(owner, doc, T0);
+        const answer = "a".repeat(15_000);
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "Give a long answer",
+          answer,
+          status: "succeeded",
+          questionAt: "2026-01-02 00:00:00.000000+00",
+          answerAt: "2026-01-02 00:00:01.000000+00",
+        });
+
+        const result = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          { conversationId: conv, limit: 20 },
+        );
+        expect(result).not.toBeNull();
+        const read = result!.messages.find((m) => m.role === "answer")!;
+        expect(read.omitted).toBeNull();
+        expect(read.text).toBe(answer);
+        // The runtime tool-result validation (workspace-read.ts parses every
+        // result against this schema) accepts the long answer — before
+        // PR #128 R4 the 12_000 ceiling made this parse fail and the read
+        // tool error out on any conversation holding such an answer.
+        expect(() =>
+          agentReadConversationResultSchema.parse(result),
+        ).not.toThrow();
+        expect(
+          Buffer.byteLength(JSON.stringify(result), "utf8"),
+        ).toBeLessThanOrEqual(MAX_AGENT_READ_RESULT_BYTES);
+
+        // Ownership is unchanged: a foreign principal sees nothing.
+        const foreign = await readCommittedTutorMessages(
+          repo,
+          principalOf(ownerId()),
+          { conversationId: conv, limit: 20 },
+        );
+        expect(foreign).toBeNull();
+      });
+
+      it("PR #128 R4: paginates around a 30_000-code-point answer and reads it in full", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const doc = await seedDocument(owner, "Paginated long answers");
+        const conv = await seedConversation(owner, doc, T0);
+        const answer = "b".repeat(30_000);
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "Before",
+          answer: "Small before",
+          status: "succeeded",
+          questionAt: "2026-01-02 00:00:00.000000+00",
+          answerAt: "2026-01-02 00:00:01.000000+00",
+        });
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "Give a very long answer",
+          answer,
+          status: "succeeded",
+          questionAt: "2026-01-03 00:00:00.000000+00",
+          answerAt: "2026-01-03 00:00:01.000000+00",
+        });
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "After",
+          answer: "Small after",
+          status: "succeeded",
+          questionAt: "2026-01-04 00:00:00.000000+00",
+          answerAt: "2026-01-04 00:00:01.000000+00",
+        });
+
+        // Walk the keyset pages exactly like the agent tool consumer does.
+        const collected: string[] = [];
+        let after: string | undefined;
+        for (let page = 0; page < 10; page++) {
+          const result = await readCommittedTutorMessages(
+            repo,
+            principalOf(owner),
+            { conversationId: conv, limit: 20, ...(after ? { after } : {}) },
+          );
+          expect(result).not.toBeNull();
+          expect(() =>
+            agentReadConversationResultSchema.parse(result),
+          ).not.toThrow();
+          expect(
+            Buffer.byteLength(JSON.stringify(result), "utf8"),
+          ).toBeLessThanOrEqual(MAX_AGENT_READ_RESULT_BYTES);
+          for (const message of result!.messages) {
+            if (message.text !== null) collected.push(message.text);
+          }
+          if (result!.next === null) break;
+          after = result!.next;
+        }
+        expect(collected).toContain(answer);
+        expect(collected).toContain("Small before");
+        expect(collected).toContain("Small after");
+      });
+
+      it("PR #128 R4: omits an over-page-budget long answer explicitly without breaking the page", async () => {
+        const owner = ownerId();
+        await seedUser(owner);
+        const doc = await seedDocument(owner, "Oversized long answers");
+        const conv = await seedConversation(owner, doc, T0);
+        // 13_000 CJK code points = 39_000 bytes: over the learner-old ceiling
+        // AND over the 32_768-byte page budget, so the page machinery omits it
+        // explicitly instead of erroring or truncating.
+        const answer = "漢".repeat(13_000);
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "Before",
+          answer: "Small before",
+          status: "succeeded",
+          questionAt: "2026-01-02 00:00:00.000000+00",
+          answerAt: "2026-01-02 00:00:01.000000+00",
+        });
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "Give a huge answer",
+          answer,
+          status: "succeeded",
+          questionAt: "2026-01-03 00:00:00.000000+00",
+          answerAt: "2026-01-03 00:00:01.000000+00",
+        });
+        await seedTurn(owner, conv, doc, {
+          runId: randomUUID(),
+          question: "After",
+          answer: "Small after",
+          status: "succeeded",
+          questionAt: "2026-01-04 00:00:00.000000+00",
+          answerAt: "2026-01-04 00:00:01.000000+00",
+        });
+
+        const result = await readCommittedTutorMessages(
+          repo,
+          principalOf(owner),
+          { conversationId: conv, limit: 20 },
+        );
+        expect(result).not.toBeNull();
+        expect(() =>
+          agentReadConversationResultSchema.parse(result),
+        ).not.toThrow();
+        const giant = result!.messages.find(
+          (m) => m.role === "answer" && m.omitted === "too_large",
+        );
+        expect(giant).toBeDefined();
+        expect(giant!.text).toBeNull();
+        // The conversation stays readable around the omitted message.
+        const texts = result!.messages
+          .map((m) => m.text)
+          .filter((t): t is string => t !== null);
+        expect(texts).toContain("Small before");
+        expect(texts).toContain("Small after");
       });
 
       it("continues a large conversation across bounded result pages", async () => {
