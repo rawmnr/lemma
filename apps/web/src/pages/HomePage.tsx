@@ -4,39 +4,83 @@ import { useAuth } from "../auth";
 import { formatDate } from "../format";
 import { NewLearningComposer } from "../learningSession";
 import { listDownloads, readLastOpenedLesson } from "../offline";
+import { readMemorySWR, writeMemorySWR } from "../cache/queryCache";
 import { getRouteVisit, navigate } from "../router";
 import { ErrorBox } from "../ui";
 
 const loadDomains = () => graphApi.listDomains({ limit: 3 });
 
-function useHomeRead<T>(load: () => Promise<T>, enabled: boolean) {
+function useHomeRead<T>(
+  load: () => Promise<T>,
+  enabled: boolean,
+  key: string,
+  cache = true,
+) {
   const { isCurrentSession, sessionEpoch, verifySession } = useAuth();
-  const [data, setData] = useState<T>();
-  const [failed, setFailed] = useState(false);
+  const scopedKey = `${sessionEpoch}:${key}`;
+  const [result, setResult] = useState<{
+    key: string;
+    data: T | undefined;
+    failed: boolean;
+    pending: boolean;
+  }>(() => ({
+    key: scopedKey,
+    data: cache && enabled ? readMemorySWR<T>(sessionEpoch, key) : undefined,
+    failed: false,
+    pending: true,
+  }));
   const [version, setVersion] = useState(0);
   useEffect(() => {
     if (!enabled) return;
     let live = true;
-    setFailed(false);
+    const cached =
+      cache && enabled ? readMemorySWR<T>(sessionEpoch, key) : undefined;
+    setResult({ key: scopedKey, data: cached, failed: false, pending: true });
     void load()
       .then((value) => {
-        if (live) setData(value);
+        if (!live || !isCurrentSession(sessionEpoch)) return;
+        if (cache) writeMemorySWR(sessionEpoch, key, value);
+        setResult({
+          key: scopedKey,
+          data: value,
+          failed: false,
+          pending: false,
+        });
       })
       .catch((error: unknown) => {
         if (!live || !isCurrentSession(sessionEpoch)) return;
-        // A rejected collection is not proof of a revoked workspace session.
-        // Leave other reads and the draft in place until /api/me confirms loss.
-        setFailed(true);
+        // A failed request is not proof of revocation; retain this collection's stale value.
+        setResult((old) => ({
+          key: scopedKey,
+          data: old.key === scopedKey ? old.data : cached,
+          failed: true,
+          pending: false,
+        }));
         if (error instanceof ApiError && error.status === 401) verifySession();
       });
     return () => {
       live = false;
     };
-  }, [enabled, load, version, isCurrentSession, sessionEpoch, verifySession]);
+  }, [
+    enabled,
+    load,
+    version,
+    key,
+    cache,
+    isCurrentSession,
+    sessionEpoch,
+    verifySession,
+  ]);
+  const current = result.key === scopedKey;
   return {
-    data,
-    setData,
-    failed,
+    data: current ? result.data : undefined,
+    setData: (data: T) => {
+      if (!isCurrentSession(sessionEpoch)) return;
+      if (cache) writeMemorySWR(sessionEpoch, key, data);
+      setResult({ key: scopedKey, data, failed: false, pending: false });
+    },
+    pending: current && result.pending,
+    failed: current && result.failed,
     retry: () => setVersion((previous) => previous + 1),
   };
 }
@@ -46,7 +90,12 @@ function ReadNotice({
   read,
 }: {
   name: string;
-  read: { data: unknown; failed: boolean; retry: () => void };
+  read: {
+    data: unknown;
+    failed: boolean;
+    pending: boolean;
+    retry: () => void;
+  };
 }) {
   if (read.failed)
     return (
@@ -59,7 +108,8 @@ function ReadNotice({
         </button>
       </div>
     );
-  return read.data === undefined ? <p role="status">Loading {name}…</p> : null;
+  if (read.data === undefined) return <p role="status">Loading {name}…</p>;
+  return read.pending ? <p role="status">Refreshing {name}…</p> : null;
 }
 
 export function HomePage() {
@@ -78,11 +128,33 @@ export function HomePage() {
     async () => readLastOpenedLesson(ownerId),
     [ownerId],
   );
-  const downloads = useHomeRead(loadDownloads, !!me);
-  const lastLesson = useHomeRead(loadLastLesson, !!me);
-  const onboarding = useHomeRead(onboardingApi.get, !offline);
-  const conversations = useHomeRead(askApi.globalConversations, !offline);
-  const domains = useHomeRead(loadDomains, !offline);
+  const downloads = useHomeRead(
+    loadDownloads,
+    !!me,
+    `local:downloads:${ownerId}`,
+    false,
+  );
+  const lastLesson = useHomeRead(
+    loadLastLesson,
+    !!me,
+    `local:last-opened:${ownerId}`,
+    false,
+  );
+  const onboarding = useHomeRead(
+    onboardingApi.get,
+    !!me && !offline,
+    "home:onboarding",
+  );
+  const conversations = useHomeRead(
+    askApi.globalConversations,
+    !!me && !offline,
+    "home:global-conversations",
+  );
+  const domains = useHomeRead(
+    loadDomains,
+    !!me && !offline,
+    "home:domains:first-3",
+  );
   const onboardingLatch = useRef(false);
   const [onboardingBusy, setOnboardingBusy] = useState(false);
   const [onboardingError, setOnboardingError] = useState("");

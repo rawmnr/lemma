@@ -146,28 +146,32 @@ export function AtlasDetails({ route }: { route: CanonicalRoute }) {
   const kind = { domains: "Domain", concepts: "Concept", skills: "Skill" }[
     section
   ];
-  const read = useAtlasRead(async () => {
-    switch (section) {
-      case "domains": {
-        const detail = await graphApi.getDomain(id);
-        if (detail.domain.id !== id)
-          throw new Error("Unexpected domain response");
-        return { section, detail } as const;
+  const read = useAtlasRead(
+    async () => {
+      switch (section) {
+        case "domains": {
+          const detail = await graphApi.getDomain(id);
+          if (detail.domain.id !== id)
+            throw new Error("Unexpected domain response");
+          return { section, detail } as const;
+        }
+        case "concepts": {
+          const detail = await graphApi.getConcept(id);
+          if (detail.concept.id !== id)
+            throw new Error("Unexpected concept response");
+          return { section, detail } as const;
+        }
+        case "skills": {
+          const detail = await graphApi.getSkill(id);
+          if (detail.skill.id !== id)
+            throw new Error("Unexpected skill response");
+          return { section, detail } as const;
+        }
       }
-      case "concepts": {
-        const detail = await graphApi.getConcept(id);
-        if (detail.concept.id !== id)
-          throw new Error("Unexpected concept response");
-        return { section, detail } as const;
-      }
-      case "skills": {
-        const detail = await graphApi.getSkill(id);
-        if (detail.skill.id !== id)
-          throw new Error("Unexpected skill response");
-        return { section, detail } as const;
-      }
-    }
-  });
+    },
+    true,
+    `atlas:entity:${section}:${id}`,
+  );
   const canonical = { ...route, id };
   const record = read.value;
   const readStatus = <ReadStatus read={read} label={kind.toLowerCase()} />;

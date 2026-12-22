@@ -137,6 +137,21 @@ test("cold offline launch at / with Android UA reaches downloaded lessons", asyn
   await expect(
     page.getByRole("link", { name: "Library", exact: true }),
   ).toBeVisible();
+
+  // The installed worker must have the route and its fonts before the
+  // first Reader visit, not just after network-first runtime caching.
+  const paths = await page.evaluate(async () =>
+    (await (await caches.open("lemma-shell-v2")).keys()).map(
+      ({ url }) => new URL(url).pathname,
+    ),
+  );
+  expect(paths).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^\/assets\/DocumentPage-.+\.js$/),
+      expect.stringMatching(/^\/assets\/KaTeX_Main-Regular-.+\.woff2$/),
+    ]),
+  );
+
   await page.goto(`/#/documents/${documentId}`);
   await page.getByRole("button", { name: "Download for offline" }).click();
   await expect(

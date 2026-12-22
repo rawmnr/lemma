@@ -1,22 +1,44 @@
-import { useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import "./editorial.css";
 import { useAuth } from "./auth";
 import { LearningSessionProvider } from "./learningSession";
 import { LoginPage } from "./pages/LoginPage";
 import { HomePage } from "./pages/HomePage";
-import { DiagnosticPage } from "./pages/DiagnosticPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { LibraryPage } from "./pages/LibraryPage";
-import { DraftPage } from "./pages/DraftPage";
-import { DocumentPage } from "./pages/DocumentPage";
-import { AdminPanel } from "./pages/AdminPanel";
 import { AgentRoutePage } from "./pages/AgentPage";
-import { AtlasPage } from "./pages/AtlasPage";
 import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
-import { MemoryPage } from "./pages/MemoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { replaceRoute, useRoute } from "./router";
-import { Breadcrumb, Card, ErrorBox } from "./ui";
+import { Breadcrumb, Card, ErrorBox, Spinner } from "./ui";
+
+const AdminPanel = lazy(() =>
+  import("./pages/AdminPanel").then(({ AdminPanel }) => ({
+    default: AdminPanel,
+  })),
+);
+const AtlasPage = lazy(() =>
+  import("./pages/AtlasPage").then(({ AtlasPage }) => ({ default: AtlasPage })),
+);
+const DiagnosticPage = lazy(() =>
+  import("./pages/DiagnosticPage").then(({ DiagnosticPage }) => ({
+    default: DiagnosticPage,
+  })),
+);
+const DocumentPage = lazy(() =>
+  import("./pages/DocumentPage").then(({ DocumentPage }) => ({
+    default: DocumentPage,
+  })),
+);
+// Draft previews share DocumentView; a static import would pull it into the shell.
+const DraftPage = lazy(() =>
+  import("./pages/DraftPage").then(({ DraftPage }) => ({ default: DraftPage })),
+);
+const MemoryPage = lazy(() =>
+  import("./pages/MemoryPage").then(({ MemoryPage }) => ({
+    default: MemoryPage,
+  })),
+);
 
 /** Routable first segments; anything else is a nonsemantic redirect to Home. */
 const KNOWN_ROUTES: Record<string, true> = {
@@ -299,7 +321,11 @@ export function App() {
       sessionEpoch={sessionEpoch}
     >
       <AtlasCorrectionSession>
-        <Shell>{page}</Shell>
+        <Shell>
+          <Suspense fallback={<Spinner label="Loading page…" />}>
+            {page}
+          </Suspense>
+        </Shell>
       </AtlasCorrectionSession>
     </LearningSessionProvider>
   );

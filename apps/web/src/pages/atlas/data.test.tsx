@@ -8,6 +8,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api";
 import {
+  readMemorySWR,
+  purgeMemorySWR,
+  writeMemorySWR,
+} from "../../cache/queryCache";
+import {
   AtlasRefresh,
   useAtlasPage,
   useAtlasRead,
@@ -89,6 +94,14 @@ function Probe() {
   const page = useAtlasPage(load, (item: Item) => item.id);
   pageRef.current = page;
   return <output>{page.items?.length ?? 0}</output>;
+}
+
+function CachedProbe() {
+  const page = useAtlasPage(load, (item: Item) => item.id, "test:cached-atlas");
+  pageRef.current = page;
+  return (
+    <output>{page.items?.map((item) => item.id).join(",") ?? "loading"}</output>
+  );
 }
 
 function Harness({
@@ -176,6 +189,7 @@ async function primeTwoPages() {
 }
 
 beforeEach(() => {
+  purgeMemorySWR(0);
   authState.epoch = 0;
   authState.verifyingIdentity = false;
   authState.identityConfirmed = true;
@@ -204,6 +218,31 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+});
+
+describe("Atlas stale cache", () => {
+  it("renders cached pages while revalidating and drops them when denied", async () => {
+    writeMemorySWR(0, "test:cached-atlas", {
+      items: [{ id: "cached" }],
+      nextAfter: null,
+      pagesLoaded: 1,
+      generation: 1,
+    });
+
+    await render(0, false, <CachedProbe />);
+
+    expect(container.textContent).toContain("cached");
+    expect(afterCalls).toEqual([null]);
+
+    await act(async () => {
+      deferreds[0]!.reject(new ApiError(404, "Not found"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageRef.current?.items).toBeUndefined();
+    expect(readMemorySWR(0, "test:cached-atlas")).toBeUndefined();
+  });
 });
 
 describe("Atlas identity recovery (R6)", () => {

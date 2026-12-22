@@ -14,6 +14,7 @@ import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
+import katex from "katex";
 
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
 if (
@@ -1074,6 +1075,52 @@ describe("P2.0-E/F1 AgentPage", () => {
     });
     expect(byTestId("turn-answer")?.textContent).toBe("the committed answer");
     expect(byTestId("turn-status")).toBeNull();
+  });
+
+  it("does not render committed LaTeX again while typing in a 20-turn conversation", async () => {
+    const conversation = conv(A, "learning");
+    state.conversationList = [conversation];
+    state.detailImpl = async () => ({
+      conversation,
+      turns: Array.from({ length: 20 }, (_, index) => ({
+        runId: `run-${index}`,
+        question: `Explain step ${index}`,
+        status: "succeeded",
+        answer: { text: `For $x_${index}$:\n\n$$x_{${index}}^2 + y^2 = 1$$` },
+        createdAt: "2026-12-10T10:00:02.000Z",
+        completedAt: "2026-12-10T10:00:03.000Z",
+      })),
+    });
+
+    const renderMath = vi.spyOn(katex, "renderToString");
+    try {
+      await renderPage(A);
+      expect(
+        container.querySelectorAll('[data-testid="turn-answer"] .katex'),
+      ).toHaveLength(40);
+      expect(renderMath.mock.calls.length).toBeGreaterThanOrEqual(40);
+      renderMath.mockClear();
+
+      const textarea = container.querySelector("textarea")!;
+      const submit = container.querySelector<HTMLButtonElement>(
+        '[data-testid="turn-submit"]',
+      )!;
+      expect(submit.disabled).toBe(true);
+      const setValue = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value",
+      )!.set!;
+      for (const text of ["H", "How", "How so?"]) {
+        await act(async () => {
+          setValue.call(textarea, text);
+          textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      }
+      expect(submit.disabled).toBe(false);
+      expect(renderMath).not.toHaveBeenCalled();
+    } finally {
+      renderMath.mockRestore();
+    }
   });
 
   it("#86: a succeeded turn shows the copy action bar; non-succeeded turns do not", async () => {

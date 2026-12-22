@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import type { DocumentSummary, RunSummary } from "@lemma/contracts";
-import { documentsApi, runsApi } from "../api";
+import { ApiError, documentsApi, runsApi } from "../api";
 import { useAuth } from "../auth";
 import { listDownloads, type OfflineEntry } from "../offline";
+import { readMemorySWR, writeMemorySWR } from "../cache/queryCache";
 import { formatDate, shortId } from "../format";
 import { getRouteVisit, navigate } from "../router";
 import { EmptyState, ErrorBox, RunStatusBadge, Spinner } from "../ui";
 
 /** Cap on how many recent lesson runs are listed for reopening a draft. */
 const MAX_DRAFT_RUNS = 10;
+const PUBLISHED_CACHE_KEY = "library:published";
+const DRAFTS_CACHE_KEY = "library:runs:type=document_generation";
 
 /**
  * P2.0-F Library: the entry into immersive reading. Published lessons,
@@ -25,58 +34,171 @@ export function LibraryPage() {
     workspaceOffline: offline,
     isCurrentSession,
     sessionEpoch,
+    verifySession,
   } = useAuth();
+  const ownerId = me?.id;
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
-  const [documents, setDocuments] = useState<DocumentSummary[] | null>(null);
-  const [documentsError, setDocumentsError] = useState("");
-  const [runs, setRuns] = useState<RunSummary[] | null>(null);
-  const [runsError, setRunsError] = useState("");
+  const [documents, setDocuments] = useState<DocumentSummary[] | null>(() =>
+    offline
+      ? null
+      : (readMemorySWR<DocumentSummary[]>(sessionEpoch, PUBLISHED_CACHE_KEY) ??
+        null),
+  );
+  const [documentsEpoch, setDocumentsEpoch] = useState(sessionEpoch);
+  const [documentsError, setDocumentsError] = useState<{
+    epoch: number;
+    message: string;
+  } | null>(null);
+  const [runs, setRuns] = useState<RunSummary[] | null>(() =>
+    offline
+      ? null
+      : (readMemorySWR<RunSummary[]>(sessionEpoch, DRAFTS_CACHE_KEY) ?? null),
+  );
+  const [runsEpoch, setRunsEpoch] = useState(sessionEpoch);
+  const [runsError, setRunsError] = useState<{
+    epoch: number;
+    message: string;
+  } | null>(null);
   const [downloads, setDownloads] = useState<OfflineEntry[] | null>(null);
-  const [downloadsError, setDownloadsError] = useState("");
+  const [downloadsEpoch, setDownloadsEpoch] = useState(sessionEpoch);
+  const [downloadsError, setDownloadsError] = useState<{
+    epoch: number;
+    message: string;
+  } | null>(null);
+  const [documentsRefreshing, setDocumentsRefreshing] = useState(false);
+  const [runsRefreshing, setRunsRefreshing] = useState(false);
+  const [downloadsRefreshing, setDownloadsRefreshing] = useState(false);
+  const visibleDocuments = offline
+    ? null
+    : documentsEpoch === sessionEpoch
+      ? documents
+      : (readMemorySWR<DocumentSummary[]>(sessionEpoch, PUBLISHED_CACHE_KEY) ??
+        null);
+  const visibleRuns = offline
+    ? null
+    : runsEpoch === sessionEpoch
+      ? runs
+      : (readMemorySWR<RunSummary[]>(sessionEpoch, DRAFTS_CACHE_KEY) ?? null);
+  const visibleDownloads = downloadsEpoch === sessionEpoch ? downloads : null;
+  const currentDocumentsError =
+    documentsError?.epoch === sessionEpoch ? documentsError.message : "";
+  const currentRunsError =
+    runsError?.epoch === sessionEpoch ? runsError.message : "";
+  const currentDownloadsError =
+    downloadsError?.epoch === sessionEpoch ? downloadsError.message : "";
+  const requestSequences = useRef({ documents: 0, runs: 0, downloads: 0 });
 
   const loadLibrary = useCallback(async () => {
+    if (offline) return;
+    const sequence = ++requestSequences.current.documents;
+    setDocumentsRefreshing(true);
     try {
-      setDocuments(await documentsApi.list());
-      setDocumentsError("");
+      const value = await documentsApi.list();
+      if (
+        sequence !== requestSequences.current.documents ||
+        !isCurrentSession(sessionEpoch) ||
+        offline
+      )
+        return;
+      writeMemorySWR(sessionEpoch, PUBLISHED_CACHE_KEY, value);
+      setDocuments(value);
+      setDocumentsEpoch(sessionEpoch);
+      setDocumentsError(null);
+      setDocumentsRefreshing(false);
     } catch (err) {
-      setDocumentsError(
-        err instanceof Error ? err.message : "Failed to load library",
-      );
+      if (
+        sequence !== requestSequences.current.documents ||
+        !isCurrentSession(sessionEpoch)
+      )
+        return;
+      setDocumentsError({
+        epoch: sessionEpoch,
+        message: `Could not load published lessons: ${err instanceof Error ? err.message : "request failed"}`,
+      });
+      if (err instanceof ApiError && err.status === 401) verifySession();
+      setDocumentsRefreshing(false);
     }
-  }, []);
+  }, [offline, isCurrentSession, sessionEpoch, verifySession]);
 
   const loadRuns = useCallback(async () => {
+    if (offline) return;
+    const sequence = ++requestSequences.current.runs;
+    setRunsRefreshing(true);
     try {
-      setRuns(await runsApi.list({ type: "document_generation" }));
-      setRunsError("");
+      const value = await runsApi.list({ type: "document_generation" });
+      if (
+        sequence !== requestSequences.current.runs ||
+        !isCurrentSession(sessionEpoch) ||
+        offline
+      )
+        return;
+      writeMemorySWR(sessionEpoch, DRAFTS_CACHE_KEY, value);
+      setRuns(value);
+      setRunsEpoch(sessionEpoch);
+      setRunsError(null);
+      setRunsRefreshing(false);
     } catch (err) {
-      setRunsError(
-        err instanceof Error ? err.message : "Failed to load draft runs",
-      );
+      if (
+        sequence !== requestSequences.current.runs ||
+        !isCurrentSession(sessionEpoch)
+      )
+        return;
+      setRunsError({
+        epoch: sessionEpoch,
+        message: `Could not load lesson drafts: ${err instanceof Error ? err.message : "request failed"}`,
+      });
+      if (err instanceof ApiError && err.status === 401) verifySession();
+      setRunsRefreshing(false);
     }
-  }, []);
+  }, [offline, isCurrentSession, sessionEpoch, verifySession]);
 
   const loadDownloads = useCallback(async () => {
-    if (!me) return;
-    setDownloadsError("");
+    if (!ownerId) return;
+    const sequence = ++requestSequences.current.downloads;
+    setDownloadsRefreshing(true);
     try {
-      setDownloads(await listDownloads(me.id));
+      const value = await listDownloads(ownerId);
+      if (
+        sequence !== requestSequences.current.downloads ||
+        !isCurrentSession(sessionEpoch)
+      )
+        return;
+      setDownloads(value);
+      setDownloadsEpoch(sessionEpoch);
+      setDownloadsError(null);
+      setDownloadsRefreshing(false);
     } catch (err) {
-      setDownloadsError(
-        err instanceof Error ? err.message : "Failed to load downloads",
-      );
+      if (
+        sequence !== requestSequences.current.downloads ||
+        !isCurrentSession(sessionEpoch)
+      )
+        return;
+      setDownloadsError({
+        epoch: sessionEpoch,
+        message: `Could not load downloads: ${err instanceof Error ? err.message : "request failed"}`,
+      });
+      setDownloadsRefreshing(false);
     }
-  }, [me]);
+  }, [ownerId, isCurrentSession, sessionEpoch]);
 
-  useEffect(() => {
+  const loadInitial = useEffectEvent(() => {
     if (!offline) {
       void loadLibrary();
       void loadRuns();
     }
     void loadDownloads();
-  }, [offline, loadLibrary, loadRuns, loadDownloads]);
+  });
+
+  useEffect(() => {
+    loadInitial();
+    return () => {
+      requestSequences.current.documents += 1;
+      requestSequences.current.runs += 1;
+      requestSequences.current.downloads += 1;
+    };
+  }, [offline, sessionEpoch, ownerId]);
 
   async function generate() {
     if (offline || !navigator.onLine || submitting) return;
@@ -105,8 +227,10 @@ export function LibraryPage() {
     }
   }
 
-  const downloadedIds = new Set((downloads ?? []).map((entry) => entry.docId));
-  const drafts = (runs ?? []).slice(0, MAX_DRAFT_RUNS);
+  const downloadedIds = new Set(
+    (visibleDownloads ?? []).map((entry) => entry.docId),
+  );
+  const drafts = (visibleRuns ?? []).slice(0, MAX_DRAFT_RUNS);
 
   return (
     <div className="editorial-page">
@@ -127,23 +251,33 @@ export function LibraryPage() {
       {!offline && (
         <section className="editorial-section">
           <h2>Published lessons</h2>
-          <ErrorBox message={documentsError} />
-          {documents === null && !documentsError && (
+          <ErrorBox
+            message={`${currentDocumentsError}${visibleDocuments === null ? "" : " Showing cached lessons."}`}
+          />
+          {visibleDocuments !== null && documentsRefreshing && (
+            <p role="status">
+              Refreshing published lessons; showing cached data…
+            </p>
+          )}
+          {visibleDocuments === null && !currentDocumentsError && (
             <Spinner label="Loading published lessons…" />
           )}
-          {documents === null && documentsError && (
+          {currentDocumentsError && (
             <div className="controls">
               <button onClick={() => void loadLibrary()}>
                 Retry loading lessons
               </button>
             </div>
           )}
-          {documents !== null && documents.length === 0 && !documentsError && (
-            <EmptyState message="No published lessons yet — generate a draft below." />
-          )}
-          {documents !== null &&
-            documents.length > 0 &&
-            documents.map((doc) => (
+          {visibleDocuments !== null &&
+            visibleDocuments.length === 0 &&
+            !currentDocumentsError &&
+            !documentsRefreshing && (
+              <EmptyState message="No published lessons yet — generate a draft below." />
+            )}
+          {visibleDocuments !== null &&
+            visibleDocuments.length > 0 &&
+            visibleDocuments.map((doc) => (
               <a
                 key={doc.id}
                 className="row-link editorial-row"
@@ -169,23 +303,31 @@ export function LibraryPage() {
           Lessons stored here for offline reading; cleared on sign out or
           account switch.
         </p>
-        <ErrorBox message={downloadsError} />
-        {downloads === null && !downloadsError && (
+        <ErrorBox
+          message={`${currentDownloadsError}${visibleDownloads === null ? "" : " Showing the last loaded downloads."}`}
+        />
+        {visibleDownloads !== null && downloadsRefreshing && (
+          <p role="status">Refreshing downloads; showing last-loaded data…</p>
+        )}
+        {visibleDownloads === null && !currentDownloadsError && (
           <Spinner label="Checking downloads…" />
         )}
-        {downloads === null && downloadsError && (
+        {currentDownloadsError && (
           <div className="controls">
             <button onClick={() => void loadDownloads()}>
               Retry loading downloads
             </button>
           </div>
         )}
-        {downloads !== null && downloads.length === 0 && !downloadsError && (
-          <EmptyState message="Nothing downloaded yet — open a lesson and choose “Download for offline”." />
-        )}
-        {downloads !== null &&
-          downloads.length > 0 &&
-          downloads.map((entry) => (
+        {visibleDownloads !== null &&
+          visibleDownloads.length === 0 &&
+          !currentDownloadsError &&
+          !downloadsRefreshing && (
+            <EmptyState message="Nothing downloaded yet — open a lesson and choose “Download for offline”." />
+          )}
+        {visibleDownloads !== null &&
+          visibleDownloads.length > 0 &&
+          visibleDownloads.map((entry) => (
             <a
               key={entry.docId}
               className="row-link editorial-row"
@@ -205,21 +347,29 @@ export function LibraryPage() {
       {!offline && (
         <section className="editorial-section">
           <h2>Drafts</h2>
-          <ErrorBox message={runsError} />
-          {runs === null && !runsError && (
+          <ErrorBox
+            message={`${currentRunsError}${visibleRuns === null ? "" : " Showing cached drafts."}`}
+          />
+          {visibleRuns !== null && runsRefreshing && (
+            <p role="status">Refreshing drafts; showing cached data…</p>
+          )}
+          {visibleRuns === null && !currentRunsError && (
             <Spinner label="Loading draft runs…" />
           )}
-          {runs === null && runsError && (
+          {currentRunsError && (
             <div className="controls">
               <button onClick={() => void loadRuns()}>
                 Retry loading drafts
               </button>
             </div>
           )}
-          {runs !== null && runs.length === 0 && !runsError && (
-            <EmptyState message="Nothing here yet — generate a lesson below." />
-          )}
-          {runs !== null &&
+          {visibleRuns !== null &&
+            visibleRuns.length === 0 &&
+            !currentRunsError &&
+            !runsRefreshing && (
+              <EmptyState message="Nothing here yet — generate a lesson below." />
+            )}
+          {visibleRuns !== null &&
             drafts.map((run) => (
               <a
                 key={run.id}

@@ -46,6 +46,7 @@ function Roots() {
       return { items: domains, nextAfter };
     },
     (domain) => domain.id,
+    "atlas:domains:roots",
   );
   return (
     <section
@@ -111,19 +112,23 @@ function SearchResults({
 }) {
   const title = SEARCH_GROUPS[kind];
   const label = title.toLowerCase();
-  const page = useAtlasPage(async (after) => {
-    const { candidates, nextAfter } = await graphApi.search(kind, query, {
-      after,
-      limit: ATLAS_PAGE_SIZE,
-    });
-    if (
-      candidates.length > ATLAS_PAGE_SIZE ||
-      candidates.some((item) => item.kind !== kind)
-    ) {
-      throw new Error("Unexpected search page");
-    }
-    return { items: candidates, nextAfter };
-  }, candidateId);
+  const page = useAtlasPage(
+    async (after) => {
+      const { candidates, nextAfter } = await graphApi.search(kind, query, {
+        after,
+        limit: ATLAS_PAGE_SIZE,
+      });
+      if (
+        candidates.length > ATLAS_PAGE_SIZE ||
+        candidates.some((item) => item.kind !== kind)
+      ) {
+        throw new Error("Unexpected search page");
+      }
+      return { items: candidates, nextAfter };
+    },
+    candidateId,
+    `atlas:search:${kind}:${query}`,
+  );
   return (
     <section
       className="editorial-section atlas-search-results"

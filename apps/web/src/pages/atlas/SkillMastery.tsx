@@ -40,11 +40,15 @@ export function SkillMastery({ id }: { id: string }) {
   const { journal, operation } = useCorrectionJournal(id);
   const { verifyingIdentity, isCurrentSession, sessionEpoch } = useAuth();
   const scope = useAtlasScope();
-  const projection = useAtlasRead(async () => {
-    const value = await masteryApi.get(id);
-    if (value.skillId !== id) throw new Error("Unexpected mastery response");
-    return value;
-  });
+  const projection = useAtlasRead(
+    async () => {
+      const value = await masteryApi.get(id);
+      if (value.skillId !== id) throw new Error("Unexpected mastery response");
+      return value;
+    },
+    true,
+    `atlas:mastery:${id}`,
+  );
   const observations = useAtlasPage(
     async (after) => {
       const limit = after === null ? 5 : ATLAS_PAGE_SIZE;
@@ -57,6 +61,7 @@ export function SkillMastery({ id }: { id: string }) {
       return { items, nextAfter };
     },
     (observation) => observation.id,
+    `atlas:observations:${id}`,
   );
   const [note, setNote] = useState("");
   const [message, setMessage] = useState("");

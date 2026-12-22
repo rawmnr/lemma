@@ -105,6 +105,8 @@ export function useBreadcrumbs(
       }
       return { trail, context: verified };
     },
+    true,
+    `atlas:breadcrumbs:${JSON.stringify({ section, id, domain, concept, parent: parent?.id })}`,
   );
   useEffect(() => {
     if (!read.value || !scope.isLive()) return;

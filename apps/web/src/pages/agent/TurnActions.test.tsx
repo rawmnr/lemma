@@ -12,7 +12,7 @@ import { flushSync } from "react-dom";
 
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
 
-import { AnswerRenderer } from "../../DocumentView";
+import { AnswerRenderer } from "../../rendering/answerRendering";
 import {
   TurnActions,
   computeTurnStats,

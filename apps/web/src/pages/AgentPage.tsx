@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { TurnActions } from "./agent/TurnActions";
 import type {
   OnboardingState,
@@ -19,7 +19,7 @@ import { formatDate } from "../format";
 import { getRouteVisit, navigate, useRoute } from "../router";
 import { Card, EmptyState, ErrorBox } from "../ui";
 import { Composer } from "../Composer";
-import { AnswerRenderer } from "../DocumentView";
+import { AnswerRenderer } from "../rendering/answerRendering";
 import { NewLearningComposer, useAgentTurnWorkspace } from "../learningSession";
 import { atlasLink } from "./atlas/ui";
 import "../agent.css";
@@ -860,7 +860,7 @@ export function AgentPage({
  * Markdown/LaTeX source) without touching the live selection. Turn metadata
  * (startedAt, completedAt, usage) feeds the stats line in the action bar.
  */
-function TurnAnswer({
+const TurnAnswer = memo(function TurnAnswer({
   text,
   startedAt,
   completedAt,
@@ -885,7 +885,7 @@ function TurnAnswer({
       />
     </div>
   );
-}
+});
 
 function TurnStatus({
   turn,

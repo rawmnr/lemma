@@ -44,6 +44,7 @@ vi.mock("./router", () => ({
 }));
 
 import { ApiError } from "./api";
+import { readMemorySWR, writeMemorySWR } from "./cache/queryCache";
 import { AuthProvider, useAuth } from "./auth";
 
 function deferred<T>() {
@@ -103,6 +104,22 @@ afterEach(() => {
 });
 
 describe("session verification authority", () => {
+  it("purges session memory on account switch even without persisted identity", async () => {
+    await mount();
+    const oldEpoch = latest.sessionEpoch;
+    writeMemorySWR(oldEpoch, "library:published", ["private"]);
+
+    window.localStorage.removeItem("lemma:last-account:v1");
+    mocks.me.mockResolvedValueOnce(makeMe("account-b"));
+    await act(async () => {
+      await latest.verifySession();
+    });
+
+    expect(latest.me?.id).toBe("account-b");
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
+  });
+
   it("does not reuse or accept a pre-sign-in /api/me response", async () => {
     const stale = deferred<Me>();
     const current = deferred<Me>();

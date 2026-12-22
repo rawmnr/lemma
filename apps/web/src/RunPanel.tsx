@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { RunDetail } from "@lemma/contracts";
 import { isCancelable, isTerminal, runsApi } from "./api";
-import { AnswerRenderer } from "./DocumentView";
+import { AnswerRenderer } from "./rendering/answerRendering";
 import { formatDate, shortId } from "./format";
 import { navigate } from "./router";
 import { Card, ErrorBox, RunStatusBadge, Spinner } from "./ui";

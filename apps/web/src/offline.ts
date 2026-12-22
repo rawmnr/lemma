@@ -135,8 +135,7 @@ export async function isDownloaded(
 
 /**
  * Collects same-origin asset URLs referenced by inline styles and stylesheets.
- * The app shell injects KaTeX's inlined CSS as a <style>, so its font URLs
- * are collected alongside URLs from linked stylesheets.
+ * The production worker separately precaches the Reader's bundled fonts.
  */
 export function collectRendererAssetUrls(
   doc: Pick<Document, "querySelectorAll"> = document,

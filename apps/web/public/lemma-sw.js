@@ -12,18 +12,21 @@
  * cached; redirects and cross-origin responses are passed through untouched.
  */
 const SHELL_CACHE = "lemma-shell-v2";
+const READER_ASSETS = /* build:reader-assets */ [];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      // Do not activate (and retire the working shell) until the new shell's
-      // entry script and stylesheet are cached. Reader assets are separate.
+      // Activate only after the shell and the Reader's static dependencies
+      // are cached, even if the Reader has not been opened with this build.
       const index = await fetch("/", { cache: "no-cache" });
       if (!index.ok || index.type !== "basic" || index.redirected) {
         throw new Error("Could not install the LEMMA shell.");
       }
       const html = await index.clone().text();
-      const urls = new Set();
+      const urls = new Set(
+        READER_ASSETS.map((path) => new URL(path, self.location.origin).href),
+      );
       for (const match of html.matchAll(/(?:src|href)="(\/[^/"][^"]*)"/g)) {
         const url = new URL(match[1], self.location.origin);
         if (

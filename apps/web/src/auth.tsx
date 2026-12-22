@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +12,7 @@ import {
 import { ApiError, authApi, meApi } from "./api";
 import { sendLogout } from "./inkBridge";
 import { clearOfflineData } from "./offline";
+import { beginMemorySWRSession } from "./cache/queryCache";
 import { navigate } from "./router";
 import type { Me } from "./types";
 
@@ -102,6 +104,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [verifyingIdentity, setVerifyingIdentity] = useState(false);
   const [identityConfirmed, setIdentityConfirmed] = useState(false);
   const identityConfirmedRef = useRef(false);
+  useLayoutEffect(() => {
+    // Allocate here so StrictMode cannot desynchronize cache and auth epochs.
+    const epoch = beginMemorySWRSession();
+    epochRef.current = epoch;
+    setSessionEpoch(epoch);
+  }, []);
   const setIdentityConfidence = useCallback((confirmed: boolean) => {
     identityConfirmedRef.current = confirmed;
     setIdentityConfirmed(confirmed);
@@ -114,7 +122,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setVerifyingIdentity(false);
   }, []);
   const invalidateSession = useCallback(() => {
-    setSessionEpoch(++epochRef.current);
+    const nextEpoch = beginMemorySWRSession();
+    epochRef.current = nextEpoch;
+    setSessionEpoch(nextEpoch);
   }, []);
   const isCurrentSession = useCallback(
     (epoch: number) => !endingSession.current && epoch === epochRef.current,
@@ -187,12 +197,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Compare the persisted identity before replacing it: switching
         // accounts must drop the previous account's private cache first.
         const persisted = readLastAccount();
-        if (persisted && persisted.id !== profile.id) {
+        const previousAccountId = meRef.current?.id ?? persisted?.id;
+        if (previousAccountId && previousAccountId !== profile.id) {
           setIdentityConfidence(false);
           invalidateSession();
           setMe(null);
           await clearOfflineData();
-          sendLogout(persisted.id); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
+          sendLogout(previousAccountId); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
           if (stale()) return { kind: "inconclusive" };
         }
         setMe(profile);

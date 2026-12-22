@@ -644,6 +644,39 @@ test("loading, stale, unauthorized and offline are distinct", async ({
   await capture(page, "offline-boox");
 });
 
+test("going back to the Atlas shows cached domains while fresh domains load", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(root);
+  await lookup(page, /^Physics/).click();
+  await expect(heading(page, "Physics")).toBeVisible();
+
+  api.roots = api.roots.map((entry) =>
+    entry.id === D.physics ? { ...entry, name: "Updated physics" } : entry,
+  );
+  const update = Promise.withResolvers<void>();
+  api.intercept = async (url, next) => {
+    if (url.pathname === "/api/graph/domains") await update.promise;
+    return next();
+  };
+
+  try {
+    const requested = page.waitForRequest(
+      (request) => new URL(request.url()).pathname === "/api/graph/domains",
+    );
+    await page.goBack();
+    await requested;
+    await expect(lookup(page, /^Physics/)).toBeVisible();
+    await expect(page.getByText("Loading domains…")).toHaveCount(0);
+  } finally {
+    update.resolve();
+  }
+  await expect(lookup(page, /^Updated physics/)).toBeVisible();
+  await expect(lookup(page, /^Physics/)).toHaveCount(0);
+});
+
 test("rapid route and search changes discard delayed responses", async ({
   page,
   context,
@@ -833,12 +866,10 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
 }) => {
   const api = await installAtlasApi(context);
   const resumed = Promise.withResolvers<void>();
+  const domainsPath = `/api/graph/neighbors/concept_domains/${C.verbs}`;
   let returning = false;
   api.intercept = async (url, next) => {
-    if (
-      returning &&
-      url.pathname === `/api/graph/neighbors/concept_domains/${C.verbs}`
-    ) {
+    if (returning && url.pathname === domainsPath) {
       await resumed.promise;
     }
     return next();
@@ -855,6 +886,9 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
   const cursorsBefore = api.reads.filter((url) =>
     url.searchParams.has("after"),
   ).length;
+  const domainsReadsBefore = api.reads.filter(
+    ({ pathname }) => pathname === domainsPath,
+  ).length;
   async function visitDomain() {
     await lookup(page, /^Linguistics & languages/).click();
     await expect(page).toHaveURL(new RegExp(`/domains/${D.language}$`));
@@ -865,12 +899,21 @@ test("section jump keeps URLs; Back restores focus to the section heading withou
   returning = true;
   await page.goBack();
   try {
-    await expect(page.getByText("Loading domains…")).toBeVisible();
+    await expect
+      .poll(
+        () =>
+          api.reads.filter(({ pathname }) => pathname === domainsPath).length,
+      )
+      .toBe(domainsReadsBefore + 1);
+    await expect(page.getByText("Loading domains…")).not.toBeVisible();
+    await expect(heading(page, "Domains")).not.toBeFocused();
+    await expect(lookup(page, /^Linguistics & languages/)).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "Domains" }).getByRole("link"),
+    ).toHaveCount(20);
     expect(
-      await heading(page, "Domains").evaluate(
-        (h) => h === document.activeElement,
-      ),
-    ).toBe(false);
+      api.reads.filter((url) => url.searchParams.has("after")),
+    ).toHaveLength(cursorsBefore);
   } finally {
     resumed.resolve();
   }

@@ -111,7 +111,7 @@ vi.mock("./snapshotSign", () => ({
 
 // Only AnswerRenderer is used from the reader view; keep the test independent of
 // katex/ink-bridge module side effects.
-vi.mock("./DocumentView", () => ({
+vi.mock("./rendering/answerRendering", () => ({
   AnswerRenderer: ({ text }: { text: string }) => <span>{text}</span>,
 }));
 
