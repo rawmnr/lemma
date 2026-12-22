@@ -9,8 +9,9 @@ import { LibraryPage } from "./pages/LibraryPage";
 import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
 import { SettingsPage } from "./pages/SettingsPage";
-import { replaceRoute, useRoute } from "./router";
+import { getRouteVisit, replaceRoute, useRoute } from "./router";
 import { Breadcrumb, Card, ErrorBox, Spinner } from "./ui";
+import { RouteErrorBoundary } from "./RouteErrorBoundary";
 
 const AdminPanel = lazy(() =>
   import("./pages/AdminPanel").then(({ AdminPanel }) => ({
@@ -322,9 +323,11 @@ export function App() {
     >
       <AtlasCorrectionSession>
         <Shell>
-          <Suspense fallback={<Spinner label="Loading page…" />}>
-            {page}
-          </Suspense>
+          <RouteErrorBoundary key={getRouteVisit()}>
+            <Suspense fallback={<Spinner label="Loading page…" />}>
+              {page}
+            </Suspense>
+          </RouteErrorBoundary>
         </Shell>
       </AtlasCorrectionSession>
     </LearningSessionProvider>

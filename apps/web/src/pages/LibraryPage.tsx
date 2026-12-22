@@ -34,6 +34,9 @@ export function LibraryPage() {
     workspaceOffline: offline,
     isCurrentSession,
     sessionEpoch,
+    canMutateSession,
+    identityConfirmed,
+    verifyingIdentity,
     verifySession,
   } = useAuth();
   const ownerId = me?.id;
@@ -67,8 +70,6 @@ export function LibraryPage() {
     epoch: number;
     message: string;
   } | null>(null);
-  const [documentsRefreshing, setDocumentsRefreshing] = useState(false);
-  const [runsRefreshing, setRunsRefreshing] = useState(false);
   const [downloadsRefreshing, setDownloadsRefreshing] = useState(false);
   const visibleDocuments = offline
     ? null
@@ -91,14 +92,14 @@ export function LibraryPage() {
   const requestSequences = useRef({ documents: 0, runs: 0, downloads: 0 });
 
   const loadLibrary = useCallback(async () => {
-    if (offline) return;
+    if (offline || !canMutateSession(sessionEpoch)) return;
     const sequence = ++requestSequences.current.documents;
-    setDocumentsRefreshing(true);
     try {
       const value = await documentsApi.list();
       if (
         sequence !== requestSequences.current.documents ||
         !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch) ||
         offline
       )
         return;
@@ -106,11 +107,11 @@ export function LibraryPage() {
       setDocuments(value);
       setDocumentsEpoch(sessionEpoch);
       setDocumentsError(null);
-      setDocumentsRefreshing(false);
     } catch (err) {
       if (
         sequence !== requestSequences.current.documents ||
-        !isCurrentSession(sessionEpoch)
+        !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch)
       )
         return;
       setDocumentsError({
@@ -118,19 +119,24 @@ export function LibraryPage() {
         message: `Could not load published lessons: ${err instanceof Error ? err.message : "request failed"}`,
       });
       if (err instanceof ApiError && err.status === 401) verifySession();
-      setDocumentsRefreshing(false);
     }
-  }, [offline, isCurrentSession, sessionEpoch, verifySession]);
+  }, [
+    canMutateSession,
+    offline,
+    isCurrentSession,
+    sessionEpoch,
+    verifySession,
+  ]);
 
   const loadRuns = useCallback(async () => {
-    if (offline) return;
+    if (offline || !canMutateSession(sessionEpoch)) return;
     const sequence = ++requestSequences.current.runs;
-    setRunsRefreshing(true);
     try {
       const value = await runsApi.list({ type: "document_generation" });
       if (
         sequence !== requestSequences.current.runs ||
         !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch) ||
         offline
       )
         return;
@@ -138,11 +144,11 @@ export function LibraryPage() {
       setRuns(value);
       setRunsEpoch(sessionEpoch);
       setRunsError(null);
-      setRunsRefreshing(false);
     } catch (err) {
       if (
         sequence !== requestSequences.current.runs ||
-        !isCurrentSession(sessionEpoch)
+        !isCurrentSession(sessionEpoch) ||
+        !canMutateSession(sessionEpoch)
       )
         return;
       setRunsError({
@@ -150,9 +156,14 @@ export function LibraryPage() {
         message: `Could not load lesson drafts: ${err instanceof Error ? err.message : "request failed"}`,
       });
       if (err instanceof ApiError && err.status === 401) verifySession();
-      setRunsRefreshing(false);
     }
-  }, [offline, isCurrentSession, sessionEpoch, verifySession]);
+  }, [
+    canMutateSession,
+    offline,
+    isCurrentSession,
+    sessionEpoch,
+    verifySession,
+  ]);
 
   const loadDownloads = useCallback(async () => {
     if (!ownerId) return;
@@ -198,7 +209,7 @@ export function LibraryPage() {
       requestSequences.current.runs += 1;
       requestSequences.current.downloads += 1;
     };
-  }, [offline, sessionEpoch, ownerId]);
+  }, [identityConfirmed, offline, ownerId, sessionEpoch, verifyingIdentity]);
 
   async function generate() {
     if (offline || !navigator.onLine || submitting) return;
@@ -252,13 +263,13 @@ export function LibraryPage() {
         <section className="editorial-section">
           <h2>Published lessons</h2>
           <ErrorBox
-            message={`${currentDocumentsError}${visibleDocuments === null ? "" : " Showing cached lessons."}`}
+            message={`${currentDocumentsError}${
+              currentDocumentsError && visibleDocuments !== null
+                ? " Showing cached lessons."
+                : ""
+            }`}
           />
-          {visibleDocuments !== null && documentsRefreshing && (
-            <p role="status">
-              Refreshing published lessons; showing cached data…
-            </p>
-          )}
+
           {visibleDocuments === null && !currentDocumentsError && (
             <Spinner label="Loading published lessons…" />
           )}
@@ -271,8 +282,7 @@ export function LibraryPage() {
           )}
           {visibleDocuments !== null &&
             visibleDocuments.length === 0 &&
-            !currentDocumentsError &&
-            !documentsRefreshing && (
+            !currentDocumentsError && (
               <EmptyState message="No published lessons yet — generate a draft below." />
             )}
           {visibleDocuments !== null &&
@@ -304,7 +314,11 @@ export function LibraryPage() {
           account switch.
         </p>
         <ErrorBox
-          message={`${currentDownloadsError}${visibleDownloads === null ? "" : " Showing the last loaded downloads."}`}
+          message={`${currentDownloadsError}${
+            currentDownloadsError && visibleDownloads !== null
+              ? " Showing the last loaded downloads."
+              : ""
+          }`}
         />
         {visibleDownloads !== null && downloadsRefreshing && (
           <p role="status">Refreshing downloads; showing last-loaded data…</p>
@@ -348,11 +362,13 @@ export function LibraryPage() {
         <section className="editorial-section">
           <h2>Drafts</h2>
           <ErrorBox
-            message={`${currentRunsError}${visibleRuns === null ? "" : " Showing cached drafts."}`}
+            message={`${currentRunsError}${
+              currentRunsError && visibleRuns !== null
+                ? " Showing cached drafts."
+                : ""
+            }`}
           />
-          {visibleRuns !== null && runsRefreshing && (
-            <p role="status">Refreshing drafts; showing cached data…</p>
-          )}
+
           {visibleRuns === null && !currentRunsError && (
             <Spinner label="Loading draft runs…" />
           )}
@@ -365,8 +381,7 @@ export function LibraryPage() {
           )}
           {visibleRuns !== null &&
             visibleRuns.length === 0 &&
-            !currentRunsError &&
-            !runsRefreshing && (
+            !currentRunsError && (
               <EmptyState message="Nothing here yet — generate a lesson below." />
             )}
           {visibleRuns !== null &&

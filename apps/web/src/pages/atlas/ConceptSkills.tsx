@@ -7,8 +7,13 @@ import {
   useState,
 } from "react";
 import type { GraphSkill, MasteryProjection } from "@lemma/contracts";
-import { masteryApi } from "../../api";
+import { ApiError, masteryApi } from "../../api";
 import { useAuth } from "../../auth";
+import {
+  deleteMemorySWR,
+  readMemorySWR,
+  writeMemorySWR,
+} from "../../cache/queryCache";
 import {
   ATLAS_PAGE_SIZE,
   AtlasRefresh,
@@ -35,19 +40,34 @@ function VisibleSkills({
   concept,
   domain,
   limited,
+  pagePending,
 }: {
   skills: GraphSkill[];
   concept: string;
   domain: string | undefined;
   limited: boolean;
+  pagePending: boolean;
 }) {
   const scope = useAtlasScope();
-  const { identityConfirmed, verifyingIdentity } = useAuth();
+  const { identityConfirmed, verifyingIdentity, sessionEpoch } = useAuth();
   const refreshCtx = useContext(AtlasRefresh);
+  const cacheKey = `atlas:mastery:${concept}`;
   const flights = useRef(new Map<string, symbol>());
   const initialFlight = useRef<(() => void) | null>(null);
   const initialTracked = useRef(false);
-  const [estimates, setEstimates] = useState(new Map<string, Estimate>());
+  const trackedGeneration = useRef(refreshCtx?.generation ?? 0);
+  const [estimates, setEstimates] = useState(
+    () =>
+      new Map<string, Estimate>(
+        Object.entries(
+          readMemorySWR<Record<string, MasteryProjection>>(
+            sessionEpoch,
+            cacheKey,
+          ) ?? {},
+        ),
+      ),
+  );
+  const [failed, setFailed] = useState(new Set<string>());
   const [initiallyOpen] = useState(!limited);
   useLayoutEffect(
     () => () => {
@@ -70,10 +90,15 @@ function VisibleSkills({
     for (const id of pending) flights.current.set(id, token);
     setEstimates((old) => {
       const next = new Map(old);
-      for (const id of pending) next.set(id, "loading");
+      for (const id of pending) if (!next.has(id)) next.set(id, "loading");
       return next;
     });
-    function apply(batch: string[], projections: Map<string, Estimate>) {
+    function apply(
+      batch: string[],
+      projections: Map<string, Estimate>,
+      failed = false,
+      error?: unknown,
+    ) {
       const current = batch.every((id) => flights.current.get(id) === token);
       const live = scope.isLive();
       if (trackInitial && current) {
@@ -88,10 +113,40 @@ function VisibleSkills({
         return;
       }
       for (const id of batch) flights.current.delete(id);
+      const denied =
+        error instanceof ApiError &&
+        (error.status === 403 || error.status === 404);
+      if (denied) deleteMemorySWR(sessionEpoch, cacheKey);
+      if (!failed) {
+        const cached =
+          readMemorySWR<Record<string, MasteryProjection>>(
+            sessionEpoch,
+            cacheKey,
+          ) ?? {};
+        const nextCache = { ...cached };
+        for (const id of batch) {
+          const projection = projections.get(id);
+          if (typeof projection === "object") nextCache[id] = projection;
+        }
+        writeMemorySWR(sessionEpoch, cacheKey, nextCache);
+      }
       setEstimates((old) => {
         const next = new Map(old);
-        for (const id of batch)
-          next.set(id, projections.get(id) ?? "unavailable");
+        for (const id of batch) {
+          const projection = projections.get(id);
+          if (denied) next.set(id, "unavailable");
+          else if (typeof projection === "object") next.set(id, projection);
+          else if (!next.has(id) || next.get(id) === "loading")
+            next.set(id, "unavailable");
+        }
+        return next;
+      });
+      setFailed((old) => {
+        const next = new Set(old);
+        for (const id of batch) {
+          if (failed || typeof projections.get(id) !== "object") next.add(id);
+          else next.delete(id);
+        }
         return next;
       });
     }
@@ -114,20 +169,46 @@ function VisibleSkills({
             batch.every((id) => flights.current.get(id) === token)
           )
             scope.onError(error);
-          apply(batch, new Map());
+          apply(batch, new Map(), true, error);
         },
       );
     }
   }
-  const loadNew = useEffectEvent(() =>
+  const refreshGeneration = refreshCtx?.generation ?? 0;
+  const loadNew = useEffectEvent(() => {
+    if (!identityConfirmed || verifyingIdentity) return;
+    if (trackedGeneration.current !== refreshGeneration) {
+      trackedGeneration.current = refreshGeneration;
+      initialTracked.current = false;
+      load(
+        skills.map(({ id }) => id),
+        true,
+      );
+      return;
+    }
+    if (pagePending) {
+      const cached = skills
+        .filter(({ id }) => typeof estimates.get(id) === "object")
+        .map(({ id }) => id);
+      if (cached.length) load(cached, !initialTracked.current);
+      return;
+    }
     load(
-      skills.filter(({ id }) => !estimates.has(id)).map(({ id }) => id),
+      initialTracked.current
+        ? skills.filter(({ id }) => !estimates.has(id)).map(({ id }) => id)
+        : skills.map(({ id }) => id),
       !initialTracked.current,
-    ),
-  );
+    );
+  });
   useEffect(() => {
-    if (identityConfirmed && !verifyingIdentity) loadNew();
-  }, [skills, identityConfirmed, verifyingIdentity]);
+    loadNew();
+  }, [
+    skills,
+    pagePending,
+    identityConfirmed,
+    verifyingIdentity,
+    refreshGeneration,
+  ]);
 
   const groups: Record<GraphSkill["depth"], GraphSkill[]> = {
     foundational: [],
@@ -137,7 +218,7 @@ function VisibleSkills({
   const unavailable: string[] = [];
   for (const skill of skills) {
     groups[skill.depth].push(skill);
-    if (estimates.get(skill.id) === "unavailable") unavailable.push(skill.id);
+    if (failed.has(skill.id)) unavailable.push(skill.id);
   }
   return (
     <>
@@ -214,6 +295,7 @@ export function ConceptSkills({
   domain: string | undefined;
 }) {
   const page = useNeighbors(id, "concept_skills", (skill) => skill.id);
+  const { sessionEpoch } = useAuth();
   return (
     <section
       className="editorial-section"
@@ -227,11 +309,12 @@ export function ConceptSkills({
       />
       {page.items && page.items.length > 0 && (
         <VisibleSkills
-          key={page.generation}
+          key={`${id}:${sessionEpoch}`}
           skills={page.items}
           concept={id}
           domain={domain}
           limited={page.nextAfter !== null}
+          pagePending={page.pending}
         />
       )}
       <CollectionStatus

@@ -246,6 +246,7 @@ vi.mock("./auth", () => ({
 }));
 
 import { ApiError } from "./api";
+import { purgeMemorySWR } from "./cache/queryCache";
 import { AtlasPage } from "./pages/AtlasPage";
 import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
 import { getRouteVisit, replaceRoute } from "./router";
@@ -260,6 +261,7 @@ function AuthRerenderHarness({ children }: { children: () => ReactNode }) {
 }
 
 beforeEach(() => {
+  purgeMemorySWR(1);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -759,6 +761,83 @@ describe("P2.0-F2b R10–R12 Atlas navigation and refresh", () => {
       batchGate.resolve({ entries: [{ mastery: makeProjection(SKILL_ID) }] });
     });
     expect(refreshButton().getAttribute("aria-disabled")).toBe("false");
+  });
+
+  it("keeps cached mastery visible during automatic route-remount revalidation", async () => {
+    purgeMemorySWR(1);
+    const skill = makeSkill(
+      SKILL_ID,
+      "Explain refraction",
+      "Distinguish light path from object shape.",
+      "foundational",
+    );
+    const rootRevalidation = deferred<GraphNeighborPage>();
+    let neighborReads = 0;
+    mockState.neighbors = async (kind) => {
+      if (kind !== "concept_skills")
+        return { kind, items: [], nextAfter: null } as GraphNeighborPage;
+      if (neighborReads++ > 0) return rootRevalidation.promise;
+      return { kind, items: [skill], nextAfter: null } as GraphNeighborPage;
+    };
+
+    const revalidation = deferred<{
+      entries: { mastery: MasteryProjection }[];
+    }>();
+    let batches = 0;
+    mockState.masteryBatch = (ids) => {
+      batches += 1;
+      if (batches === 2) return revalidation.promise;
+      return Promise.resolve({
+        entries: ids.map((skillId) => ({ mastery: makeProjection(skillId) })),
+      });
+    };
+
+    const route = `#/atlas/concepts/${CONCEPT_ID}`;
+    await mountAt(route);
+    expect(
+      container.querySelectorAll('[data-testid="mastery-state"]'),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      root.render(<span>away</span>);
+    });
+    await mountAt(route);
+
+    expect(batches).toBe(2);
+    expect(
+      container.querySelectorAll('[data-testid="mastery-state"]'),
+    ).toHaveLength(1);
+    expect(container.textContent).not.toContain("Loading mastery…");
+    expect(container.textContent).not.toContain("Refreshing skills…");
+
+    await act(async () => {
+      revalidation.reject(new Error("Temporary mastery failure"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("Retry mastery");
+    expect(
+      container.querySelectorAll('[data-testid="mastery-state"]'),
+    ).toHaveLength(1);
+
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent === "Retry mastery")!
+        .click();
+      await Promise.resolve();
+    });
+    expect(batches).toBe(3);
+    expect(container.textContent).not.toContain("Retry mastery");
+
+    await act(async () => {
+      rootRevalidation.resolve({
+        kind: "concept_skills",
+        items: [skill],
+        nextAfter: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   });
 
   it("R6: retries discarded mastery batches after same-owner verification", async () => {

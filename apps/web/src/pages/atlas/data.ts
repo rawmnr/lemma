@@ -22,11 +22,14 @@ import {
 import { getRouteVisit } from "../../router";
 
 export const ATLAS_PAGE_SIZE = 20;
+// Cap cached search results; live pagination remains unrestricted.
+const MAX_CACHED_ATLAS_PAGES = 5;
 
 export const AtlasRefresh = createContext<{
   generation: number;
   pending: boolean;
   preservePages: boolean;
+  quiet?: boolean | undefined;
   refresh: (preservePages?: boolean) => void;
   track?: () => () => void;
 } | null>(null);
@@ -171,12 +174,21 @@ export function useAtlasRead<T>(
     value: T | undefined;
     pending: boolean;
     error?: unknown;
-  }>(() => ({ value: cached, pending: true }));
+    quiet?: boolean;
+  }>(() => ({
+    value: cached,
+    pending: true,
+    quiet: cached !== undefined,
+  }));
   const [stateKey, setStateKey] = useState(scopedKey);
   const run = useRequest();
   const refreshCtx = useContext(AtlasRefresh);
   const track = coordinated ? refreshCtx?.track : undefined;
-  const start = (replace: boolean, trackFlight?: () => () => void) =>
+  const start = (
+    replace: boolean,
+    trackFlight?: () => () => void,
+    quiet?: boolean,
+  ) =>
     void run(
       load,
       () => {
@@ -186,12 +198,16 @@ export function useAtlasRead<T>(
             : cacheEnabled && cacheKey
               ? readMemorySWR<T>(sessionEpoch, cacheKey)
               : undefined;
-        setState({ value: current, pending: true });
+        setState({
+          value: current,
+          pending: true,
+          quiet: quiet ?? current !== undefined,
+        });
         setStateKey(scopedKey);
       },
       (value) => {
         if (cacheKey) writeMemorySWR(sessionEpoch, cacheKey, value);
-        setState({ value, pending: false });
+        setState({ value, pending: false, quiet: false });
         setStateKey(scopedKey);
       },
       (error) => {
@@ -203,13 +219,17 @@ export function useAtlasRead<T>(
             : cacheEnabled && cacheKey
               ? readMemorySWR<T>(sessionEpoch, cacheKey)
               : undefined;
-        setState({ value, error, pending: false });
+        setState({ value, error, pending: false, quiet: false });
         setStateKey(scopedKey);
       },
       replace,
       trackFlight,
     );
-  usePageRead(() => start(true, track), coordinated, scopedKey);
+  usePageRead(
+    () => start(true, track, refreshCtx?.quiet),
+    coordinated,
+    scopedKey,
+  );
   const value = !cacheEnabled
     ? undefined
     : stateKey === scopedKey
@@ -222,18 +242,28 @@ export function useAtlasRead<T>(
     value,
     error: stateKey === scopedKey ? state.error : undefined,
     pending: stateKey === scopedKey ? state.pending : true,
-    refresh: () => start(true),
-    retry: () => start(false),
+    quiet: stateKey === scopedKey ? state.quiet : value !== undefined,
+    refresh: () => start(true, undefined, false),
+    retry: () => start(false, undefined, false),
   };
 }
 
 type Slice<T> = { items: T[]; nextAfter: string | null };
+
+type CachedAtlasPage<T> = {
+  items: T[];
+  firstPage?: T[];
+  nextAfter: string | null;
+  pagesLoaded: number;
+  generation: number;
+};
 
 export type PagedCollection<T> = {
   items: T[] | undefined;
   nextAfter: string | null;
   pending: boolean;
   continuing: boolean;
+  refreshing?: boolean;
   error?: unknown;
   failedContinuation: boolean;
   generation: number;
@@ -252,12 +282,7 @@ export function useAtlasPage<T>(
   const scopedKey = `${sessionEpoch}:${cacheKey ?? ""}:${cacheEnabled}`;
   const cached =
     cacheEnabled && cacheKey
-      ? readMemorySWR<{
-          items: T[];
-          nextAfter: string | null;
-          pagesLoaded: number;
-          generation: number;
-        }>(sessionEpoch, cacheKey)
+      ? readMemorySWR<CachedAtlasPage<T>>(sessionEpoch, cacheKey)
       : undefined;
   const [state, setState] = useState<
     Omit<PagedCollection<T>, "more" | "retry" | "refresh">
@@ -266,6 +291,7 @@ export function useAtlasPage<T>(
     nextAfter: cached?.nextAfter ?? null,
     pending: true,
     continuing: false,
+    refreshing: false,
     failedContinuation: false,
     generation: cached?.generation ?? 0,
   }));
@@ -276,30 +302,33 @@ export function useAtlasPage<T>(
   // most this many pages, so a shrunken or duplicate-heavy source can never
   // drive an unbounded fetch on refresh.
   const pagesLoaded = useRef(cached?.pagesLoaded ?? 0);
+  const firstPageItems = useRef(cached?.firstPage ?? []);
   function read(
     after: string | null,
     replace: boolean,
     trackFlight?: () => () => void,
     preserveBudget = 0,
     preserveItems = 0,
+    quiet = false,
   ) {
     let replays = 0;
     const currentCache =
       cacheEnabled && cacheKey
-        ? readMemorySWR<{
-            items: T[];
-            nextAfter: string | null;
-            pagesLoaded: number;
-            generation: number;
-          }>(sessionEpoch, cacheKey)
+        ? readMemorySWR<CachedAtlasPage<T>>(sessionEpoch, cacheKey)
         : undefined;
-    if (stateKey !== scopedKey)
+    if (stateKey !== scopedKey) {
       pagesLoaded.current = currentCache?.pagesLoaded ?? 0;
+      firstPageItems.current =
+        currentCache?.firstPage ??
+        currentCache?.items.slice(0, ATLAS_PAGE_SIZE) ??
+        [];
+    }
     void run(
       async (isCurrent) => {
         let page = await load(after);
         if (after !== null && after === page.nextAfter)
           throw new Error("Continuation did not advance");
+        const firstPage = after === null ? page.items : undefined;
         if (after === null && preserveBudget > 0) {
           const loaded = new Set(page.items.map(keyOf));
           // One traversal's cursors; a cursor seen twice means the server
@@ -331,7 +360,7 @@ export function useAtlasPage<T>(
             };
           }
         }
-        return page;
+        return { ...page, firstPage };
       },
       () => {
         const previous =
@@ -349,18 +378,54 @@ export function useAtlasPage<T>(
           ...previous,
           pending: true,
           continuing: after !== null,
+          refreshing:
+            after === null &&
+            Boolean(previous.items) &&
+            !previous.pending &&
+            !quiet,
           error: undefined,
         });
         setStateKey(scopedKey);
       },
-      ({ items, nextAfter }) => {
-        pagesLoaded.current =
-          after === null ? 1 + replays : pagesLoaded.current + 1;
+      ({ items, nextAfter, firstPage }) => {
+        const priorPagesLoaded = pagesLoaded.current;
         const oldItems =
           stateKey === scopedKey ? state.items : currentCache?.items;
+        const previousFirstPage =
+          stateKey === scopedKey
+            ? firstPageItems.current
+            : (currentCache?.firstPage ??
+              currentCache?.items.slice(0, ATLAS_PAGE_SIZE) ??
+              []);
+        let preservedTail: T[] = [];
+        if (
+          after === null &&
+          preserveBudget === 0 &&
+          priorPagesLoaded > 1 &&
+          oldItems
+        ) {
+          const firstPageKeys = new Set(previousFirstPage.map(keyOf));
+          preservedTail = oldItems.filter(
+            (item) => !firstPageKeys.has(keyOf(item)),
+          );
+        }
+        pagesLoaded.current =
+          after === null
+            ? Math.max(
+                1 + replays,
+                preservedTail.length > 0 ? priorPagesLoaded : 1,
+              )
+            : priorPagesLoaded + 1;
         const combined = after !== null ? (oldItems?.slice() ?? []) : [];
         const seen = new Set(combined.map(keyOf));
         for (const item of items) {
+          const key = keyOf(item);
+          if (!seen.has(key)) {
+            seen.add(key);
+            combined.push(item);
+          }
+        }
+        for (const item of preservedTail) {
           const key = keyOf(item);
           if (!seen.has(key)) {
             seen.add(key);
@@ -372,18 +437,24 @@ export function useAtlasPage<T>(
             ? state.generation
             : (currentCache?.generation ?? 0);
         const generation = priorGeneration + (after === null ? 1 : 0);
-        if (cacheKey)
+        const nextFirstPage =
+          after === null ? (firstPage ?? items) : previousFirstPage;
+        firstPageItems.current = nextFirstPage;
+        if (cacheKey && pagesLoaded.current <= MAX_CACHED_ATLAS_PAGES) {
           writeMemorySWR(sessionEpoch, cacheKey, {
             items: combined,
+            firstPage: nextFirstPage,
             nextAfter,
             pagesLoaded: pagesLoaded.current,
             generation,
           });
+        }
         setState({
           items: combined,
           nextAfter,
           pending: false,
           continuing: false,
+          refreshing: false,
           failedContinuation: false,
           generation,
         });
@@ -396,6 +467,7 @@ export function useAtlasPage<T>(
           ...(denied(error) ? { items: undefined, nextAfter: null } : {}),
           pending: false,
           continuing: false,
+          refreshing: false,
           error,
           failedContinuation: after !== null && !denied(error),
         }));
@@ -406,10 +478,7 @@ export function useAtlasPage<T>(
   }
   usePageRead(
     (recovering) => {
-      const preservePages =
-        recovering ||
-        Boolean(refreshCtx?.preservePages) ||
-        cached !== undefined;
+      const preservePages = recovering || Boolean(refreshCtx?.preservePages);
       const restored =
         stateKey === scopedKey
           ? state
@@ -434,6 +503,7 @@ export function useAtlasPage<T>(
         refreshCtx?.track,
         preservePages ? pageCount : 0,
         preservePages ? (restored.items?.length ?? 0) : 0,
+        refreshCtx?.quiet ?? Boolean(restored.items),
       );
     },
     true,

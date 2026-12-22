@@ -13,6 +13,14 @@
  */
 const SHELL_CACHE = "lemma-shell-v2";
 const READER_ASSETS = /* build:reader-assets */ [];
+const isImmutableAsset = (pathname) =>
+  pathname.startsWith("/assets/") &&
+  /(?:^|[-.])[A-Za-z0-9_-]{8,}\.[^/.]+$/.test(pathname);
+const isScriptOrStyle = (pathname) => /\.(?:m?js|css)$/i.test(pathname);
+const isHtmlResponse = (response) =>
+  /^(?:text\/html|application\/xhtml\+xml)(?:;|$)/i.test(
+    response.headers.get("content-type") ?? "",
+  );
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -75,21 +83,39 @@ self.addEventListener("fetch", (event) => {
   )
     return;
 
-  // Public shell/assets: network first, then cache, then cached index for
-  // navigations.
+  // Immutable build assets are cache-first; other public requests are
+  // network-first, then cache, then cached index for navigations.
   event.respondWith(
     (async () => {
       const cache = await caches.open(SHELL_CACHE);
+      const isCodeAsset = isScriptOrStyle(url.pathname);
+      const cachedResponse = async () => {
+        const cached = await cache.match(event.request, { ignoreVary: true });
+        return cached?.ok && (!isCodeAsset || !isHtmlResponse(cached))
+          ? cached
+          : undefined;
+      };
+
+      if (isImmutableAsset(url.pathname)) {
+        const cached = await cachedResponse();
+        if (cached) return cached;
+      }
+
       try {
         const fresh = await fetch(event.request);
+        if (isCodeAsset && isHtmlResponse(fresh)) {
+          throw new Error(
+            "Received HTML instead of a JavaScript or CSS asset.",
+          );
+        }
         if (fresh.ok && fresh.type === "basic") {
           cache.put(event.request, fresh.clone());
         }
         return fresh;
       } catch (err) {
-        const cached = await cache.match(event.request, { ignoreVary: true });
+        const cached = await cachedResponse();
         if (cached) return cached;
-        if (event.request.mode === "navigate") {
+        if (!isCodeAsset && event.request.mode === "navigate") {
           const index = await cache.match("/", { ignoreVary: true });
           if (index) return index;
         }

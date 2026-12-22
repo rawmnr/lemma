@@ -15,8 +15,21 @@ function useHomeRead<T>(
   enabled: boolean,
   key: string,
   cache = true,
+  requireConfirmedIdentity = true,
 ) {
-  const { isCurrentSession, sessionEpoch, verifySession } = useAuth();
+  const {
+    canMutateSession,
+    identityConfirmed,
+    isCurrentSession,
+    sessionEpoch,
+    verifyingIdentity,
+    verifySession,
+  } = useAuth();
+  const authRef = useRef({ canMutateSession, isCurrentSession, sessionEpoch });
+  authRef.current = { canMutateSession, isCurrentSession, sessionEpoch };
+  const identityReadiness = requireConfirmedIdentity
+    ? identityConfirmed && !verifyingIdentity
+    : undefined;
   const scopedKey = `${sessionEpoch}:${key}`;
   const [result, setResult] = useState<{
     key: string;
@@ -30,15 +43,41 @@ function useHomeRead<T>(
     pending: true,
   }));
   const [version, setVersion] = useState(0);
+  const requestVersion = useRef(0);
+  const resultRef = useRef(result);
+  resultRef.current = result;
+  const inFlightRequest = useRef<number | null>(null);
+  const retryAfterVerification = useRef<string | null>(null);
+  const previousIdentityReadiness = useRef(identityReadiness);
   useEffect(() => {
+    const auth = authRef.current;
     if (!enabled) return;
+    if (requireConfirmedIdentity && !auth.canMutateSession(sessionEpoch)) {
+      if (
+        resultRef.current.key !== scopedKey ||
+        resultRef.current.pending ||
+        inFlightRequest.current !== null
+      )
+        retryAfterVerification.current = scopedKey;
+      return;
+    }
+    const requestId = ++requestVersion.current;
+    inFlightRequest.current = requestId;
     let live = true;
-    const cached =
-      cache && enabled ? readMemorySWR<T>(sessionEpoch, key) : undefined;
+    const current = () =>
+      live &&
+      requestVersion.current === requestId &&
+      authRef.current.sessionEpoch === sessionEpoch &&
+      (requireConfirmedIdentity
+        ? authRef.current.canMutateSession(sessionEpoch)
+        : authRef.current.isCurrentSession(sessionEpoch));
+    const cached = cache ? readMemorySWR<T>(sessionEpoch, key) : undefined;
     setResult({ key: scopedKey, data: cached, failed: false, pending: true });
     void load()
       .then((value) => {
-        if (!live || !isCurrentSession(sessionEpoch)) return;
+        if (inFlightRequest.current === requestId)
+          inFlightRequest.current = null;
+        if (!current()) return;
         if (cache) writeMemorySWR(sessionEpoch, key, value);
         setResult({
           key: scopedKey,
@@ -48,7 +87,9 @@ function useHomeRead<T>(
         });
       })
       .catch((error: unknown) => {
-        if (!live || !isCurrentSession(sessionEpoch)) return;
+        if (inFlightRequest.current === requestId)
+          inFlightRequest.current = null;
+        if (!current()) return;
         // A failed request is not proof of revocation; retain this collection's stale value.
         setResult((old) => ({
           key: scopedKey,
@@ -60,6 +101,7 @@ function useHomeRead<T>(
       });
     return () => {
       live = false;
+      if (inFlightRequest.current === requestId) inFlightRequest.current = null;
     };
   }, [
     enabled,
@@ -67,17 +109,53 @@ function useHomeRead<T>(
     version,
     key,
     cache,
+    requireConfirmedIdentity,
     isCurrentSession,
+    canMutateSession,
     sessionEpoch,
     verifySession,
   ]);
+  useEffect(() => {
+    const previous = previousIdentityReadiness.current;
+    previousIdentityReadiness.current = identityReadiness;
+    if (
+      !enabled ||
+      !requireConfirmedIdentity ||
+      identityReadiness === undefined
+    )
+      return;
+    if (!identityReadiness) {
+      if (
+        resultRef.current.key !== scopedKey ||
+        resultRef.current.pending ||
+        inFlightRequest.current !== null
+      )
+        retryAfterVerification.current = scopedKey;
+      return;
+    }
+    if (previous === false && retryAfterVerification.current === scopedKey) {
+      retryAfterVerification.current = null;
+      setVersion((previousVersion) => previousVersion + 1);
+    }
+  }, [enabled, identityReadiness, requireConfirmedIdentity, scopedKey]);
   const current = result.key === scopedKey;
   return {
     data: current ? result.data : undefined,
     setData: (data: T) => {
-      if (!isCurrentSession(sessionEpoch)) return;
+      const auth = authRef.current;
+      if (
+        auth.sessionEpoch !== sessionEpoch ||
+        !(requireConfirmedIdentity
+          ? auth.canMutateSession(sessionEpoch)
+          : auth.isCurrentSession(sessionEpoch))
+      )
+        return;
+      requestVersion.current += 1;
+      inFlightRequest.current = null;
       if (cache) writeMemorySWR(sessionEpoch, key, data);
-      setResult({ key: scopedKey, data, failed: false, pending: false });
+      const next = { key: scopedKey, data, failed: false, pending: false };
+      resultRef.current = next;
+      setResult(next);
     },
     pending: current && result.pending,
     failed: current && result.failed,
@@ -109,7 +187,7 @@ function ReadNotice({
       </div>
     );
   if (read.data === undefined) return <p role="status">Loading {name}…</p>;
-  return read.pending ? <p role="status">Refreshing {name}…</p> : null;
+  return null;
 }
 
 export function HomePage() {
@@ -133,11 +211,13 @@ export function HomePage() {
     !!me,
     `local:downloads:${ownerId}`,
     false,
+    false,
   );
   const lastLesson = useHomeRead(
     loadLastLesson,
     !!me,
     `local:last-opened:${ownerId}`,
+    false,
     false,
   );
   const onboarding = useHomeRead(

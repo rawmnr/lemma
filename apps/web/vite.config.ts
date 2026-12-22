@@ -30,6 +30,9 @@ function offlineReader(): Plugin {
         for (const chunk of chunks) {
           if (chunk.isEntry) visit(chunk.fileName);
         }
+        const html2canvasChunks = chunks.filter((chunk) =>
+          chunk.moduleIds.some((id) => /\/html2canvas\//.test(id)),
+        );
         for (const heavy of [/\/pages\/AdminPanel\.tsx$/, /\/html2canvas\//]) {
           const matches = chunks.filter((chunk) =>
             chunk.moduleIds.some((id) => heavy.test(id)),
@@ -40,6 +43,7 @@ function offlineReader(): Plugin {
           )
             this.error(`${heavy} must be emitted outside the entry graph`);
         }
+        for (const chunk of html2canvasChunks) visit(chunk.fileName);
         const reader = chunks.find((chunk) =>
           chunk.facadeModuleId?.endsWith("/pages/DocumentPage.tsx"),
         );

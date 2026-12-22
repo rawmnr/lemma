@@ -677,6 +677,327 @@ test("going back to the Atlas shows cached domains while fresh domains load", as
   await expect(lookup(page, /^Physics/)).toHaveCount(0);
 });
 
+test("Atlas Back after two pages keeps cached rows and reads only the root cursor", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context, { rootCount: 25 });
+  await page.goto(root);
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await button(page, "Load more domains").click();
+  await expect(lookup(page, /^Mapped context 020/)).toBeVisible();
+  const continuationsBefore = api.reads.filter(
+    (url) =>
+      url.pathname === "/api/graph/domains" && url.searchParams.has("after"),
+  ).length;
+  expect(continuationsBefore).toBe(1);
+
+  await lookup(page, /^Physics/).click();
+  await expect(heading(page, "Physics")).toBeVisible();
+  api.roots = api.roots.map((entry) =>
+    entry.id === D.physics ? { ...entry, name: "Updated physics" } : entry,
+  );
+  const rootGate = Promise.withResolvers<void>();
+  const rootStarted = Promise.withResolvers<void>();
+  api.intercept = async (url, next) => {
+    if (
+      url.pathname === "/api/graph/domains" &&
+      !url.searchParams.has("after")
+    ) {
+      rootStarted.resolve();
+      await rootGate.promise;
+    }
+    return next();
+  };
+
+  await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement)
+      document.activeElement.blur();
+  });
+  try {
+    const requested = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return (
+        url.pathname === "/api/graph/domains" && !url.searchParams.has("after")
+      );
+    });
+    await page.goBack();
+    await requested;
+    await rootStarted.promise;
+    await expect(lookup(page, /^Mapped context 020/)).toBeVisible();
+    await expect(
+      page.getByText("Refreshing domains…", { exact: true }),
+    ).toHaveCount(0);
+    expect(
+      api.reads.filter(
+        (url) =>
+          url.pathname === "/api/graph/domains" &&
+          url.searchParams.has("after"),
+      ),
+    ).toHaveLength(continuationsBefore);
+  } finally {
+    rootGate.resolve();
+  }
+
+  await expect(lookup(page, /^Updated physics/)).toBeVisible();
+  await expect(lookup(page, /^Physics/)).toHaveCount(0);
+  await expect(lookup(page, /^Mapped context 020/)).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.tagName ?? ""))
+    .toBe("H2");
+  expect(
+    api.reads.filter(
+      (url) =>
+        url.pathname === "/api/graph/domains" && url.searchParams.has("after"),
+    ),
+  ).toHaveLength(continuationsBefore);
+});
+
+test("cross-tab logout purges warmed account data before delayed verification of the next account", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(root);
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+
+  const logoutTab = await context.newPage();
+  await logoutTab.goto(root);
+  await expect(button(logoutTab, "Sign out")).toBeVisible();
+  api.intercept = (url, next) =>
+    url.pathname === "/api/auth/sign-out" ? ok({ success: true }) : next();
+  await button(logoutTab, "Sign out").click();
+  await expect(button(logoutTab, "Sign in")).toBeVisible();
+  await expect(button(page, "Sign in")).toBeVisible();
+  await expect(lookup(page, /^Physics/)).toHaveCount(0);
+  expect(
+    await page.evaluate(() =>
+      window.localStorage.getItem("lemma:local-logout:v1"),
+    ),
+  ).toBe("1");
+
+  api.owner = "avery";
+  const verification = Promise.withResolvers<void>();
+  const releaseVerification = Promise.withResolvers<void>();
+  api.intercept = async (url, next) => {
+    if (url.pathname !== "/api/me") return next();
+    const response = next();
+    verification.resolve();
+    await releaseVerification.promise;
+    return response;
+  };
+  const domainReadsBeforeVerification = api.reads.filter(
+    (url) => url.pathname === "/api/graph/domains",
+  ).length;
+  try {
+    await logoutTab.evaluate(() =>
+      window.localStorage.removeItem("lemma:local-logout:v1"),
+    );
+    await verification.promise;
+    await expect(button(page, "Sign in")).toBeVisible();
+    await expect(lookup(page, /^Physics/)).toHaveCount(0);
+    expect(
+      api.reads.filter((url) => url.pathname === "/api/graph/domains"),
+    ).toHaveLength(domainReadsBeforeVerification);
+  } finally {
+    releaseVerification.resolve();
+  }
+
+  await expect(page.getByText("Avery", { exact: true })).toBeVisible();
+  await expect(lookup(page, /^Avery’s geometry notebook/)).toBeVisible();
+  await expect(lookup(page, /^Physics/)).toHaveCount(0);
+  await logoutTab.close();
+});
+
+test("automatic Atlas revalidation keeps cached rows quiet", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(root);
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await expect(button(page, "Refresh page")).toHaveAttribute(
+    "aria-disabled",
+    "false",
+  );
+
+  api.roots = api.roots.map((entry) =>
+    entry.id === D.physics ? { ...entry, name: "Updated physics" } : entry,
+  );
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  api.intercept = async (url, next) => {
+    if (
+      url.pathname === "/api/graph/domains" &&
+      !url.searchParams.has("after")
+    ) {
+      started.resolve();
+      await gate.promise;
+    }
+    return next();
+  };
+
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+    await started.promise;
+    await expect(lookup(page, /^Physics/)).toBeVisible();
+    await expect(
+      page.getByText("Refreshing domains…", { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    gate.resolve();
+  }
+  await expect(lookup(page, /^Updated physics/)).toBeVisible();
+});
+
+test("automatic cached detail revalidation stays quiet and keeps named retry", async ({
+  page,
+  context,
+}) => {
+  const api = await installAtlasApi(context);
+  await page.goto(domain(D.physics));
+  await expect(heading(page, "Physics")).toBeVisible();
+  await expect(button(page, "Refresh page")).toHaveAttribute(
+    "aria-disabled",
+    "false",
+  );
+
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  api.intercept = async (url, next) => {
+    if (url.pathname === `/api/graph/domains/${D.physics}`) {
+      started.resolve();
+      await gate.promise;
+    }
+    return next();
+  };
+
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("pageshow")));
+    await started.promise;
+    await expect(heading(page, "Physics")).toBeVisible();
+    await expect(
+      page.getByText("Refreshing domain…", { exact: true }),
+    ).toHaveCount(0);
+  } finally {
+    gate.resolve();
+  }
+
+  await expect(button(page, "Refresh page")).toHaveAttribute(
+    "aria-disabled",
+    "false",
+  );
+  api.intercept = (url, next) =>
+    url.pathname === `/api/graph/domains/${D.physics}`
+      ? rejected(503, "UNAVAILABLE")
+      : next();
+  await button(page, "Refresh page").click();
+  await expect(
+    page.getByText(
+      "Could not load domain. Showing the last loaded data (stale).",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(button(page, "Retry domain")).toBeVisible();
+
+  api.intercept = undefined;
+  await button(page, "Retry domain").click();
+  await expect(button(page, "Retry domain")).toHaveCount(0);
+  await expect(heading(page, "Physics")).toBeVisible();
+});
+
+test("cached immutable Atlas chunk wins over an HTML SPA fallback", async ({
+  page,
+  context,
+}) => {
+  await installAtlasApi(context);
+  await page.goto(root);
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.reload();
+  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const shell = await caches.open("lemma-shell-v2");
+        return (await shell.keys()).some((request) =>
+          /\/assets\/AtlasPage-.+\.js$/.test(new URL(request.url).pathname),
+        );
+      }),
+    )
+    .toBe(true);
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+    )
+    .toBe(true);
+
+  let fallbackRequests = 0;
+  await context.route("**/assets/AtlasPage-*.js", async (route) => {
+    fallbackRequests += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: "<!doctype html><html><body>SPA fallback</body></html>",
+    });
+  });
+  const oldTab = await context.newPage();
+  await oldTab.goto("/");
+  await oldTab.evaluate(() => navigator.serviceWorker.ready);
+  await oldTab.reload();
+  await expect
+    .poll(() =>
+      oldTab.evaluate(() => Boolean(navigator.serviceWorker.controller)),
+    )
+    .toBe(true);
+
+  await oldTab.goto(root);
+  await expect(lookup(oldTab, /^Physics/)).toBeVisible();
+  expect(fallbackRequests).toBe(0);
+  await oldTab.close();
+});
+
+test("failed lazy route chunk offers a reload path and loads after the asset returns", async ({
+  browser,
+  baseURL,
+}) => {
+  const context = await browser.newContext({
+    baseURL: baseURL!,
+    serviceWorkers: "block",
+  });
+  const page = await context.newPage();
+  try {
+    await installAtlasApi(context);
+    let failedRequests = 0;
+    let recoveredRequests = 0;
+    let assetAvailable = false;
+    await context.route("**/assets/AtlasPage-*.js", async (route) => {
+      if (!assetAvailable) {
+        failedRequests += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: "text/html",
+          body: "<!doctype html><html><body>SPA fallback</body></html>",
+        });
+        return;
+      }
+      recoveredRequests += 1;
+      await route.continue();
+    });
+
+    await page.goto(root);
+    await expect(button(page, "Reload app")).toBeVisible();
+    expect(failedRequests).toBe(2);
+    assetAvailable = true;
+    await button(page, "Reload app").click();
+    await expect(lookup(page, /^Physics/)).toBeVisible();
+    expect(recoveredRequests).toBe(1);
+  } finally {
+    await context.close();
+  }
+});
+
 test("rapid route and search changes discard delayed responses", async ({
   page,
   context,

@@ -109,7 +109,13 @@ export function useBreadcrumbs(
     `atlas:breadcrumbs:${JSON.stringify({ section, id, domain, concept, parent: parent?.id })}`,
   );
   useEffect(() => {
-    if (!read.value || !scope.isLive()) return;
+    if (
+      !read.value ||
+      read.pending ||
+      read.error !== undefined ||
+      !scope.isLive()
+    )
+      return;
     const verified = read.value.context;
     if (verified.domain !== domain || verified.concept !== concept) {
       replaceRoute(atlasLink(section, id, verified));

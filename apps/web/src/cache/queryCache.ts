@@ -1,3 +1,4 @@
+const MAX_ENTRIES = 100;
 const entries = new Map<string, unknown>();
 let activeEpoch: number | undefined;
 let epochSequence = 0;
@@ -21,7 +22,12 @@ export function beginMemorySWRSession(): number {
 
 export function readMemorySWR<T>(epoch: number, key: string): T | undefined {
   if (activeEpoch !== epoch) return undefined;
-  return entries.get(entryKey(epoch, key)) as T | undefined;
+  const cacheKey = entryKey(epoch, key);
+  if (!entries.has(cacheKey)) return undefined;
+  const value = entries.get(cacheKey) as T;
+  entries.delete(cacheKey);
+  entries.set(cacheKey, value);
+  return value;
 }
 
 /** Late requests from a purged session cannot repopulate its cache. */
@@ -31,7 +37,13 @@ export function writeMemorySWR<T>(
   value: T,
 ): boolean {
   if (activeEpoch !== epoch) return false;
-  entries.set(entryKey(epoch, key), value);
+  const cacheKey = entryKey(epoch, key);
+  entries.delete(cacheKey);
+  entries.set(cacheKey, value);
+  if (entries.size > MAX_ENTRIES) {
+    const oldest = entries.keys().next();
+    if (!oldest.done) entries.delete(oldest.value);
+  }
   return true;
 }
 

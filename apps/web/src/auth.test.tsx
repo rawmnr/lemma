@@ -120,6 +120,137 @@ describe("session verification authority", () => {
     expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
   });
 
+  it("observes a cross-tab logout before accepting a successful /api/me response", async () => {
+    await mount();
+    const oldEpoch = latest.sessionEpoch;
+    writeMemorySWR(oldEpoch, "library:published", ["private"]);
+
+    window.localStorage.setItem("lemma:local-logout:v1", "1");
+    mocks.me.mockReturnValueOnce(makeMe("account-a"));
+    let result: unknown;
+    await act(async () => {
+      result = await latest.verifySession();
+    });
+
+    expect(result).toEqual({ kind: "revoked" });
+    expect(latest.me).toBeNull();
+    expect(latest.offline).toBe(false);
+    expect(latest.sessionEpoch).not.toBe(oldEpoch);
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
+
+    const delayed = deferred<Me>();
+    mocks.me.mockReturnValueOnce(delayed.promise);
+    let signIn!: Promise<void>;
+    await act(async () => {
+      signIn = latest.signIn("b@example.com", "password");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.me).toBeNull();
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+
+    await act(async () => {
+      delayed.resolve(makeMe("account-b"));
+      await signIn;
+    });
+    expect(latest.me?.id).toBe("account-b");
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+  });
+
+  it("observes a cross-tab logout when /api/me fails offline", async () => {
+    await mount();
+    const oldEpoch = latest.sessionEpoch;
+    writeMemorySWR(oldEpoch, "library:published", ["private"]);
+
+    window.localStorage.setItem("lemma:local-logout:v1", "1");
+    mocks.me.mockRejectedValueOnce(new ApiError(0, "Offline"));
+    let result: unknown;
+    await act(async () => {
+      result = await latest.verifySession();
+    });
+
+    expect(result).toEqual({ kind: "revoked" });
+    expect(latest.me).toBeNull();
+    expect(latest.offline).toBe(false);
+    expect(latest.sessionEpoch).not.toBe(oldEpoch);
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
+  });
+
+  it("fences a warmed identity through cross-tab logout and delayed sign-in verification", async () => {
+    await mount();
+    const oldEpoch = latest.sessionEpoch;
+    writeMemorySWR(oldEpoch, "library:published", ["private"]);
+
+    const stale = deferred<Me>();
+    mocks.me.mockReturnValueOnce(stale.promise);
+    let staleVerification!: Promise<unknown>;
+    await act(async () => {
+      staleVerification = latest.verifySession();
+      await Promise.resolve();
+    });
+
+    window.localStorage.setItem("lemma:local-logout:v1", "1");
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "lemma:local-logout:v1",
+          oldValue: null,
+          newValue: "1",
+        }),
+      );
+    });
+
+    const logoutEpoch = latest.sessionEpoch;
+    expect(latest.me).toBeNull();
+    expect(logoutEpoch).not.toBe(oldEpoch);
+    expect(latest.identityConfirmed).toBe(false);
+    expect(latest.canMutateSession(logoutEpoch)).toBe(false);
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
+
+    const fresh = deferred<Me>();
+    mocks.me.mockReturnValueOnce(fresh.promise);
+    window.localStorage.removeItem("lemma:local-logout:v1");
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "lemma:local-logout:v1",
+          oldValue: "1",
+          newValue: null,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.me).toHaveBeenCalledTimes(3);
+    expect(latest.me).toBeNull();
+    expect(latest.identityConfirmed).toBe(false);
+    expect(latest.canMutateSession(latest.sessionEpoch)).toBe(false);
+
+    await act(async () => {
+      stale.resolve(makeMe("account-a"));
+      await staleVerification;
+    });
+    expect(latest.me).toBeNull();
+    expect(latest.identityConfirmed).toBe(false);
+    expect(latest.canMutateSession(latest.sessionEpoch)).toBe(false);
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late again"])).toBe(
+      false,
+    );
+
+    await act(async () => {
+      fresh.resolve(makeMe("account-b"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest.me?.id).toBe("account-b");
+    expect(latest.identityConfirmed).toBe(true);
+    expect(latest.canMutateSession(latest.sessionEpoch)).toBe(true);
+  });
+
   it("does not reuse or accept a pre-sign-in /api/me response", async () => {
     const stale = deferred<Me>();
     const current = deferred<Me>();

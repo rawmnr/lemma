@@ -157,6 +157,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setVerifyingIdentity(false);
     setIdentityConfidence(false);
   }, [setIdentityConfidence]);
+  const handleLocalLogout = useCallback(() => {
+    const accountId = meRef.current?.id ?? readLastAccount()?.id ?? null;
+    setIdentityConfidence(false);
+    invalidateSession();
+    meRef.current = null;
+    setMe(null);
+    setOffline(false);
+    writeLastAccount(null);
+    setSessionError("");
+    finishVerification();
+    void clearOfflineData()
+      .then(() => sendLogout(accountId))
+      .catch((err: unknown) => {
+        setSessionError(
+          err instanceof Error
+            ? `Failed to clear local session data: ${err.message}`
+            : "Failed to clear local session data.",
+        );
+      });
+  }, [finishVerification, invalidateSession, setIdentityConfidence]);
   useEffect(() => {
     meRef.current = me;
   }, [me]);
@@ -189,9 +209,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (readLocalLogout()) {
           // Explicit local logout persists until a voluntary sign-in, even if
           // the server cookie is still valid.
-          setMe(null);
-          setIdentityConfidence(false);
-          finishVerification();
+          handleLocalLogout();
           return { kind: "revoked" };
         }
         // Compare the persisted identity before replacing it: switching
@@ -240,6 +258,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { kind: "revoked" };
         }
         if (err instanceof ApiError && err.status === 0) {
+          if (readLocalLogout()) {
+            handleLocalLogout();
+            return { kind: "revoked" };
+          }
           if (identityUnresolved.current) {
             setSessionError("Could not verify your session.");
             return { kind: "inconclusive" };
@@ -248,11 +270,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // downloaded lessons remain readable offline — unless the user
           // explicitly logged out locally. A disconnected device cannot know
           // about remote revocation until it reconnects.
-          if (readLocalLogout()) {
-            setMe(null);
-            setSessionError("");
-            return { kind: "revoked" };
-          }
           const last = readLastAccount();
           if (last) {
             setMe(last);
@@ -291,7 +308,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
     void request.then(finishFlight, finishFlight);
     return request;
-  }, [finishVerification, invalidateSession, setIdentityConfidence]);
+  }, [
+    finishVerification,
+    handleLocalLogout,
+    invalidateSession,
+    setIdentityConfidence,
+  ]);
 
   const revalidateLostSession = useCallback(() => {
     if (endingSession.current || identityUnresolved.current) return;
@@ -303,6 +325,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setVerifyingIdentity(true);
     void loadMe();
   }, [advanceIdentityGeneration, loadMe]);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== LOCAL_LOGOUT_KEY) return;
+      if (event.newValue === "1") {
+        advanceIdentityGeneration();
+        handleLocalLogout();
+        return;
+      }
+      if (event.newValue !== null) return;
+
+      advanceIdentityGeneration();
+      handleLocalLogout();
+      // Removing the marker means another tab is signing in. Keep this tab
+      // unauthenticated until a fresh /api/me confirms the new identity.
+      identityUnresolved.current = true;
+      if (navigator.onLine) void loadMe();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [advanceIdentityGeneration, handleLocalLogout, loadMe]);
 
   useEffect(() => {
     let cancelled = false;

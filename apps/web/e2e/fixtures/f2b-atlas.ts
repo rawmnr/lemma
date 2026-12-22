@@ -249,6 +249,7 @@ export async function installAtlasApi(
     longTitle = false,
     longName = false,
     longRationale = false,
+    rootCount = 0,
   } = {},
 ) {
   const extraDomains = Array.from({ length: size }, (_, i) =>
@@ -392,7 +393,7 @@ export async function installAtlasApi(
   ]);
   const receipts = new Map<string, MasteryMutationResult>();
   const api = {
-    roots: roots.slice(),
+    roots: [...roots, ...extraDomains.slice(0, rootCount)],
     reads: [] as URL[],
     writes: [] as (MasteryCorrectionInput & { skillId: string })[],
     owner: "sam",

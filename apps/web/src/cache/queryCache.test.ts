@@ -33,6 +33,35 @@ describe("session-scoped memory SWR", () => {
     expect(readMemorySWR(next, "library:published")).toBeUndefined();
   });
 
+  it("evicts the oldest entry while keeping recent entries", () => {
+    purgeMemorySWR(9);
+    for (let index = 0; index < 100; index += 1) {
+      writeMemorySWR(9, `search:${index}`, index);
+    }
+
+    writeMemorySWR(9, "search:100", 100);
+
+    expect(readMemorySWR(9, "search:0")).toBeUndefined();
+    expect(readMemorySWR(9, "search:99")).toBe(99);
+    expect(readMemorySWR(9, "search:100")).toBe(100);
+  });
+
+  it("refreshes recency when entries are read or rewritten", () => {
+    purgeMemorySWR(10);
+    for (let index = 0; index < 100; index += 1) {
+      writeMemorySWR(10, `search:${index}`, index);
+    }
+
+    expect(readMemorySWR(10, "search:0")).toBe(0);
+    expect(writeMemorySWR(10, "search:1", "refreshed")).toBe(true);
+    writeMemorySWR(10, "search:100", 100);
+
+    expect(readMemorySWR(10, "search:0")).toBe(0);
+    expect(readMemorySWR(10, "search:1")).toBe("refreshed");
+    expect(readMemorySWR(10, "search:2")).toBeUndefined();
+    expect(readMemorySWR(10, "search:100")).toBe(100);
+  });
+
   it("replaces denied stale data without affecting another key", () => {
     purgeMemorySWR(8);
     writeMemorySWR(8, "atlas:domain:a", { name: "A" });
