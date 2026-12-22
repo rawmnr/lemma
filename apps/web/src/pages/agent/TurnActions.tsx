@@ -34,9 +34,12 @@ const BLOCK_TAGS = new Set([
  * clone the subtree, drop every `.katex-mathml`, then walk what remains,
  * emitting newlines at block boundaries so the copied text stays readable.
  *
- * SVG diagrams (ADR 0009/#76/#88) are rendered as `<img>` inside a `<figure>`.
- * The `<img>` contributes its `alt` text (from the SVG `<title>`/`<desc>`);
- * no SVG markup is ever copied. The `<figcaption>` text is included.
+ * SVG diagrams (ADR 0009/#76/#88, remediation R5) are rendered as `<img>`
+ * inside a `<figure>`. The `<img>` contributes its `alt` text (from the SVG
+ * `<title>`/`<desc>`) exactly once; the `<figcaption>` is skipped during
+ * copy because its text is already contained in the alt. Fallback `<pre>`
+ * blocks (rejected or over-limit diagrams, marked `data-diagram-fallback`)
+ * are replaced with a placeholder — raw SVG markup is never copied.
  *
  * The clone means the live DOM (and any in-progress text selection) is never
  * touched.
@@ -60,7 +63,18 @@ export function extractDisplayedText(root: HTMLElement): string {
       return;
     }
 
-    // SVG diagram images: emit alt text, never SVG markup (#76/#88, #86)
+    // R5: SVG diagram fallback blocks — replace raw SVG markup with a
+    // placeholder. Never copy XML from rejected or over-limit diagrams.
+    if (el.getAttribute("data-diagram-fallback") === "true") {
+      if (parts.length > 0 && !parts[parts.length - 1]!.endsWith("\n")) {
+        parts.push("\n");
+      }
+      parts.push("[Diagram: could not be rendered]");
+      parts.push("\n");
+      return;
+    }
+
+    // R5: SVG diagram images — emit alt text once, never SVG markup.
     if (tag === "img") {
       const alt = el.getAttribute("alt");
       if (alt) {
@@ -70,6 +84,12 @@ export function extractDisplayedText(root: HTMLElement): string {
         parts.push(`[Diagram: ${alt}]`);
         parts.push("\n");
       }
+      return;
+    }
+
+    // R5: Skip figcaption inside diagram figures — the title is already
+    // included in the img alt text. Avoids copying the title twice.
+    if (tag === "figcaption" && el.closest("figure.answer-diagram") !== null) {
       return;
     }
 

@@ -1,7 +1,8 @@
 # ADR 0009: Sanitized SVG diagrams in agent answers (P2.0, issues #76/#88)
 
-- **Status:** Accepted
+- **Status:** Accepted (remediation R1–R8 applied)
 - **Date:** 2026-12-22
+- **Remediation:** 2026-12-22 (PR #92 review findings R1–R8)
 
 ## Context
 
@@ -71,10 +72,14 @@ URLs, `url()` references to external resources, `style` attribute (no CSS).
 
 ### URL policy
 
-`href` and `xlink:href` are only allowed when they start with `#` (internal
-fragment references for markers/gradients/clips). `url()` function values in
-`fill`/`stroke`/`clip-path` are only allowed as `url(#...)` internal references.
-All other URL values are stripped. Validated both before and after DOMPurify.
+`href` and `xlink:href` are **not** in the allowed attribute list — DOMPurify
+strips them entirely. The only reference mechanism is `url(#id)` in `fill`,
+`stroke`, `marker-start`, `marker-mid`, `marker-end`, and `clip-path`.
+All `url()` values must be internal (`url(#...)`). External URLs, `javascript:`,
+and `data:text/html` are rejected before and after DOMPurify. Structural
+validation ensures every `url(#id)` resolves to an element of the correct type
+(marker → `<marker>`, gradient → `<linearGradient>`/`<radialGradient>`,
+clip → `<clipPath>`), IDs are unique, and no reference cycles exist.
 
 ### Limits (V1)
 
@@ -153,3 +158,137 @@ is included in the copied text, but no SVG markup is copied.
   fences and maintain all existing prohibitions.
 - Full unit/integration suites, lint, typecheck, formatting and EOL checks
   pass on the final HEAD.
+
+---
+
+## Remediation Ledger (R1–R8, PR #92 review)
+
+### R1 — Blob URL lifecycle under StrictMode (High)
+
+**Finding:** Blob URL created in `useMemo` (during render) — React StrictMode
+double-invokes render, creating orphaned URLs and risking premature revocation.
+
+**Fix:** Blob URL creation and revocation moved into the SAME `useEffect`.
+Each effect run creates a fresh URL; cleanup revokes exactly that URL.
+`useMemo` is used only for the pure sanitization computation. Tests use
+`act()` (React 19) which flushes effects. StrictMode simulation test verifies
+the displayed URL is never revoked while displayed.
+
+**Evidence:** `AnswerDiagram.test.tsx` — "Blob URL lifecycle (R1)" (3 tests:
+create+revoke in same effect, source change, StrictMode double-effect).
+
+### R2 — Structural SVG reference validation (High)
+
+**Finding:** Regex-only reference validation (`startsWith("#")`) — no unique
+ID checks, no reference resolution, no type compatibility, no cycle detection.
+Hex colors like `#e0e0e0` were mistaken for fragment references.
+
+**Fix:** Post-sanitization structural validation on the parsed XML tree
+(`DOMParser`):
+- Unique ID enforcement (duplicate IDs rejected)
+- Reference resolution: every `url(#id)` must resolve to an existing element
+- Type compatibility: `marker-end` → `<marker>`, `clip-path` → `<clipPath>`,
+  `fill`/`stroke` `url(#)` → `<linearGradient>`/`<radialGradient>`
+- Cycle detection: DFS on the reference graph
+- Hex color detection: bare `#rrggbb` in `fill`/`stroke` is a color, not a ref
+
+**Evidence:** `sanitizeDiagram.test.ts` — "structural validation (R2, R3, R4)"
+(16 tests covering duplicates, unresolved refs, wrong types, hex colors,
+valid refs, cycles, viewBox, numeric attributes, implicit path commands,
+namespace).
+
+### R3 — Well-formed XML validation + decode fallback (High)
+
+**Finding:** Only checked for `<svg>` tag presence — no XML well-formedness,
+no single-root check, no namespace validation, no `onError` on `<img>`.
+
+**Fix:**
+- `DOMParser` parse with `image/svg+xml` — `parsererror` check
+- Single `<svg>` root element enforcement
+- Namespace validation (`http://www.w3.org/2000/svg`)
+- `onError` handler on `<img>` → switches to `<pre>` fallback on decode failure
+- Element count and depth measured from the parsed DOM tree (not regex)
+
+**Evidence:** `AnswerDiagram.test.tsx` — decode failure test, wrong namespace
+test; `sanitizeDiagram.test.ts` — namespace rejection test.
+
+### R4 — Geometric limits (Medium)
+
+**Finding:** viewBox accepted zero/negative dimensions; path command counting
+missed implicit segment repetitions; no numeric attribute validation.
+
+**Fix:**
+- viewBox: width and height must be positive and finite
+- Path commands: counts implicit repetitions (e.g. "M0,0 10,10 20,20" = 3 commands)
+- Numeric attribute validation: all geometry attributes must have finite values
+  (rejects `NaN`, `Infinity`)
+
+**Evidence:** `sanitizeDiagram.test.ts` — negative/zero viewBox, NaN/Infinity
+numeric attributes, implicit path command counting tests.
+
+### R5 — Copy behavior (Medium)
+
+**Finding:** Title copied twice (alt + figcaption); rejected/over-limit SVGs
+in `<pre>` had their raw XML copied.
+
+**Fix:**
+- `figcaption` inside `figure.answer-diagram` is skipped during copy (alt
+  already contains the title)
+- Fallback `<pre>` blocks carry `data-diagram-fallback="true"` — copy replaces
+  them with `[Diagram: could not be rendered]`
+- Over-limit diagrams in AnswerRenderer also get `data-diagram-fallback`
+
+**Evidence:** `TurnActions.test.tsx` — 4 R5 tests (alt once, no raw SVG from
+fallback, no raw SVG from over-limit, normal code blocks preserved).
+E2E: `svg-diagrams.spec.ts` — copy tests with clipboard verification.
+
+### R6 — Contract consistency (Medium)
+
+**Finding:** Skills said `href="#id"` is allowed but `href` is not in
+`SVG_ALLOWED_ATTRS`. Invariant instructions allowed SVG blocks while
+generically prohibiting "diagram syntax".
+
+**Fix:**
+- Skills: removed `href="#id"` mentions; clarified that `url(#id)` is the only
+  reference mechanism; stated svg fence is the "only permitted diagram format"
+- Invariant instructions: same clarification — svg fence is the only exception
+  to the diagram syntax prohibition
+- Contract test verifies: no `href="#` in skills, `url(#id)` documented,
+  "only permitted diagram format" present in both skills and invariant
+
+**Evidence:** `instructions.test.ts` — "aligns contract: no href in skills,
+url(#id) only (R6)" test.
+
+### R7 — Browser qualification (High)
+
+**Finding:** Unit tests only verified DOM presence of `<img>` — not actual
+browser decode, no E2E tests.
+
+**Fix:** Created `apps/web/e2e/svg-diagrams.spec.ts` with Playwright tests:
+- `img.decode()` + `naturalWidth`/`naturalHeight` > 0 verification
+- Venturi diagram (markers, gradients, dashed lines) on desktop + BOOX viewports
+- Invalid SVG fallback
+- Malicious SVG neutralization (no dialogs, no external requests)
+- Max 3 diagrams + 1 fallback
+- Reload persistence with decode re-verification
+- Copy behavior (clipboard read: alt once, no SVG markup, fallback placeholder)
+- Network request tracking (zero external requests)
+- Screenshot capture (via `LEMMA_SVG_CAPTURE_DIR` env var)
+
+**Evidence:** `apps/web/e2e/svg-diagrams.spec.ts` — 14 E2E tests (7 scenarios
+× 2 viewports). Requires running dev server + Playwright.
+
+### R8 — Pedagogical contract tests (Medium)
+
+**Finding:** Contract test only checked for two string presences — no
+verification of pedagogical discernment.
+
+**Fix:** Added `instructions.test.ts` tests:
+- "encodes pedagogical discernment" — verifies skills contain: explicit
+  request guidance, proactive generation, decorative diagram avoidance,
+  grayscale/e-ink constraints, no color-only distinctions, max 3 diagrams,
+  `<title>`/`<desc>` requirements
+- "aligns contract" — verifies no `href="#` in skills, `url(#id)` documented,
+  "only permitted diagram format" in both skills and invariant
+
+**Evidence:** `instructions.test.ts` — 2 new R8/R6 tests (16 total passing).

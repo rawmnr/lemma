@@ -496,7 +496,11 @@ export function AnswerRenderer({ text }: { text: string }) {
             diagramCount++;
             if (diagramCount > MAX_DIAGRAMS_PER_ANSWER) {
               return (
-                <pre key={index} className="answer-code-block">
+                <pre
+                  key={index}
+                  className="answer-code-block answer-diagram-fallback"
+                  data-diagram-fallback="true"
+                >
                   <code>{block.content}</code>
                 </pre>
               );

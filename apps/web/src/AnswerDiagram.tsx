@@ -1,9 +1,9 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { sanitizeDiagram } from "./sanitizeDiagram";
 
 /**
- * AnswerDiagram (#76/#88, ADR 0009): renders a sanitized SVG diagram from a
- * fenced ```svg code block in agent answers.
+ * AnswerDiagram (#76/#88, ADR 0009, remediation R1–R8): renders a sanitized
+ * SVG diagram from a fenced ```svg code block in agent answers.
  *
  * Separate component from the scientific reader renderers per
  * CODING_STANDARDS.md.
@@ -15,37 +15,66 @@ import { sanitizeDiagram } from "./sanitizeDiagram";
  * DOMPurify sanitization. Additional benefits: CSS isolation from the host
  * page, no ID collisions between multiple diagrams.
  *
- * The Blob URL is created synchronously (useMemo) so it is available on the
- * first render, and revoked on unmount or source change (useEffect cleanup).
+ * R1 — Blob URL lifecycle: the URL is created and revoked within the SAME
+ * useEffect. This is correct under React StrictMode (which double-invokes
+ * effects in development): each effect run creates a fresh URL and its
+ * cleanup revokes exactly that URL. The displayed URL always comes from the
+ * latest committed effect, never from a revoked one. useMemo is used only
+ * for the pure sanitization computation.
  *
- * Falls back to a readable <pre> block when the SVG is malformed, exceeds
- * size/depth/count limits, or sanitization removes the root <svg> element.
+ * R3 — Decode failure fallback: the <img> has an onError handler that
+ * switches to the readable <pre> fallback when the browser cannot decode
+ * the SVG image, preserving surrounding answer content.
+ *
+ * R5 — Copy safety: the fallback <pre> carries data-diagram-fallback so
+ * extractDisplayedText can replace raw SVG markup with a placeholder.
  */
 export function AnswerDiagram({ source }: { source: string }) {
+  // Pure computation — safe for useMemo (no side effects).
   const result = useMemo(() => sanitizeDiagram(source), [source]);
 
-  const blobUrl = useMemo(() => {
-    if (result.sanitized === null) return null;
+  // R1: Blob URL state — set by the effect, never during render.
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  // R3: Track browser decode failures.
+  const [decodeFailed, setDecodeFailed] = useState(false);
+
+  // R1: Create and revoke the Blob URL within the same effect.
+  // Under StrictMode: mount → effect (create URL-A) → cleanup (revoke URL-A)
+  // → effect (create URL-B). The displayed URL is always URL-B (the latest
+  // committed effect). On unmount, cleanup revokes URL-B. No orphans, no
+  // premature revocation of the displayed URL.
+  useEffect(() => {
+    if (result.sanitized === null) {
+      setBlobUrl(null);
+      return;
+    }
+
     const blob = new Blob([result.sanitized], { type: "image/svg+xml" });
-    return URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    setDecodeFailed(false);
+
+    return () => {
+      URL.revokeObjectURL(url);
+      setBlobUrl(null);
+    };
   }, [result.sanitized]);
 
-  useEffect(() => {
-    return () => {
-      if (blobUrl !== null) URL.revokeObjectURL(blobUrl);
-    };
-  }, [blobUrl]);
-
-  // Fallback: malformed, excessive, or fully sanitized away
-  if (result.sanitized === null || blobUrl === null) {
+  // Fallback: sanitization rejected, no URL yet, or browser decode failed.
+  if (result.sanitized === null || blobUrl === null || decodeFailed) {
     return (
-      <pre className="answer-code-block answer-diagram-fallback">
+      <pre
+        className="answer-code-block answer-diagram-fallback"
+        data-diagram-fallback="true"
+      >
         <code>{source}</code>
       </pre>
     );
   }
 
-  // Build alt text from title/desc, falling back to a generic label
+  // Build alt text from title/desc, falling back to a generic label.
+  // R5: the figcaption is NOT separately copied — extractDisplayedText
+  // emits the img alt (which already includes the title) exactly once.
   const altParts: string[] = [];
   if (result.title) altParts.push(result.title);
   if (result.description) altParts.push(result.description);
@@ -61,6 +90,7 @@ export function AnswerDiagram({ source }: { source: string }) {
         alt={alt}
         className="answer-diagram-image"
         loading="lazy"
+        onError={() => setDecodeFailed(true)}
       />
       {result.title && (
         <figcaption className="answer-diagram-caption">

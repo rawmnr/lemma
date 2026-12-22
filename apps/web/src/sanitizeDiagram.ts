@@ -11,16 +11,20 @@ import {
 
 /**
  * SVG sanitization and structural validation for agent-generated diagrams
- * (ADR 0009, #76/#88).
+ * (ADR 0009, #76/#88, remediation R1–R8).
  *
  * Defense in depth, in order:
  * 1. DTD / XML entity rejection (before any parsing)
  * 2. Size limit check (before parsing)
  * 3. Pre-sanitization URL validation (internal refs only)
- * 4. DOMPurify with explicit allowlist (no USE_PROFILES — it overrides
+ * 4. Pre-sanitization geometric validation (path commands, viewBox)
+ * 5. DOMPurify with explicit allowlist (no USE_PROFILES — it overrides
  *    ALLOWED_TAGS per DOMPurify docs)
- * 5. Post-sanitization URL re-validation
- * 6. Structural limits: element count, nesting depth, path commands, viewBox
+ * 6. Well-formed XML validation: single svg root, correct namespace (R3)
+ * 7. Post-sanitization URL re-validation
+ * 8. Structural validation on the parsed XML tree (R2):
+ *    unique IDs, resolved + correctly-typed local references, no cycles
+ * 9. Structural limits: element count, nesting depth
  */
 
 export interface SvgSanitizeResult {
@@ -33,6 +37,8 @@ export interface SvgSanitizeResult {
   /** Extracted description text for alt attribute / copy, when available. */
   description: string | null;
 }
+
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
 /**
  * Rejects DTD declarations and XML entity definitions before any parsing.
@@ -54,7 +60,6 @@ function rejectDtd(source: string): string | null {
  * Returns an error string if any external reference is found, null otherwise.
  */
 function validateInternalRefsOnly(svg: string): string | null {
-  // Check href and xlink:href attributes
   const hrefRe = /\s(?:href|xlink:href)\s*=\s*["']([^"']*)/gi;
   let match: RegExpExecArray | null;
   while ((match = hrefRe.exec(svg)) !== null) {
@@ -64,7 +69,6 @@ function validateInternalRefsOnly(svg: string): string | null {
     }
   }
 
-  // Check url() references in any attribute
   const urlRe = /url\(\s*["']?([^"')]+)/gi;
   while ((match = urlRe.exec(svg)) !== null) {
     const value = match[1]!.trim();
@@ -73,7 +77,6 @@ function validateInternalRefsOnly(svg: string): string | null {
     }
   }
 
-  // Check for javascript: and data: URLs anywhere
   if (/javascript:/i.test(svg)) {
     return "javascript: URLs are not allowed";
   }
@@ -85,57 +88,92 @@ function validateInternalRefsOnly(svg: string): string | null {
 }
 
 /**
- * Counts path commands (M, L, H, V, C, S, Q, T, A, Z and lowercase) across
- * all `d` attributes in an SVG string. Used for pre-sanitization limit
- * enforcement on the raw source.
+ * Counts path commands including implicit segment repetitions (R4).
+ * In SVG path syntax, after an explicit command letter, subsequent coordinate
+ * sets are implicit repetitions of that command (except after M/m where they
+ * become implicit L/l). For limit enforcement we count each coordinate group
+ * as one command.
+ *
+ * Example: "M0,0 10,10 20,20" = 1 explicit M + 2 implicit L = 3 commands.
+ * Example: "L0,0 10,10" = 1 explicit L + 1 implicit L = 2 commands.
  */
 function countPathCommands(svg: string): number {
   let count = 0;
   const dRe = /\sd\s*=\s*["']([^"']*)["']/gi;
   let match: RegExpExecArray | null;
   while ((match = dRe.exec(svg)) !== null) {
-    const commands = match[1]!.match(/[MmLlHhVvCcSsQqTtAaZz]/g);
-    if (commands) count += commands.length;
+    count += countCommandsInPathData(match[1]!);
   }
   return count;
 }
 
 /**
- * Counts elements and computes maximum nesting depth in an SVG string.
- * Uses a regex-based scanner — sufficient for limit enforcement
- * since DOMPurify has already parsed and re-serialized the content.
+ * Counts commands in a single path `d` attribute value, including implicit
+ * repetitions. Tokenizes on command letters and counts coordinate groups.
  */
-function measureSvg(svg: string): {
-  elements: number;
-  maxDepth: number;
-} {
-  let elements = 0;
-  let depth = 0;
-  let maxDepth = 0;
+function countCommandsInPathData(d: string): number {
+  // Split on command letters, keeping them as delimiters
+  const tokens = d.split(/([MmLlHhVvCcSsQqTtAaZz])/);
+  let count = 0;
+  let currentCmd = "";
 
-  const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
-  let match: RegExpExecArray | null;
-  while ((match = tagRe.exec(svg)) !== null) {
-    const isClosing = match[1] === "/";
-    const attrs = match[3] ?? "";
-    const isSelfClosing = attrs.trimEnd().endsWith("/");
+  for (const token of tokens) {
+    const trimmed = token.trim();
+    if (trimmed === "") continue;
 
-    if (isClosing) {
-      depth = Math.max(0, depth - 1);
-    } else {
-      elements++;
-      if (!isSelfClosing) {
-        depth++;
-        maxDepth = Math.max(maxDepth, depth);
-      }
+    if (/^[MmLlHhVvCcSsQqTtAaZz]$/.test(trimmed)) {
+      currentCmd = trimmed;
+      count++; // the explicit command itself
+      continue;
     }
+
+    // Coordinate group(s) following a command letter.
+    // Count numbers to determine how many implicit segments.
+    const numbers = trimmed.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi);
+    if (!numbers || !currentCmd) continue;
+
+    const cmd = currentCmd.toUpperCase();
+    let paramsPerSegment: number;
+    switch (cmd) {
+      case "M":
+      case "L":
+      case "T":
+        paramsPerSegment = 2;
+        break;
+      case "H":
+      case "V":
+        paramsPerSegment = 1;
+        break;
+      case "C":
+        paramsPerSegment = 6;
+        break;
+      case "S":
+      case "Q":
+        paramsPerSegment = 4;
+        break;
+      case "A":
+        paramsPerSegment = 7;
+        break;
+      case "Z":
+        paramsPerSegment = 0;
+        break;
+      default:
+        paramsPerSegment = 2;
+    }
+
+    if (paramsPerSegment === 0) continue;
+
+    const segments = Math.floor(numbers.length / paramsPerSegment);
+    // After M, subsequent coordinate pairs are implicit L (still commands)
+    count += segments;
   }
 
-  return { elements, maxDepth };
+  return count;
 }
 
 /**
- * Validates viewBox dimensions are within limits.
+ * Validates viewBox dimensions: must have exactly 4 finite numeric parts,
+ * with positive width and height (R4), within the maximum dimension.
  */
 function validateViewBox(svg: string): string | null {
   const viewBoxRe = /viewBox\s*=\s*["']([^"']*)["']/i;
@@ -147,30 +185,333 @@ function validateViewBox(svg: string): string | null {
     .split(/[\s,]+/)
     .map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
-    return "Invalid viewBox format";
+    return "Invalid viewBox format: expected 4 finite numbers";
   }
   const [, , width, height] = parts;
-  if (
-    Math.abs(width!) > MAX_VIEWBOX_DIMENSION ||
-    Math.abs(height!) > MAX_VIEWBOX_DIMENSION
-  ) {
+  if (width! <= 0 || height! <= 0) {
+    return "viewBox width and height must be positive";
+  }
+  if (width! > MAX_VIEWBOX_DIMENSION || height! > MAX_VIEWBOX_DIMENSION) {
     return `viewBox dimensions exceed maximum of ${MAX_VIEWBOX_DIMENSION} units`;
   }
   return null;
 }
 
 /**
+ * Validates that numeric geometry attributes have finite values (R4).
+ * Checks common numeric attributes on the raw source string.
+ */
+function validateNumericAttributes(svg: string): string | null {
+  const numericAttrs = [
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "width",
+    "height",
+    "stroke-width",
+    "opacity",
+    "fill-opacity",
+    "stroke-opacity",
+    "font-size",
+    "offset",
+    "refX",
+    "refY",
+    "markerWidth",
+    "markerHeight",
+    "fx",
+    "fy",
+    "fr",
+  ];
+
+  for (const attr of numericAttrs) {
+    const re = new RegExp(
+      `\\s${attr.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}\\s*=\\s*["']([^"']*)["']`,
+      "gi",
+    );
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(svg)) !== null) {
+      const value = match[1]!.trim();
+      // Allow percentages for some attributes
+      if (value.endsWith("%")) {
+        const num = parseFloat(value);
+        if (!Number.isFinite(num)) {
+          return `Invalid numeric value for ${attr}: ${value.slice(0, 40)}`;
+        }
+        continue;
+      }
+      // Allow unit suffixes (px, em, etc.)
+      const numericPart = value.replace(
+        /(px|em|ex|pt|pc|cm|mm|in|rem|vh|vw)$/,
+        "",
+      );
+      const num = Number(numericPart);
+      if (!Number.isFinite(num)) {
+        return `Invalid numeric value for ${attr}: ${value.slice(0, 40)}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses the sanitized SVG string as XML and validates structural integrity
+ * (R2, R3): well-formed document, single svg root, correct namespace,
+ * unique IDs, resolved and correctly-typed local references, no cycles.
+ *
+ * Returns an error string if any check fails, null otherwise.
+ * Also returns the parsed Document for reuse by the caller.
+ */
+function validateStructuralSvg(svg: string): {
+  error: string | null;
+  doc: Document | null;
+} {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svg, "image/svg+xml");
+
+  // R3: Check for XML parse errors
+  const parseError = doc.querySelector("parsererror");
+  if (parseError) {
+    return {
+      error: "SVG is not well-formed XML",
+      doc: null,
+    };
+  }
+
+  // R3: Single root element, must be <svg>
+  const root = doc.documentElement;
+  if (!root || root.tagName !== "svg") {
+    return {
+      error: "SVG document root must be a single <svg> element",
+      doc: null,
+    };
+  }
+
+  // R3: Correct namespace
+  if (root.namespaceURI !== SVG_NAMESPACE) {
+    return {
+      error: `SVG root must have namespace ${SVG_NAMESPACE}`,
+      doc: null,
+    };
+  }
+
+  // R2: Collect all elements and their IDs
+  const allElements = Array.from(doc.querySelectorAll("*"));
+  const idToElement = new Map<string, Element>();
+  const duplicates: string[] = [];
+
+  for (const el of allElements) {
+    const id = el.getAttribute("id");
+    if (id) {
+      if (idToElement.has(id)) {
+        duplicates.push(id);
+      } else {
+        idToElement.set(id, el);
+      }
+    }
+  }
+
+  if (duplicates.length > 0) {
+    return {
+      error: `Duplicate IDs in SVG: ${duplicates.slice(0, 5).join(", ")}`,
+      doc: null,
+    };
+  }
+
+  // R2: Validate local references — resolved and correctly typed.
+  // Reference types and their expected target element types.
+  // NOTE: For fill/stroke, only url(#...) is a reference — a bare #rrggbb
+  // value is a hex color, not a fragment reference.
+  const refTypeMap: Record<string, Set<string>> = {
+    "marker-start": new Set(["marker"]),
+    "marker-mid": new Set(["marker"]),
+    "marker-end": new Set(["marker"]),
+    "clip-path": new Set(["clipPath"]),
+  };
+
+  // Build a reference graph for cycle detection
+  const refGraph = new Map<string, Set<string>>();
+
+  // Helper: check if a value is a hex color (not a fragment reference)
+  function isHexColor(value: string): boolean {
+    return /^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
+  }
+
+  for (const el of allElements) {
+    const elId = el.getAttribute("id");
+    const elTag = el.tagName;
+
+    // Check marker-* and clip-path references (always url(#...))
+    for (const [attr, expectedTags] of Object.entries(refTypeMap)) {
+      const value = el.getAttribute(attr);
+      if (!value) continue;
+
+      const urlMatch = /url\(\s*["']?#([^"')]+)/.exec(value);
+      if (!urlMatch) continue;
+
+      const refId = urlMatch[1]!;
+      const target = idToElement.get(refId);
+      if (!target) {
+        return {
+          error: `Reference #${refId} in ${attr} does not resolve to any element`,
+          doc: null,
+        };
+      }
+
+      if (!expectedTags.has(target.tagName)) {
+        return {
+          error: `Reference #${refId} in ${attr} must point to ${[...expectedTags].join(" or ")}, got <${target.tagName}>`,
+          doc: null,
+        };
+      }
+
+      if (elId) {
+        if (!refGraph.has(elId)) refGraph.set(elId, new Set());
+        refGraph.get(elId)!.add(refId);
+      }
+    }
+
+    // Check fill/stroke for url(#...) references (bare #rrggbb is a color)
+    for (const attr of ["fill", "stroke"]) {
+      const value = el.getAttribute(attr);
+      if (!value) continue;
+
+      const urlMatch = /url\(\s*["']?#([^"')]+)/.exec(value);
+      if (!urlMatch) continue;
+
+      const refId = urlMatch[1]!;
+      const target = idToElement.get(refId);
+      if (!target) {
+        return {
+          error: `Reference #${refId} in ${attr} does not resolve`,
+          doc: null,
+        };
+      }
+      if (
+        target.tagName !== "linearGradient" &&
+        target.tagName !== "radialGradient"
+      ) {
+        return {
+          error: `Reference #${refId} in ${attr} must point to a gradient, got <${target.tagName}>`,
+          doc: null,
+        };
+      }
+      if (elId) {
+        if (!refGraph.has(elId)) refGraph.set(elId, new Set());
+        refGraph.get(elId)!.add(refId);
+      }
+    }
+
+    // Check gradient href references (gradient inheritance)
+    if (elTag === "linearGradient" || elTag === "radialGradient") {
+      const href = el.getAttribute("href") || el.getAttribute("xlink:href");
+      if (href && href.startsWith("#") && !isHexColor(href)) {
+        const refId = href.slice(1);
+        const target = idToElement.get(refId);
+        if (!target) {
+          return {
+            error: `Gradient reference #${refId} does not resolve`,
+            doc: null,
+          };
+        }
+        if (
+          target.tagName !== "linearGradient" &&
+          target.tagName !== "radialGradient"
+        ) {
+          return {
+            error: `Gradient reference #${refId} must point to a gradient`,
+            doc: null,
+          };
+        }
+        if (elId) {
+          if (!refGraph.has(elId)) refGraph.set(elId, new Set());
+          refGraph.get(elId)!.add(refId);
+        }
+      }
+    }
+  }
+
+  // R2: Cycle detection in the reference graph (DFS)
+  const visited = new Set<string>();
+  const inStack = new Set<string>();
+
+  function hasCycle(nodeId: string): boolean {
+    visited.add(nodeId);
+    inStack.add(nodeId);
+
+    const neighbors = refGraph.get(nodeId);
+    if (neighbors) {
+      for (const neighbor of neighbors) {
+        if (!visited.has(neighbor)) {
+          if (hasCycle(neighbor)) return true;
+        } else if (inStack.has(neighbor)) {
+          return true;
+        }
+      }
+    }
+
+    inStack.delete(nodeId);
+    return false;
+  }
+
+  for (const nodeId of refGraph.keys()) {
+    if (!visited.has(nodeId)) {
+      if (hasCycle(nodeId)) {
+        return {
+          error: "Cyclic reference detected in SVG definitions",
+          doc: null,
+        };
+      }
+    }
+  }
+
+  return { error: null, doc };
+}
+
+/**
+ * Counts elements and computes maximum nesting depth from a parsed XML
+ * document (R2/R3 — uses the real DOM tree, not regex).
+ */
+function measureSvgDom(doc: Document): {
+  elements: number;
+  maxDepth: number;
+} {
+  let maxDepth = 0;
+
+  function walk(el: Element, depth: number): number {
+    const count = 1;
+    maxDepth = Math.max(maxDepth, depth);
+    let total = count;
+    for (const child of Array.from(el.children)) {
+      total += walk(child, depth + 1);
+    }
+    return total;
+  }
+
+  const root = doc.documentElement;
+  const elements = root ? walk(root, 1) : 0;
+  return { elements, maxDepth };
+}
+
+/**
  * Extracts text content from <title> and <desc> elements for accessibility.
  */
-function extractAccessibilityText(svg: string): {
+function extractAccessibilityText(doc: Document): {
   title: string | null;
   description: string | null;
 } {
-  const titleMatch = /<title[^>]*>([^<]*)<\/title>/i.exec(svg);
-  const descMatch = /<desc[^>]*>([^<]*)<\/desc>/i.exec(svg);
+  const titleEl = doc.querySelector("title");
+  const descEl = doc.querySelector("desc");
   return {
-    title: titleMatch ? titleMatch[1]!.trim() || null : null,
-    description: descMatch ? descMatch[1]!.trim() || null : null,
+    title: titleEl?.textContent?.trim() || null,
+    description: descEl?.textContent?.trim() || null,
   };
 }
 
@@ -180,7 +521,12 @@ function extractAccessibilityText(svg: string): {
  * through this function.
  */
 export function sanitizeDiagram(source: string): SvgSanitizeResult {
-  const empty = { sanitized: null, title: null, description: null };
+  const empty = {
+    sanitized: null,
+    title: null,
+    description: null,
+    reason: null,
+  };
 
   // 1. DTD / entity rejection (before parsing)
   const dtdError = rejectDtd(source);
@@ -199,10 +545,9 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
   const preRefError = validateInternalRefsOnly(source);
   if (preRefError) return { ...empty, reason: preRefError };
 
-  // 3b. Pre-sanitization structural validation on the SOURCE.
+  // 4. Pre-sanitization geometric validation on the SOURCE (R4).
   // Path commands and viewBox are checked before DOMPurify because
-  // DOMPurify may strip very long attribute values (e.g. huge `d`
-  // attributes), which would hide the excess from post-checks.
+  // DOMPurify may strip very long attribute values.
   const prePathCommands = countPathCommands(source);
   if (prePathCommands > MAX_PATH_COMMANDS) {
     return {
@@ -214,7 +559,10 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
   const preViewBoxError = validateViewBox(source);
   if (preViewBoxError) return { ...empty, reason: preViewBoxError };
 
-  // 4. DOMPurify with explicit allowlist (no USE_PROFILES — it would
+  const preNumericError = validateNumericAttributes(source);
+  if (preNumericError) return { ...empty, reason: preNumericError };
+
+  // 5. DOMPurify with explicit allowlist (no USE_PROFILES — it would
   //    override ALLOWED_TAGS per DOMPurify documentation).
   //    NOTE: No ALLOWED_URI_REGEXP here — it would strip xmlns="http://..."
   //    which doesn't match /^#/. URL safety is enforced by pre/post
@@ -236,13 +584,18 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
     };
   }
 
-  // 5. Post-sanitization URL re-validation
+  // 6. Post-sanitization URL re-validation
   const postRefError = validateInternalRefsOnly(trimmed);
   if (postRefError) return { ...empty, reason: postRefError };
 
-  // 6. Post-sanitization structural limits: element count and depth.
-  // (Path commands and viewBox were already validated pre-sanitization.)
-  const { elements, maxDepth } = measureSvg(trimmed);
+  // 7. Well-formed XML + structural validation (R2, R3)
+  const structural = validateStructuralSvg(trimmed);
+  if (structural.error || !structural.doc) {
+    return { ...empty, reason: structural.error ?? "Invalid SVG structure" };
+  }
+
+  // 8. Structural limits from the parsed DOM (R2/R3)
+  const { elements, maxDepth } = measureSvgDom(structural.doc);
   if (elements > MAX_SVG_ELEMENTS) {
     return {
       ...empty,
@@ -256,8 +609,8 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
     };
   }
 
-  // Extract accessibility text
-  const { title, description } = extractAccessibilityText(trimmed);
+  // Extract accessibility text from the parsed DOM
+  const { title, description } = extractAccessibilityText(structural.doc);
 
   return { sanitized: trimmed, reason: null, title, description };
 }

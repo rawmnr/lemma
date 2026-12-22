@@ -39,11 +39,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Renders answer markdown into a detached div and returns it. */
+/** Renders answer markdown into a detached div and returns it.
+ *  Uses act() so useEffect (Blob URL creation in AnswerDiagram, R1) is
+ *  flushed before extractDisplayedText runs. */
 function renderAnswer(text: string): HTMLDivElement {
   const el = document.createElement("div");
   const r = createRoot(el);
-  flushSync(() => r.render(<AnswerRenderer text={text} />));
+  act(() => r.render(<AnswerRenderer text={text} />));
   return el;
 }
 
@@ -129,6 +131,56 @@ describe("extractDisplayedText", () => {
     const before = el.innerHTML;
     extractDisplayedText(el);
     expect(el.innerHTML).toBe(before);
+  });
+
+  // R5: SVG diagram copy behavior (#76/#88, #86)
+  it("copies diagram alt text exactly once, not figcaption duplicate (R5)", () => {
+    const el = renderAnswer(
+      '```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><title>My Diagram</title><desc>A description</desc><circle cx="50" cy="50" r="40"/></svg>\n```',
+    );
+    const out = extractDisplayedText(el);
+    // The alt text contains both title and description
+    expect(out).toContain("[Diagram:");
+    expect(out).toContain("My Diagram");
+    // The title should appear exactly once (in the alt, not duplicated by figcaption)
+    const titleCount = (out.match(/My Diagram/g) ?? []).length;
+    expect(titleCount).toBe(1);
+  });
+
+  it("never copies raw SVG markup from diagram fallbacks (R5)", () => {
+    const el = renderAnswer("```svg\nthis is not valid svg at all\n```");
+    const out = extractDisplayedText(el);
+    // Fallback is replaced with a placeholder, not raw source
+    expect(out).toContain("[Diagram: could not be rendered]");
+    expect(out).not.toContain("this is not valid svg");
+    expect(out).not.toContain("<svg");
+  });
+
+  it("never copies raw SVG markup from over-limit diagrams (R5)", () => {
+    const svg = (n: number) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>D${n}</title><rect width="10" height="10"/></svg>`;
+    const text = [1, 2, 3, 4]
+      .map((n) => `\`\`\`svg\n${svg(n)}\n\`\`\``)
+      .join("\n\n");
+    const el = renderAnswer(text);
+    const out = extractDisplayedText(el);
+    // The 4th diagram exceeds the max-3 limit → fallback → placeholder
+    expect(out).not.toContain("<svg");
+    expect(out).not.toContain("xmlns");
+  });
+
+  it("preserves normal code block copying alongside diagrams (R5)", () => {
+    const el = renderAnswer(
+      '```python\nprint("hello")\n```\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n```',
+    );
+    const out = extractDisplayedText(el);
+    // Normal code block content is preserved
+    expect(out).toContain('print("hello")');
+    // Diagram is represented as alt text
+    expect(out).toContain("[Diagram:");
+    // No SVG markup leaked
+    expect(out).not.toContain("<svg");
+    expect(out).not.toContain("xmlns");
   });
 });
 

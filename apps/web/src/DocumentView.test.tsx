@@ -10,11 +10,14 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { AnswerRenderer, TextWithMath } from "./DocumentView";
 
 // Drive React synchronously by hand (flushSync) instead of via act().
+// SVG diagram tests use act() separately because the Blob URL is created
+// in useEffect (R1) which flushSync does not flush.
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = false;
 
 const mounted: Array<{ root: Root; container: HTMLElement }> = [];
@@ -33,6 +36,26 @@ function renderAnswer(text: string): HTMLElement {
   document.body.appendChild(container);
   const root = createRoot(container);
   flushSync(() => root.render(<AnswerRenderer text={text} />));
+  mounted.push({ root, container });
+  return container;
+}
+
+/**
+ * Renders an answer with act() so that useEffect (Blob URL creation in
+ * AnswerDiagram, R1) is flushed before assertions. Used only for SVG
+ * diagram tests.
+ */
+function renderAnswerWithEffects(text: string): HTMLElement {
+  const prevActEnv = (globalThis as Record<string, unknown>)[
+    "IS_REACT_ACT_ENVIRONMENT"
+  ];
+  (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => root.render(<AnswerRenderer text={text} />));
+  (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] =
+    prevActEnv;
   mounted.push({ root, container });
   return container;
 }
@@ -830,7 +853,7 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><title>Test</title><circle cx="50" cy="50" r="40"/></svg>';
 
   it("renders a ```svg fence as an AnswerDiagram (img+Blob)", () => {
-    const container = renderAnswer(
+    const container = renderAnswerWithEffects(
       `Voici un schéma :\n\n\`\`\`svg\n${VALID_SVG}\n\`\`\`\n\nEt voilà.`,
     );
     const img = container.querySelector("img.answer-diagram-image");
@@ -857,7 +880,9 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
   });
 
   it("falls back to <pre> for malformed SVG in a svg fence", () => {
-    const container = renderAnswer("```svg\nnot valid svg at all\n```");
+    const container = renderAnswerWithEffects(
+      "```svg\nnot valid svg at all\n```",
+    );
     const pre = container.querySelector("pre.answer-diagram-fallback");
     expect(pre).not.toBeNull();
     expect(pre!.textContent).toBe("not valid svg at all");
@@ -867,7 +892,9 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
   it("falls back to <pre> for malicious SVG in a svg fence", () => {
     const malicious =
       '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><a href="javascript:alert(2)"><rect/></a></svg>';
-    const container = renderAnswer(`\`\`\`svg\n${malicious}\n\`\`\``);
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${malicious}\n\`\`\``,
+    );
     // javascript: URL causes rejection → fallback
     const pre = container.querySelector("pre");
     expect(pre).not.toBeNull();
@@ -880,7 +907,7 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
     const text = [1, 2, 3, 4, 5]
       .map((n) => `\`\`\`svg\n${svg(n)}\n\`\`\``)
       .join("\n\n");
-    const container = renderAnswer(text);
+    const container = renderAnswerWithEffects(text);
     const imgs = container.querySelectorAll("img.answer-diagram-image");
     expect(imgs).toHaveLength(3);
     const fallbacks = container.querySelectorAll("pre.answer-code-block");
@@ -889,8 +916,10 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
 
   it("does not treat svg fence content as math or markdown", () => {
     const svgWithDollars =
-      '<svg xmlns="http://www.w3.org/2000/svg"><text x="10" y="20">$not math$ and **not bold**</text></svg>';
-    const container = renderAnswer(`\`\`\`svg\n${svgWithDollars}\n\`\`\``);
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="10" y="20">$not math$ and **not bold**</text></svg>';
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${svgWithDollars}\n\`\`\``,
+    );
     // Should render as diagram (img), not parse $...$ as math
     const img = container.querySelector("img");
     expect(img).not.toBeNull();
@@ -899,7 +928,9 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
   });
 
   it("renders SVG with title as figcaption", () => {
-    const container = renderAnswer(`\`\`\`svg\n${VALID_SVG}\n\`\`\``);
+    const container = renderAnswerWithEffects(
+      `\`\`\`svg\n${VALID_SVG}\n\`\`\``,
+    );
     const caption = container.querySelector("figcaption");
     expect(caption).not.toBeNull();
     expect(caption!.textContent).toBe("Test");
