@@ -633,3 +633,132 @@ describe("sanitizeDiagram — nested reference cycles (R2b)", () => {
     expect(result.sanitized).not.toBeNull();
   });
 });
+
+describe("sanitizeDiagram — enclosing definition through identified intermediates (R2c)", () => {
+  it("detects cycle when intermediate identified <g> sits between definition and referencing path", () => {
+    // R2c regression: marker m1 → <g id="dec1"> → path → m2
+    //                  marker m2 → <g id="dec2"> → path → m1
+    // The cycle is m1↔m2 at the DEFINITION level, not dec1↔dec2.
+    // Before R2c fix: edges attributed to dec1/dec2, cycle missed.
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <g id="dec1">
+            <path d="M0,0 L10,10" marker-end="url(#m2)"/>
+          </g>
+        </marker>
+        <marker id="m2" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <g id="dec2">
+            <path d="M0,0 L10,10" marker-end="url(#m1)"/>
+          </g>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("detects self-cycle through identified intermediate group", () => {
+    // marker m1 → <g id="dec"> → path → m1 (self-reference through intermediate)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <g id="dec">
+            <path d="M0,0 L10,10" marker-end="url(#m1)"/>
+          </g>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("detects cycle through multiple levels of identified intermediates", () => {
+    // marker m1 → <g id="a"> → <g id="b"> → path → m2
+    // marker m2 → path → m1
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <g id="a">
+            <g id="b">
+              <path d="M0,0 L10,10" marker-end="url(#m2)"/>
+            </g>
+          </g>
+        </marker>
+        <marker id="m2" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L10,10" marker-end="url(#m1)"/>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("allows acyclic refs through identified intermediate groups", () => {
+    // marker m1 → <g id="dec"> → path → gradient g (no cycle)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <linearGradient id="g">
+          <stop offset="0" stop-color="#ff0000"/>
+        </linearGradient>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <g id="dec">
+            <path d="M0,0 L10,10" fill="url(#g)"/>
+          </g>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("falls back to nearest id when no definition ancestor exists", () => {
+    // A bare identified <g> outside any definition — fallback to its own id.
+    // Two such groups referencing each other should still be caught.
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <g id="groupA">
+        <rect width="10" height="10" clip-path="url(#clipB)"/>
+      </g>
+      <defs>
+        <clipPath id="clipB">
+          <rect width="5" height="5" clip-path="url(#clipA)"/>
+        </clipPath>
+        <clipPath id="clipA">
+          <rect width="5" height="5"/>
+        </clipPath>
+      </defs>
+    </svg>`;
+    // groupA → clipB → clipA (no cycle back to groupA since clipA has no outgoing ref)
+    // This should be accepted — no cycle
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("detects cycle when clipPath contains identified group referencing another clipPath", () => {
+    // clipPath c1 → <g id="inner"> → rect → c2
+    // clipPath c2 → rect → c1
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <clipPath id="c1">
+          <g id="inner">
+            <rect width="50" height="50" clip-path="url(#c2)"/>
+          </g>
+        </clipPath>
+        <clipPath id="c2">
+          <rect width="50" height="50" clip-path="url(#c1)"/>
+        </clipPath>
+      </defs>
+      <rect width="100" height="100" clip-path="url(#c1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+});

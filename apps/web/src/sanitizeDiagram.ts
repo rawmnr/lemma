@@ -373,19 +373,48 @@ function validateStructuralSvg(svg: string): {
   }
 
   /**
-   * R2b: Finds the ID of the nearest ancestor-or-self that has an id.
-   * References carried by anonymous descendants (e.g. a <stop> inside a
-   * <linearGradient id="g">) are attributed to the enclosing identified
-   * definition for cycle detection. Returns null if no ancestor has an id.
+   * R2b/R2c: Finds the ID of the enclosing SVG definition for cycle
+   * detection. Walks up the ancestor chain preferring DEFINITION elements
+   * (marker, linearGradient, radialGradient, clipPath) over arbitrary
+   * identified groups. This ensures that a reference carried by a descendant
+   * — even through an intermediate identified <g id="..."> — is attributed
+   * to the enclosing definition, not to the intermediate group.
+   *
+   * Examples:
+   *   <marker id="m1"><path marker-end="url(#m2)"/></marker>
+   *     → "m1" (path is anonymous, marker is the definition)
+   *   <marker id="m1"><g id="dec"><path marker-end="url(#m2)"/></g></marker>
+   *     → "m1" (R2c: skip intermediate identified group, find definition)
+   *   <rect id="r" fill="url(#g)"/>
+   *     → "r" (no definition ancestor, fall back to nearest id)
+   *
+   * Returns null if no ancestor has an id.
    */
+  const DEFINITION_TAGS = new Set([
+    "marker",
+    "linearGradient",
+    "radialGradient",
+    "clipPath",
+  ]);
+
   function findEnclosingDefId(el: Element): string | null {
     let current: Element | null = el;
+    let fallbackId: string | null = null;
     while (current) {
       const id = current.getAttribute("id");
-      if (id) return id;
+      if (id) {
+        // Prefer definition elements — they own the dependency semantics
+        if (DEFINITION_TAGS.has(current.tagName)) {
+          return id;
+        }
+        // Remember the first non-definition id as fallback
+        if (fallbackId === null) {
+          fallbackId = id;
+        }
+      }
       current = current.parentElement;
     }
-    return null;
+    return fallbackId;
   }
 
   /** Adds a graph edge from the enclosing definition to the reference target. */
