@@ -474,7 +474,7 @@ export async function getConversationDetail(
     if (!convRow) return null;
     const messages = await tx.execute(sql`
       SELECT q.run_id, q.text AS question, q.created_at AS question_at,
-             r.status, r.error_code, r.finished_at, r.request,
+             r.status, r.error_code, r.finished_at, r.started_at, r.usage, r.request,
              a.text AS answer_text
       FROM app.tutor_messages q
       JOIN app.agent_runs r
@@ -487,20 +487,36 @@ export async function getConversationDetail(
     `);
     return tutorConversationDetailSchema.parse({
       conversation: toConversation(convRow),
-      turns: messages.rows.map((row) => ({
-        runId: String(row["run_id"]),
-        question: String(row["question"]),
-        attachments: requestAttachmentSummaries(row["request"]),
-        answer:
-          row["status"] === "succeeded" && row["answer_text"]
-            ? { text: String(row["answer_text"]) }
-            : null,
-        status: String(row["status"]),
-        errorCode: row["error_code"] == null ? null : String(row["error_code"]),
-        createdAt: toIso(row["question_at"]),
-        completedAt:
-          row["finished_at"] == null ? null : toIso(row["finished_at"]),
-      })),
+      turns: messages.rows.map((row) => {
+        const rawUsage = row["usage"] as {
+          inputTokens?: number | null;
+          outputTokens?: number | null;
+        } | null;
+        return {
+          runId: String(row["run_id"]),
+          question: String(row["question"]),
+          attachments: requestAttachmentSummaries(row["request"]),
+          answer:
+            row["status"] === "succeeded" && row["answer_text"]
+              ? { text: String(row["answer_text"]) }
+              : null,
+          status: String(row["status"]),
+          errorCode:
+            row["error_code"] == null ? null : String(row["error_code"]),
+          createdAt: toIso(row["question_at"]),
+          completedAt:
+            row["finished_at"] == null ? null : toIso(row["finished_at"]),
+          startedAt:
+            row["started_at"] == null ? null : toIso(row["started_at"]),
+          usage:
+            rawUsage == null
+              ? null
+              : {
+                  inputTokens: rawUsage.inputTokens ?? null,
+                  outputTokens: rawUsage.outputTokens ?? null,
+                },
+        };
+      }),
     });
   });
 }

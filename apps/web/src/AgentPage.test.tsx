@@ -1076,6 +1076,135 @@ describe("P2.0-E/F1 AgentPage", () => {
     expect(byTestId("turn-status")).toBeNull();
   });
 
+  it("#86: a succeeded turn shows the copy action bar; non-succeeded turns do not", async () => {
+    // Succeeded: copy action is present.
+    await renderTurn("conv-copy", {
+      status: "succeeded",
+      question: "copyable question",
+      answer: { text: "the answer to copy" },
+      runId: "run-copy",
+    });
+    expect(byTestId("turn-actions")).not.toBeNull();
+    expect(byTestId("turn-copy")).not.toBeNull();
+    expect(byTestId("turn-copy")?.textContent).toBe("Copy");
+
+    // Queued: no copy action.
+    await renderTurn("conv-queued", {
+      status: "queued",
+      question: "queued question",
+      runId: "run-queued",
+    });
+    expect(byTestId("turn-actions")).toBeNull();
+
+    // Running: no copy action.
+    await renderTurn("conv-running", {
+      status: "running",
+      question: "running question",
+      runId: "run-running",
+    });
+    expect(byTestId("turn-actions")).toBeNull();
+
+    // Failed: no copy action.
+    await renderTurn("conv-failed", {
+      status: "failed",
+      question: "failed question",
+      errorCode: "MODEL_UNAVAILABLE",
+      runId: "run-failed",
+    });
+    expect(byTestId("turn-actions")).toBeNull();
+
+    // Cancelled: no copy action.
+    await renderTurn("conv-cancelled", {
+      status: "cancelled",
+      question: "cancelled question",
+      runId: "run-cancelled",
+    });
+    expect(byTestId("turn-actions")).toBeNull();
+  });
+
+  it("#86: the copy button has an accessible name and copies displayed text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await renderTurn("conv-copy2", {
+      status: "succeeded",
+      question: "math question",
+      answer: { text: "The formula $E = mc^2$ is famous." },
+      runId: "run-copy2",
+    });
+
+    const button = byTestId("turn-copy") as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.getAttribute("aria-label")).toBe(
+      "Copy answer text to clipboard",
+    );
+
+    await act(async () => {
+      button.click();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = writeText.mock.calls[0]![0] as string;
+    // Displayed text: no $ delimiters, no LaTeX ^ marker, no MathML duplicate.
+    expect(copied).not.toContain("$");
+    expect(copied).not.toContain("^");
+    expect(copied).toContain("The formula");
+    expect(copied).toContain("is famous");
+    expect(button.textContent).toBe("Copied");
+  });
+
+  it("#87: a succeeded turn with metadata shows the stats line in the action bar", async () => {
+    state.conversationList = [conv("conv-stats", "learning")];
+    state.detailImpl = () =>
+      Promise.resolve({
+        conversation: conv("conv-stats", "learning"),
+        turns: [
+          {
+            runId: "run-stats",
+            question: "stats question",
+            answer: { text: "the answer" },
+            status: "succeeded",
+            errorCode: null,
+            createdAt: "2026-12-10T10:00:00.000Z",
+            completedAt: "2026-12-10T10:02:28.000Z",
+            startedAt: "2026-12-10T10:00:00.000Z",
+            usage: { inputTokens: 200_000, outputTokens: 264_000 },
+          },
+        ],
+      });
+    await renderPage("conv-stats");
+
+    const stats = byTestId("turn-stats");
+    expect(stats).not.toBeNull();
+    const text = stats!.textContent ?? "";
+    expect(text).toContain("2m 28s");
+    expect(text).toContain("464K tok");
+    expect(text).toContain("tok/s");
+  });
+
+  it("#87: a succeeded turn without metadata shows only completion time, keeping the copy action", async () => {
+    await renderTurn("conv-no-stats", {
+      status: "succeeded",
+      question: "plain question",
+      answer: { text: "plain answer" },
+      runId: "run-no-stats",
+    });
+
+    // renderTurn always includes completedAt, so only the local completion
+    // time appears — no duration, tokens, or throughput.
+    const stats = byTestId("turn-stats");
+    expect(stats).not.toBeNull();
+    const text = stats!.textContent ?? "";
+    expect(text).not.toContain("tok");
+    expect(text).not.toContain("m ");
+    expect(text).not.toContain("NaN");
+    expect(text).not.toContain("Infinity");
+    expect(byTestId("turn-copy")).not.toBeNull();
+  });
+
   it("F1: cancellation is confirmed through the existing runs API for a known run", async () => {
     await renderTurn("conv-cancel", {
       status: "queued",
