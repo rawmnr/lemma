@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { runDetailReflectionSchema } from "./agent-reflection.js";
+import { MAX_INTERNAL_RUN_RESULT_LENGTH } from "./limits.js";
 
 export const roleSchema = z.enum(["admin", "learner"]);
 export const runStatusSchema = z.enum([
@@ -40,7 +41,7 @@ export const diagnosticRequestSchema = z
   .strict();
 export const diagnosticResultSchema = z
   .object({
-    text: z.string().min(1).max(12_000),
+    text: z.string().min(1).max(MAX_INTERNAL_RUN_RESULT_LENGTH),
   })
   .strict();
 
@@ -313,3 +314,4 @@ export * from "./agent-context.js";
 export * from "./agent-reflection.js";
 export * from "./onboarding.js";
 export * from "./json.js";
+export * from "./limits.js";

@@ -8,12 +8,18 @@ import {
   askAttachmentSummarySchema,
   askInteractionSchema,
   contextualAskRequestSchema,
+  globalConversationTurnSchema,
   imageCropAttachmentSchema,
   inkAttachmentSchema,
   inkSelectionSnapshotSchema,
   transcriptionAttachmentSchema,
   tutorTurnSchema,
 } from "./ask.js";
+import { diagnosticResultSchema } from "./index.js";
+import {
+  MAX_INTERNAL_RUN_RESULT_LENGTH,
+  MAX_LEARNER_ANSWER_LENGTH,
+} from "./limits.js";
 
 const ids = {
   key: "de305d54-75b4-431b-adb2-eb6b9e546014",
@@ -286,5 +292,123 @@ describe("P1.2-D2 contextual ask contract", () => {
       completedAt: new Date().toISOString(),
     });
     expect(interaction.success).toBe(true);
+  });
+});
+
+describe("MAX_LEARNER_ANSWER_LENGTH boundary (P2.0 SVG live qualification remediation)", () => {
+  const baseTurn = {
+    runId: "70000000-0000-4000-8000-000000000001",
+    question: "Question?",
+    attachments: [],
+    status: "succeeded" as const,
+    errorCode: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    completedAt: "2026-01-01T00:00:01.000Z",
+  };
+
+  it("accepts an answer at exactly MAX_LEARNER_ANSWER_LENGTH UTF-16 units", () => {
+    const text = "a".repeat(MAX_LEARNER_ANSWER_LENGTH);
+    const result = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      answer: { text },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects an answer at MAX_LEARNER_ANSWER_LENGTH + 1 UTF-16 units", () => {
+    const text = "a".repeat(MAX_LEARNER_ANSWER_LENGTH + 1);
+    const result = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      answer: { text },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("counts Unicode code points (Zod .max() semantics), not UTF-16 units", () => {
+    // Zod's .max() on strings counts Unicode code points, not UTF-16 code
+    // units. An emoji like 😀 is 1 code point but 2 UTF-16 units.
+    // This is consistent with the pre-existing 12_000 limit behavior.
+    const emoji = "😀";
+    expect(emoji.length).toBe(2); // UTF-16 units
+    expect([...emoji].length).toBe(1); // code points
+
+    // MAX_LEARNER_ANSWER_LENGTH emoji = MAX_LEARNER_ANSWER_LENGTH code points
+    // = 2 * MAX_LEARNER_ANSWER_LENGTH UTF-16 units. Zod accepts this.
+    const atLimit = emoji.repeat(MAX_LEARNER_ANSWER_LENGTH);
+    expect([...atLimit].length).toBe(MAX_LEARNER_ANSWER_LENGTH);
+    const result = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      answer: { text: atLimit },
+    });
+    expect(result.success).toBe(true);
+
+    const overLimit = atLimit + emoji;
+    expect([...overLimit].length).toBe(MAX_LEARNER_ANSWER_LENGTH + 1);
+    const resultOver = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      answer: { text: overLimit },
+    });
+    expect(resultOver.success).toBe(false);
+  });
+
+  it("counts CJK characters as 1 UTF-16 unit each", () => {
+    const cjk = "漢".repeat(MAX_LEARNER_ANSWER_LENGTH);
+    expect(cjk.length).toBe(MAX_LEARNER_ANSWER_LENGTH);
+    const result = tutorTurnSchema.safeParse({
+      ...baseTurn,
+      answer: { text: cjk },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("applies the same limit to globalConversationTurnSchema", () => {
+    const text = "a".repeat(MAX_LEARNER_ANSWER_LENGTH + 1);
+    const result = globalConversationTurnSchema.safeParse({
+      runId: "70000000-0000-4000-8000-000000000001",
+      question: "Question?",
+      attachments: [],
+      status: "succeeded",
+      answer: { text },
+      errorCode: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      completedAt: "2026-01-01T00:00:01.000Z",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("applies the same limit to askInteractionSchema", () => {
+    const text = "a".repeat(MAX_LEARNER_ANSWER_LENGTH + 1);
+    const result = askInteractionSchema.safeParse({
+      id: "70000000-0000-4000-8000-000000000001",
+      documentId: "70000000-0000-4000-8000-000000000002",
+      revisionId: "70000000-0000-4000-8000-000000000003",
+      blockId: "block-1",
+      question: "Question?",
+      attachments: [],
+      status: "succeeded",
+      answer: { text },
+      errorCode: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      completedAt: "2026-01-01T00:00:01.000Z",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("keeps the internal diagnostic limit independent at 12_000", () => {
+    // Diagnostic results use MAX_INTERNAL_RUN_RESULT_LENGTH, not the learner limit.
+    const text = "a".repeat(MAX_INTERNAL_RUN_RESULT_LENGTH + 1);
+    const result = diagnosticResultSchema.safeParse({ text });
+    expect(result.success).toBe(false);
+
+    const atInternal = "a".repeat(MAX_INTERNAL_RUN_RESULT_LENGTH);
+    expect(diagnosticResultSchema.safeParse({ text: atInternal }).success).toBe(
+      true,
+    );
+
+    // But a learner-length answer would also fail the diagnostic schema.
+    const learnerLength = "a".repeat(MAX_LEARNER_ANSWER_LENGTH);
+    expect(
+      diagnosticResultSchema.safeParse({ text: learnerLength }).success,
+    ).toBe(false);
   });
 });

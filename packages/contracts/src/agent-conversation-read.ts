@@ -36,6 +36,11 @@ export const MAX_AGENT_CONVERSATION_CURSOR_LENGTH = 128;
  * Hard ceiling on one committed message's characters (mirrors the run output
  * cap; a committed question is at most 4000). The byte ceiling of a whole
  * read page is the framework-wide MAX_AGENT_READ_RESULT_BYTES (32768).
+ *
+ * This is an independent agent-tool budget, deliberately decoupled from
+ * MAX_LEARNER_ANSWER_LENGTH: agent read pages are byte-bounded by
+ * MAX_AGENT_READ_RESULT_BYTES and paginated, so a single message ceiling
+ * of 12_000 keeps individual tool responses within the page budget.
  */
 export const MAX_AGENT_CONVERSATION_MESSAGE_TEXT = 12_000;
 

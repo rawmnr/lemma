@@ -39,6 +39,8 @@ import {
 } from "../agent-read/workspace-mutation.js";
 import {
   generatedDocumentSchema,
+  MAX_LEARNER_ANSWER_LENGTH,
+  MAX_INTERNAL_RUN_RESULT_LENGTH,
   type DocumentAst,
   type GeneratedDocument,
 } from "@lemma/contracts";
@@ -921,7 +923,7 @@ export async function runDurableConversationTurn(
         workspace.extension !== undefined,
         context,
       );
-      if (!outcome.text || outcome.text.length > 12_000)
+      if (!outcome.text || outcome.text.length > MAX_LEARNER_ANSWER_LENGTH)
         throw new Error("INVALID_OUTPUT");
       return outcome;
     };
@@ -1112,7 +1114,7 @@ export async function runDurableReflection(
       workspace.extension !== undefined,
       context,
     );
-    if (!outcome.text || outcome.text.length > 12_000) {
+    if (!outcome.text || outcome.text.length > MAX_INTERNAL_RUN_RESULT_LENGTH) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;
@@ -1186,7 +1188,7 @@ export async function runDurableDiagnostic(
       throw new Error("INVALID_OUTPUT");
     }
     const outcome = diagnosticAnswer(message);
-    if (!outcome.text || outcome.text.length > 12_000) {
+    if (!outcome.text || outcome.text.length > MAX_INTERNAL_RUN_RESULT_LENGTH) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;
@@ -1451,7 +1453,7 @@ export async function runDurableAsk(
       workspace.extension !== undefined,
       context,
     );
-    if (!outcome.text || outcome.text.length > 12_000) {
+    if (!outcome.text || outcome.text.length > MAX_LEARNER_ANSWER_LENGTH) {
       throw new Error("INVALID_OUTPUT");
     }
     return outcome;
