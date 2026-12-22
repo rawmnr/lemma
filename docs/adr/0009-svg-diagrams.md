@@ -83,14 +83,14 @@ clip → `<clipPath>`), IDs are unique, and no reference cycles exist.
 
 ### Limits (V1)
 
-| Parameter | Limit |
-|---|---|
-| SVG source size | 64 KiB (UTF-8 bytes) |
-| Element count | 500 |
-| DOM nesting depth | 16 |
-| Diagrams per answer | 3 |
-| Cumulative path commands | 5,000 |
-| viewBox absolute dimensions | 10,000 units |
+| Parameter                   | Limit                |
+| --------------------------- | -------------------- |
+| SVG source size             | 64 KiB (UTF-8 bytes) |
+| Element count               | 500                  |
+| DOM nesting depth           | 16                   |
+| Diagrams per answer         | 3                    |
+| Cumulative path commands    | 5,000                |
+| viewBox absolute dimensions | 10,000 units         |
 
 Size checks run **before** parsing. DTD and XML entity declarations are
 rejected outright. Exceeding any limit produces the fallback.
@@ -104,12 +104,12 @@ limits, or sanitization removes the root `<svg>` element.
 
 **File structure.**
 
-| File | Responsibility |
-|---|---|
-| `svgPolicy.ts` | Allowed elements, attributes, limits |
+| File                 | Responsibility                                               |
+| -------------------- | ------------------------------------------------------------ |
+| `svgPolicy.ts`       | Allowed elements, attributes, limits                         |
 | `sanitizeDiagram.ts` | DTD rejection, DOMPurify sanitization, structural validation |
-| `AnswerDiagram.tsx` | `<img>`+Blob rendering, accessibility, fallback, cleanup |
-| `DocumentView.tsx` | Dispatch `svg` fence blocks to `AnswerDiagram` |
+| `AnswerDiagram.tsx`  | `<img>`+Blob rendering, accessibility, fallback, cleanup     |
+| `DocumentView.tsx`   | Dispatch `svg` fence blocks to `AnswerDiagram`               |
 
 **AnswerRenderer integration.** The block parser captures the fence language
 tag. A fence tagged `svg` produces an `svg-diagram` block rendered by
@@ -185,6 +185,7 @@ Hex colors like `#e0e0e0` were mistaken for fragment references.
 
 **Fix:** Post-sanitization structural validation on the parsed XML tree
 (`DOMParser`):
+
 - Unique ID enforcement (duplicate IDs rejected)
 - Reference resolution: every `url(#id)` must resolve to an existing element
 - Type compatibility: `marker-end` → `<marker>`, `clip-path` → `<clipPath>`,
@@ -203,6 +204,7 @@ namespace).
 no single-root check, no namespace validation, no `onError` on `<img>`.
 
 **Fix:**
+
 - `DOMParser` parse with `image/svg+xml` — `parsererror` check
 - Single `<svg>` root element enforcement
 - Namespace validation (`http://www.w3.org/2000/svg`)
@@ -218,6 +220,7 @@ test; `sanitizeDiagram.test.ts` — namespace rejection test.
 missed implicit segment repetitions; no numeric attribute validation.
 
 **Fix:**
+
 - viewBox: width and height must be positive and finite
 - Path commands: counts implicit repetitions (e.g. "M0,0 10,10 20,20" = 3 commands)
 - Numeric attribute validation: all geometry attributes must have finite values
@@ -232,6 +235,7 @@ numeric attributes, implicit path command counting tests.
 in `<pre>` had their raw XML copied.
 
 **Fix:**
+
 - `figcaption` inside `figure.answer-diagram` is skipped during copy (alt
   already contains the title)
 - Fallback `<pre>` blocks carry `data-diagram-fallback="true"` — copy replaces
@@ -249,6 +253,7 @@ E2E: `svg-diagrams.spec.ts` — copy tests with clipboard verification.
 generically prohibiting "diagram syntax".
 
 **Fix:**
+
 - Skills: removed `href="#id"` mentions; clarified that `url(#id)` is the only
   reference mechanism; stated svg fence is the "only permitted diagram format"
 - Invariant instructions: same clarification — svg fence is the only exception
@@ -265,6 +270,7 @@ url(#id) only (R6)" test.
 browser decode, no E2E tests.
 
 **Fix:** Created `apps/web/e2e/svg-diagrams.spec.ts` with Playwright tests:
+
 - `img.decode()` + `naturalWidth`/`naturalHeight` > 0 verification
 - Venturi diagram (markers, gradients, dashed lines) on desktop + BOOX viewports
 - Invalid SVG fallback
@@ -284,6 +290,7 @@ browser decode, no E2E tests.
 verification of pedagogical discernment.
 
 **Fix:** Added `instructions.test.ts` tests:
+
 - "encodes pedagogical discernment" — verifies skills contain: explicit
   request guidance, proactive generation, decorative diagram avoidance,
   grayscale/e-ink constraints, no color-only distinctions, max 3 diagrams,
@@ -292,3 +299,74 @@ verification of pedagogical discernment.
   "only permitted diagram format" in both skills and invariant
 
 **Evidence:** `instructions.test.ts` — 2 new R8/R6 tests (16 total passing).
+
+---
+
+## Remediation Ledger (R2b/R4b/R7b, PR #92 re-review)
+
+### R4b — Path command double-counting (High)
+
+**Finding:** `countCommandsInPathData` counted both the explicit command
+letter AND its first coordinate group. "M0 0 L1 1" returned 4 instead of 2.
+"M0,0 10,10 20,20" returned 4 instead of 3. A valid diagram could be rejected
+at half the advertised budget.
+
+**Fix:** Rewrote the counting algorithm with a "pending command" model:
+
+- A command letter sets a pending command (not counted yet)
+- The first coordinate group completes the pending command (count 1)
+- Additional coordinate groups in the same token are implicit repetitions
+  (count 1 each)
+- Commands with no coordinates (Z) are counted when the next command letter
+  appears or at end of input
+
+Verified: "M0 0 L1 1" → 2, "M0,0 10,10 20,20" → 3, "M0 0"+2500×"L1 1" → 2501.
+
+**Evidence:** `sanitizeDiagram.test.ts` — "path command counting (R4b
+regression)" (9 tests including exact boundaries at 4999/5000/5001, implicit
+L repetitions, Z closepath, cubic bezier).
+
+### R2b — Reference graph incomplete for anonymous descendants (High)
+
+**Finding:** Reference graph edges were only added when the element carrying
+the reference had its own `id`. Anonymous descendants of identified
+definitions (e.g. a `<path>` inside a `<marker id="m1">`) were ignored,
+making cycle detection partial.
+
+**Fix:** Added `findEnclosingDefId()` — walks up the ancestor chain to find
+the nearest ancestor-or-self with an `id`. All reference graph edges are now
+attributed to the enclosing identified definition via `addRefEdge()`.
+
+**Evidence:** `sanitizeDiagram.test.ts` — "nested reference cycles (R2b)"
+(5 tests: cycle through anonymous marker descendants, self-reference through
+anonymous descendant, clipPath cycle, acyclic references allowed, diamond
+dependency allowed).
+
+### R7b — Playwright qualification fixes and execution (High)
+
+**Finding:** (a) Clipboard test expected "Effet Venturi" once, but the fixture
+had it in both the Markdown heading and SVG `<title>` — correct copy contains
+both. (b) `trackRequests` filter only checked `127.0.0.1`, missing `localhost`
+(Vite dev server binds to IPv6 localhost). (c) Copy button is CSS-hidden until
+`.turn:hover` — click timed out. (d) Venturi fixture used overlapping rects
+instead of a genuine converging-diverging pipe. (e) Tests were written but
+never executed.
+
+**Fix:**
+
+- Distinct fixture strings: `HEADING_TEXT = "Le théorème de Bernoulli"` vs
+  `DIAGRAM_TITLE = "Schéma de l'effet Venturi"` — clipboard asserts each
+  independently
+- `trackRequests` filters both `127.0.0.1` and `localhost`
+- `hoverTurn()` helper hovers over `.turn` before clicking copy button
+- Venturi fixture redrawn as a genuine converging-diverging pipe using
+  `<path>` elements with non-overlapping labels (above/below the pipe)
+- Added lazy-loading-after-scroll test
+- **Actually executed**: 16/16 Playwright tests passed (27.4s) on both
+  desktop (1440×1000) and BOOX (992×1225) viewports against a local Vite dev
+  server. 12 screenshots captured and visually inspected.
+
+**Evidence:** `apps/web/e2e/svg-diagrams.spec.ts` — 16 E2E tests passing.
+Screenshots in `scratchpad/svg-captures/` (not committed): svg-venturi-{boox,
+desktop}.png, svg-fallback-_, svg-malicious-_, svg-max-diagrams-_,
+svg-reload-_, svg-lazy-load-*.

@@ -109,30 +109,45 @@ function countPathCommands(svg: string): number {
 
 /**
  * Counts commands in a single path `d` attribute value, including implicit
- * repetitions. Tokenizes on command letters and counts coordinate groups.
+ * repetitions. (R4b — fixes double-counting of explicit command + first
+ * coordinate group.)
+ *
+ * Algorithm: a command letter sets a "pending" command. The first coordinate
+ * group after it completes that command (count 1). Additional coordinate
+ * groups in the same token are implicit repetitions (count 1 each). A command
+ * letter with no following coordinates (e.g. Z) is counted when the next
+ * command letter appears or at end of input.
+ *
+ * Examples:
+ *   "M0 0 L1 1"           → 2  (M + L)
+ *   "M0,0 10,10 20,20"    → 3  (M + 2 implicit L)
+ *   "M0 0" + 2500×"L1 1"  → 2501
+ *   "M0,0 Z"              → 2  (M + Z)
  */
 function countCommandsInPathData(d: string): number {
-  // Split on command letters, keeping them as delimiters
   const tokens = d.split(/([MmLlHhVvCcSsQqTtAaZz])/);
   let count = 0;
-  let currentCmd = "";
+  let pendingCmd: string | null = null;
 
   for (const token of tokens) {
     const trimmed = token.trim();
     if (trimmed === "") continue;
 
     if (/^[MmLlHhVvCcSsQqTtAaZz]$/.test(trimmed)) {
-      currentCmd = trimmed;
-      count++; // the explicit command itself
+      // A previous pending command with no coordinates is counted now
+      // (e.g. "Z" or a bare command letter before another letter)
+      if (pendingCmd !== null) {
+        count++;
+      }
+      pendingCmd = trimmed;
       continue;
     }
 
-    // Coordinate group(s) following a command letter.
-    // Count numbers to determine how many implicit segments.
+    // Coordinate group(s) following a command letter
     const numbers = trimmed.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi);
-    if (!numbers || !currentCmd) continue;
+    if (!numbers || pendingCmd === null) continue;
 
-    const cmd = currentCmd.toUpperCase();
+    const cmd = pendingCmd.toUpperCase();
     let paramsPerSegment: number;
     switch (cmd) {
       case "M":
@@ -161,11 +176,24 @@ function countCommandsInPathData(d: string): number {
         paramsPerSegment = 2;
     }
 
-    if (paramsPerSegment === 0) continue;
+    if (paramsPerSegment === 0) {
+      // Z takes no parameters — count it and clear pending
+      count++;
+      pendingCmd = null;
+      continue;
+    }
 
+    // Each complete parameter group = one command segment.
+    // The first group completes the pending explicit command;
+    // subsequent groups are implicit repetitions of the same command.
     const segments = Math.floor(numbers.length / paramsPerSegment);
-    // After M, subsequent coordinate pairs are implicit L (still commands)
     count += segments;
+    pendingCmd = null;
+  }
+
+  // Count any trailing pending command (e.g. trailing "Z")
+  if (pendingCmd !== null) {
+    count++;
   }
 
   return count;
@@ -344,8 +372,32 @@ function validateStructuralSvg(svg: string): {
     return /^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value);
   }
 
+  /**
+   * R2b: Finds the ID of the nearest ancestor-or-self that has an id.
+   * References carried by anonymous descendants (e.g. a <stop> inside a
+   * <linearGradient id="g">) are attributed to the enclosing identified
+   * definition for cycle detection. Returns null if no ancestor has an id.
+   */
+  function findEnclosingDefId(el: Element): string | null {
+    let current: Element | null = el;
+    while (current) {
+      const id = current.getAttribute("id");
+      if (id) return id;
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  /** Adds a graph edge from the enclosing definition to the reference target. */
+  function addRefEdge(el: Element, refId: string): void {
+    const sourceId = findEnclosingDefId(el);
+    if (sourceId) {
+      if (!refGraph.has(sourceId)) refGraph.set(sourceId, new Set());
+      refGraph.get(sourceId)!.add(refId);
+    }
+  }
+
   for (const el of allElements) {
-    const elId = el.getAttribute("id");
     const elTag = el.tagName;
 
     // Check marker-* and clip-path references (always url(#...))
@@ -372,10 +424,7 @@ function validateStructuralSvg(svg: string): {
         };
       }
 
-      if (elId) {
-        if (!refGraph.has(elId)) refGraph.set(elId, new Set());
-        refGraph.get(elId)!.add(refId);
-      }
+      addRefEdge(el, refId);
     }
 
     // Check fill/stroke for url(#...) references (bare #rrggbb is a color)
@@ -403,10 +452,7 @@ function validateStructuralSvg(svg: string): {
           doc: null,
         };
       }
-      if (elId) {
-        if (!refGraph.has(elId)) refGraph.set(elId, new Set());
-        refGraph.get(elId)!.add(refId);
-      }
+      addRefEdge(el, refId);
     }
 
     // Check gradient href references (gradient inheritance)
@@ -430,10 +476,7 @@ function validateStructuralSvg(svg: string): {
             doc: null,
           };
         }
-        if (elId) {
-          if (!refGraph.has(elId)) refGraph.set(elId, new Set());
-          refGraph.get(elId)!.add(refId);
-        }
+        addRefEdge(el, refId);
       }
     }
   }

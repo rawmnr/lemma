@@ -462,3 +462,174 @@ describe("sanitizeDiagram — structural validation (R2, R3, R4)", () => {
     expect(result.reason).toContain("namespace");
   });
 });
+
+describe("sanitizeDiagram — path command counting (R4b regression)", () => {
+  // Helper to build an SVG with a specific path d attribute
+  function svgWithPath(d: string): string {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="${d}"/></svg>`;
+  }
+
+  it("counts 'M0 0 L1 1' as exactly 2 commands (not 4)", () => {
+    // This path has 2 commands — well under the 5000 limit, must be accepted
+    const result = sanitizeDiagram(svgWithPath("M0 0 L1 1"));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("counts 'M0,0 10,10 20,20' as exactly 3 commands (not 4)", () => {
+    const result = sanitizeDiagram(svgWithPath("M0,0 10,10 20,20"));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("accepts a path at exactly 4999 commands (boundary)", () => {
+    // 1 M command + 4998 L commands = 4999 total
+    const d = "M0 0 " + "L1 1 ".repeat(4998);
+    const result = sanitizeDiagram(svgWithPath(d));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("accepts a path at exactly 5000 commands (boundary)", () => {
+    // 1 M command + 4999 L commands = 5000 total
+    const d = "M0 0 " + "L1 1 ".repeat(4999);
+    const result = sanitizeDiagram(svgWithPath(d));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("rejects a path at 5001 commands (boundary)", () => {
+    // 1 M command + 5000 L commands = 5001 total
+    const d = "M0 0 " + "L1 1 ".repeat(5000);
+    const result = sanitizeDiagram(svgWithPath(d));
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("path commands");
+  });
+
+  it("correctly counts implicit L repetitions after M", () => {
+    // "M0,0 10,10 20,30 40,50" = M + 3 implicit L = 4 commands.
+    // Build a path that is exactly at the limit using implicit repetitions.
+    // 1 M + 4999 implicit L = 5000 commands → accept
+    // Each implicit L after M needs 2 numbers (x,y)
+    const implicitPairs = Array.from(
+      { length: 4999 },
+      (_, i) => `${i},${i}`,
+    ).join(" ");
+    const d = `M0,0 ${implicitPairs}`;
+    const result = sanitizeDiagram(svgWithPath(d));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("rejects implicit repetitions exceeding the limit", () => {
+    // 1 M + 5000 implicit L = 5001 commands → reject
+    const implicitPairs = Array.from(
+      { length: 5000 },
+      (_, i) => `${i},${i}`,
+    ).join(" ");
+    const d = `M0,0 ${implicitPairs}`;
+    const result = sanitizeDiagram(svgWithPath(d));
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("path commands");
+  });
+
+  it("counts Z (closepath) as one command with no coordinates", () => {
+    // "M0 0 L10 10 Z" = 3 commands
+    const result = sanitizeDiagram(svgWithPath("M0 0 L10 10 Z"));
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("counts cubic bezier C commands correctly (6 params each)", () => {
+    // "M0 0 C1 1 2 2 3 3" = M + C = 2 commands
+    const result = sanitizeDiagram(svgWithPath("M0 0 C1 1 2 2 3 3"));
+    expect(result.sanitized).not.toBeNull();
+  });
+});
+
+describe("sanitizeDiagram — nested reference cycles (R2b)", () => {
+  it("detects cycle through anonymous descendants of identified markers", () => {
+    // marker m1 contains an anonymous path referencing m2
+    // marker m2 contains an anonymous path referencing m1
+    // Cycle: m1 → m2 → m1 (through anonymous descendants)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L10,10" marker-end="url(#m2)"/>
+        </marker>
+        <marker id="m2" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L10,10" marker-end="url(#m1)"/>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("detects self-reference through anonymous descendant", () => {
+    // marker m1 contains an anonymous path referencing m1 itself
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L10,10" marker-end="url(#m1)"/>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("detects cycle through clipPath referencing itself via anonymous child", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <clipPath id="c1">
+          <rect width="50" height="50" clip-path="url(#c2)"/>
+        </clipPath>
+        <clipPath id="c2">
+          <rect width="50" height="50" clip-path="url(#c1)"/>
+        </clipPath>
+      </defs>
+      <rect width="100" height="100" clip-path="url(#c1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("Cyclic");
+  });
+
+  it("allows acyclic references through anonymous descendants", () => {
+    // marker m1 contains anonymous path with fill referencing gradient g1
+    // gradient g1 has no outgoing references — no cycle
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <linearGradient id="g1">
+          <stop offset="0" stop-color="#ff0000"/>
+          <stop offset="1" stop-color="#0000ff"/>
+        </linearGradient>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L10,10" fill="url(#g1)"/>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m1)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("allows diamond dependency (no cycle): a→b, a→c, b→d, c→d", () => {
+    // Two markers both reference the same gradient — diamond, not a cycle
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs>
+        <linearGradient id="g">
+          <stop offset="0" stop-color="#ff0000"/>
+        </linearGradient>
+        <marker id="m1" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L5,5" fill="url(#g)"/>
+        </marker>
+        <marker id="m2" markerWidth="10" markerHeight="10" refX="5" refY="5">
+          <path d="M0,0 L5,5" fill="url(#g)"/>
+        </marker>
+      </defs>
+      <line x1="0" y1="0" x2="50" y2="50" marker-start="url(#m1)" marker-end="url(#m2)"/>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).not.toBeNull();
+  });
+});
