@@ -1,6 +1,23 @@
 import { useEffect, useMemo, useState } from "react";
 import { sanitizeDiagram } from "./sanitizeDiagram";
 
+export function IncompleteDiagramPlaceholder() {
+  const label = document.documentElement.lang.toLowerCase().startsWith("en")
+    ? "Incomplete diagram — cannot be displayed."
+    : "Schéma incomplet — affichage impossible.";
+
+  return (
+    <div
+      className="answer-diagram answer-diagram-incomplete"
+      data-diagram-fallback="true"
+      role="img"
+      aria-label={label}
+    >
+      {label}
+    </div>
+  );
+}
+
 /**
  * AnswerDiagram (#76/#88, ADR 0009, remediation R1–R8): renders a sanitized
  * SVG diagram from a fenced ```svg code block in agent answers.
@@ -10,6 +27,8 @@ import { sanitizeDiagram } from "./sanitizeDiagram";
  *
  * Security architecture: the sanitized SVG is rendered via an <img> element
  * with a Blob URL (image/svg+xml), NOT via inline dangerouslySetInnerHTML.
+ * Incomplete XML and path data are rejected before sanitization and shown as
+ * localized accessible placeholders instead of raw source.
  * In the image context, browsers disable JavaScript execution and external
  * resource loading for SVG documents — a second layer of protection beyond
  * DOMPurify sanitization. Additional benefits: CSS isolation from the host
@@ -29,7 +48,13 @@ import { sanitizeDiagram } from "./sanitizeDiagram";
  * R5 — Copy safety: the fallback <pre> carries data-diagram-fallback so
  * extractDisplayedText can replace raw SVG markup with a placeholder.
  */
-export function AnswerDiagram({ source }: { source: string }) {
+export function AnswerDiagram({
+  source,
+  allowImage = true,
+}: {
+  source: string;
+  allowImage?: boolean;
+}) {
   // Pure computation — safe for useMemo (no side effects).
   const result = useMemo(() => sanitizeDiagram(source), [source]);
 
@@ -44,7 +69,7 @@ export function AnswerDiagram({ source }: { source: string }) {
   // committed effect). On unmount, cleanup revokes URL-B. No orphans, no
   // premature revocation of the displayed URL.
   useEffect(() => {
-    if (result.sanitized === null) {
+    if (result.sanitized === null || !allowImage) {
       setBlobUrl(null);
       return;
     }
@@ -58,10 +83,20 @@ export function AnswerDiagram({ source }: { source: string }) {
       URL.revokeObjectURL(url);
       setBlobUrl(null);
     };
-  }, [result.sanitized]);
+  }, [allowImage, result.sanitized]);
 
-  // Fallback: sanitization rejected, no URL yet, or browser decode failed.
-  if (result.sanitized === null || blobUrl === null || decodeFailed) {
+  if (result.incomplete) {
+    return <IncompleteDiagramPlaceholder />;
+  }
+
+  // Fallback: sanitization rejected, image limit reached, no URL yet, or
+  // browser decode failed.
+  if (
+    result.sanitized === null ||
+    !allowImage ||
+    blobUrl === null ||
+    decodeFailed
+  ) {
     return (
       <pre
         className="answer-code-block answer-diagram-fallback"

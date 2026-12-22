@@ -156,6 +156,20 @@ describe("extractDisplayedText", () => {
     expect(out).not.toContain("<svg");
   });
 
+  it("copies the accessible placeholder, never XML, for incomplete SVG", () => {
+    const el = renderAnswer(
+      '```svg\n<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L5"/></svg>\n```',
+    );
+    const accessiblePlaceholder = el
+      .querySelector(".answer-diagram-incomplete")
+      ?.getAttribute("aria-label");
+    const out = extractDisplayedText(el);
+    expect(accessiblePlaceholder).not.toBeNull();
+    expect(out).toContain(`[Diagram: ${accessiblePlaceholder}]`);
+    expect(out).not.toContain("<svg");
+    expect(out).not.toContain("M0 0");
+  });
+
   it("never copies raw SVG markup from over-limit diagrams (R5)", () => {
     const svg = (n: number) =>
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>D${n}</title><rect width="10" height="10"/></svg>`;

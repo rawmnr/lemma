@@ -10,7 +10,6 @@ import {
 } from "react";
 import type { DocumentAst } from "@lemma/contracts";
 import katex from "katex";
-import katexCss from "katex/dist/katex.min.css?inline";
 import {
   BOOX_VIEWPORT,
   measureLayout,
@@ -36,7 +35,7 @@ import {
 import { startInkSyncTransport } from "./inkSyncTransport";
 import { renderSelectionCrop, type CropResult } from "./selectionCrop";
 import { fencePageKey, sanitizePageKeyComponent } from "./attachmentPrep";
-import { AnswerDiagram } from "./AnswerDiagram";
+import { AnswerDiagram, IncompleteDiagramPlaceholder } from "./AnswerDiagram";
 import { MAX_DIAGRAMS_PER_ANSWER } from "./svgPolicy";
 
 /** Experimental remote annotation sync (P1.2-D1 v2), disabled by default. */
@@ -492,20 +491,17 @@ export function AnswerRenderer({ text }: { text: string }) {
                 <code>{block.content}</code>
               </pre>
             );
+          case "incomplete-diagram":
+            return <IncompleteDiagramPlaceholder key={index} />;
           case "svg-diagram": {
             diagramCount++;
-            if (diagramCount > MAX_DIAGRAMS_PER_ANSWER) {
-              return (
-                <pre
-                  key={index}
-                  className="answer-code-block answer-diagram-fallback"
-                  data-diagram-fallback="true"
-                >
-                  <code>{block.content}</code>
-                </pre>
-              );
-            }
-            return <AnswerDiagram key={index} source={block.content} />;
+            return (
+              <AnswerDiagram
+                key={index}
+                source={block.content}
+                allowImage={diagramCount <= MAX_DIAGRAMS_PER_ANSWER}
+              />
+            );
           }
           case "display-math":
             return (
@@ -532,6 +528,7 @@ type AnswerBlock =
   | { type: "unordered-list"; items: string[] }
   | { type: "code-block"; content: string; language: string }
   | { type: "svg-diagram"; content: string }
+  | { type: "incomplete-diagram" }
   | { type: "display-math"; content: string }
   | { type: "paragraph"; content: string };
 
@@ -577,6 +574,8 @@ function parseAnswerBlocksWithMath(text: string): AnswerBlock[] {
         inCodeBlock = true;
         codeBlockStart = charOffset;
         openFenceLength = fence.length;
+      } else if (fence.language === "svg") {
+        codeRanges.push({ start: charOffset, end: text.length });
       }
     } else if (
       inCodeBlock &&
@@ -712,12 +711,11 @@ function parseFenceDelimiter(
 
 /**
  * Splits plain text into block-level markdown constructs. Lines are processed
- * sequentially: fenced code blocks are extracted first (only if a closing
- * fence with matching length exists — R3), then headings, then list items
- * (consecutive list lines group into one list, preserving start number — R4),
- * and remaining non-empty lines become paragraphs. Blank lines separate
- * blocks. Unclosed fences are rendered as literal paragraph text, never
- * silently discarding content (R3).
+ * sequentially: fenced code blocks are extracted first, then headings, then
+ * list items (consecutive list lines group into one list, preserving start
+ * number — R4), and remaining non-empty lines become paragraphs. Blank lines
+ * separate blocks. Unclosed non-SVG fences remain literal paragraph text;
+ * unclosed SVG fences become protected incomplete-diagram blocks (R3).
  */
 function parseAnswerBlocks(text: string): AnswerBlock[] {
   const lines = text.split("\n");
@@ -765,10 +763,15 @@ function parseAnswerBlocks(text: string): AnswerBlock[] {
         i = closeIndex + 1;
         continue;
       }
-      // No matching closing fence: preserve the opening fence line as
-      // paragraph text (R3) so no source content is silently discarded.
-      blocks.push({ type: "paragraph", content: line });
-      i++;
+      // An unclosed SVG fence protects the rest of the answer as an
+      // incomplete diagram; ordinary unclosed fences remain literal text.
+      if (openFence.language === "svg") {
+        blocks.push({ type: "incomplete-diagram" });
+        i = lines.length;
+      } else {
+        blocks.push({ type: "paragraph", content: line });
+        i++;
+      }
       continue;
     }
 
@@ -1401,7 +1404,6 @@ function Reader({
 
   return (
     <>
-      <style>{katexCss}</style>
       <nav
         className="reader-controls"
         aria-label="Page navigation"

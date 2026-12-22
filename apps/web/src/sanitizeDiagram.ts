@@ -16,14 +16,15 @@ import {
  * Defense in depth, in order:
  * 1. DTD / XML entity rejection (before any parsing)
  * 2. Size limit check (before parsing)
- * 3. Pre-sanitization URL validation (internal refs only)
- * 4. Pre-sanitization geometric validation (path commands, viewBox)
- * 5. DOMPurify with explicit allowlist (no USE_PROFILES — it overrides
+ * 3. Raw XML and path-data completeness checks (before DOMPurify can repair)
+ * 4. Pre-sanitization URL validation (internal refs only)
+ * 5. Pre-sanitization geometric validation (path commands, viewBox)
+ * 6. DOMPurify with explicit allowlist (no USE_PROFILES — it overrides
  *    ALLOWED_TAGS per DOMPurify docs)
- * 6. Well-formed XML validation: single svg root, correct namespace (R3)
  * 7. Post-sanitization URL re-validation
- * 8. Structural validation on the parsed XML tree (R2):
- *    unique IDs, resolved + correctly-typed local references, no cycles
+ * 8. Well-formed XML and structural validation on the parsed XML tree:
+ *    single svg root, correct namespace, unique IDs, resolved + correctly-typed
+ *    local references, and no cycles
  * 9. Structural limits: element count, nesting depth
  */
 
@@ -32,6 +33,8 @@ export interface SvgSanitizeResult {
   sanitized: string | null;
   /** Reason the SVG was rejected, when sanitized is null. */
   reason: string | null;
+  /** Whether malformed XML or path data indicates a truncated diagram. */
+  incomplete: boolean;
   /** Extracted title text for alt attribute / copy, when available. */
   title: string | null;
   /** Extracted description text for alt attribute / copy, when available. */
@@ -52,6 +55,53 @@ function rejectDtd(source: string): string | null {
     return "XML entity declarations are not allowed in SVG diagrams";
   }
   return null;
+}
+
+function parseSourceSvg(source: string): {
+  doc: Document | null;
+  incomplete: boolean;
+} {
+  if (!/<\s*svg\b/i.test(source)) return { doc: null, incomplete: false };
+
+  const doc = new DOMParser().parseFromString(source, "image/svg+xml");
+  if (doc.querySelector("parsererror")) return { doc: null, incomplete: true };
+  return { doc, incomplete: false };
+}
+
+function hasIncompletePathData(doc: Document): boolean {
+  const commandParams: Record<string, number> = {
+    M: 2,
+    L: 2,
+    H: 1,
+    V: 1,
+    C: 6,
+    S: 4,
+    Q: 4,
+    T: 2,
+    A: 7,
+    Z: 0,
+  };
+  const commands = /([MmLlHhVvCcSsQqTtAaZz])([^MmLlHhVvCcSsQqTtAaZz]*)/g;
+  const numberPattern = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
+
+  for (const path of Array.from(doc.querySelectorAll("path"))) {
+    const data = path.getAttribute("d");
+    if (data === null) continue;
+
+    commands.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = commands.exec(data)) !== null) {
+      const count = commandParams[match[1]!.toUpperCase()]!;
+      const numbers = match[2]!.match(numberPattern) ?? [];
+      if (
+        (count === 0 && match[2]!.trim() !== "") ||
+        (count > 0 && (numbers.length === 0 || numbers.length % count !== 0))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -937,6 +987,7 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
     title: null,
     description: null,
     reason: null,
+    incomplete: false,
   };
 
   // 1. DTD / entity rejection (before parsing)
@@ -952,9 +1003,27 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
     };
   }
 
-  // 3. Pre-sanitization URL validation
+  // Check URLs before XML parsing so malformed hostile values still fail the
+  // URL policy instead of being classified only as incomplete markup.
   const preRefError = validateInternalRefsOnly(source);
   if (preRefError) return { ...empty, reason: preRefError };
+
+  // Reject malformed XML before DOMPurify can normalize it.
+  const sourceSvg = parseSourceSvg(source);
+  if (sourceSvg.incomplete) {
+    return {
+      ...empty,
+      incomplete: true,
+      reason: "SVG XML is incomplete or malformed",
+    };
+  }
+  if (sourceSvg.doc && hasIncompletePathData(sourceSvg.doc)) {
+    return {
+      ...empty,
+      incomplete: true,
+      reason: "SVG path data is incomplete",
+    };
+  }
 
   // 4. Pre-sanitization geometric validation on the SOURCE (R4).
   // Path commands and viewBox are checked before DOMPurify because
@@ -1026,5 +1095,11 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
   // Extract accessibility text from the parsed DOM
   const { title, description } = extractAccessibilityText(structural.doc);
 
-  return { sanitized: trimmed, reason: null, title, description };
+  return {
+    sanitized: trimmed,
+    reason: null,
+    title,
+    description,
+    incomplete: false,
+  };
 }
