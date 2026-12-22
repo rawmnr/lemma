@@ -285,10 +285,19 @@ docker run --detach --rm --name lemma-test-pg \
   timeout 60 sh -c 'until docker exec lemma-test-pg pg_isready -h 127.0.0.1 -U postgres -d postgres; do sleep 1; done' &&
   pnpm --filter @lemma/contracts build &&
   TEST_DATABASE_URL=postgres://postgres:test-only-password@127.0.0.1:5433/postgres \
-    pnpm --filter @lemma/server test -- integration.test.ts src/admin/catalog.test.ts --maxWorkers=1
+    pnpm --filter @lemma/server test -- \
+      src/memory/memory.integration.test.ts \
+      src/memory/personal-context.integration.test.ts \
+      src/ask/agent-conversation-read.integration.test.ts \
+      src/db/integration.test.ts \
+      src/documents/agent-document-read.integration.test.ts \
+      src/graph/graph-f2a.integration.test.ts \
+      src/graph/graph.scale.integration.test.ts \
+      src/ink/ink.integration.test.ts \
+      --maxWorkers=1
 ```
 
-Run `docker stop lemma-test-pg` when finished. To run just one file, replace `integration.test.ts src/admin/catalog.test.ts` with its path relative to `apps/server`.
+Run `docker stop lemma-test-pg` when finished. To run just one file, replace the listed paths with that file’s path relative to `apps/server`.
 
 `pnpm test:e2e` exercises the deployed browser workflow using the Compose test override and deterministic fake provider; see the [Platform CI workflow](.github/workflows/platform.yml) for the reproducible setup. CI also checks a clean-database restore. The [Android CI workflow](.github/workflows/android.yml) builds and tests both variants on relevant changes.
 
