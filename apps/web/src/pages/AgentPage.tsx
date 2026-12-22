@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { TurnActions } from "./agent/TurnActions";
 import type {
   OnboardingState,
   RunStatus,
@@ -839,6 +840,23 @@ export function AgentPage({
   );
 }
 
+/**
+ * A succeeded turn's answer plus its discreet action bar (#86). The answer
+ * ref lets the copy action read the rendered DOM (displayed text, not the
+ * Markdown/LaTeX source) without touching the live selection.
+ */
+function TurnAnswer({ text }: { text: string }) {
+  const answerRef = useRef<HTMLDivElement>(null);
+  return (
+    <div className="turn-answer-wrapper">
+      <div className="turn-answer" data-testid="turn-answer" ref={answerRef}>
+        <AnswerRenderer text={text} />
+      </div>
+      <TurnActions answerRef={answerRef} />
+    </div>
+  );
+}
+
 function TurnStatus({
   turn,
   canResend,
@@ -855,9 +873,7 @@ function TurnStatus({
   if (turn.status === "succeeded") {
     // Answers render only from the authoritative committed turn.
     return turn.answer ? (
-      <div className="turn-answer" data-testid="turn-answer">
-        <AnswerRenderer text={turn.answer} />
-      </div>
+      <TurnAnswer text={turn.answer} />
     ) : (
       <div
         className="turn-status"

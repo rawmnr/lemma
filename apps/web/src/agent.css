@@ -175,6 +175,86 @@
   line-height: 1.55;
 }
 
+/* #86: wrapper pairs the answer with its discreet action bar. */
+.turn-answer-wrapper {
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 92%;
+}
+
+.turn-answer-wrapper .turn-answer {
+  max-width: 100%;
+}
+
+/* #86: action bar is hidden on desktop until the turn is hovered or contains
+   keyboard focus, so it never interferes with selection, stylus, or scrolling.
+   visibility:hidden also removes it from the pointer-event path entirely. */
+.turn-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.15s ease,
+    visibility 0.15s ease;
+}
+
+.turn:hover .turn-actions,
+.turn:focus-within .turn-actions {
+  opacity: 1;
+  visibility: visible;
+}
+
+.turn-copy-button {
+  min-width: 48px;
+  min-height: 48px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.turn-copy-button:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+.turn-copy-feedback {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.turn-copy-feedback.is-error {
+  color: var(--danger);
+}
+
+/* #86: on touch devices and in the Android/BOOX shell there is no hover —
+   the bar stays permanently visible in compact form with 48px targets. */
+@media (pointer: coarse) {
+  .turn-actions {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+
+html[data-lemma-shell="android"] .turn-actions {
+  opacity: 1;
+  visibility: visible;
+}
+
+html[data-lemma-shell="android"] .turn-copy-button {
+  min-width: 48px;
+  min-height: 48px;
+}
+
 /* Status/actions sit with the matching learner message, grouped by a leading
    rule so the association is visible without color alone. */
 .turn-status {
