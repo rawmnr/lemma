@@ -1,6 +1,12 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, test, type BrowserContext, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Locator,
+  type Page,
+} from "@playwright/test";
 
 /**
  * R6: Production-browser E2E for unified safe answer rendering (#74).
@@ -200,7 +206,7 @@ function documentRoute(context: BrowserContext) {
             {
               id: BLOCK_ID,
               type: "paragraph",
-              text: "A passage about Bernoulli's principle.",
+              text: "A passage about Bernoulli's principle: $v^2$.",
             },
           ],
         },
@@ -216,8 +222,44 @@ async function capture(page: Page, name: string) {
   await page.screenshot({ path: join(dir, `${name}.png`) });
 }
 
+async function expectSingleVisualMath(scope: Page | Locator, kind: string) {
+  const formula = scope.locator(`.math-${kind} .katex`).first();
+  const katexStylesheets = await formula.evaluate(
+    () =>
+      Array.from(document.styleSheets).filter((sheet) =>
+        Array.from(sheet.cssRules).some(
+          (rule) =>
+            "selectorText" in rule &&
+            rule.selectorText.includes(".katex-mathml"),
+        ),
+      ).length,
+  );
+  expect(katexStylesheets).toBe(1);
+  await expect(formula.getByRole("math")).toHaveCount(1);
+  const html = formula.locator(".katex-html");
+  await expect(html).toBeVisible();
+  await expect(html).toHaveAttribute("aria-hidden", "true");
+  const mathml = await formula.locator(".katex-mathml").evaluate((element) => {
+    const style = getComputedStyle(element);
+    const { width, height } = element.getBoundingClientRect();
+    return {
+      clipped:
+        style.position === "absolute" &&
+        style.clipPath === "inset(50%)" &&
+        style.overflow === "hidden" &&
+        width <= 1 &&
+        height <= 1,
+      accessible:
+        style.display !== "none" &&
+        style.visibility === "visible" &&
+        !element.hasAttribute("aria-hidden"),
+    };
+  });
+  expect(mathml).toEqual({ clipped: true, accessible: true });
+}
+
 for (const [profile, viewport] of [
-  ["boox", { width: 992, height: 1225 }],
+  ["boox", { width: 676, height: 962 }],
   ["desktop", { width: 1440, height: 1000 }],
 ] as const) {
   test.describe(`Answer rendering E2E (${profile})`, () => {
@@ -235,6 +277,7 @@ for (const [profile, viewport] of [
         name: "Équations de Bernoulli",
       });
       await expect(heading).toBeVisible();
+      await capture(page, `agent-stem-before-${profile}`);
 
       // Verify bold is rendered as <strong>, not literal **
       await expect(
@@ -258,6 +301,8 @@ for (const [profile, viewport] of [
       await expect(page.locator("code.inline-code").first()).toBeVisible();
 
       await capture(page, `agent-stem-${profile}`);
+      await expectSingleVisualMath(page, "inline");
+      await expectSingleVisualMath(page, "display");
     });
 
     test("Agent page renders \\(...\\) inline math (#85)", async ({
@@ -367,7 +412,9 @@ for (const [profile, viewport] of [
     }) => {
       await meRoute(context);
       await conversationDetailRoute(context, WIDE_CODE_ANSWER);
-      await page.setViewportSize(viewport);
+      await page.setViewportSize(
+        profile === "boox" ? { width: 992, height: 1225 } : viewport,
+      );
       await page.goto(`/#/agent/${CONVERSATION_ID}`);
 
       // Verify code block is rendered
@@ -385,72 +432,82 @@ for (const [profile, viewport] of [
       await capture(page, `agent-wide-code-${profile}`);
     });
   });
+
+  test.describe(`RunPanel answer rendering (${profile})`, () => {
+    test("RunPanel renders markdown and math in run result", async ({
+      page,
+      context,
+    }) => {
+      await meRoute(context);
+      await runDetailRoute(context, STEM_ANSWER);
+      await page.setViewportSize(viewport);
+      await page.goto(`/#/runs/${RUN_ID}`);
+
+      // Verify heading is rendered
+      await expect(
+        page.getByRole("heading", { name: "Équations de Bernoulli" }),
+      ).toBeVisible();
+
+      // Verify display math
+      await expect(page.locator(".math-display .katex")).toBeVisible();
+
+      // Verify list
+      const listItems = page.locator(".answer-list li");
+      await expect(listItems).toHaveCount(3);
+
+      await capture(page, `run-panel-stem-${profile}`);
+      await expectSingleVisualMath(page, "inline");
+      await expectSingleVisualMath(page, "display");
+    });
+  });
+
+  test.describe(`Ask panel answer rendering (${profile})`, () => {
+    test("Ask panel renders markdown and math in answer", async ({
+      page,
+      context,
+    }) => {
+      await meRoute(context);
+      await documentRoute(context);
+      await askInteractionsRoute(context, STEM_ANSWER);
+      await askConversationsListRoute(context);
+      await page.setViewportSize(viewport);
+      await page.goto(`/#/documents/${DOCUMENT_ID}`);
+
+      // Wait for the document to load (reader pagination)
+      const reader = page.locator(".reader-page");
+      await expect(reader).toBeVisible();
+      await capture(page, `reader-math-${profile}`);
+      await expectSingleVisualMath(reader, "inline");
+
+      // Click on the paragraph block to open the Ask panel
+      const block = reader.locator(
+        `.reader-page-block[data-block-id="${BLOCK_ID}"]`,
+      );
+      await expect(block).toBeVisible();
+      await block.click();
+
+      // Wait for the Ask panel to open
+      const panel = page.getByTestId("ask-panel");
+      await expect(panel).toBeVisible();
+
+      // Wait for history to load
+      await expect(panel.getByTestId(/ask-history-/)).toBeVisible();
+
+      // Click on the history item to expand it and show the answer
+      const historyItem = panel
+        .locator("[data-testid^='ask-history-']")
+        .first();
+      await historyItem.click();
+
+      // Verify the answer is rendered with markdown and math
+      await expect(panel.locator(".math-display .katex")).toBeVisible();
+      await expect(
+        panel.getByRole("heading", { name: "Équations de Bernoulli" }),
+      ).toBeVisible();
+
+      await capture(page, `ask-panel-stem-${profile}`);
+      await expectSingleVisualMath(panel, "inline");
+      await expectSingleVisualMath(panel, "display");
+    });
+  });
 }
-
-test.describe("RunPanel answer rendering (#74 R6)", () => {
-  test("RunPanel renders markdown and math in run result", async ({
-    page,
-    context,
-  }) => {
-    await meRoute(context);
-    await runDetailRoute(context, STEM_ANSWER);
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.goto(`/#/runs/${RUN_ID}`);
-
-    // Verify heading is rendered
-    await expect(
-      page.getByRole("heading", { name: "Équations de Bernoulli" }),
-    ).toBeVisible();
-
-    // Verify display math
-    await expect(page.locator(".math-display .katex")).toBeVisible();
-
-    // Verify list
-    const listItems = page.locator(".answer-list li");
-    await expect(listItems).toHaveCount(3);
-  });
-});
-
-test.describe("Ask panel answer rendering (#74 R6)", () => {
-  test("Ask panel renders markdown and math in answer", async ({
-    page,
-    context,
-  }) => {
-    await meRoute(context);
-    await documentRoute(context);
-    await askInteractionsRoute(context, STEM_ANSWER);
-    await askConversationsListRoute(context);
-    await page.setViewportSize({ width: 992, height: 1225 });
-    await page.goto(`/#/documents/${DOCUMENT_ID}`);
-
-    // Wait for the document to load (reader pagination)
-    const reader = page.locator(".reader-page");
-    await expect(reader).toBeVisible();
-
-    // Click on the paragraph block to open the Ask panel
-    const block = reader.locator(
-      `.reader-page-block[data-block-id="${BLOCK_ID}"]`,
-    );
-    await expect(block).toBeVisible();
-    await block.click();
-
-    // Wait for the Ask panel to open
-    const panel = page.getByTestId("ask-panel");
-    await expect(panel).toBeVisible();
-
-    // Wait for history to load
-    await expect(panel.getByTestId(/ask-history-/)).toBeVisible();
-
-    // Click on the history item to expand it and show the answer
-    const historyItem = panel.locator("[data-testid^='ask-history-']").first();
-    await historyItem.click();
-
-    // Verify the answer is rendered with markdown and math
-    await expect(panel.locator(".math-display .katex")).toBeVisible();
-    await expect(
-      panel.getByRole("heading", { name: "Équations de Bernoulli" }),
-    ).toBeVisible();
-
-    await capture(page, "ask-panel-stem-boox");
-  });
-});

@@ -33,6 +33,7 @@ afterEach(() => {
     act(() => root.unmount());
     container.remove();
   }
+  document.documentElement.lang = "en";
 });
 
 const VALID_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450">
@@ -139,18 +140,63 @@ describe("AnswerDiagram — fallback for invalid SVG (R3, R5)", () => {
     expect(pre!.textContent).toBe(source);
   });
 
-  it("accepts malformed XML that DOMPurify normalizes to well-formed (R3)", () => {
-    // DOMPurify parses and re-serializes, producing well-formed output.
-    // The structural validation then verify the sanitized result.
-    const svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="10" height="10"><unclosed></svg>';
-    const container = renderDiagram(svg);
-    // DOMPurify normalizes this — the result may render or fall back
-    // depending on whether the normalized output passes structural checks.
-    // Either way, no crash and surrounding content is preserved.
-    const img = container.querySelector("img");
-    const pre = container.querySelector("pre.answer-diagram-fallback");
-    expect(img !== null || pre !== null).toBe(true);
+  it.each([
+    [
+      "missing svg close tag",
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/>',
+    ],
+    [
+      "unclosed path element",
+      '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L5"></svg>',
+    ],
+    [
+      "unclosed text element",
+      '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="2">unfinished</svg>',
+    ],
+    [
+      "truncated path command",
+      '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L5"/></svg>',
+    ],
+  ])(
+    "shows an accessible incomplete-diagram placeholder for %s",
+    (_name, svg) => {
+      const container = renderDiagram(svg);
+      const placeholder = container.querySelector(
+        ".answer-diagram-incomplete[role='img']",
+      );
+      expect(placeholder).not.toBeNull();
+      expect(placeholder!.getAttribute("aria-label")).toBe(
+        placeholder!.textContent,
+      );
+      expect(container.querySelector("img")).toBeNull();
+      expect(container.textContent).not.toContain("<svg");
+    },
+  );
+
+  it("uses English for the current app language", () => {
+    document.documentElement.lang = "en";
+    const container = renderDiagram(
+      '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L5"/></svg>',
+    );
+    const placeholder = container.querySelector(
+      ".answer-diagram-incomplete[role='img']",
+    );
+    expect(placeholder!.textContent).toBe(
+      "Incomplete diagram — cannot be displayed.",
+    );
+  });
+
+  it("localizes the incomplete placeholder to French when the app language is French", () => {
+    document.documentElement.lang = "fr";
+    const container = renderDiagram(
+      '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L5"/></svg>',
+    );
+    const placeholder = container.querySelector(
+      ".answer-diagram-incomplete[role='img']",
+    );
+    expect(placeholder!.textContent).toBe(
+      "Schéma incomplet — affichage impossible.",
+    );
   });
 
   it("falls back for wrong namespace (R3)", () => {

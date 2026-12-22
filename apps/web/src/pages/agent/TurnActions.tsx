@@ -69,7 +69,12 @@ export function extractDisplayedText(root: HTMLElement): string {
       if (parts.length > 0 && !parts[parts.length - 1]!.endsWith("\n")) {
         parts.push("\n");
       }
-      parts.push("[Diagram: could not be rendered]");
+      const placeholder = el.getAttribute("aria-label");
+      parts.push(
+        placeholder
+          ? `[Diagram: ${placeholder}]`
+          : "[Diagram: could not be rendered]",
+      );
       parts.push("\n");
       return;
     }

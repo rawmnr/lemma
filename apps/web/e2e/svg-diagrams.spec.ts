@@ -28,6 +28,7 @@ import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 const STAMP = "2026-12-10T10:00:00.000Z";
 const CONVERSATION_ID = "70000000-0000-4000-8000-000000000011";
 const RUN_ID = "70000000-0000-4000-8000-000000000012";
+const INCOMPLETE_DIAGRAM_LABEL = "Incomplete diagram — cannot be displayed.";
 
 // R7b: distinct strings for Markdown heading vs SVG title
 const HEADING_TEXT = "Le théorème de Bernoulli";
@@ -223,10 +224,68 @@ async function hoverTurn(page: Page) {
 }
 
 for (const [profile, viewport] of [
-  ["boox", { width: 992, height: 1225 }],
+  ["boox", { width: 676, height: 962 }],
   ["desktop", { width: 1440, height: 1000 }],
 ] as const) {
   test.describe(`SVG diagrams E2E (${profile})`, () => {
+    test("historical incomplete SVG is never drawn or copied", async ({
+      page,
+      context,
+    }) => {
+      const root =
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">';
+      const fenced = (source: string) => `\`\`\`svg\n${source}\n\`\`\``;
+      const answer = [
+        "## Prose avant\n\nLa vitesse est $v^2$.",
+        fenced(`${root}<rect width="10" height="10"/>`),
+        fenced(`${root}<path d="M0 0 L5`),
+        fenced(`${root}<path d="M0 0 L5"/></svg>`),
+        fenced(`${root}<text>Fragment à ne pas copier`),
+        "**Prose après**\n\n$$v = 2$$",
+        `\`\`\`svg\n${root}<text>Fragment final $$z=9$$`,
+      ].join("\n\n");
+
+      await meRoute(context);
+      await conversationDetailRoute(context, answer);
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      await page.setViewportSize(viewport);
+      await page.goto(`/#/agent/${CONVERSATION_ID}`);
+      await expect(
+        page.getByRole("heading", { name: "Prose avant" }),
+      ).toBeVisible();
+
+      const turn = page.locator(".turn-answer");
+      const placeholders = turn.getByText(INCOMPLETE_DIAGRAM_LABEL, {
+        exact: true,
+      });
+      await capture(page, `svg-incomplete-${profile}`);
+      await expect.soft(placeholders).toHaveCount(5);
+      await page.reload();
+
+      await expect(turn.getByText("Prose après")).toBeVisible();
+      await expect(turn.locator(".math-inline .katex")).toHaveCount(1);
+      await expect.soft(turn.locator(".math-display .katex")).toHaveCount(1);
+      await expect
+        .soft(turn.locator("img.answer-diagram-image, svg"))
+        .toHaveCount(0);
+      await expect.soft(turn).not.toContainText(/<svg|<path|<text|Fragment/);
+      await expect.soft(placeholders).toHaveCount(5);
+      await capture(page, `svg-incomplete-after-${profile}`);
+
+      await hoverTurn(page);
+      const copy = page.getByTestId("turn-copy");
+      await copy.click();
+      await expect(copy).toHaveText("Copied");
+      const clipboard = await page.evaluate(() =>
+        navigator.clipboard.readText(),
+      );
+      expect(clipboard).toContain("Prose après");
+      expect.soft(clipboard).not.toMatch(/<svg|<path|<text|Fragment/);
+      expect
+        .soft(clipboard.match(/Incomplete diagram — cannot be displayed\./g))
+        .toHaveLength(5);
+    });
+
     test("Venturi diagram renders with successful image decode", async ({
       page,
       context,

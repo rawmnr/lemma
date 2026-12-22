@@ -927,6 +927,34 @@ describe("AnswerRenderer — SVG diagram fences (#76/#88, ADR 0009)", () => {
     expect(container.querySelector("strong")).toBeNull();
   });
 
+  it("protects everything after a missing SVG fence as an incomplete diagram", () => {
+    const container = renderAnswerWithEffects(
+      'Before $x$.\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg">\n<text>$y$ and **source**</text>\n\n$$z$$\n# not a heading',
+    );
+    const placeholder = container.querySelector(".answer-diagram-incomplete");
+    expect(placeholder).not.toBeNull();
+    expect(container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(container.querySelector("strong")).toBeNull();
+    expect(container.querySelector(".answer-heading")).toBeNull();
+    expect(textOf(container)).toContain("Before");
+    expect(textOf(container)).not.toContain("<svg");
+    expect(textOf(container)).not.toContain("source");
+  });
+
+  it("keeps prose and KaTeX around malformed closed SVG XML", () => {
+    const container = renderAnswerWithEffects(
+      'Before $x$.\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg"><text>$z$ and **source**</text>\n```\n\nAfter $y$.',
+    );
+    expect(
+      container.querySelector(".answer-diagram-incomplete"),
+    ).not.toBeNull();
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+    expect(textOf(container)).toContain("Before");
+    expect(textOf(container)).toContain("After");
+    expect(textOf(container)).not.toContain("<svg");
+    expect(textOf(container)).not.toContain("source");
+  });
+
   it("renders SVG with title as figcaption", () => {
     const container = renderAnswerWithEffects(
       `\`\`\`svg\n${VALID_SVG}\n\`\`\``,

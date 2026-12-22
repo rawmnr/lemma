@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import katexCss from "katex/dist/katex.min.css?inline";
 import "./style.css";
 import { App } from "./App";
 import { AuthProvider } from "./auth";
@@ -27,8 +28,11 @@ if (
 
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <AuthProvider>
-      <App />
-    </AuthProvider>
+    <>
+      <style>{katexCss}</style>
+      <AuthProvider>
+        <App />
+      </AuthProvider>
+    </>
   </React.StrictMode>,
 );

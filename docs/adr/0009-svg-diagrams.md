@@ -99,8 +99,13 @@ rejected outright. Exceeding any limit produces the fallback.
 reader renderers per CODING_STANDARDS.md. Creates a Blob URL from the
 sanitized SVG string, renders an `<img>` with `alt` text extracted from the
 SVG's `<title>`/`<desc>` elements, and revokes the Blob URL on unmount.
-Falls back to a readable `<pre>` block when the SVG is malformed, exceeds
-limits, or sanitization removes the root `<svg>` element.
+A complete SVG falls back to a readable `<pre>` block when it exceeds limits,
+is rejected by sanitization, or loses the root `<svg>` element. Incomplete
+output is never repaired, partially drawn, or shown as XML: an unclosed `svg`
+fence, malformed XML, or path data ending mid-command instead renders an
+accessible, localized diagram-incomplete placeholder. XML is checked before
+DOMPurify so its parser cannot normalize an unclosed element into a drawable
+diagram.
 
 **File structure.**
 
@@ -113,9 +118,11 @@ limits, or sanitization removes the root `<svg>` element.
 
 **AnswerRenderer integration.** The block parser captures the fence language
 tag. A fence tagged `svg` produces an `svg-diagram` block rendered by
-`AnswerDiagram`. All other fence languages render as before (monospace
-`<pre>`). The scientific reader's `BlockView` is unchanged. Maximum 3 SVG
-diagrams per answer; additional ones fall back to `<pre>`.
+`AnswerDiagram`; an unclosed SVG fence becomes an incomplete-diagram placeholder
+and its remaining source is not parsed as Markdown or math. All other fence
+languages render as before (monospace `<pre>`), including the existing
+unclosed-code-fence contract. The scientific reader's `BlockView` is unchanged.
+Maximum 3 SVG diagrams per answer; additional ones fall back to `<pre>`.
 
 **Output contract.** The invariant agent instructions and all learner-facing
 SKILL.md files are updated to:
@@ -132,7 +139,8 @@ SKILL.md files are updated to:
 
 **Copy behavior (#86).** The `extractDisplayedText` function treats the
 diagram container as a block boundary; the SVG's `<title>`/`<desc>` text
-is included in the copied text, but no SVG markup is copied.
+is included in the copied text, but no SVG markup is copied. Incomplete
+diagrams copy only their accessible placeholder, never their XML source.
 
 ## Consequences
 
@@ -153,7 +161,8 @@ is included in the copied text, but no SVG markup is copied.
 - Rendering tests: a representative SVG (shapes, paths, arrows/markers,
   dashed lines, text, colors, gradients, clipPath) renders responsively
   via `<img>`+Blob without horizontal overflow; Blob URLs are revoked on
-  unmount; malformed SVG produces a readable fallback.
+  unmount; incomplete SVG produces an accessible placeholder without source
+  markup, and ordinary unclosed code fences remain unchanged.
 - Contract tests: the updated invariant instructions and skills allow `svg`
   fences and maintain all existing prohibitions.
 - Full unit/integration suites, lint, typecheck, formatting and EOL checks
