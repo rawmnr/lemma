@@ -214,6 +214,19 @@ describe("learner-facing output contract (#75)", () => {
     expect(reflection).not.toContain("Socratic questioning");
   });
 
+  it("documents the accepted \\(...\\) inline math syntax (#85)", async () => {
+    const skills = await readSkills(textSkillUrls);
+    for (const text of skills) {
+      // SKILL.md files are read verbatim: single-backslash delimiters.
+      expect(text).toContain("inline math (`$...$` or `\\(...\\)`)");
+    }
+    // The invariant template literal escapes each backslash in its string
+    // value, like the display-math delimiter in the same sentence.
+    expect(INVARIANT_AGENT_INSTRUCTIONS).toContain(
+      "inline math ($...$ or \\\\(...\\\\))",
+    );
+  });
+
   it("pins reasoning separation for schema-defined JSON tasks", async () => {
     const [skill] = await readSkills([TASK_SKILL_URL.document_generation]);
     for (const phrase of [...commonPhrases, "schema-defined JSON object"]) {

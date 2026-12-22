@@ -231,6 +231,14 @@ type AnswerToken =
   | { kind: "text"; content: string };
 
 /**
+ * Inline math `\(...\)` (#85): single line, an escaped `\\(` never opens,
+ * content is non-empty with no leading or trailing space. The closing
+ * delimiter is the backslash-paren pair `\)`, so a bare `)` inside the
+ * content stays literal. Single capture group: the math content.
+ */
+const ANSWER_PAREN_MATH_RE = /^\\\((?!\s)([^\n]+?)(?<!\s)\\\)/;
+
+/**
  * Finds the closing delimiter for emphasis, skipping over protected code and
  * math spans (R2). A delimiter inside a code span or math span is ignored.
  */
@@ -254,6 +262,14 @@ function findEmphasisClose(
       const mathMatch = /^\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/.exec(
         text.slice(i),
       );
+      if (mathMatch) {
+        i += mathMatch[0].length;
+        continue;
+      }
+    }
+    // Skip inline math spans \(...\)
+    if (text.startsWith("\\(", i) && text[i - 1] !== "\\") {
+      const mathMatch = ANSWER_PAREN_MATH_RE.exec(text.slice(i));
       if (mathMatch) {
         i += mathMatch[0].length;
         continue;
@@ -297,6 +313,19 @@ function tokenizeAnswerInline(text: string): AnswerToken[] {
       const match = /^\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\$)(?!\d)/.exec(
         text.slice(i),
       );
+      if (match) {
+        flushText(i);
+        tokens.push({ kind: "math", content: match[1]! });
+        i += match[0].length;
+        textStart = i;
+        continue;
+      }
+    }
+
+    // Inline math: \(...\) (escaped \\( never opens; single line, no
+    // leading/trailing space, non-empty content)
+    if (text.startsWith("\\(", i) && text[i - 1] !== "\\") {
+      const match = ANSWER_PAREN_MATH_RE.exec(text.slice(i));
       if (match) {
         flushText(i);
         tokens.push({ kind: "math", content: match[1]! });
@@ -402,8 +431,9 @@ function AnswerInline({ text }: { text: string }) {
 /**
  * AnswerRenderer (#74): block-level markdown renderer for agent answers.
  * Parses headings (`#`–`######`), ordered/unordered lists, fenced code blocks
- * (``` … ```), display math (`$$…$$`, `\[…\]`), and paragraphs from raw model
- * output. Display math is extracted as atomic blocks BEFORE markdown block
+ * (``` … ```), display math (`$$…$$`, `\[…\]`) and inline math (`$…$`,
+ * `\(…\)` #85), and paragraphs from raw model output. Display math is
+ * extracted as atomic blocks BEFORE markdown block
  * parsing (R1) so multi-line equations are never split by block boundaries,
  * and display math extraction never inspects code content (R1 fix).
  * Inline content uses AnswerInline with correct token precedence and
