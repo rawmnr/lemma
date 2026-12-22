@@ -370,3 +370,52 @@ never executed.
 Screenshots in `scratchpad/svg-captures/` (not committed): svg-venturi-{boox,
 desktop}.png, svg-fallback-_, svg-malicious-_, svg-max-diagrams-_,
 svg-reload-_, svg-lazy-load-*.
+
+---
+
+## Remediation Ledger (R2c/R2d, PR #92 final re-review)
+
+### R2c — findEnclosingDefId stops at nearest arbitrary identified descendant (High)
+
+**Finding:** `findEnclosingDefId` (added in R2b) walked up the ancestor
+chain and stopped at the FIRST ancestor with any `id`. A reference inside
+`<marker id="m1"><g id="dec"><path marker-end="url(#m2)"/></g></marker>`
+was attributed to `"dec"` instead of `"m1"`, losing the dependency edge
+for cycle detection at the definition level.
+
+**Fix:** `findEnclosingDefId` now prefers DEFINITION elements (`marker`,
+`linearGradient`, `radialGradient`, `clipPath`) over arbitrary identified
+groups. It walks the full ancestor chain, returning the nearest definition
+ancestor's id; falls back to the nearest non-definition id only when no
+definition ancestor exists.
+
+**Evidence:** `sanitizeDiagram.test.ts` — "enclosing definition through
+identified intermediates (R2c)" (6 tests: cycle through identified
+intermediate group, self-cycle through intermediate, multi-level
+intermediates, acyclic through intermediates, fallback to nearest id,
+clipPath cycle through identified group).
+
+### R2d — Complete presentation attribute value validation (Medium)
+
+**Finding:** The ADR documents which attributes are allowed, but attribute
+VALUES were not validated against the SVG specification. Enumerated
+attributes (e.g. `stroke-linecap="invalid"`) and malformed color values
+passed through sanitization unchecked.
+
+**Fix:** Added `validatePresentationAttributeValues()` — pre-sanitization
+validation of presentation attribute values:
+
+- Enumerated attributes validated against spec-defined keywords:
+  `stroke-linecap`, `stroke-linejoin`, `text-anchor`, `dominant-baseline`,
+  `spreadMethod`, `gradientUnits`, `font-weight`
+- `orient`: `auto`, `auto-start-reverse`, or finite angle
+- `preserveAspectRatio`: valid align keyword + optional `meet`/`slice`
+- `stroke-dasharray`: `none` or non-negative finite numbers
+- Color attributes (`fill`, `stroke`, `stop-color`): named colors, hex,
+  `rgb()`/`rgba()`/`hsl()`/`hsla()`, `none`, `currentColor`, or internal
+  `url(#...)` (external URLs already rejected by `validateInternalRefsOnly`)
+- `font-family`: rejects `url()`, `expression()`, `javascript:`, `data:`
+
+**Evidence:** `sanitizeDiagram.test.ts` — "presentation attribute value
+validation (R2d)" (27 tests covering valid/invalid values for each
+attribute category).

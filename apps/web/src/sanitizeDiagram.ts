@@ -290,6 +290,345 @@ function validateNumericAttributes(svg: string): string | null {
 }
 
 /**
+ * Validates presentation attribute values against the SVG specification
+ * (R2d — complete presentation attribute value validation).
+ *
+ * The ADR documents which attributes are allowed; this function ensures
+ * their VALUES conform to the documented policy. Enumerated attributes
+ * must use spec-defined keywords; color attributes must be valid colors,
+ * `none`, or internal `url(#...)` references; list attributes must have
+ * well-formed values.
+ *
+ * Defense in depth: DOMPurify strips unknown attributes, but a allowed
+ * attribute with a malformed value could still confuse downstream
+ * parsers or enable injection through unexpected value formats.
+ */
+function validatePresentationAttributeValues(svg: string): string | null {
+  // Enumerated attributes: value must be one of the spec-defined keywords.
+  const enumAttrs: Record<string, Set<string>> = {
+    "stroke-linecap": new Set(["butt", "round", "square", "inherit"]),
+    "stroke-linejoin": new Set(["miter", "round", "bevel", "inherit"]),
+    "text-anchor": new Set(["start", "middle", "end", "inherit"]),
+    "dominant-baseline": new Set([
+      "auto",
+      "use-script",
+      "no-change",
+      "reset-size",
+      "ideographic",
+      "alphabetic",
+      "hanging",
+      "mathematical",
+      "central",
+      "middle",
+      "text-after-edge",
+      "text-before-edge",
+      "inherit",
+    ]),
+    spreadMethod: new Set(["pad", "reflect", "repeat"]),
+    gradientUnits: new Set(["userSpaceOnUse", "objectBoundingBox"]),
+    "font-weight": new Set([
+      "normal",
+      "bold",
+      "bolder",
+      "lighter",
+      "100",
+      "200",
+      "300",
+      "400",
+      "500",
+      "600",
+      "700",
+      "800",
+      "900",
+      "inherit",
+    ]),
+  };
+
+  for (const [attr, allowed] of Object.entries(enumAttrs)) {
+    const re = new RegExp(
+      `\\s${attr.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}\\s*=\\s*["']([^"']*)["']`,
+      "gi",
+    );
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(svg)) !== null) {
+      const value = match[1]!.trim();
+      if (!allowed.has(value)) {
+        return `Invalid value for ${attr}: ${value.slice(0, 40)} (expected one of: ${[...allowed].join(", ")})`;
+      }
+    }
+  }
+
+  // orient: "auto", "auto-start-reverse", or a finite angle in degrees.
+  const orientRe = /\sorient\s*=\s*["']([^"']*)["']/gi;
+  let orientMatch: RegExpExecArray | null;
+  while ((orientMatch = orientRe.exec(svg)) !== null) {
+    const value = orientMatch[1]!.trim().toLowerCase();
+    if (value === "auto" || value === "auto-start-reverse") continue;
+    const angle = Number(value);
+    if (!Number.isFinite(angle)) {
+      return `Invalid value for orient: ${orientMatch[1]!.trim().slice(0, 40)} (expected "auto", "auto-start-reverse", or a number)`;
+    }
+  }
+
+  // preserveAspectRatio: "none" or "<align> [<meetOrSlice>]".
+  const parRe = /\spreserveAspectRatio\s*=\s*["']([^"']*)["']/gi;
+  let parMatch: RegExpExecArray | null;
+  while ((parMatch = parRe.exec(svg)) !== null) {
+    const value = parMatch[1]!.trim();
+    if (value === "none") continue;
+    const parts = value.split(/\s+/);
+    const align = parts[0]!;
+    const validAligns = new Set([
+      "xMinYMin",
+      "xMidYMin",
+      "xMaxYMin",
+      "xMinYMid",
+      "xMidYMid",
+      "xMaxYMid",
+      "xMinYMax",
+      "xMidYMax",
+      "xMaxYMax",
+    ]);
+    if (!validAligns.has(align)) {
+      return `Invalid preserveAspectRatio align: ${align.slice(0, 40)}`;
+    }
+    if (parts.length > 1) {
+      const meetOrSlice = parts[1]!;
+      if (meetOrSlice !== "meet" && meetOrSlice !== "slice") {
+        return `Invalid preserveAspectRatio meetOrSlice: ${meetOrSlice.slice(0, 40)} (expected "meet" or "slice")`;
+      }
+    }
+    if (parts.length > 2) {
+      return `Invalid preserveAspectRatio: too many parts in ${value.slice(0, 40)}`;
+    }
+  }
+
+  // stroke-dasharray: "none" or a list of finite non-negative numbers.
+  const dashRe = /\sstroke-dasharray\s*=\s*["']([^"']*)["']/gi;
+  let dashMatch: RegExpExecArray | null;
+  while ((dashMatch = dashRe.exec(svg)) !== null) {
+    const value = dashMatch[1]!.trim();
+    if (value.toLowerCase() === "none" || value.toLowerCase() === "inherit") {
+      continue;
+    }
+    const parts = value.split(/[\s,]+/).filter((p) => p !== "");
+    for (const part of parts) {
+      const num = Number(part);
+      if (!Number.isFinite(num) || num < 0) {
+        return `Invalid stroke-dasharray value: ${part.slice(0, 40)} (expected non-negative numbers or "none")`;
+      }
+    }
+  }
+
+  // Color attributes: fill, stroke, stop-color.
+  // Valid: named colors, hex (#rgb/#rrggbb/#rrggbbaa), rgb()/rgba(),
+  // hsl()/hsla(), "none", "context-fill", "context-stroke", "inherit",
+  // or internal url(#...) references (already validated by
+  // validateInternalRefsOnly).
+  const colorAttrs = ["fill", "stroke", "stop-color"];
+  const namedColors = new Set([
+    "none",
+    "inherit",
+    "context-fill",
+    "context-stroke",
+    "black",
+    "silver",
+    "gray",
+    "white",
+    "maroon",
+    "red",
+    "purple",
+    "fuchsia",
+    "green",
+    "lime",
+    "olive",
+    "yellow",
+    "navy",
+    "blue",
+    "teal",
+    "aqua",
+    "orange",
+    "aliceblue",
+    "antiquewhite",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "blanchedalmond",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "limegreen",
+    "linen",
+    "magenta",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "oldlace",
+    "olivedrab",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "whitesmoke",
+    "yellowgreen",
+    "rebeccapurple",
+    "transparent",
+    "currentcolor",
+  ]);
+
+  for (const attr of colorAttrs) {
+    const re = new RegExp(
+      `\\s${attr.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}\\s*=\\s*["']([^"']*)["']`,
+      "gi",
+    );
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(svg)) !== null) {
+      const rawValue = match[1]!.trim();
+      const value = rawValue.toLowerCase();
+
+      // Internal url(#...) reference — already validated elsewhere.
+      if (/^url\(\s*["']?#/.test(value)) continue;
+
+      // Named color or keyword.
+      if (namedColors.has(value)) continue;
+
+      // Hex color: #rgb, #rgba, #rrggbb, #rrggbbaa.
+      if (/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(rawValue)) {
+        continue;
+      }
+
+      // Functional notation: rgb(), rgba(), hsl(), hsla().
+      if (/^(rgb|rgba|hsl|hsla)\([\d\s.,%+/-]+\)$/i.test(rawValue)) {
+        continue;
+      }
+
+      return `Invalid color value for ${attr}: ${rawValue.slice(0, 40)}`;
+    }
+  }
+
+  // font-family: must not contain url(), expression(), or other
+  // functional notations that could enable injection. Only font names
+  // and generic families are allowed.
+  const fontFamilyRe = /\sfont-family\s*=\s*["']([^"']*)["']/gi;
+  let ffMatch: RegExpExecArray | null;
+  while ((ffMatch = fontFamilyRe.exec(svg)) !== null) {
+    const value = ffMatch[1]!.trim();
+    if (/url\(|expression\(|javascript:|data:/i.test(value)) {
+      return `Invalid font-family value: ${value.slice(0, 40)}`;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Parses the sanitized SVG string as XML and validates structural integrity
  * (R2, R3): well-formed document, single svg root, correct namespace,
  * unique IDs, resolved and correctly-typed local references, no cycles.
@@ -633,6 +972,9 @@ export function sanitizeDiagram(source: string): SvgSanitizeResult {
 
   const preNumericError = validateNumericAttributes(source);
   if (preNumericError) return { ...empty, reason: preNumericError };
+
+  const prePresentationError = validatePresentationAttributeValues(source);
+  if (prePresentationError) return { ...empty, reason: prePresentationError };
 
   // 5. DOMPurify with explicit allowlist (no USE_PROFILES — it would
   //    override ALLOWED_TAGS per DOMPurify documentation).

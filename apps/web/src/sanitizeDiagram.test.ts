@@ -762,3 +762,243 @@ describe("sanitizeDiagram — enclosing definition through identified intermedia
     expect(result.reason).toContain("Cyclic");
   });
 });
+
+describe("sanitizeDiagram — presentation attribute value validation (R2d)", () => {
+  // --- Enumerated attributes: valid values pass ---
+
+  it("accepts valid stroke-linecap values", () => {
+    for (const val of ["butt", "round", "square"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><line x1="0" y1="0" x2="100" y2="100" stroke="black" stroke-linecap="${val}"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid stroke-linejoin values", () => {
+    for (const val of ["miter", "round", "bevel"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><polyline points="0,0 50,50 100,0" fill="none" stroke="black" stroke-linejoin="${val}"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid text-anchor values", () => {
+    for (const val of ["start", "middle", "end"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" text-anchor="${val}">Hi</text></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid dominant-baseline values", () => {
+    for (const val of [
+      "auto",
+      "alphabetic",
+      "hanging",
+      "mathematical",
+      "central",
+      "middle",
+    ]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" dominant-baseline="${val}">Hi</text></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid spreadMethod values", () => {
+    for (const val of ["pad", "reflect", "repeat"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g" spreadMethod="${val}"><stop offset="0" stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid gradientUnits values", () => {
+    for (const val of ["userSpaceOnUse", "objectBoundingBox"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g" gradientUnits="${val}"><stop offset="0" stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("accepts valid font-weight values", () => {
+    for (const val of [
+      "normal",
+      "bold",
+      "bolder",
+      "lighter",
+      "100",
+      "400",
+      "700",
+      "900",
+    ]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-weight="${val}">Hi</text></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  // --- Enumerated attributes: invalid values rejected ---
+
+  it("rejects invalid stroke-linecap value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><line x1="0" y1="0" x2="100" y2="100" stroke="black" stroke-linecap="invalid"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("stroke-linecap");
+  });
+
+  it("rejects invalid text-anchor value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" text-anchor="hacked">Hi</text></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("text-anchor");
+  });
+
+  it("rejects invalid font-weight value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-weight="super-bold">Hi</text></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("font-weight");
+  });
+
+  it("rejects invalid spreadMethod value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g" spreadMethod="evil"><stop offset="0" stop-color="red"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("spreadMethod");
+  });
+
+  // --- orient attribute ---
+
+  it("accepts valid orient values", () => {
+    for (const val of ["auto", "auto-start-reverse", "45", "-90", "180"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><marker id="m" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="${val}"><path d="M0,0 L10,10"/></marker></defs><line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m)"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("rejects invalid orient value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><marker id="m" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="sideways"><path d="M0,0 L10,10"/></marker></defs><line x1="0" y1="0" x2="50" y2="50" marker-end="url(#m)"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("orient");
+  });
+
+  // --- preserveAspectRatio ---
+
+  it("accepts valid preserveAspectRatio values", () => {
+    for (const val of ["none", "xMidYMid", "xMinYMin meet", "xMaxYMax slice"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="${val}"><rect width="100" height="100"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("rejects invalid preserveAspectRatio align", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xFooYBar"><rect width="100" height="100"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("preserveAspectRatio");
+  });
+
+  it("rejects invalid preserveAspectRatio meetOrSlice", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid explode"><rect width="100" height="100"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("preserveAspectRatio");
+  });
+
+  // --- stroke-dasharray ---
+
+  it("accepts valid stroke-dasharray values", () => {
+    for (const val of ["none", "5,5", "10 5 2 5", "1,2,3"]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><line x1="0" y1="0" x2="100" y2="100" stroke="black" stroke-dasharray="${val}"/></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("rejects stroke-dasharray with negative value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><line x1="0" y1="0" x2="100" y2="100" stroke="black" stroke-dasharray="-5,5"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("stroke-dasharray");
+  });
+
+  it("rejects stroke-dasharray with non-numeric value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><line x1="0" y1="0" x2="100" y2="100" stroke="black" stroke-dasharray="abc"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("stroke-dasharray");
+  });
+
+  // --- Color attributes ---
+
+  it("accepts valid color values for fill/stroke/stop-color", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="rgb(0,0,255)"/></linearGradient></defs>
+      <rect width="50" height="50" fill="red"/>
+      <rect x="50" width="50" height="50" fill="#00ff00" stroke="rgba(0,0,0,0.5)"/>
+      <circle cx="50" cy="50" r="20" fill="url(#g)" stroke="none"/>
+      <text x="10" y="90" fill="hsl(120, 50%, 50%)" stroke="currentColor">Hi</text>
+    </svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).not.toBeNull();
+  });
+
+  it("rejects invalid fill color value", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="not-a-color"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("fill");
+  });
+
+  it("rejects fill with external url reference", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="url(http://evil.com/x)"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+  });
+
+  it("rejects fill with javascript: url", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="url(javascript:alert(1))"/></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+  });
+
+  // --- font-family ---
+
+  it("accepts valid font-family values", () => {
+    for (const val of [
+      "Arial",
+      "Helvetica, sans-serif",
+      "'Times New Roman', serif",
+      "monospace",
+    ]) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-family="${val}">Hi</text></svg>`;
+      const result = sanitizeDiagram(svg);
+      expect(result.sanitized).not.toBeNull();
+    }
+  });
+
+  it("rejects font-family with url() — caught by URL validation", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-family="url(http://evil.com/font)">Hi</text></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("External url()");
+  });
+
+  it("rejects font-family with javascript: — caught by URL validation", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-family="javascript:alert(1)">Hi</text></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("javascript:");
+  });
+
+  it("rejects font-family with expression()", () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text x="50" y="50" font-family="expression(alert(1))">Hi</text></svg>`;
+    const result = sanitizeDiagram(svg);
+    expect(result.sanitized).toBeNull();
+    expect(result.reason).toContain("font-family");
+  });
+});
