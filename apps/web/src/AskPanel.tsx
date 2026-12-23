@@ -10,6 +10,7 @@ import type {
   TutorConversation,
   TutorConversationDetail,
 } from "@lemma/contracts";
+import { codePointLength } from "@lemma/contracts";
 
 import {
   ApiError,
@@ -45,6 +46,7 @@ type Block = DocumentAst["blocks"][number];
 
 const POLL_INTERVAL_MS = 1500;
 const MAX_CONSECUTIVE_POLL_ERRORS = 3;
+const MAX_ASK_QUESTION_LENGTH = 4_000;
 const PREVIEW_MAX = 280;
 
 const ACTIVE_STATUSES: readonly RunStatus[] = [
@@ -55,6 +57,23 @@ const ACTIVE_STATUSES: readonly RunStatus[] = [
 
 /** UI states of the push-to-talk control (idle/starting/recording/transcribing). */
 type VoiceUiState = "idle" | "starting" | "recording" | "transcribing";
+
+function limitQuestionText(value: string, maximum: number): string {
+  if (codePointLength(value) <= maximum) return value;
+  return [...value].slice(0, maximum).join("");
+}
+
+function availableAnswerLength(other: string): number {
+  const otherLength = codePointLength(other.trim());
+  return Math.max(
+    0,
+    MAX_ASK_QUESTION_LENGTH - otherLength - (otherLength > 0 ? 2 : 0),
+  );
+}
+
+function composeExerciseQuestion(instructions: string, answer: string): string {
+  return [instructions.trim(), answer.trim()].filter(Boolean).join("\n\n");
+}
 
 /** Short plain-text excerpt of a semantic block for the context preview. */
 export function blockExcerpt(block: Block): string {
@@ -100,8 +119,8 @@ export function AskPanel({
   offline,
   inkSnapshot,
   renderCrop,
-  initialQuestion = "",
-  onExerciseAction,
+  initialExerciseAction,
+  onQuestionAdmitted,
   onClose,
 }: {
   documentId: string;
@@ -112,8 +131,8 @@ export function AskPanel({
   inkSnapshot?: SelectionSnapshotMsg | null;
   /** P1.2-D2: renders the deterministic visual crop for a snapshot. */
   renderCrop?: (snapshot: SelectionSnapshotMsg) => Promise<CropResult | null>;
-  initialQuestion?: string;
-  onExerciseAction?: (action: "hint" | "evaluate") => void;
+  initialExerciseAction?: "hint" | "evaluate";
+  onQuestionAdmitted?: (blockId: string) => void;
   onClose: () => void;
 }) {
   // The panel is keyed by the full anchor (document/revision/block) in the
@@ -121,7 +140,17 @@ export function AskPanel({
   const answerEndRef = useRef<HTMLDivElement | null>(null);
   const previousTurnCountRef = useRef(0);
   const anchorKey = `${documentId}/${revisionId}/${block.id}`;
-  const [question, setQuestion] = useState(initialQuestion);
+  const [question, setQuestion] = useState("");
+  const [exerciseAction, setExerciseAction] = useState<"hint" | "evaluate">(
+    initialExerciseAction ?? "hint",
+  );
+  const [exerciseInstructions, setExerciseInstructions] = useState<
+    Record<"hint" | "evaluate", string>
+  >({
+    hint: "Donne-moi un indice pour commencer sans révéler la solution.",
+    evaluate:
+      "Évalue ma démarche avec un retour structuré sur ce qui est juste, les erreurs éventuelles et les pistes d’amélioration, sans remplacer mon raisonnement par la solution.",
+  });
   // P1.2-D2 review fix — atomic attachment preparation: the handwriting
   // attachment is a lifecycle (none → preparing → ready | failed) bound to the
   // exact selection scope (full PageKey + stroke ids). Vectors, signature and
@@ -588,7 +617,15 @@ export function AskPanel({
       if (voiceScope() !== scope) return;
       // The transcription only fills the editable input; it never submits.
       // Existing typed text is preserved when nothing was recognized.
-      if (result.text.trim() !== "") setQuestion(result.text);
+      if (result.text.trim() !== "")
+        setQuestion(
+          limitQuestionText(
+            result.text,
+            block.type === "exercise"
+              ? availableAnswerLength(exerciseInstructions[exerciseAction])
+              : MAX_ASK_QUESTION_LENGTH,
+          ),
+        );
       setRawTranscription(result.text);
     } catch (err) {
       if (!voiceFenceRef.current.isLive(op) || controller.signal.aborted)
@@ -660,7 +697,16 @@ export function AskPanel({
   // is displayed as attached the turn is submittable ONLY once its vectors,
   // signature and crop are all ready for the exact current selection scope
   // (atomic preparation, synchronous effective state).
-  const canSubmitNow = canSubmit(prep, inkDisplayed, inkScope, question);
+  const submittedQuestion =
+    block.type === "exercise"
+      ? composeExerciseQuestion(exerciseInstructions[exerciseAction], question)
+      : question;
+  const canSubmitNow = canSubmit(
+    prep,
+    inkDisplayed,
+    inkScope,
+    submittedQuestion,
+  );
 
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
@@ -673,7 +719,7 @@ export function AskPanel({
     !isTerminal(pendingTurn.run.status);
 
   async function startNewConversation() {
-    if (submitting || offline) return;
+    if (submitting || offline || voiceState !== "idle") return;
     setSubmitting(true);
     setError("");
     try {
@@ -694,10 +740,11 @@ export function AskPanel({
   }
 
   async function submit() {
-    const trimmed = question.trim();
+    const trimmed = submittedQuestion.trim();
     if (
       !canSubmitNow ||
       submitting ||
+      voiceState !== "idle" ||
       pendingActive ||
       conversationBusy ||
       conversationInconsistent ||
@@ -731,6 +778,7 @@ export function AskPanel({
           : { conversationId: activeConversationId }),
         ...(attachments.length === 0 ? {} : { attachments }),
       });
+      onQuestionAdmitted?.(block.id);
       // The admission response is authoritative: the turn is committed (or
       // the same logical submission was replayed). Clear the draft key so a
       // deliberately repeated identical question creates a new turn, and the
@@ -799,24 +847,44 @@ export function AskPanel({
       <blockquote className="ask-preview" data-testid="ask-preview">
         {blockExcerpt(block)}
       </blockquote>
-      {block.type === "exercise" &&
-        onExerciseAction &&
-        initialQuestion === "" && (
-          <div className="ask-exercise-actions" aria-label="Exercise actions">
-            <button
-              className="secondary"
-              onClick={() => onExerciseAction("hint")}
-            >
-              Demander un indice
-            </button>
-            <button
-              className="secondary"
-              onClick={() => onExerciseAction("evaluate")}
-            >
-              Soumettre ma résolution
-            </button>
-          </div>
-        )}
+      {block.type === "exercise" && (
+        <div className="ask-exercise-actions" aria-label="Exercise mode">
+          <button
+            className="secondary"
+            aria-pressed={exerciseAction === "hint"}
+            data-testid="ask-exercise-mode-hint"
+            disabled={voiceState !== "idle" || submitting}
+            onClick={() => {
+              setExerciseAction("hint");
+              setQuestion((current) =>
+                limitQuestionText(
+                  current,
+                  availableAnswerLength(exerciseInstructions.hint),
+                ),
+              );
+            }}
+          >
+            Demander un indice
+          </button>
+          <button
+            className="secondary"
+            aria-pressed={exerciseAction === "evaluate"}
+            data-testid="ask-exercise-mode-evaluate"
+            disabled={voiceState !== "idle" || submitting}
+            onClick={() => {
+              setExerciseAction("evaluate");
+              setQuestion((current) =>
+                limitQuestionText(
+                  current,
+                  availableAnswerLength(exerciseInstructions.evaluate),
+                ),
+              );
+            }}
+          >
+            Soumettre ma résolution
+          </button>
+        </div>
+      )}
       {offline && (
         <p className="muted small" data-testid="ask-offline-note">
           Ask needs a connection — this increment does not queue questions
@@ -824,14 +892,49 @@ export function AskPanel({
         </p>
       )}
       <div className="ask-form">
+        {block.type === "exercise" && (
+          <>
+            <label htmlFor="ask-exercise-instructions">
+              Exercise instructions
+            </label>
+            <textarea
+              id="ask-exercise-instructions"
+              rows={2}
+              value={exerciseInstructions[exerciseAction]}
+              onChange={(event) => {
+                const value = limitQuestionText(
+                  event.target.value,
+                  availableAnswerLength(question),
+                );
+                setExerciseInstructions((current) => ({
+                  ...current,
+                  [exerciseAction]: value,
+                }));
+              }}
+            />
+          </>
+        )}
         <label htmlFor="ask-question">
-          {activeConversationId ? "Follow-up question" : "Your question"}
+          {block.type === "exercise"
+            ? "Your question"
+            : activeConversationId
+              ? "Follow-up question"
+              : "Your question"}
         </label>
         <textarea
           id="ask-question"
           rows={3}
           value={question}
-          onChange={(event) => setQuestion(event.target.value)}
+          onChange={(event) =>
+            setQuestion(
+              limitQuestionText(
+                event.target.value,
+                block.type === "exercise"
+                  ? availableAnswerLength(exerciseInstructions[exerciseAction])
+                  : MAX_ASK_QUESTION_LENGTH,
+              ),
+            )
+          }
           onKeyDown={(event) => {
             if (
               event.key === "Enter" &&
@@ -992,6 +1095,7 @@ export function AskPanel({
           disabled={
             !canSubmitNow ||
             submitting ||
+            voiceState !== "idle" ||
             pendingActive ||
             conversationBusy ||
             conversationInconsistent ||
@@ -1057,7 +1161,7 @@ export function AskPanel({
             className="secondary small"
             data-testid="ask-new-conversation"
             onClick={() => void startNewConversation()}
-            disabled={submitting || offline}
+            disabled={submitting || offline || voiceState !== "idle"}
           >
             New conversation
           </button>
@@ -1069,13 +1173,15 @@ export function AskPanel({
                 <button
                   className="secondary ask-history-item"
                   data-testid={`ask-conversation-${conversation.id === activeConversationId ? "open" : "item"}`}
-                  onClick={() =>
+                  disabled={submitting || voiceState !== "idle"}
+                  onClick={() => {
+                    if (submitting || voiceState !== "idle") return;
                     setActiveConversationId(
                       activeConversationId === conversation.id
                         ? null
                         : conversation.id,
-                    )
-                  }
+                    );
+                  }}
                 >
                   Conversation {shortId(conversation.id)} ·{" "}
                   {formatDate(conversation.createdAt)}

@@ -680,6 +680,14 @@ h4 {
   overflow-x: auto;
   overscroll-behavior-x: contain;
 }
+@media (max-width: 676px) {
+  .reader-card {
+    width: 100vw;
+    margin-left: calc(50% - 50vw);
+    border: 0;
+    padding: 0;
+  }
+}
 
 .reader-page {
   display: flow-root;
@@ -711,6 +719,10 @@ h4 {
   flex: 1 1 132px;
   min-width: 48px;
   min-height: 48px;
+}
+.exercise-actions {
+  width: min(676px, 100%);
+  margin: 8px auto 0;
 }
 .ask-exercise-actions {
   margin: 0;
@@ -867,6 +879,9 @@ h4 {
   gap: 12px;
   z-index: 20;
 }
+.ask-panel button {
+  min-height: 48px;
+}
 .ask-panel-head {
   display: flex;
   align-items: center;
@@ -997,6 +1012,9 @@ html[data-lemma-shell="android"] .row-link {
   min-height: 44px;
   padding: 6px 12px;
   font-size: 13px;
+}
+html[data-lemma-shell="android"] .ask-panel button {
+  min-height: 48px;
 }
 html[data-lemma-shell="android"] main {
   width: 100%;

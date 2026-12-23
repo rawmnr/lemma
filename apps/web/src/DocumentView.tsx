@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -44,19 +45,13 @@ type Block = DocumentAst["blocks"][number];
 
 type ExerciseAction = "hint" | "evaluate";
 
-const EXERCISE_QUESTIONS: Record<ExerciseAction, string> = {
-  hint: "Donne-moi un indice pour commencer sans révéler la solution.",
-  evaluate:
-    "Voici mon raisonnement :\n\nÉvalue ma démarche avec un retour structuré sur ce qui est juste, les erreurs éventuelles et les pistes d’amélioration, sans remplacer mon raisonnement par la solution.",
+type AskMarkers = {
+  scope: string;
+  status: "loading" | "ready" | "error";
+  ids: ReadonlySet<string>;
 };
 
-function BlockView({
-  block,
-  onExerciseAction,
-}: {
-  block: Block;
-  onExerciseAction?: (action: ExerciseAction) => void;
-}) {
+function BlockView({ block }: { block: Block }) {
   switch (block.type) {
     case "heading":
       return block.level === 2 ? <h2>{block.text}</h2> : <h3>{block.text}</h3>;
@@ -99,28 +94,6 @@ function BlockView({
           <p>
             <TextWithMath text={block.prompt} />
           </p>
-          {onExerciseAction && (
-            <div className="exercise-actions">
-              <button
-                className="secondary"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onExerciseAction("hint");
-                }}
-              >
-                Demander un indice
-              </button>
-              <button
-                className="secondary"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onExerciseAction("evaluate");
-                }}
-              >
-                Soumettre ma résolution
-              </button>
-            </div>
-          )}
         </section>
       );
   }
@@ -156,7 +129,7 @@ function Reader({
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [jumpPage, setJumpPage] = useState("1");
   const [askOnly, setAskOnly] = useState(false);
-  const [askBlockIds, setAskBlockIds] = useState<string[]>([]);
+  const [askMarkers, setAskMarkers] = useState<AskMarkers | null>(null);
   const [exerciseAction, setExerciseAction] = useState<{
     anchor: string;
     action: ExerciseAction;
@@ -189,9 +162,16 @@ function Reader({
     state: string;
     message: string | null;
   } | null>(null);
-  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
-    null,
-  );
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    scrollPositions: Array<{
+      element: HTMLElement;
+      left: number;
+      max: number;
+    }>;
+  } | null>(null);
   const suppressClickUntilRef = useRef(0);
   const blocksById = useMemo(
     () => new Map(ast.blocks.map((block) => [block.id, block])),
@@ -203,8 +183,13 @@ function Reader({
     setSelectedBlockId(null);
     setInkSnapshot(null);
     setExerciseAction(null);
-    setAskBlockIds([]);
-  }, [documentId, revisionId]);
+  }, [documentId, revisionId, me?.id]);
+  const markerScope = JSON.stringify([me?.id, documentId, revisionId]);
+  const markerScopeRef = useRef(markerScope);
+  useLayoutEffect(() => {
+    markerScopeRef.current = markerScope;
+  }, [markerScope]);
+  const currentMarkers = askMarkers?.scope === markerScope ? askMarkers : null;
   const page = layout && position.layoutId === layout.id ? position.page : 0;
   const readingKey = layout ? `lemma-reading:${layout.id}` : "";
   const askEnabled = documentId !== undefined;
@@ -241,35 +226,59 @@ function Reader({
       id: block.id,
       key: block.id,
       heading: block.type === "heading",
-      element: (
-        <BlockView
-          block={block}
-          {...(askEnabled && block.type === "exercise"
-            ? {
-                onExerciseAction: (action: ExerciseAction) =>
-                  startExerciseAction(block.id, action),
-              }
-            : {})}
-        />
-      ),
+      element: <BlockView block={block} />,
     })),
   ];
 
   useEffect(() => {
     if (!documentId) return;
+    setAskMarkers((previous) => ({
+      scope: markerScope,
+      status: "loading",
+      ids: previous?.scope === markerScope ? previous.ids : new Set<string>(),
+    }));
+    if (offline) return;
     let cancelled = false;
     void askApi
       .markedBlockIds(documentId, revisionId)
       .then((ids) => {
-        if (!cancelled) setAskBlockIds(ids);
+        if (cancelled) return;
+        setAskMarkers((previous) => {
+          const existing =
+            previous?.scope === markerScope ? previous.ids : new Set<string>();
+          return {
+            scope: markerScope,
+            status: "ready",
+            ids: new Set([...existing, ...ids]),
+          };
+        });
       })
       .catch(() => {
-        if (!cancelled) setAskBlockIds([]);
+        if (cancelled) return;
+        setAskMarkers((previous) => ({
+          scope: markerScope,
+          status: "error",
+          ids:
+            previous?.scope === markerScope ? previous.ids : new Set<string>(),
+        }));
       });
     return () => {
       cancelled = true;
     };
-  }, [documentId, revisionId]);
+  }, [documentId, revisionId, markerScope, offline]);
+
+  const onQuestionAdmitted = (id: string) => {
+    if (markerScopeRef.current !== markerScope) return;
+    setAskMarkers((previous) => {
+      const sameScope = previous?.scope === markerScope;
+      const ids = sameScope ? previous.ids : new Set<string>();
+      return {
+        scope: markerScope,
+        status: sameScope ? previous.status : "loading",
+        ids: ids.has(id) ? ids : new Set([...ids, id]),
+      };
+    });
+  };
 
   useEffect(() => {
     // E-ink WebViews may never issue a BeginFrame (no vsync); the scheduler
@@ -325,6 +334,12 @@ function Reader({
 
   const current = layout?.pages[page];
   const visible = current ? items.slice(current.start, current.end) : [];
+  const exercises = askEnabled
+    ? visible.flatMap(({ id }) => {
+        const block = id ? blocksById.get(id) : undefined;
+        return block?.type === "exercise" ? [block] : [];
+      })
+    : [];
   const shellInk = inkBridgeAvailable() && askEnabled && !!me?.id;
   const headingPages = layout
     ? mapHeadingsToPages(
@@ -335,7 +350,9 @@ function Reader({
       )
     : [];
   const askPages = new Set(
-    layout ? mapBlockIdsToPages(askBlockIds, layout) : [],
+    layout && currentMarkers
+      ? mapBlockIdsToPages([...currentMarkers.ids], layout)
+      : [],
   );
 
   // Announce the reading scope (account + immutable document identity) to the
@@ -646,18 +663,32 @@ function Reader({
     [blocksById, documentId, revisionId, layoutId, pageId],
   );
 
-  const hasScrollableXAncestor = (target: EventTarget | null): boolean => {
+  const horizontalScrollPositions = (target: EventTarget | null) => {
+    const positions: Array<{
+      element: HTMLElement;
+      left: number;
+      max: number;
+    }> = [];
     let node = target instanceof HTMLElement ? target : null;
-    while (node && node !== articleRef.current) {
-      if (node.scrollWidth > node.clientWidth + 2) return true;
+    const paperScroller = articleRef.current?.parentElement;
+    while (node) {
+      if (node.scrollWidth > node.clientWidth + 2) {
+        positions.push({
+          element: node,
+          left: node.scrollLeft,
+          max: node.scrollWidth - node.clientWidth,
+        });
+      }
+      if (node === paperScroller) break;
       node = node.parentElement;
     }
-    return false;
+    return positions;
   };
 
   const onPageTouchStart = (event: TouchEvent<HTMLElement>) => {
     if (
       !layout ||
+      navigationOpen ||
       selectedBlockId ||
       (inkCandidates && inkCandidates.length > 0)
     ) {
@@ -674,14 +705,11 @@ function Reader({
       swipeStartRef.current = null;
       return;
     }
-    if (hasScrollableXAncestor(event.target)) {
-      swipeStartRef.current = null;
-      return;
-    }
     swipeStartRef.current = {
       x: touch.clientX,
       y: touch.clientY,
       time: Date.now(),
+      scrollPositions: horizontalScrollPositions(event.target),
     };
   };
 
@@ -702,6 +730,13 @@ function Reader({
     if (dt > 700 || Math.abs(dx) < 60 || Math.abs(dx) <= Math.abs(dy) * 1.5) {
       return;
     }
+    const canPan = start.scrollPositions.some(({ left, max }) =>
+      dx < 0 ? left < max - 2 : left > 2,
+    );
+    const didPan = start.scrollPositions.some(
+      ({ element, left }) => Math.abs(element.scrollLeft - left) > 1,
+    );
+    if (canPan || didPan) return;
     if (dx < 0 && page < layout.pages.length - 1) {
       suppressClickUntilRef.current = Date.now() + 350;
       setPosition({ layoutId: layout.id, page: page + 1 });
@@ -952,14 +987,29 @@ function Reader({
                   Go
                 </button>
               </form>
-              <button
-                className="secondary reader-navigation-filter"
-                type="button"
-                aria-pressed={askOnly}
-                onClick={() => setAskOnly(!askOnly)}
-              >
-                Ask exchanges only
-              </button>
+              {askEnabled && (
+                <>
+                  <button
+                    className="secondary reader-navigation-filter"
+                    type="button"
+                    aria-pressed={askOnly}
+                    onClick={() => setAskOnly(!askOnly)}
+                  >
+                    Ask exchanges only
+                  </button>
+                  <p className="muted small" role="status">
+                    {offline
+                      ? "Ask index unavailable offline."
+                      : currentMarkers?.status === "error"
+                        ? "Could not load Ask exchanges."
+                        : currentMarkers?.status !== "ready"
+                          ? "Loading Ask exchanges…"
+                          : askPages.size === 0
+                            ? "No Ask exchanges yet."
+                            : ""}
+                  </p>
+                </>
+              )}
               <nav aria-label="Table of contents entries">
                 <ul className="reader-toc">
                   <li>
@@ -1011,9 +1061,11 @@ function Reader({
                       </button>
                     </li>
                   ))}
-                  {visiblePages.length === 0 && (
-                    <li className="muted small">No matching pages.</li>
-                  )}
+                  {visiblePages.length === 0 &&
+                    !offline &&
+                    currentMarkers?.status === "ready" && (
+                      <li className="muted small">No matching pages.</li>
+                    )}
                 </ul>
               </section>
             </>
@@ -1064,21 +1116,41 @@ function Reader({
           ))}
         </article>
       </div>
+      {exercises.map((block) => (
+        <div
+          key={block.id}
+          className="exercise-actions"
+          role="group"
+          aria-label={`Exercise: ${blockExcerpt(block)}`}
+        >
+          <button
+            type="button"
+            className="secondary"
+            disabled={!!selectedBlock}
+            onClick={() => startExerciseAction(block.id, "hint")}
+          >
+            Demander un indice
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            disabled={!!selectedBlock}
+            onClick={() => startExerciseAction(block.id, "evaluate")}
+          >
+            Soumettre ma résolution
+          </button>
+        </div>
+      ))}
       {askEnabled && selectedBlock && (
         <AskPanel
-          key={`${documentId}/${revisionId}/${selectedBlock.id}/${activeExerciseAction ?? "ask"}`}
+          key={`${me?.id}/${documentId}/${revisionId}/${selectedBlock.id}`}
           documentId={documentId}
           revisionId={revisionId}
           block={selectedBlock}
-          initialQuestion={
-            activeExerciseAction ? EXERCISE_QUESTIONS[activeExerciseAction] : ""
-          }
-          {...(selectedBlock.type === "exercise"
-            ? {
-                onExerciseAction: (action: ExerciseAction) =>
-                  startExerciseAction(selectedBlock.id, action),
-              }
+          {...(activeExerciseAction
+            ? { initialExerciseAction: activeExerciseAction }
             : {})}
+          onQuestionAdmitted={onQuestionAdmitted}
           {...(offline === undefined ? {} : { offline })}
           inkSnapshot={
             inkSnapshot &&

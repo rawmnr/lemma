@@ -20,6 +20,7 @@ import type { DocumentAst } from "@lemma/contracts";
 
 import type { SelectionSnapshotMsg } from "./inkBridge";
 import type { CropResult } from "./selectionCrop";
+import type { Recording } from "./stt";
 
 // Drive React synchronously by hand (flushSync) instead of via act(), so a
 // transition commit can be observed before its passive effects run.
@@ -34,9 +35,13 @@ if (typeof Element.prototype.scrollIntoView !== "function") {
   Element.prototype.scrollIntoView = () => {};
 }
 
-const { submitCalls } = vi.hoisted(() => ({
-  submitCalls: [] as Record<string, unknown>[],
-}));
+const { submitCalls, createRecorder, submitStatus, conversationList } =
+  vi.hoisted(() => ({
+    submitCalls: [] as Record<string, unknown>[],
+    createRecorder: vi.fn(),
+    submitStatus: { value: "queued" },
+    conversationList: [] as { id: string; createdAt: string }[],
+  }));
 
 vi.mock("./api", () => {
   class ApiError extends Error {
@@ -56,7 +61,7 @@ vi.mock("./api", () => {
     runStatusLabel: (status: string) => status,
     askApi: {
       interactions: async () => [],
-      conversations: async () => [],
+      conversations: async () => conversationList,
       conversationDetail: async () => ({
         conversation: { id: "conv-1", state: "consistent" },
         turns: [],
@@ -74,7 +79,7 @@ vi.mock("./api", () => {
           blockId: payload["blockId"],
           question: payload["question"],
           attachments: payload["attachments"] ?? [],
-          status: "queued",
+          status: submitStatus.value,
           answer: null,
           errorCode: null,
           createdAt: "2026-12-11T00:00:00.000Z",
@@ -105,6 +110,8 @@ vi.mock("./api", () => {
 });
 
 // Deterministic signature: identifies the snapshot by its stroke ids.
+vi.mock("./voice", () => ({ createVoiceRecorder: createRecorder }));
+
 vi.mock("./snapshotSign", () => ({
   signSnapshot: async (snapshot: SelectionSnapshotMsg) => ({
     ...snapshot,
@@ -125,6 +132,11 @@ const block: DocumentAst["blocks"][number] = {
   id: "block-1",
   type: "paragraph",
   text: "A passage to ask about.",
+};
+const exerciseBlock: DocumentAst["blocks"][number] = {
+  id: "block-1",
+  type: "exercise",
+  prompt: "Solve x + 1 = 3.",
 };
 
 const basePageKey = {
@@ -175,7 +187,15 @@ interface Harness {
 }
 
 function mountPanel(
-  cropFn: (snapshot: SelectionSnapshotMsg) => Promise<CropResult> = renderCrop,
+  cropFn: (
+    snapshot: SelectionSnapshotMsg,
+  ) => Promise<CropResult | null> = renderCrop,
+  options: {
+    block?: DocumentAst["blocks"][number];
+    initialExerciseAction?: "hint" | "evaluate";
+    onQuestionAdmitted?: (blockId: string) => void;
+    inkSnapshot?: SelectionSnapshotMsg | null;
+  } = {},
 ): Harness {
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -186,9 +206,19 @@ function mountPanel(
         <AskPanel
           documentId="doc-1"
           revisionId="rev-1"
-          block={block}
-          inkSnapshot={inkSnapshot}
+          block={options.block ?? block}
+          inkSnapshot={
+            options.inkSnapshot === undefined
+              ? inkSnapshot
+              : options.inkSnapshot
+          }
           renderCrop={cropFn}
+          {...(options.initialExerciseAction === undefined
+            ? {}
+            : { initialExerciseAction: options.initialExerciseAction })}
+          {...(options.onQuestionAdmitted === undefined
+            ? {}
+            : { onQuestionAdmitted: options.onQuestionAdmitted })}
           onClose={() => undefined}
         />,
       );
@@ -196,6 +226,14 @@ function mountPanel(
   };
   render(snapshotA());
   return { container, root, render };
+}
+
+function deferred<T>() {
+  let resolvePromise!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return { promise, resolve: (value: T) => resolvePromise(value) };
 }
 
 /** Lets scheduled renders, promise continuations and passive effects run. */
@@ -227,6 +265,18 @@ function typeQuestion(container: HTMLElement, text: string): void {
   setter.call(textarea, text);
   textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
 }
+function typeField(container: HTMLElement, id: string, text: string): void {
+  const textarea = container.querySelector(`#${id}`);
+  if (!(textarea instanceof HTMLTextAreaElement)) {
+    throw new Error(`missing textarea #${id}`);
+  }
+  const setter = Object.getOwnPropertyDescriptor(
+    window.HTMLTextAreaElement.prototype,
+    "value",
+  )!.set!;
+  setter.call(textarea, text);
+  textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
 
 function submitButton(container: HTMLElement): HTMLButtonElement {
   return byTestId(container, "ask-submit") as HTMLButtonElement;
@@ -243,6 +293,9 @@ function attachmentKinds(
 describe("AskPanel synchronous attachment validity", () => {
   beforeEach(() => {
     submitCalls.length = 0;
+    createRecorder.mockReset();
+    submitStatus.value = "queued";
+    conversationList.length = 0;
     document.body.innerHTML = "";
   });
   afterEach(() => {
@@ -414,6 +467,307 @@ describe("AskPanel synchronous attachment validity", () => {
       expect(enter.defaultPrevented).toBe(true);
       expect(submitCalls).toHaveLength(0);
     }
+  });
+
+  it("keeps exercise instructions per mode, composes them with the editable question, and admits only after submit succeeds", async () => {
+    const onQuestionAdmitted = vi.fn();
+    const h = mountPanel(renderCrop, {
+      block: exerciseBlock,
+      initialExerciseAction: "evaluate",
+      onQuestionAdmitted,
+      inkSnapshot: null,
+    });
+    await settle();
+    flushSync(() => click(byTestId(h.container, "ask-new-conversation")));
+    await settle();
+
+    const hintMode = byTestId(h.container, "ask-exercise-mode-hint");
+    const evaluateMode = byTestId(h.container, "ask-exercise-mode-evaluate");
+    expect(evaluateMode.getAttribute("aria-pressed")).toBe("true");
+    expect(hintMode.getAttribute("aria-pressed")).toBe("false");
+    expect(
+      (
+        h.container.querySelector(
+          "#ask-exercise-instructions",
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toBe(
+      "Évalue ma démarche avec un retour structuré sur ce qui est juste, les erreurs éventuelles et les pistes d’amélioration, sans remplacer mon raisonnement par la solution.",
+    );
+    expect(
+      (h.container.querySelector("#ask-question") as HTMLTextAreaElement).value,
+    ).toBe("");
+
+    flushSync(() => {
+      typeField(h.container, "ask-exercise-instructions", "Check my work.");
+      typeField(h.container, "ask-question", "x = 2");
+      click(hintMode);
+    });
+    expect(
+      (
+        h.container.querySelector(
+          "#ask-exercise-instructions",
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toBe("Donne-moi un indice pour commencer sans révéler la solution.");
+
+    flushSync(() => {
+      typeField(h.container, "ask-exercise-instructions", "Give one clue.");
+      click(evaluateMode);
+    });
+    expect(
+      (
+        h.container.querySelector(
+          "#ask-exercise-instructions",
+        ) as HTMLTextAreaElement
+      ).value,
+    ).toBe("Check my work.");
+    expect(
+      (h.container.querySelector("#ask-question") as HTMLTextAreaElement).value,
+    ).toBe("x = 2");
+
+    flushSync(() => click(submitButton(h.container)));
+    expect(hintMode.hasAttribute("disabled")).toBe(true);
+    expect(evaluateMode.hasAttribute("disabled")).toBe(true);
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!["question"]).toBe("Check my work.\n\nx = 2");
+    expect(submitCalls[0]!["conversationId"]).toBe("conv-1");
+    expect(onQuestionAdmitted).toHaveBeenCalledTimes(1);
+    expect(onQuestionAdmitted).toHaveBeenCalledWith("block-1");
+  });
+
+  it("does not submit a removed ink attachment after switching exercise mode and only reattaches on request", async () => {
+    submitStatus.value = "succeeded";
+    const h = mountPanel(renderCrop, {
+      block: exerciseBlock,
+      initialExerciseAction: "hint",
+      inkSnapshot: snapshotA(),
+    });
+    await settle();
+    expect(byTestId(h.container, "ask-crop-preview")).toBeTruthy();
+
+    flushSync(() => {
+      click(byTestId(h.container, "ask-remove-ink"));
+      click(byTestId(h.container, "ask-exercise-mode-evaluate"));
+      typeField(h.container, "ask-question", "Ma tentative.");
+    });
+    await settle();
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    expect(attachmentKinds(submitCalls[0]!)).toBeUndefined();
+    expect(byTestId(h.container, "ask-reattach-ink")).toBeTruthy();
+
+    flushSync(() => click(byTestId(h.container, "ask-reattach-ink")));
+    await settle();
+    expect(byTestId(h.container, "ask-crop-preview")).toBeTruthy();
+    expect(byTestId(h.container, "ask-remove-ink")).toBeTruthy();
+
+    flushSync(() =>
+      typeField(h.container, "ask-question", "Réattachement explicite."),
+    );
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+    expect(submitCalls).toHaveLength(2);
+    expect(attachmentKinds(submitCalls[1]!)?.sort()).toEqual(["image", "ink"]);
+  });
+
+  it.each(["hint", "evaluate"] as const)(
+    "dictates in %s mode without submitting until Ask, preserving edited instructions and raw audio text",
+    async (action) => {
+      const transcription = `Transcription ${action}`;
+      const instructions = `Consigne ${action} personnalisée.`;
+      const contribution = `Réponse relue ${action}.`;
+      vi.spyOn(sttApi, "status").mockResolvedValueOnce({
+        implemented: true,
+        configured: true,
+        providerName: "test",
+        modelName: "test-model",
+      });
+      vi.spyOn(sttApi, "transcribe").mockResolvedValueOnce({
+        text: transcription,
+        model: "test-model",
+        latencyMs: 12,
+      });
+      const { promise: resultPromise, resolve: finishRecording } =
+        deferred<Recording>();
+      createRecorder.mockReturnValue({
+        start: async () => undefined,
+        requestStop: vi.fn(),
+        cancel: vi.fn(),
+        resultPromise,
+      });
+      conversationList.push({
+        id: "conv-1",
+        createdAt: "2026-12-11T00:00:00.000Z",
+      });
+      const h = mountPanel(renderCrop, {
+        block: exerciseBlock,
+        initialExerciseAction: action,
+        inkSnapshot: snapshotA(),
+      });
+      await settle();
+
+      flushSync(() => {
+        typeField(h.container, "ask-exercise-instructions", instructions);
+        typeField(h.container, "ask-question", "Existing draft");
+        click(byTestId(h.container, "ask-voice-toggle"));
+      });
+      await settle();
+      expect(
+        byTestId(h.container, "ask-exercise-mode-hint").hasAttribute(
+          "disabled",
+        ),
+      ).toBe(true);
+      expect(
+        byTestId(h.container, "ask-exercise-mode-evaluate").hasAttribute(
+          "disabled",
+        ),
+      ).toBe(true);
+      expect(submitButton(h.container).disabled).toBe(true);
+      expect(
+        byTestId(h.container, "ask-new-conversation").hasAttribute("disabled"),
+      ).toBe(true);
+      const conversation = byTestId(h.container, "ask-conversation-item");
+      expect(conversation.hasAttribute("disabled")).toBe(true);
+      flushSync(() => click(conversation));
+      expect(byTestId(h.container, "ask-conversation-item")).toBe(conversation);
+      const enter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      });
+      flushSync(() =>
+        h.container.querySelector("#ask-question")!.dispatchEvent(enter),
+      );
+      expect(enter.defaultPrevented).toBe(true);
+      expect(submitCalls).toHaveLength(0);
+
+      flushSync(() => click(byTestId(h.container, "ask-voice-stop")));
+      finishRecording({
+        blob: new Blob(["audio"], { type: "audio/webm" }),
+        mimeType: "audio/webm",
+        durationMs: 100,
+        reason: "manual",
+      });
+      await settle();
+
+      expect(submitCalls).toHaveLength(0);
+      expect(
+        byTestId(h.container, "ask-new-conversation").hasAttribute("disabled"),
+      ).toBe(false);
+      expect(
+        byTestId(h.container, "ask-conversation-item").hasAttribute("disabled"),
+      ).toBe(false);
+      flushSync(() => typeField(h.container, "ask-question", contribution));
+      expect(
+        byTestId(h.container, "ask-transcription-raw").textContent,
+      ).toContain(transcription);
+      flushSync(() => click(submitButton(h.container)));
+      await settle();
+
+      expect(submitCalls).toHaveLength(1);
+      expect(submitCalls[0]!["question"]).toBe(
+        `${instructions}\n\n${contribution}`,
+      );
+      expect(attachmentKinds(submitCalls[0]!)?.sort()).toEqual([
+        "image",
+        "ink",
+        "transcription",
+      ]);
+      const attachments = submitCalls[0]!["attachments"] as {
+        kind: string;
+        text?: string;
+      }[];
+      expect(
+        attachments.find((attachment) => attachment.kind === "transcription")
+          ?.text,
+      ).toBe(transcription);
+    },
+  );
+
+  it("calls the admission callback for a persistent conversation", async () => {
+    const onQuestionAdmitted = vi.fn();
+    const h = mountPanel(renderCrop, {
+      inkSnapshot: null,
+      onQuestionAdmitted,
+    });
+    await settle();
+
+    flushSync(() => click(byTestId(h.container, "ask-new-conversation")));
+    await settle();
+    flushSync(() =>
+      typeQuestion(h.container, "Follow-up in this conversation"),
+    );
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!["conversationId"]).toBe("conv-1");
+    expect(onQuestionAdmitted).toHaveBeenCalledTimes(1);
+    expect(onQuestionAdmitted).toHaveBeenCalledWith("block-1");
+  });
+
+  it("does not restart ink preparation when the exercise mode changes while preparing", async () => {
+    const crop = deferred<CropResult | null>();
+    const delayedRenderCrop = vi.fn(() => crop.promise);
+    const h = mountPanel(delayedRenderCrop, {
+      block: exerciseBlock,
+      initialExerciseAction: "evaluate",
+      inkSnapshot: snapshotA(),
+    });
+    await settle();
+    expect(byTestId(h.container, "ask-ink-preparing")).toBeTruthy();
+    expect(delayedRenderCrop).toHaveBeenCalledTimes(1);
+
+    flushSync(() => click(byTestId(h.container, "ask-exercise-mode-hint")));
+    flushSync(() => {
+      typeField(
+        h.container,
+        "ask-exercise-instructions",
+        "Indice personnalisé.",
+      );
+      typeField(h.container, "ask-question", "Ma réponse.");
+    });
+    await settle();
+    expect(delayedRenderCrop).toHaveBeenCalledTimes(1);
+
+    crop.resolve(await renderCrop(snapshotA()));
+    await settle();
+    expect(byTestId(h.container, "ask-crop-preview")).toBeTruthy();
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    expect(submitCalls[0]!["question"]).toBe(
+      "Indice personnalisé.\n\nMa réponse.",
+    );
+    expect(attachmentKinds(submitCalls[0]!)?.sort()).toEqual(["image", "ink"]);
+  });
+
+  it("caps the composed exercise question at the ask contract limit in code points", async () => {
+    const h = mountPanel(renderCrop, {
+      block: exerciseBlock,
+      inkSnapshot: null,
+    });
+    await settle();
+
+    flushSync(() => {
+      typeField(h.container, "ask-exercise-instructions", "i".repeat(3_995));
+      typeField(h.container, "ask-question", "😀".repeat(100));
+    });
+    expect(
+      (h.container.querySelector("#ask-question") as HTMLTextAreaElement).value,
+    ).toBe("😀".repeat(3));
+
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+    const submittedQuestion = String(submitCalls[0]!["question"]);
+    expect([...submittedQuestion]).toHaveLength(4_000);
+    expect(submittedQuestion.endsWith("😀".repeat(3))).toBe(true);
   });
 
   it("displays explicit errors from rejected renderCrop and sttApi.status", async () => {
