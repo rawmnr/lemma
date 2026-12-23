@@ -16,7 +16,11 @@ import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { DocumentAst } from "@lemma/contracts";
+import {
+  codePointLength,
+  contextualAskRequestSchema,
+  type DocumentAst,
+} from "@lemma/contracts";
 
 import type { SelectionSnapshotMsg } from "./inkBridge";
 import type { CropResult } from "./selectionCrop";
@@ -192,6 +196,8 @@ function mountPanel(
   ) => Promise<CropResult | null> = renderCrop,
   options: {
     block?: DocumentAst["blocks"][number];
+    documentId?: string;
+    revisionId?: string;
     initialExerciseAction?: "hint" | "evaluate";
     onQuestionAdmitted?: (blockId: string) => void;
     inkSnapshot?: SelectionSnapshotMsg | null;
@@ -204,8 +210,8 @@ function mountPanel(
     flushSync(() => {
       root.render(
         <AskPanel
-          documentId="doc-1"
-          revisionId="rev-1"
+          documentId={options.documentId ?? "doc-1"}
+          revisionId={options.revisionId ?? "rev-1"}
           block={options.block ?? block}
           inkSnapshot={
             options.inkSnapshot === undefined
@@ -578,7 +584,7 @@ describe("AskPanel synchronous attachment validity", () => {
   it.each(["hint", "evaluate"] as const)(
     "dictates in %s mode without submitting until Ask, preserving edited instructions and raw audio text",
     async (action) => {
-      const transcription = `Transcription ${action}`;
+      const transcription = "😀".repeat(3_980);
       const instructions = `Consigne ${action} personnalisée.`;
       const contribution = `Réponse relue ${action}.`;
       vi.spyOn(sttApi, "status").mockResolvedValueOnce({
@@ -660,6 +666,10 @@ describe("AskPanel synchronous attachment validity", () => {
       expect(
         byTestId(h.container, "ask-conversation-item").hasAttribute("disabled"),
       ).toBe(false);
+      const question =
+        h.container.querySelector<HTMLTextAreaElement>("#ask-question")!;
+      expect(question.value).toBe(transcription);
+      expect(submitButton(h.container).disabled).toBe(true);
       flushSync(() => typeField(h.container, "ask-question", contribution));
       expect(
         byTestId(h.container, "ask-transcription-raw").textContent,
@@ -746,26 +756,139 @@ describe("AskPanel synchronous attachment validity", () => {
     expect(attachmentKinds(submitCalls[0]!)?.sort()).toEqual(["image", "ink"]);
   });
 
-  it("caps the composed exercise question at the ask contract limit in code points", async () => {
+  it("accepts the schema's 4000-code-point exercise boundary with astral symbols", async () => {
+    const h = mountPanel(renderCrop, {
+      documentId: "10000000-0000-4000-8000-000000000001",
+      revisionId: "10000000-0000-4000-8000-000000000002",
+      block: { ...exerciseBlock, id: "10000000-0000-4000-8000-000000000003" },
+      inkSnapshot: null,
+    });
+    await settle();
+
+    const instructions = "i".repeat(3_995);
+    const question =
+      h.container.querySelector<HTMLTextAreaElement>("#ask-question")!;
+    flushSync(() => {
+      typeField(h.container, "ask-exercise-instructions", instructions);
+      typeField(h.container, "ask-question", "😀".repeat(3));
+    });
+    expect(question.value).toBe("😀".repeat(3));
+    expect(submitButton(h.container).disabled).toBe(false);
+
+    const payload = {
+      idempotencyKey: "10000000-0000-4000-8000-000000000004",
+      documentId: "10000000-0000-4000-8000-000000000001",
+      revisionId: "10000000-0000-4000-8000-000000000002",
+      blockId: "10000000-0000-4000-8000-000000000003",
+      question: `${instructions}\n\n${question.value}`,
+    };
+    const parsedPayload = contextualAskRequestSchema.safeParse(payload);
+    expect(parsedPayload.success).toBe(true);
+    if (!parsedPayload.success) throw new Error(parsedPayload.error.message);
+    expect(codePointLength(parsedPayload.data.question)).toBe(4_000);
+    expect(parsedPayload.data.question.length).toBe(4_003);
+
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    const parsedSubmission = contextualAskRequestSchema.safeParse(
+      submitCalls[0],
+    );
+    expect(parsedSubmission.success).toBe(true);
+    if (!parsedSubmission.success) {
+      throw new Error(parsedSubmission.error.message);
+    }
+    expect(parsedSubmission.data.question).toBe(payload.question);
+  });
+
+  it("blocks text-only input one code point over the schema limit without truncating it", async () => {
+    const h = mountPanel(renderCrop, {
+      documentId: "10000000-0000-4000-8000-000000000001",
+      revisionId: "10000000-0000-4000-8000-000000000002",
+      block: {
+        id: "10000000-0000-4000-8000-000000000003",
+        type: "paragraph",
+        text: "Ask about this passage.",
+      },
+      inkSnapshot: null,
+    });
+    await settle();
+
+    const question =
+      h.container.querySelector<HTMLTextAreaElement>("#ask-question")!;
+    flushSync(() => typeField(h.container, "ask-question", "😀".repeat(4_001)));
+    expect(question.value).toBe("😀".repeat(4_001));
+    expect(submitButton(h.container).disabled).toBe(true);
+    expect(h.container.querySelector('[role="status"]')?.textContent).toContain(
+      "Shorten it by 1 code point",
+    );
+    flushSync(() => click(submitButton(h.container)));
+    expect(submitCalls).toHaveLength(0);
+
+    const invalidPayload = contextualAskRequestSchema.safeParse({
+      idempotencyKey: "10000000-0000-4000-8000-000000000004",
+      documentId: "10000000-0000-4000-8000-000000000001",
+      revisionId: "10000000-0000-4000-8000-000000000002",
+      blockId: "10000000-0000-4000-8000-000000000003",
+      question: question.value,
+    });
+    expect(invalidPayload.success).toBe(false);
+
+    flushSync(() => typeField(h.container, "ask-question", "😀".repeat(4_000)));
+    expect(question.value).toBe("😀".repeat(4_000));
+    expect(submitButton(h.container).disabled).toBe(false);
+    flushSync(() => click(submitButton(h.container)));
+    await settle();
+
+    expect(submitCalls).toHaveLength(1);
+    const parsedSubmission = contextualAskRequestSchema.safeParse(
+      submitCalls[0],
+    );
+    expect(parsedSubmission.success).toBe(true);
+    if (!parsedSubmission.success) {
+      throw new Error(parsedSubmission.error.message);
+    }
+    expect(codePointLength(parsedSubmission.data.question)).toBe(4_000);
+    expect(parsedSubmission.data.question.length).toBe(8_000);
+    expect(parsedSubmission.data.question).toBe("😀".repeat(4_000));
+  });
+
+  it("keeps the entire learner answer across a mode round trip even if it exceeds the new budget", async () => {
     const h = mountPanel(renderCrop, {
       block: exerciseBlock,
       inkSnapshot: null,
     });
     await settle();
 
+    const answer = `${"a".repeat(3_994)}😀`;
+    const question =
+      h.container.querySelector<HTMLTextAreaElement>("#ask-question")!;
+    const instructions = h.container.querySelector<HTMLTextAreaElement>(
+      "#ask-exercise-instructions",
+    )!;
     flushSync(() => {
-      typeField(h.container, "ask-exercise-instructions", "i".repeat(3_995));
-      typeField(h.container, "ask-question", "😀".repeat(100));
+      typeField(h.container, instructions.id, "Go");
+      typeField(h.container, question.id, answer);
     });
-    expect(
-      (h.container.querySelector("#ask-question") as HTMLTextAreaElement).value,
-    ).toBe("😀".repeat(3));
+    expect(submitButton(h.container).disabled).toBe(false);
 
+    flushSync(() => click(byTestId(h.container, "ask-exercise-mode-evaluate")));
+    expect(instructions.value).toContain("Évalue ma démarche");
+    expect(question.value).toBe(answer);
+    expect(submitButton(h.container).disabled).toBe(true);
+    expect(h.container.querySelector('[role="status"]')?.textContent).toContain(
+      "Question is too long",
+    );
+
+    flushSync(() => click(byTestId(h.container, "ask-exercise-mode-hint")));
+    expect(instructions.value).toBe("Go");
+    expect(question.value).toBe(answer);
+    expect(submitButton(h.container).disabled).toBe(false);
+    expect(submitCalls).toHaveLength(0);
     flushSync(() => click(submitButton(h.container)));
+    expect(submitCalls[0]?.["question"]).toBe(`Go\n\n${answer}`);
     await settle();
-    const submittedQuestion = String(submitCalls[0]!["question"]);
-    expect([...submittedQuestion]).toHaveLength(4_000);
-    expect(submittedQuestion.endsWith("😀".repeat(3))).toBe(true);
   });
 
   it("displays explicit errors from rejected renderCrop and sttApi.status", async () => {

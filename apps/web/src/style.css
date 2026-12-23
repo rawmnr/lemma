@@ -724,6 +724,12 @@ h4 {
   width: min(676px, 100%);
   margin: 8px auto 0;
 }
+.exercise-actions-label {
+  flex: 0 0 100%;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .ask-exercise-actions {
   margin: 0;
 }

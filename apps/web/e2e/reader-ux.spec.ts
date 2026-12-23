@@ -7,6 +7,12 @@ const boundaryExercise = {
   prompt: "Une dernière vérification.",
 } as const;
 
+const companionExercise = {
+  id: "10000000-0000-4000-8000-000000000024",
+  type: "exercise",
+  prompt: "Justifiez le résultat obtenu.",
+} as const;
+
 const lastHeading = {
   id: "10000000-0000-4000-8000-000000000022",
   type: "heading",
@@ -18,7 +24,12 @@ const lesson = {
   ...scientificLesson,
   ast: {
     ...scientificLesson.ast,
-    blocks: [...scientificLesson.ast.blocks, boundaryExercise, lastHeading],
+    blocks: [
+      ...scientificLesson.ast.blocks,
+      companionExercise,
+      boundaryExercise,
+      lastHeading,
+    ],
   },
 };
 
@@ -244,6 +255,22 @@ test("reader overlays preserve the paper and fit touch controls at 320 px", asyn
     paper.getByText(boundaryExercise.prompt, { exact: true }),
   ).toBeVisible();
   const boundaryState = await geometry();
+  await expect(
+    paper.getByText(companionExercise.prompt, { exact: true }),
+  ).toBeVisible();
+  for (const [index, exercise] of [
+    [1, companionExercise],
+    [2, boundaryExercise],
+  ] as const) {
+    const label = `Exercice ${index} : ${exercise.prompt}`;
+    const group = page.getByRole("group", { name: label });
+    await expect(group.getByText(label, { exact: true })).toBeVisible();
+    await group.getByRole("button", { name: "Demander un indice" }).click();
+    const ask = page.getByTestId("ask-panel");
+    await expect(ask.getByTestId("ask-preview")).toHaveText(exercise.prompt);
+    expect(await geometry()).toEqual(boundaryState);
+    await ask.getByRole("button", { name: "Close" }).click();
+  }
   const boundarySubmit = page
     .locator(".exercise-actions")
     .last()
@@ -350,6 +377,21 @@ test("reader overlays preserve the paper and fit touch controls at 320 px", asyn
     .click();
   await expect(contents).toBeHidden();
   await expect(pageButton).toHaveText(lastPage);
+  for (const [index, exercise] of [
+    [1, companionExercise],
+    [2, boundaryExercise],
+  ] as const) {
+    await expect(
+      page.getByRole("group", {
+        name: `Exercice ${index} : ${exercise.prompt}`,
+      }),
+    ).toBeVisible();
+  }
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    ),
+  ).toBeLessThanOrEqual(0);
   const mobileExerciseActionGroup = page.locator(".exercise-actions").last();
   await mobileExerciseActionGroup
     .getByRole("button", { name: "Soumettre ma résolution" })

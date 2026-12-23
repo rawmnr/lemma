@@ -1116,31 +1116,37 @@ function Reader({
           ))}
         </article>
       </div>
-      {exercises.map((block) => (
-        <div
-          key={block.id}
-          className="exercise-actions"
-          role="group"
-          aria-label={`Exercise: ${blockExcerpt(block)}`}
-        >
-          <button
-            type="button"
-            className="secondary"
-            disabled={!!selectedBlock}
-            onClick={() => startExerciseAction(block.id, "hint")}
+      {exercises.map((block, index) => {
+        const excerpt = blockExcerpt(block);
+        const label =
+          exercises.length > 1 ? `Exercice ${index + 1} : ${excerpt}` : null;
+        return (
+          <div
+            key={block.id}
+            className="exercise-actions"
+            role="group"
+            aria-label={label ?? `Exercise: ${excerpt}`}
           >
-            Demander un indice
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={!!selectedBlock}
-            onClick={() => startExerciseAction(block.id, "evaluate")}
-          >
-            Soumettre ma résolution
-          </button>
-        </div>
-      ))}
+            {label && <p className="exercise-actions-label small">{label}</p>}
+            <button
+              type="button"
+              className="secondary"
+              disabled={!!selectedBlock}
+              onClick={() => startExerciseAction(block.id, "hint")}
+            >
+              Demander un indice
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={!!selectedBlock}
+              onClick={() => startExerciseAction(block.id, "evaluate")}
+            >
+              Soumettre ma résolution
+            </button>
+          </div>
+        );
+      })}
       {askEnabled && selectedBlock && (
         <AskPanel
           key={`${me?.id}/${documentId}/${revisionId}/${selectedBlock.id}`}

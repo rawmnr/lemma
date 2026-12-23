@@ -10,7 +10,7 @@ import type {
   TutorConversation,
   TutorConversationDetail,
 } from "@lemma/contracts";
-import { codePointLength } from "@lemma/contracts";
+import { codePointLength, MAX_ASK_QUESTION_LENGTH } from "@lemma/contracts";
 
 import {
   ApiError,
@@ -46,7 +46,6 @@ type Block = DocumentAst["blocks"][number];
 
 const POLL_INTERVAL_MS = 1500;
 const MAX_CONSECUTIVE_POLL_ERRORS = 3;
-const MAX_ASK_QUESTION_LENGTH = 4_000;
 const PREVIEW_MAX = 280;
 
 const ACTIVE_STATUSES: readonly RunStatus[] = [
@@ -57,19 +56,6 @@ const ACTIVE_STATUSES: readonly RunStatus[] = [
 
 /** UI states of the push-to-talk control (idle/starting/recording/transcribing). */
 type VoiceUiState = "idle" | "starting" | "recording" | "transcribing";
-
-function limitQuestionText(value: string, maximum: number): string {
-  if (codePointLength(value) <= maximum) return value;
-  return [...value].slice(0, maximum).join("");
-}
-
-function availableAnswerLength(other: string): number {
-  const otherLength = codePointLength(other.trim());
-  return Math.max(
-    0,
-    MAX_ASK_QUESTION_LENGTH - otherLength - (otherLength > 0 ? 2 : 0),
-  );
-}
 
 function composeExerciseQuestion(instructions: string, answer: string): string {
   return [instructions.trim(), answer.trim()].filter(Boolean).join("\n\n");
@@ -617,15 +603,7 @@ export function AskPanel({
       if (voiceScope() !== scope) return;
       // The transcription only fills the editable input; it never submits.
       // Existing typed text is preserved when nothing was recognized.
-      if (result.text.trim() !== "")
-        setQuestion(
-          limitQuestionText(
-            result.text,
-            block.type === "exercise"
-              ? availableAnswerLength(exerciseInstructions[exerciseAction])
-              : MAX_ASK_QUESTION_LENGTH,
-          ),
-        );
+      if (result.text.trim() !== "") setQuestion(result.text);
       setRawTranscription(result.text);
     } catch (err) {
       if (!voiceFenceRef.current.isLive(op) || controller.signal.aborted)
@@ -700,13 +678,12 @@ export function AskPanel({
   const submittedQuestion =
     block.type === "exercise"
       ? composeExerciseQuestion(exerciseInstructions[exerciseAction], question)
-      : question;
-  const canSubmitNow = canSubmit(
-    prep,
-    inkDisplayed,
-    inkScope,
-    submittedQuestion,
-  );
+      : question.trim();
+  const questionOverflow =
+    codePointLength(submittedQuestion) - MAX_ASK_QUESTION_LENGTH;
+  const canSubmitNow =
+    questionOverflow <= 0 &&
+    canSubmit(prep, inkDisplayed, inkScope, submittedQuestion);
 
   const conversationBusy = activeTurn !== undefined;
   const conversationInconsistent =
@@ -740,7 +717,6 @@ export function AskPanel({
   }
 
   async function submit() {
-    const trimmed = submittedQuestion.trim();
     if (
       !canSubmitNow ||
       submitting ||
@@ -759,11 +735,16 @@ export function AskPanel({
     const key =
       draft &&
       draft.scope === scope &&
-      draft.question === trimmed &&
+      draft.question === submittedQuestion &&
       draft.attachments === attachmentKey
         ? draft.key
         : crypto.randomUUID();
-    setDraft({ scope, key, question: trimmed, attachments: attachmentKey });
+    setDraft({
+      scope,
+      key,
+      question: submittedQuestion,
+      attachments: attachmentKey,
+    });
     setSubmitting(true);
     setError("");
     try {
@@ -772,7 +753,7 @@ export function AskPanel({
         documentId,
         revisionId,
         blockId: block.id,
-        question: trimmed,
+        question: submittedQuestion,
         ...(activeConversationId === null
           ? {}
           : { conversationId: activeConversationId }),
@@ -854,15 +835,7 @@ export function AskPanel({
             aria-pressed={exerciseAction === "hint"}
             data-testid="ask-exercise-mode-hint"
             disabled={voiceState !== "idle" || submitting}
-            onClick={() => {
-              setExerciseAction("hint");
-              setQuestion((current) =>
-                limitQuestionText(
-                  current,
-                  availableAnswerLength(exerciseInstructions.hint),
-                ),
-              );
-            }}
+            onClick={() => setExerciseAction("hint")}
           >
             Demander un indice
           </button>
@@ -871,15 +844,7 @@ export function AskPanel({
             aria-pressed={exerciseAction === "evaluate"}
             data-testid="ask-exercise-mode-evaluate"
             disabled={voiceState !== "idle" || submitting}
-            onClick={() => {
-              setExerciseAction("evaluate");
-              setQuestion((current) =>
-                limitQuestionText(
-                  current,
-                  availableAnswerLength(exerciseInstructions.evaluate),
-                ),
-              );
-            }}
+            onClick={() => setExerciseAction("evaluate")}
           >
             Soumettre ma résolution
           </button>
@@ -902,10 +867,7 @@ export function AskPanel({
               rows={2}
               value={exerciseInstructions[exerciseAction]}
               onChange={(event) => {
-                const value = limitQuestionText(
-                  event.target.value,
-                  availableAnswerLength(question),
-                );
+                const value = event.target.value;
                 setExerciseInstructions((current) => ({
                   ...current,
                   [exerciseAction]: value,
@@ -925,16 +887,7 @@ export function AskPanel({
           id="ask-question"
           rows={3}
           value={question}
-          onChange={(event) =>
-            setQuestion(
-              limitQuestionText(
-                event.target.value,
-                block.type === "exercise"
-                  ? availableAnswerLength(exerciseInstructions[exerciseAction])
-                  : MAX_ASK_QUESTION_LENGTH,
-              ),
-            )
-          }
+          onChange={(event) => setQuestion(event.target.value)}
           onKeyDown={(event) => {
             if (
               event.key === "Enter" &&
@@ -1089,6 +1042,12 @@ export function AskPanel({
               Removing the attachment never erases your ink on the page.
             </p>
           </div>
+        )}
+        {questionOverflow > 0 && (
+          <p className="error" role="status">
+            Question is too long. Shorten it by {questionOverflow}{" "}
+            {questionOverflow === 1 ? "code point" : "code points"}.
+          </p>
         )}
         <button
           onClick={() => void submit()}
