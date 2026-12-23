@@ -5,6 +5,7 @@ import {
   agentListConversationsResultSchema,
   agentReadConversationResultSchema,
   askInteractionSchema,
+  askMarkedBlockIdsSchema,
   contextualAskRequestSchema,
   documentAstSchema,
   globalConversationTurnSchema,
@@ -1099,6 +1100,42 @@ export async function listBlockInteractions(
         completedAt:
           row["finished_at"] == null ? null : toIso(row["finished_at"]),
       }),
+    );
+  });
+}
+
+/** Returns block ids with standalone or persistent Ask question turns. */
+export async function listMarkedAskBlockIds(
+  repo: AskRepo,
+  principal: Principal,
+  documentId: string,
+  revisionId: string,
+): Promise<string[]> {
+  return withPrincipal(repo.db, principal, async (tx) => {
+    const result = await tx.execute(sql`
+      SELECT block_id
+      FROM app.ask_interactions
+      WHERE owner_id = ${principal.id}
+        AND document_id = ${documentId}
+        AND revision_id = ${revisionId}
+      UNION
+      SELECT c.block_id
+      FROM app.tutor_conversations c
+      WHERE c.owner_id = ${principal.id}
+        AND c.kind = 'block'
+        AND c.document_id = ${documentId}
+        AND c.revision_id = ${revisionId}
+        AND EXISTS (
+          SELECT 1
+          FROM app.tutor_messages q
+          WHERE q.conversation_id = c.id
+            AND q.owner_id = c.owner_id
+            AND q.role = 'question'
+        )
+      ORDER BY block_id
+    `);
+    return askMarkedBlockIdsSchema.parse(
+      result.rows.map((row) => String(row["block_id"])),
     );
   });
 }

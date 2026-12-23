@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,12 +11,15 @@ import type { DocumentAst } from "@lemma/contracts";
 import { MathExpression, TextWithMath } from "./rendering/answerRendering";
 import {
   BOOX_VIEWPORT,
+  mapBlockIdsToPages,
+  mapHeadingsToPages,
   measureLayout,
   type ReaderLayout,
 } from "./readerLayout";
 import { scheduleMeasurement } from "./measureSchedule";
 
 import { AskPanel, blockExcerpt } from "./AskPanel";
+import { askApi } from "./api";
 import { useAuth } from "./auth";
 import {
   inkBridgeAvailable,
@@ -38,6 +42,14 @@ import { fencePageKey, sanitizePageKeyComponent } from "./attachmentPrep";
 const INK_SYNC_ENABLED = import.meta.env["VITE_INK_SYNC"] === "true";
 
 type Block = DocumentAst["blocks"][number];
+
+type ExerciseAction = "hint" | "evaluate";
+
+type AskMarkers = {
+  scope: string;
+  status: "loading" | "ready" | "error";
+  ids: ReadonlySet<string>;
+};
 
 function BlockView({ block }: { block: Block }) {
   switch (block.type) {
@@ -114,6 +126,16 @@ function Reader({
       ? measurement.layout
       : null;
   const [position, setPosition] = useState({ layoutId: "", page: 0 });
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const [jumpPage, setJumpPage] = useState("1");
+  const [askOnly, setAskOnly] = useState(false);
+  const [askMarkers, setAskMarkers] = useState<AskMarkers | null>(null);
+  const [exerciseAction, setExerciseAction] = useState<{
+    anchor: string;
+    action: ExerciseAction;
+  } | null>(null);
+  const navigationTriggerRef = useRef<HTMLButtonElement>(null);
+  const navigationCloseRef = useRef<HTMLButtonElement>(null);
   // Semantic block selection for contextual Ask. Selection is a pure visual
   // state: it never touches the measure flow, pagination, layout id or block
   // geometry.
@@ -140,9 +162,16 @@ function Reader({
     state: string;
     message: string | null;
   } | null>(null);
-  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(
-    null,
-  );
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    scrollPositions: Array<{
+      element: HTMLElement;
+      left: number;
+      max: number;
+    }>;
+  } | null>(null);
   const suppressClickUntilRef = useRef(0);
   const blocksById = useMemo(
     () => new Map(ast.blocks.map((block) => [block.id, block])),
@@ -153,9 +182,24 @@ function Reader({
   useEffect(() => {
     setSelectedBlockId(null);
     setInkSnapshot(null);
-  }, [documentId, revisionId]);
+    setExerciseAction(null);
+  }, [documentId, revisionId, me?.id]);
+  const markerScope = JSON.stringify([me?.id, documentId, revisionId]);
+  const markerScopeRef = useRef(markerScope);
+  useLayoutEffect(() => {
+    markerScopeRef.current = markerScope;
+  }, [markerScope]);
+  const currentMarkers = askMarkers?.scope === markerScope ? askMarkers : null;
   const page = layout && position.layoutId === layout.id ? position.page : 0;
   const readingKey = layout ? `lemma-reading:${layout.id}` : "";
+  const askEnabled = documentId !== undefined;
+  const startExerciseAction = (blockId: string, action: ExerciseAction) => {
+    setExerciseAction({
+      anchor: `${documentId}/${revisionId}/${blockId}`,
+      action,
+    });
+    setSelectedBlockId(blockId);
+  };
   const items = [
     ...(byline
       ? [
@@ -185,6 +229,56 @@ function Reader({
       element: <BlockView block={block} />,
     })),
   ];
+
+  useEffect(() => {
+    if (!documentId) return;
+    setAskMarkers((previous) => ({
+      scope: markerScope,
+      status: "loading",
+      ids: previous?.scope === markerScope ? previous.ids : new Set<string>(),
+    }));
+    if (offline) return;
+    let cancelled = false;
+    void askApi
+      .markedBlockIds(documentId, revisionId)
+      .then((ids) => {
+        if (cancelled) return;
+        setAskMarkers((previous) => {
+          const existing =
+            previous?.scope === markerScope ? previous.ids : new Set<string>();
+          return {
+            scope: markerScope,
+            status: "ready",
+            ids: new Set([...existing, ...ids]),
+          };
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAskMarkers((previous) => ({
+          scope: markerScope,
+          status: "error",
+          ids:
+            previous?.scope === markerScope ? previous.ids : new Set<string>(),
+        }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [documentId, revisionId, markerScope, offline]);
+
+  const onQuestionAdmitted = (id: string) => {
+    if (markerScopeRef.current !== markerScope) return;
+    setAskMarkers((previous) => {
+      const sameScope = previous?.scope === markerScope;
+      const ids = sameScope ? previous.ids : new Set<string>();
+      return {
+        scope: markerScope,
+        status: sameScope ? previous.status : "loading",
+        ids: ids.has(id) ? ids : new Set([...ids, id]),
+      };
+    });
+  };
 
   useEffect(() => {
     // E-ink WebViews may never issue a BeginFrame (no vsync); the scheduler
@@ -226,6 +320,10 @@ function Reader({
   }, [layout]);
 
   useEffect(() => {
+    setJumpPage(String(page + 1));
+  }, [page]);
+
+  useEffect(() => {
     if (!layout || position.layoutId !== layout.id) return;
     try {
       window.localStorage.setItem(readingKey, String(page));
@@ -236,8 +334,26 @@ function Reader({
 
   const current = layout?.pages[page];
   const visible = current ? items.slice(current.start, current.end) : [];
-  const askEnabled = documentId !== undefined;
+  const exercises = askEnabled
+    ? visible.flatMap(({ id }) => {
+        const block = id ? blocksById.get(id) : undefined;
+        return block?.type === "exercise" ? [block] : [];
+      })
+    : [];
   const shellInk = inkBridgeAvailable() && askEnabled && !!me?.id;
+  const headingPages = layout
+    ? mapHeadingsToPages(
+        ast.blocks.flatMap((block) =>
+          block.type === "heading" ? [{ id: block.id, text: block.text }] : [],
+        ),
+        layout,
+      )
+    : [];
+  const askPages = new Set(
+    layout && currentMarkers
+      ? mapBlockIdsToPages([...currentMarkers.ids], layout)
+      : [],
+  );
 
   // Announce the reading scope (account + immutable document identity) to the
   // native ink overlay so it can key local persistence, and send `leave` only
@@ -417,6 +533,8 @@ function Reader({
   // pending Clear confirmation must never survive a page, layout or anchor
   // switch — this also invalidates any in-flight crop preparation upstream.
   useEffect(() => {
+    setSelectedBlockId(null);
+    setExerciseAction(null);
     setInkCandidates(null);
     setInkNote(null);
     setInkSnapshot(null);
@@ -441,6 +559,13 @@ function Reader({
   useEffect(() => {
     if (!layout) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (navigationOpen) {
+        if (event.key === "Escape") {
+          setNavigationOpen(false);
+          navigationTriggerRef.current?.focus();
+        }
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -474,19 +599,29 @@ function Reader({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [layout, page, selectedBlockId, inkCandidates]);
+  }, [layout, page, selectedBlockId, inkCandidates, navigationOpen]);
 
   // While the Ask panel or ambiguity chooser is open, tell the native overlay to
   // hide itself so ink never covers it and pen taps reach the dialog (strokes are
   // stored page-normalized and reappear on close).
   const overlayDialogOpen =
-    !!selectedBlockId || (inkCandidates !== null && inkCandidates.length > 0);
+    navigationOpen ||
+    !!selectedBlockId ||
+    (inkCandidates !== null && inkCandidates.length > 0);
   useEffect(() => {
     if (shellInk) sendPanel(overlayDialogOpen);
   }, [shellInk, overlayDialogOpen]);
+  useEffect(() => {
+    if (navigationOpen) navigationCloseRef.current?.focus();
+  }, [navigationOpen]);
   const selectedBlock = selectedBlockId
     ? (ast.blocks.find((block) => block.id === selectedBlockId) ?? null)
     : null;
+  const activeExerciseAction =
+    selectedBlock &&
+    exerciseAction?.anchor === `${documentId}/${revisionId}/${selectedBlock.id}`
+      ? exerciseAction.action
+      : null;
 
   // P1.2-D2: renders the deterministic crop for a selection snapshot from the
   // frozen page element (the visible article), never a live screenshot.
@@ -528,18 +663,32 @@ function Reader({
     [blocksById, documentId, revisionId, layoutId, pageId],
   );
 
-  const hasScrollableXAncestor = (target: EventTarget | null): boolean => {
+  const horizontalScrollPositions = (target: EventTarget | null) => {
+    const positions: Array<{
+      element: HTMLElement;
+      left: number;
+      max: number;
+    }> = [];
     let node = target instanceof HTMLElement ? target : null;
-    while (node && node !== articleRef.current) {
-      if (node.scrollWidth > node.clientWidth + 2) return true;
+    const paperScroller = articleRef.current?.parentElement;
+    while (node) {
+      if (node.scrollWidth > node.clientWidth + 2) {
+        positions.push({
+          element: node,
+          left: node.scrollLeft,
+          max: node.scrollWidth - node.clientWidth,
+        });
+      }
+      if (node === paperScroller) break;
       node = node.parentElement;
     }
-    return false;
+    return positions;
   };
 
   const onPageTouchStart = (event: TouchEvent<HTMLElement>) => {
     if (
       !layout ||
+      navigationOpen ||
       selectedBlockId ||
       (inkCandidates && inkCandidates.length > 0)
     ) {
@@ -556,14 +705,11 @@ function Reader({
       swipeStartRef.current = null;
       return;
     }
-    if (hasScrollableXAncestor(event.target)) {
-      swipeStartRef.current = null;
-      return;
-    }
     swipeStartRef.current = {
       x: touch.clientX,
       y: touch.clientY,
       time: Date.now(),
+      scrollPositions: horizontalScrollPositions(event.target),
     };
   };
 
@@ -584,6 +730,13 @@ function Reader({
     if (dt > 700 || Math.abs(dx) < 60 || Math.abs(dx) <= Math.abs(dy) * 1.5) {
       return;
     }
+    const canPan = start.scrollPositions.some(({ left, max }) =>
+      dx < 0 ? left < max - 2 : left > 2,
+    );
+    const didPan = start.scrollPositions.some(
+      ({ element, left }) => Math.abs(element.scrollLeft - left) > 1,
+    );
+    if (canPan || didPan) return;
     if (dx < 0 && page < layout.pages.length - 1) {
       suppressClickUntilRef.current = Date.now() + 350;
       setPosition({ layoutId: layout.id, page: page + 1 });
@@ -591,6 +744,26 @@ function Reader({
       suppressClickUntilRef.current = Date.now() + 350;
       setPosition({ layoutId: layout.id, page: page - 1 });
     }
+  };
+
+  const totalPages = layout?.pages.length ?? 0;
+  const jumpValue = Number(jumpPage);
+  const jumpValid =
+    Number.isSafeInteger(jumpValue) &&
+    jumpValue >= 1 &&
+    jumpValue <= totalPages;
+  const visiblePages = Array.from(
+    { length: totalPages },
+    (_, index) => index + 1,
+  ).filter((pageNumber) => !askOnly || askPages.has(pageNumber));
+  const closeNavigation = () => {
+    setNavigationOpen(false);
+    navigationTriggerRef.current?.focus();
+  };
+  const jumpToPage = (pageNumber: number) => {
+    if (!layout || pageNumber < 1 || pageNumber > layout.pages.length) return;
+    setPosition({ layoutId: layout.id, page: pageNumber - 1 });
+    closeNavigation();
   };
 
   return (
@@ -610,9 +783,18 @@ function Reader({
         >
           Previous page
         </button>
-        <span aria-live="polite">
-          Page {layout ? page + 1 : "–"} of {layout?.pages.length ?? "–"}
-        </span>
+        <button
+          ref={navigationTriggerRef}
+          className="secondary reader-page-indicator"
+          type="button"
+          aria-haspopup="dialog"
+          aria-expanded={navigationOpen}
+          onClick={() => setNavigationOpen(true)}
+        >
+          <span aria-live="polite">
+            Page {layout ? page + 1 : "–"} of {layout?.pages.length ?? "–"}
+          </span>
+        </button>
         <button
           className="secondary"
           onClick={() =>
@@ -753,49 +935,228 @@ function Reader({
           </button>
         </div>
       )}
-      <article
-        ref={articleRef}
-        className={`document reader-page${current?.oversized ? " is-oversized" : ""}`}
-        data-layout-id={layout?.id}
-        data-page-id={current?.id}
-        aria-label={`Page ${page + 1} of ${layout?.pages.length ?? "…"}`}
-        onTouchStart={onPageTouchStart}
-        onTouchMove={onPageTouchMove}
-        onTouchEnd={onPageTouchEnd}
-        onTouchCancel={() => {
-          swipeStartRef.current = null;
-        }}
-      >
-        {visible.map(({ id, element, key }) => (
-          <div
-            className={
-              id && askEnabled
-                ? `reader-page-block is-selectable${selectedBlockId === id ? " is-selected" : ""}`
-                : "reader-page-block"
-            }
-            data-block-id={id ?? undefined}
-            data-layout-item={key}
-            data-geometry={id ? JSON.stringify(current?.blocks[id]) : undefined}
-            onClick={
-              id && askEnabled
-                ? () => {
-                    if (Date.now() < suppressClickUntilRef.current) return;
-                    setSelectedBlockId(selectedBlockId === id ? null : id);
-                  }
-                : undefined
-            }
-            key={key}
-          >
-            {element}
+      {navigationOpen && (
+        <aside
+          className="reader-navigation"
+          role="dialog"
+          aria-label="Table of contents"
+        >
+          <div className="reader-navigation-head">
+            <h2>Table of contents</h2>
+            <button
+              ref={navigationCloseRef}
+              className="secondary"
+              type="button"
+              onClick={closeNavigation}
+            >
+              Close
+            </button>
           </div>
-        ))}
-      </article>
+          {layout ? (
+            <>
+              <progress
+                className="reader-progress"
+                aria-label="Reading progress"
+                max={layout.pages.length}
+                value={page + 1}
+              />
+              <p className="reader-progress-label">
+                Page {page + 1} of {layout.pages.length}
+              </p>
+              <form
+                className="reader-page-jump"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (jumpValid) jumpToPage(jumpValue);
+                }}
+              >
+                <label htmlFor="reader-page-number">Page number</label>
+                <input
+                  id="reader-page-number"
+                  type="number"
+                  min={1}
+                  max={layout.pages.length}
+                  value={jumpPage}
+                  onChange={(event) => setJumpPage(event.target.value)}
+                />
+                <button
+                  className="secondary"
+                  type="submit"
+                  disabled={!jumpValid}
+                >
+                  Go
+                </button>
+              </form>
+              {askEnabled && (
+                <>
+                  <button
+                    className="secondary reader-navigation-filter"
+                    type="button"
+                    aria-pressed={askOnly}
+                    onClick={() => setAskOnly(!askOnly)}
+                  >
+                    Ask exchanges only
+                  </button>
+                  <p className="muted small" role="status">
+                    {offline
+                      ? "Ask index unavailable offline."
+                      : currentMarkers?.status === "error"
+                        ? "Could not load Ask exchanges."
+                        : currentMarkers?.status !== "ready"
+                          ? "Loading Ask exchanges…"
+                          : askPages.size === 0
+                            ? "No Ask exchanges yet."
+                            : ""}
+                  </p>
+                </>
+              )}
+              <nav aria-label="Table of contents entries">
+                <ul className="reader-toc">
+                  <li>
+                    <button
+                      className="secondary"
+                      type="button"
+                      onClick={() => jumpToPage(1)}
+                    >
+                      <span>{ast.title}</span>
+                      <span className="reader-toc-page">
+                        Page 1{askPages.has(1) ? " · Ask" : ""}
+                      </span>
+                    </button>
+                  </li>
+                  {headingPages
+                    .filter((entry) => entry.page <= totalPages)
+                    .map((entry) => (
+                      <li key={entry.id}>
+                        <button
+                          className="secondary"
+                          type="button"
+                          onClick={() => jumpToPage(entry.page)}
+                        >
+                          <span>{entry.text}</span>
+                          <span className="reader-toc-page">
+                            Page {entry.page}
+                            {askPages.has(entry.page) ? " · Ask" : ""}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                </ul>
+              </nav>
+              <section aria-label="Page index">
+                <h3>Pages</h3>
+                <ul className="reader-toc">
+                  {visiblePages.map((pageNumber) => (
+                    <li key={pageNumber}>
+                      <button
+                        className="secondary"
+                        type="button"
+                        aria-current={
+                          pageNumber === page + 1 ? "page" : undefined
+                        }
+                        onClick={() => jumpToPage(pageNumber)}
+                      >
+                        Page {pageNumber}
+                        {askPages.has(pageNumber) ? " · Ask" : ""}
+                      </button>
+                    </li>
+                  ))}
+                  {visiblePages.length === 0 &&
+                    !offline &&
+                    currentMarkers?.status === "ready" && (
+                      <li className="muted small">No matching pages.</li>
+                    )}
+                </ul>
+              </section>
+            </>
+          ) : (
+            <p role="status">Measuring pages…</p>
+          )}
+        </aside>
+      )}
+      <div className="reader-paper-scroll">
+        <article
+          ref={articleRef}
+          className={`document reader-page${current?.oversized ? " is-oversized" : ""}`}
+          data-layout-id={layout?.id}
+          data-page-id={current?.id}
+          aria-label={`Page ${page + 1} of ${layout?.pages.length ?? "…"}`}
+          onTouchStart={onPageTouchStart}
+          onTouchMove={onPageTouchMove}
+          onTouchEnd={onPageTouchEnd}
+          onTouchCancel={() => {
+            swipeStartRef.current = null;
+          }}
+        >
+          {visible.map(({ id, element, key }) => (
+            <div
+              className={
+                id && askEnabled
+                  ? `reader-page-block is-selectable${selectedBlockId === id ? " is-selected" : ""}`
+                  : "reader-page-block"
+              }
+              data-block-id={id ?? undefined}
+              data-layout-item={key}
+              data-geometry={
+                id ? JSON.stringify(current?.blocks[id]) : undefined
+              }
+              onClick={
+                id && askEnabled
+                  ? () => {
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      setExerciseAction(null);
+                      setSelectedBlockId(selectedBlockId === id ? null : id);
+                    }
+                  : undefined
+              }
+              key={key}
+            >
+              {element}
+            </div>
+          ))}
+        </article>
+      </div>
+      {exercises.map((block, index) => {
+        const excerpt = blockExcerpt(block);
+        const label =
+          exercises.length > 1 ? `Exercice ${index + 1} : ${excerpt}` : null;
+        return (
+          <div
+            key={block.id}
+            className="exercise-actions"
+            role="group"
+            aria-label={label ?? `Exercise: ${excerpt}`}
+          >
+            {label && <p className="exercise-actions-label small">{label}</p>}
+            <button
+              type="button"
+              className="secondary"
+              disabled={!!selectedBlock}
+              onClick={() => startExerciseAction(block.id, "hint")}
+            >
+              Demander un indice
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={!!selectedBlock}
+              onClick={() => startExerciseAction(block.id, "evaluate")}
+            >
+              Soumettre ma résolution
+            </button>
+          </div>
+        );
+      })}
       {askEnabled && selectedBlock && (
         <AskPanel
-          key={`${documentId}/${revisionId}/${selectedBlock.id}`}
+          key={`${me?.id}/${documentId}/${revisionId}/${selectedBlock.id}`}
           documentId={documentId}
           revisionId={revisionId}
           block={selectedBlock}
+          {...(activeExerciseAction
+            ? { initialExerciseAction: activeExerciseAction }
+            : {})}
+          onQuestionAdmitted={onQuestionAdmitted}
           {...(offline === undefined ? {} : { offline })}
           inkSnapshot={
             inkSnapshot &&
@@ -813,6 +1174,7 @@ function Reader({
           onClose={() => {
             setSelectedBlockId(null);
             setInkSnapshot(null);
+            setExerciseAction(null);
           }}
         />
       )}

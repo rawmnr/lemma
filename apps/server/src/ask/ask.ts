@@ -4,6 +4,7 @@ import {
   MAX_CONVERSATION_CURSOR_LENGTH,
   MAX_SUBJECT_CONVERSATION_PAGE_SIZE,
   askInteractionListSchema,
+  askMarkedBlockIdsSchema,
   askInteractionSchema,
   contextualAskRequestSchema,
   globalConversationTurnSchema,
@@ -23,6 +24,7 @@ import {
   getConversationDetail,
   getRunAttachment,
   listBlockInteractions,
+  listMarkedAskBlockIds,
   listConversations,
   listGlobalConversations,
   listSubjectConversations,
@@ -253,6 +255,33 @@ export function askApi(ctx: AppContext): Hono<AppEnv> {
         ? { payload: attachment.payload }
         : {}),
     });
+  });
+
+  // One owner-scoped query returns only blocks with standalone or persistent
+  // Ask question turns for this exact immutable document revision.
+  app.get("/marked-blocks", async (c) => {
+    const documentId = c.req.query("documentId");
+    const revisionId = c.req.query("revisionId");
+    if (
+      !documentId ||
+      !UUID_RE.test(documentId) ||
+      !revisionId ||
+      !UUID_RE.test(revisionId)
+    ) {
+      return httpError(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Query parameters documentId and revisionId must be UUIDs.",
+      );
+    }
+    const ids = await listMarkedAskBlockIds(
+      repo,
+      principalOf(c.get("user")),
+      documentId,
+      revisionId,
+    );
+    return c.json(askMarkedBlockIdsSchema.parse(ids));
   });
 
   // Reopen previous interactions anchored to a semantic block. The revision

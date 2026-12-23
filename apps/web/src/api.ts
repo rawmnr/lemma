@@ -244,6 +244,10 @@ export const askApi = {
       body: JSON.stringify(body),
       signal: signal ?? null,
     }),
+  markedBlockIds: (documentId: string, revisionId: string) =>
+    request<string[]>(
+      `/api/ask/marked-blocks?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}`,
+    ),
   interactions: (documentId: string, revisionId: string, blockId: string) =>
     request<AskInteraction[]>(
       `/api/ask/interactions?documentId=${encodeURIComponent(documentId)}&revisionId=${encodeURIComponent(revisionId)}&blockId=${encodeURIComponent(blockId)}`,

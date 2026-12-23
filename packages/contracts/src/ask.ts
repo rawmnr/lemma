@@ -5,6 +5,8 @@ import { MAX_LEARNER_ANSWER_LENGTH } from "./limits.js";
 
 const uuid = z.uuid();
 
+export const askMarkedBlockIdsSchema = z.array(uuid).max(10_000);
+
 const hex64 = z
   .string()
   .regex(/^[0-9a-f]{64}$/, "Expected a sha256 hex digest");
@@ -174,6 +176,9 @@ export const MAX_CONVERSATION_CURSOR_LENGTH = 64;
 /** Default and maximum page size of the entity conversation listing. */
 export const MAX_SUBJECT_CONVERSATION_PAGE_SIZE = 50;
 
+/** Maximum length of a trimmed Ask question, in Unicode code points. */
+export const MAX_ASK_QUESTION_LENGTH = 4_000;
+
 /**
  * P1.2-A contextual Ask submission, extended (P1.2-D2) with optional typed
  * attachments. The interaction contract stays independent of input modality:
@@ -191,7 +196,7 @@ export const contextualAskRequestSchema = z
     documentId: uuid.optional(),
     revisionId: uuid.optional(),
     blockId: uuid.optional(),
-    question: z.string().trim().max(4000),
+    question: z.string().trim().max(MAX_ASK_QUESTION_LENGTH),
     conversationId: uuid.optional(),
     /**
      * P2.0-E: intent of a global conversation turn. Only meaningful together
@@ -383,7 +388,7 @@ export const turnUsageSchema = z.strictObject({
 export const tutorTurnSchema = z
   .strictObject({
     runId: uuid,
-    question: z.string().max(4000),
+    question: z.string().max(MAX_ASK_QUESTION_LENGTH),
     answer: z
       .strictObject({ text: z.string().min(1).max(MAX_LEARNER_ANSWER_LENGTH) })
       .nullable(),
@@ -445,7 +450,7 @@ export const globalConversationTurnSchema = z
     id: uuid,
     conversationId: uuid,
     intent: conversationIntentSchema,
-    question: z.string().max(4000),
+    question: z.string().max(MAX_ASK_QUESTION_LENGTH),
     attachments: z.array(askAttachmentSummarySchema),
     status: z.enum([
       "queued",
@@ -484,7 +489,7 @@ export const askInteractionSchema = z
     documentId: uuid,
     revisionId: uuid,
     blockId: uuid,
-    question: z.string().max(4000),
+    question: z.string().max(MAX_ASK_QUESTION_LENGTH),
     attachments: z.array(askAttachmentSummarySchema),
     status: z.enum([
       "queued",

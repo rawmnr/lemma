@@ -133,3 +133,35 @@ export function measureLayout(
   });
   return { id, baseId, pages };
 }
+
+/** Resolves AST heading text to its 1-based page in the measured layout. */
+export function mapHeadingsToPages(
+  headings: readonly { id: string; text: string }[],
+  layout: ReaderLayout,
+): Array<{ id: string; text: string; page: number }> {
+  const pagesByBlockId = new Map<string, number>();
+  layout.pages.forEach((page, index) => {
+    for (const blockId of Object.keys(page.blocks)) {
+      if (!pagesByBlockId.has(blockId)) pagesByBlockId.set(blockId, index + 1);
+    }
+  });
+  return headings.flatMap((heading) => {
+    const page = pagesByBlockId.get(heading.id);
+    return page === undefined ? [] : [{ ...heading, page }];
+  });
+}
+
+/** Resolves block ids to distinct measured 1-based pages, preserving page order. */
+export function mapBlockIdsToPages(
+  blockIds: readonly string[],
+  layout: ReaderLayout,
+): number[] {
+  const ids = new Set(blockIds);
+  const pages: number[] = [];
+  layout.pages.forEach((page, index) => {
+    if (Object.keys(page.blocks).some((blockId) => ids.has(blockId))) {
+      pages.push(index + 1);
+    }
+  });
+  return pages;
+}
