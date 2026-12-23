@@ -70,6 +70,8 @@ interface AuthSnapshotValue {
   me: Me | null;
   offline: boolean;
   identityConfirmed: boolean;
+  preservePageDuringVerification: boolean;
+  revalidateLostSession: () => void;
   sessionEpoch: number;
   canMutateSession: (epoch: number) => boolean;
   verifySession: () => Promise<unknown>;
@@ -216,6 +218,32 @@ describe("App session identity gate", () => {
     ).toBe("run-b");
   });
 
+  it("keeps the current route mounted while an operation 401 is revalidated", async () => {
+    await mount("/#/");
+    const held = deferred<Me>();
+    mocks.me.mockReturnValueOnce(held.promise);
+
+    let verification!: Promise<unknown>;
+    await act(async () => {
+      auth.revalidateLostSession();
+      verification = auth.verifySession();
+      await Promise.resolve();
+    });
+
+    expect(auth.preservePageDuringVerification).toBe(true);
+    expect(
+      container.querySelector('[data-testid="private-home"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      held.reject(new ApiError(503, "Unavailable"));
+      await verification;
+    });
+
+    expect(auth.preservePageDuringVerification).toBe(false);
+    expect(container.querySelector('[data-testid="private-home"]')).toBeNull();
+  });
+
   it("keeps Home private until a refused sign-out is authoritatively retried", async () => {
     await refusedSignOutRecovery("/#/", "private-home");
   });
@@ -227,13 +255,8 @@ describe("App session identity gate", () => {
   for (const { name, path, testId } of [
     { name: "Home", path: "/#/", testId: "private-home" },
     { name: "Library", path: "/#/documents", testId: "private-library" },
-    {
-      name: "Reader with an extra segment",
-      path: "/#/documents/doc-1/extra",
-      testId: "offline-reader",
-    },
   ] as const) {
-    it(`keeps ${name} hidden for an offline-restored identity`, async () => {
+    it(`keeps ${name} available while genuinely offline`, async () => {
       Object.defineProperty(navigator, "onLine", {
         configurable: true,
         value: false,
@@ -248,12 +271,37 @@ describe("App session identity gate", () => {
 
       expect(auth.offline).toBe(true);
       expect(auth.identityConfirmed).toBe(false);
-      expect(container.querySelector(`[data-testid="${testId}"]`)).toBeNull();
-      expect(container.textContent).toContain(
+      expect(
+        container.querySelector(`[data-testid="${testId}"]`),
+      ).not.toBeNull();
+      expect(container.textContent).not.toContain(
         "Private pages are unavailable until your session is confirmed.",
       );
     });
   }
+
+  it("does not treat a Reader URL with extra segments as an offline lesson", async () => {
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      value: false,
+    });
+    window.localStorage.setItem(
+      "lemma:last-account:v1",
+      JSON.stringify(makeMe()),
+    );
+    mocks.me.mockRejectedValueOnce(new ApiError(0, "Offline"));
+
+    await mount("/#/documents/doc-1/extra");
+
+    expect(auth.offline).toBe(true);
+    expect(
+      container.querySelector('[data-testid="offline-reader"]'),
+    ).toBeNull();
+    expect(container.textContent).toContain("Not found");
+    expect(container.textContent).not.toContain(
+      "Private pages are unavailable until your session is confirmed.",
+    );
+  });
 
   it("keeps the cached Reader reachable for an offline-restored identity", async () => {
     Object.defineProperty(navigator, "onLine", {

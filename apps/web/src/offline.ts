@@ -89,6 +89,16 @@ function currentGeneration(userId: string): number {
   }
   return value;
 }
+function offlineCachePrefix(userId: string): string {
+  return `${OFFLINE_CACHE}:${encodeURIComponent(userId)}:`;
+}
+
+export function offlineCacheName(
+  userId: string,
+  generation = currentGeneration(userId),
+): string {
+  return `${offlineCachePrefix(userId)}${generation}`;
+}
 
 function readManifest(): OfflineEntry[] {
   const raw = window.localStorage.getItem(MANIFEST_KEY);
@@ -227,9 +237,10 @@ export async function downloadLesson(
   if (currentGeneration(userId) !== generation) {
     throw new Error("Offline storage was cleared during the download");
   }
+  const cacheName = offlineCacheName(userId, generation);
   let cache: Cache;
   try {
-    cache = await caches.open(OFFLINE_CACHE);
+    cache = await caches.open(cacheName);
   } catch (err) {
     throw new Error(
       `Offline cache could not be opened: ${err instanceof Error ? err.message : "storage unavailable"}`,
@@ -254,6 +265,7 @@ export async function downloadLesson(
     await cache.delete(
       lessonStorageKey(window.location.origin, userId, docId, generation),
     );
+    await caches.delete(cacheName);
     throw new Error("Offline storage was cleared during the download");
   }
   upsertManifestEntry({
@@ -275,15 +287,23 @@ export async function readCachedLesson(
   docId: string,
 ): Promise<PublishedDocument | null> {
   if (!hasCacheApi() || !userId) return null;
-  const cache = await caches.open(OFFLINE_CACHE);
-  const response = await cache.match(
-    lessonStorageKey(
-      window.location.origin,
-      userId,
-      docId,
-      currentGeneration(userId),
-    ),
+  const generation = currentGeneration(userId);
+  const key = lessonStorageKey(
+    window.location.origin,
+    userId,
+    docId,
+    generation,
   );
+  const cacheNames = await caches.keys();
+  const ownerCacheName = offlineCacheName(userId, generation);
+  const ownerCache = cacheNames.includes(ownerCacheName)
+    ? await caches.open(ownerCacheName)
+    : null;
+  const legacyCache = cacheNames.includes(OFFLINE_CACHE)
+    ? await caches.open(OFFLINE_CACHE)
+    : null;
+  const response =
+    (await ownerCache?.match(key)) ?? (await legacyCache?.match(key));
   if (!response) return null;
   const parsed = publishedDocumentSchema.safeParse(await response.json());
   return parsed.success ? parsed.data : null;
@@ -302,16 +322,24 @@ export async function verifyDownloaded(
   const document = await readCachedLesson(userId, docId);
   if (!document || document.revisionId !== entry.revisionId) return false;
   if (!hasCacheApi()) return false;
-  const cache = await caches.open(OFFLINE_CACHE);
+  const cacheNames = await caches.keys();
+  const ownerCacheName = offlineCacheName(userId);
+  const ownerCache = cacheNames.includes(ownerCacheName)
+    ? await caches.open(ownerCacheName)
+    : null;
+  const legacyCache = cacheNames.includes(OFFLINE_CACHE)
+    ? await caches.open(OFFLINE_CACHE)
+    : null;
   for (const asset of entry.assets) {
-    if (!(await cache.match(asset))) return false;
+    if (!(await ownerCache?.match(asset)) && !(await legacyCache?.match(asset)))
+      return false;
   }
   return true;
 }
 
 /**
- * Deletes private offline content for a known outgoing account. The owner
- * generation fences in-flight downloads without invalidating other accounts.
+ * Deletes private offline content for a known outgoing account. Separate
+ * account-generation cache names keep delayed deletion away from new owners.
  */
 export async function clearOfflineData(accountId: string): Promise<void> {
   if (!accountId.trim()) {
@@ -319,10 +347,12 @@ export async function clearOfflineData(accountId: string): Promise<void> {
   }
 
   const errors: unknown[] = [];
+  let retiredGeneration = -1;
   try {
+    retiredGeneration = currentGeneration(accountId);
     window.localStorage.setItem(
       generationStorageKey(accountId),
-      String(currentGeneration(accountId) + 1),
+      String(retiredGeneration + 1),
     );
   } catch (err) {
     errors.push(err);
@@ -344,10 +374,23 @@ export async function clearOfflineData(accountId: string): Promise<void> {
   }
   if (hasCacheApi()) {
     try {
-      const cache = await caches.open(OFFLINE_CACHE);
-      const ownerPrefix = `${window.location.origin}${OFFLINE_PREFIX}${encodeURIComponent(accountId)}/`;
-      for (const request of await cache.keys()) {
-        if (request.url.startsWith(ownerPrefix)) await cache.delete(request);
+      const names = await caches.keys();
+      const accountCachePrefix = offlineCachePrefix(accountId);
+      for (const name of names) {
+        if (
+          name.startsWith(accountCachePrefix) &&
+          Number(name.slice(accountCachePrefix.length)) <= retiredGeneration
+        )
+          await caches.delete(name);
+      }
+      if (names.includes(OFFLINE_CACHE)) {
+        const cache = await caches.open(OFFLINE_CACHE);
+        const ownerPrefix = `${window.location.origin}${OFFLINE_PREFIX}${encodeURIComponent(accountId)}/`;
+        for (const request of await cache.keys()) {
+          if (request.url.startsWith(ownerPrefix)) await cache.delete(request);
+        }
+        if ((await cache.keys()).length === 0)
+          await caches.delete(OFFLINE_CACHE);
       }
     } catch (err) {
       errors.push(err);

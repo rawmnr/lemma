@@ -21,6 +21,7 @@ const state = vi.hoisted(() => ({
   identityConfirmed: true,
   listDocuments: vi.fn(),
   listRuns: vi.fn(),
+  submitRun: vi.fn(),
   verifySession: vi.fn(),
 }));
 
@@ -49,6 +50,8 @@ vi.mock("../api", async (importOriginal) => {
     runsApi: {
       ...actual.runsApi,
       list: () => state.listRuns(),
+      submitDocumentGeneration: (...args: unknown[]) =>
+        state.submitRun(...args),
     },
   };
 });
@@ -72,6 +75,7 @@ beforeEach(() => {
     .mockRejectedValueOnce(new Error("offline read failed"))
     .mockResolvedValueOnce([]);
   state.listRuns.mockReset().mockResolvedValue([]);
+  state.submitRun.mockReset().mockResolvedValue({ id: "run-1" });
   purgeMemorySWR(state.epoch);
   writeMemorySWR(state.epoch, "library:published", [
     {
@@ -172,6 +176,23 @@ describe("Library cached reads", () => {
     expect(container.textContent).not.toContain("Showing cached lessons.");
     expect(container.textContent).not.toContain("Showing cached drafts.");
     expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("does not dispatch draft generation while identity is unconfirmed", async () => {
+    state.identityConfirmed = false;
+
+    await act(async () => {
+      root.render(<LibraryPage />);
+      await Promise.resolve();
+    });
+
+    const generate = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Generate lesson"),
+    );
+    expect(generate).toBeDefined();
+    expect(generate?.disabled).toBe(true);
+    generate?.click();
+    expect(state.submitRun).not.toHaveBeenCalled();
   });
 
   it("waits for identity confirmation and rejects reads completed while unresolved", async () => {

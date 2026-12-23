@@ -8,6 +8,7 @@ import {
   lessonStorageKey,
   listDownloads,
   OFFLINE_CACHE,
+  offlineCacheName,
   readCachedLesson,
   readLastOpenedLesson,
   saveLastOpenedLesson,
@@ -222,8 +223,8 @@ describe("offline lesson download and cache", () => {
       openedAt: "2026-12-09T18:00:00.000Z",
     });
 
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
-    const deleteEntry = cache.delete.bind(cache);
+    const ownerCacheName = offlineCacheName("user-a", 0);
+    const deleteCache = cacheStorage.delete.bind(cacheStorage);
     let release!: () => void;
     let deletionStarted!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -232,13 +233,12 @@ describe("offline lesson download and cache", () => {
     const started = new Promise<void>((resolve) => {
       deletionStarted = resolve;
     });
-    vi.spyOn(cache, "delete").mockImplementation(async (request) => {
-      const url = typeof request === "string" ? request : request.url;
-      if (url.includes("/user-a/")) {
+    vi.spyOn(cacheStorage, "delete").mockImplementation(async (name) => {
+      if (name === ownerCacheName) {
         deletionStarted();
         await gate;
       }
-      return deleteEntry(request);
+      return deleteCache(name);
     });
 
     const clearing = clearOfflineData("user-a");
@@ -308,8 +308,32 @@ describe("offline lesson download and cache", () => {
     await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
       asset,
     ]);
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
     expect(await cache.match(asset)).toBeTruthy();
+  });
+
+  it("reads downloads from the legacy shared cache after an upgrade", async () => {
+    const { cacheStorage } = installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    const asset = `${ORIGIN}/assets/KaTeX_Main-Regular.woff2`;
+    await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
+      asset,
+    ]);
+
+    const owner = await cacheStorage.open(offlineCacheName("user-a", 0));
+    const legacy = await cacheStorage.open(OFFLINE_CACHE);
+    for (const request of await owner.keys()) {
+      const response = await owner.match(request);
+      if (response) await legacy.put(request, response);
+    }
+    await cacheStorage.delete(offlineCacheName("user-a", 0));
+
+    expect(await readCachedLesson("user-a", docA.id)).toMatchObject({
+      revisionId: docA.revisionId,
+    });
+    expect(await verifyDownloaded("user-a", docA.id)).toBe(true);
+    await clearOfflineData("user-a");
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
   });
 
   it("fails the whole download when a required asset is missing", async () => {
@@ -387,13 +411,15 @@ describe("offline lesson download and cache", () => {
     await clearOfflineData("user-a"); // logout during the in-flight download
     release();
     await expect(pending).rejects.toThrow("cleared during the download");
-    expect(await cacheStorage.keys()).toContain(OFFLINE_CACHE);
+    expect(await cacheStorage.keys()).not.toContain(
+      offlineCacheName("user-a", 0),
+    );
     expect(await listDownloads("user-a")).toEqual([]);
   });
 
   it("removes a late private write after logout has advanced the owner generation", async () => {
     const { cacheStorage } = installGlobals();
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
     const putEntry = cache.put.bind(cache);
     let release!: () => void;
     let writeStarted!: () => void;
@@ -433,7 +459,7 @@ describe("offline lesson download and cache", () => {
 
   it("rejects invalid cached payloads on read", async () => {
     const { cacheStorage } = installGlobals();
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
     await cache.put(
       lessonStorageKey(ORIGIN, "user-a", docA.id),
       new Response(JSON.stringify({ bogus: true }), { status: 200 }),
@@ -444,6 +470,8 @@ describe("offline lesson download and cache", () => {
 
   it("clearOfflineData removes only the named account's data", async () => {
     const { cacheStorage, local } = installGlobals();
+    const shell = await cacheStorage.open("lemma-shell-v2");
+    await shell.put("/", new Response("public shell"));
     vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
     await downloadLesson(
       "user-a",
@@ -469,7 +497,11 @@ describe("offline lesson download and cache", () => {
     expect(readLastOpenedLesson("user-a")?.docId).toBe(docA.id);
     expect(local.size).toBeGreaterThan(0);
     await clearOfflineData("user-a");
-    expect(await cacheStorage.keys()).toContain(OFFLINE_CACHE);
+    expect(await cacheStorage.keys()).not.toContain(
+      offlineCacheName("user-a", 0),
+    );
+    expect(await cacheStorage.keys()).toContain(offlineCacheName("user-b", 0));
+    expect(await cacheStorage.keys()).toContain("lemma-shell-v2");
     expect(await readCachedLesson("user-a", docA.id)).toBeNull();
     expect(await readCachedLesson("user-b", docB.id)).toMatchObject({
       revisionId: docB.revisionId,
@@ -509,6 +541,7 @@ describe("collectRendererAssetUrls", () => {
 describe("explicit offline error propagation", () => {
   it("rethrows CacheStorage failures in readCachedLesson instead of returning null", async () => {
     const { cacheStorage } = installGlobals();
+    await cacheStorage.open(offlineCacheName("user-a", 0));
     cacheStorage.failOpen = true;
     await expect(readCachedLesson("user-a", docA.id)).rejects.toThrow(
       "disk full",
@@ -536,8 +569,7 @@ describe("explicit offline error propagation", () => {
       docA.revisionId,
       [],
     );
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
-    vi.spyOn(cache, "delete").mockRejectedValueOnce(
+    vi.spyOn(cacheStorage, "delete").mockRejectedValueOnce(
       new Error("cache delete blocked"),
     );
     await expect(clearOfflineData("user-a")).rejects.toThrow(

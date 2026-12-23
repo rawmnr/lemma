@@ -212,7 +212,13 @@ export function LibraryPage() {
   }, [identityConfirmed, offline, ownerId, sessionEpoch, verifyingIdentity]);
 
   async function generate() {
-    if (offline || !navigator.onLine || submitting) return;
+    if (
+      offline ||
+      !navigator.onLine ||
+      submitting ||
+      !canMutateSession(sessionEpoch)
+    )
+      return;
     const trimmed = prompt.trim();
     if (!trimmed) {
       setSubmitError("Enter a learning prompt first.");
@@ -226,15 +232,21 @@ export function LibraryPage() {
         crypto.randomUUID(),
         trimmed,
       );
-      if (isCurrentSession(sessionEpoch) && getRouteVisit() === visit) {
+      if (
+        isCurrentSession(sessionEpoch) &&
+        canMutateSession(sessionEpoch) &&
+        getRouteVisit() === visit
+      ) {
         navigate(`/documents/drafts/${encodeURIComponent(created.id)}`);
       }
     } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : "Failed to start lesson",
-      );
+      if (isCurrentSession(sessionEpoch)) {
+        setSubmitError(
+          err instanceof Error ? err.message : "Failed to start lesson",
+        );
+      }
     } finally {
-      setSubmitting(false);
+      if (isCurrentSession(sessionEpoch)) setSubmitting(false);
     }
   }
 
@@ -423,7 +435,9 @@ export function LibraryPage() {
             <button
               className="primary"
               onClick={generate}
-              disabled={submitting || offline}
+              disabled={
+                submitting || offline || !canMutateSession(sessionEpoch)
+              }
             >
               {submitting ? "Starting…" : "Generate lesson"}
             </button>

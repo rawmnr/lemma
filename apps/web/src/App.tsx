@@ -66,6 +66,7 @@ function Shell({ children }: { children: ReactNode }) {
     sessionError,
     identityConfirmed,
     verifyingIdentity,
+    preservePageDuringVerification,
     verifySession,
     signOut,
   } = useAuth();
@@ -73,13 +74,8 @@ function Shell({ children }: { children: ReactNode }) {
   const { segments } = useRoute();
   if (!me) return null;
   const first = segments[0];
-  const offlineReaderAvailable =
-    sessionOffline &&
-    !browserOnline &&
-    first === "documents" &&
-    Boolean(segments[1]) &&
-    segments.length === 2 &&
-    segments[1] !== "drafts";
+  // App selects the local page or its explicit offline notice.
+  const showOfflinePage = sessionOffline && !browserOnline;
   const current = (target: string) =>
     (first ?? "") === target ? "page" : undefined;
   return (
@@ -148,7 +144,9 @@ function Shell({ children }: { children: ReactNode }) {
         {verifyingIdentity && !sessionError && (
           <p role="status">Checking your session…</p>
         )}
-        {identityConfirmed || offlineReaderAvailable ? (
+        {identityConfirmed ||
+        (preservePageDuringVerification && verifyingIdentity) ||
+        showOfflinePage ? (
           children
         ) : (
           <p role="status">
@@ -324,7 +322,12 @@ export function App() {
         <LibraryPage />
       );
     } else if (segments[1]) {
-      page = <DocumentPage id={segments[1]} />;
+      page =
+        segments.length === 2 ? (
+          <DocumentPage id={segments[1]} />
+        ) : (
+          <NotFound />
+        );
     } else {
       page = <LibraryPage />;
     }

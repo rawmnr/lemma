@@ -19,13 +19,21 @@ type DocumentState =
   | {
       id: string;
       status: "ready";
+      epoch: number;
       document: PublishedDocument;
       offline: boolean;
     }
   | { id: string; status: "error"; message: string };
 
 export function DocumentPage({ id }: { id: string }) {
-  const { me, offline: sessionOffline } = useAuth();
+  const {
+    me,
+    offline: sessionOffline,
+    identityConfirmed,
+    sessionEpoch,
+    isCurrentSession,
+    canMutateSession,
+  } = useAuth();
   const [result, setResult] = useState<DocumentState>({
     id,
     status: "loading",
@@ -36,8 +44,14 @@ export function DocumentPage({ id }: { id: string }) {
   const [online, setOnline] = useState(
     () => typeof navigator === "undefined" || navigator.onLine,
   );
+  const canReadOffline = !online && Boolean(me?.id);
+  const canReadDocument = identityConfirmed || canReadOffline;
   const current =
-    result.id === id ? result : { id, status: "loading" as const };
+    result.id === id &&
+    canReadDocument &&
+    (result.status !== "ready" || result.epoch === sessionEpoch)
+      ? result
+      : { id, status: "loading" as const };
   const offline = sessionOffline || !online;
 
   useEffect(() => {
@@ -53,26 +67,45 @@ export function DocumentPage({ id }: { id: string }) {
 
   useEffect(() => {
     let cancelled = false;
+    const epoch = sessionEpoch;
+    const currentRequest = () => !cancelled && isCurrentSession(epoch);
     setResult({ id, status: "loading" });
+    setDownloaded(false);
+    setDownloading(false);
+    setDownloadError("");
     const userId = me?.id;
+    const isCurrentlyOffline = !online && Boolean(userId);
     const loadFromCache = async () => {
       if (!userId) return false;
       const cached = await readCachedLesson(userId, id);
-      if (cancelled) return true;
+      if (!currentRequest()) return true;
       if (cached) {
-        setResult({ id, status: "ready", document: cached, offline: true });
+        setResult({
+          id,
+          status: "ready",
+          epoch,
+          document: cached,
+          offline: true,
+        });
         return true;
       }
       return false;
     };
-    const isCurrentlyOffline =
-      sessionOffline ||
-      (typeof navigator !== "undefined" && navigator.onLine === false);
-    if (isCurrentlyOffline && userId) {
-      // Skip doomed network roundtrip when the device is already offline.
+
+    if (!identityConfirmed && !isCurrentlyOffline) {
+      setResult({
+        id,
+        status: "error",
+        message: "Confirm your session before loading this lesson.",
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (isCurrentlyOffline) {
       void loadFromCache()
         .then((hit) => {
-          if (!hit && !cancelled) {
+          if (!hit && currentRequest()) {
             setResult({
               id,
               status: "error",
@@ -82,7 +115,7 @@ export function DocumentPage({ id }: { id: string }) {
           }
         })
         .catch((err: unknown) => {
-          if (!cancelled) {
+          if (currentRequest()) {
             setResult({
               id,
               status: "error",
@@ -93,19 +126,25 @@ export function DocumentPage({ id }: { id: string }) {
             });
           }
         });
+    } else if (!canMutateSession(epoch)) {
+      setResult({
+        id,
+        status: "error",
+        message: "Confirm your session before loading this lesson.",
+      });
     } else {
       documentsApi
         .get(id)
         .then((document) => {
-          if (!cancelled)
-            setResult({ id, status: "ready", document, offline: false });
+          if (currentRequest())
+            setResult({ id, status: "ready", epoch, document, offline: false });
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
+          if (!currentRequest()) return;
           if (err instanceof ApiError && err.status === 0 && userId) {
             void loadFromCache()
               .then((hit) => {
-                if (!hit && !cancelled) {
+                if (!hit && currentRequest()) {
                   setResult({
                     id,
                     status: "error",
@@ -115,7 +154,7 @@ export function DocumentPage({ id }: { id: string }) {
                 }
               })
               .catch((cacheErr: unknown) => {
-                if (!cancelled) {
+                if (currentRequest()) {
                   setResult({
                     id,
                     status: "error",
@@ -136,13 +175,13 @@ export function DocumentPage({ id }: { id: string }) {
           });
         });
     }
-    if (userId) {
+    if (userId && (identityConfirmed || isCurrentlyOffline)) {
       verifyDownloaded(userId, id)
         .then((value) => {
-          if (!cancelled) setDownloaded(value);
+          if (currentRequest()) setDownloaded(value);
         })
         .catch((err: unknown) => {
-          if (!cancelled) {
+          if (currentRequest()) {
             setDownloadError(
               err instanceof Error
                 ? err.message
@@ -154,10 +193,23 @@ export function DocumentPage({ id }: { id: string }) {
     return () => {
       cancelled = true;
     };
-  }, [id, me?.id, sessionOffline]);
+  }, [
+    canMutateSession,
+    id,
+    identityConfirmed,
+    isCurrentSession,
+    me?.id,
+    online,
+    sessionEpoch,
+  ]);
 
   useEffect(() => {
-    if (!me?.id || current.status !== "ready") return;
+    if (
+      !me?.id ||
+      current.status !== "ready" ||
+      !isCurrentSession(current.epoch)
+    )
+      return;
     try {
       saveLastOpenedLesson({
         userId: me.id,
@@ -169,14 +221,17 @@ export function DocumentPage({ id }: { id: string }) {
     } catch (err) {
       console.error("Failed to record last opened lesson", err);
     }
-  }, [me?.id, current]);
+  }, [me?.id, isCurrentSession, current]);
 
   const download = useCallback(async () => {
-    if (!me || downloading || offline) return;
+    if (!me || downloading || offline || !canMutateSession(sessionEpoch))
+      return;
     setDownloading(true);
     setDownloadError("");
     try {
       const document = await documentsApi.get(id);
+      if (!isCurrentSession(sessionEpoch) || !canMutateSession(sessionEpoch))
+        return;
       await downloadLesson(
         me.id,
         document.id,
@@ -184,15 +239,25 @@ export function DocumentPage({ id }: { id: string }) {
         document.revisionId,
         collectRendererAssetUrls(),
       );
-      setDownloaded(true);
+      if (isCurrentSession(sessionEpoch)) setDownloaded(true);
     } catch (err) {
-      setDownloadError(
-        err instanceof Error ? err.message : "Failed to download lesson",
-      );
+      if (isCurrentSession(sessionEpoch)) {
+        setDownloadError(
+          err instanceof Error ? err.message : "Failed to download lesson",
+        );
+      }
     } finally {
-      setDownloading(false);
+      if (isCurrentSession(sessionEpoch)) setDownloading(false);
     }
-  }, [me, downloading, offline, id]);
+  }, [
+    canMutateSession,
+    id,
+    isCurrentSession,
+    me,
+    downloading,
+    offline,
+    sessionEpoch,
+  ]);
 
   return (
     <div className="stack">
@@ -203,7 +268,9 @@ export function DocumentPage({ id }: { id: string }) {
         <button
           className="secondary"
           onClick={() => void download()}
-          disabled={!me || downloading || offline}
+          disabled={
+            !me || downloading || offline || !canMutateSession(sessionEpoch)
+          }
         >
           {downloaded
             ? "Downloaded for offline"

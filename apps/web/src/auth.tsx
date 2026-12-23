@@ -97,6 +97,8 @@ interface AuthContextValue {
   sessionEpoch: number;
   isCurrentSession: (epoch: number) => boolean;
   verifyingIdentity: boolean;
+  /** Keep the current view mounted while a protected operation rechecks its session. */
+  preservePageDuringVerification: boolean;
   identityConfirmed: boolean;
   canMutateSession: (epoch: number) => boolean;
   verifySession: () => Promise<SessionVerification>;
@@ -123,6 +125,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const epochRef = useRef(0);
   const endingSession = useRef(false);
   const [verifyingIdentity, setVerifyingIdentity] = useState(false);
+  const [preservePageDuringVerification, setPreservePageDuringVerification] =
+    useState(false);
   const [identityConfirmed, setIdentityConfirmed] = useState(false);
   const identityConfirmedRef = useRef(false);
   useLayoutEffect(() => {
@@ -138,20 +142,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const identityUnresolved = useRef(false);
   const verificationPending = useRef(false);
   const verifyAfterSignOut = useRef(false);
+  const pendingOutgoingAccount = useRef<string | null>(null);
+  const suppressPersistedCleanup = useRef(false);
   const finishVerification = useCallback(() => {
     identityUnresolved.current = false;
     verificationPending.current = false;
     setVerifyingIdentity(false);
+    setPreservePageDuringVerification(false);
   }, []);
   const invalidateSession = useCallback(() => {
     const nextEpoch = beginMemorySWRSession();
     epochRef.current = nextEpoch;
     setSessionEpoch(nextEpoch);
   }, []);
-  const isCurrentSession = useCallback(
-    (epoch: number) => !endingSession.current && epoch === epochRef.current,
-    [],
-  );
+  const isCurrentSession = useCallback((epoch: number) => {
+    if (endingSession.current || epoch !== epochRef.current) return false;
+    try {
+      if (readLocalLogout()) return false;
+      const currentAccountId = meRef.current?.id;
+      return !currentAccountId || readLastAccount()?.id === currentAccountId;
+    } catch {
+      return false;
+    }
+  }, []);
   const canMutateSession = useCallback(
     (epoch: number) =>
       isCurrentSession(epoch) &&
@@ -169,16 +182,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     verificationGeneration: number;
     promise: Promise<SessionVerification>;
   } | null>(null);
-  const advanceIdentityGeneration = useCallback(() => {
-    identityGeneration.current += 1;
-    loadSeq.current += 1;
-    verificationGeneration.current += 1;
-    loadMeFlight.current = null;
-    verificationPending.current = false;
-    setVerifyingIdentity(false);
-    setIdentityConfidence(false);
-    invalidateSession();
-  }, [invalidateSession, setIdentityConfidence]);
+  const advanceIdentityGeneration = useCallback(
+    (rotateSession = true) => {
+      identityGeneration.current += 1;
+      loadSeq.current += 1;
+      verificationGeneration.current += 1;
+      loadMeFlight.current = null;
+      verificationPending.current = false;
+      setVerifyingIdentity(false);
+      setPreservePageDuringVerification(false);
+      setIdentityConfidence(false);
+      if (rotateSession) invalidateSession();
+    },
+    [invalidateSession, setIdentityConfidence],
+  );
   const handleLocalLogout = useCallback(() => {
     setIdentityConfidence(false);
     setCurrentMe(null);
@@ -203,7 +220,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       ME_VERIFY_TIMEOUT_MS,
     );
     const request = (async (): Promise<SessionVerification> => {
+      let accountAtStart = meRef.current?.id ?? null;
       try {
+        accountAtStart ??= readLastAccount()?.id ?? null;
         const profile = await meApi.get(controller.signal);
         window.clearTimeout(timeout);
         if (stale()) return { kind: "inconclusive" };
@@ -215,31 +234,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (readLocalLogout()) {
           // The initiating tab owns persistent cleanup; this marker only
           // invalidates this tab's in-memory identity.
+          suppressPersistedCleanup.current = true;
+          pendingOutgoingAccount.current = null;
           advanceIdentityGeneration();
           handleLocalLogout();
           return { kind: "revoked" };
         }
         const persisted = readLastAccount();
         const previousAccountId = meRef.current?.id;
-        if (
-          previousAccountId
-            ? previousAccountId !== profile.id
-            : persisted !== null && persisted.id !== profile.id
-        ) {
+        const pendingAccountId = pendingOutgoingAccount.current;
+        const outgoingAccountId =
+          previousAccountId && previousAccountId !== profile.id
+            ? previousAccountId
+            : pendingAccountId && pendingAccountId !== profile.id
+              ? pendingAccountId
+              : !previousAccountId &&
+                  !pendingAccountId &&
+                  !suppressPersistedCleanup.current &&
+                  accountAtStart !== profile.id &&
+                  persisted?.id === accountAtStart
+                ? accountAtStart
+                : null;
+        if (outgoingAccountId) {
           setIdentityConfidence(false);
           invalidateSession();
-          if (previousAccountId) {
-            setCurrentMe(null);
-            setOffline(false);
-            await clearOfflineData(previousAccountId);
-            if (stale()) return { kind: "inconclusive" };
-            sendLogout(previousAccountId);
-          }
+          setCurrentMe(null);
+          setOffline(false);
+          // Publish the confirmed identity before waiting on outgoing-account cleanup.
+          writeLastAccount(profile);
+          sendLogout(outgoingAccountId);
+          await clearOfflineData(outgoingAccountId);
+          if (stale()) return { kind: "inconclusive" };
         }
         setCurrentMe(profile);
         setIdentityConfidence(true);
         setOffline(false);
         setSessionError("");
+        pendingOutgoingAccount.current = null;
+        suppressPersistedCleanup.current = false;
         writeLastAccount(profile);
         finishVerification();
         return { kind: "confirmed", me: profile };
@@ -253,7 +285,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { kind: "inconclusive" };
         }
         if (err instanceof ApiError && err.status === 401) {
-          const revokedAccountId = meRef.current?.id;
+          if (readLocalLogout()) {
+            suppressPersistedCleanup.current = true;
+            pendingOutgoingAccount.current = null;
+            advanceIdentityGeneration();
+            handleLocalLogout();
+            return { kind: "revoked" };
+          }
+          const persistedAccountId = readLastAccount()?.id;
+          const currentAccountId = meRef.current?.id;
+          const revokedAccountId =
+            currentAccountId ??
+            pendingOutgoingAccount.current ??
+            (!suppressPersistedCleanup.current &&
+            persistedAccountId === accountAtStart
+              ? accountAtStart
+              : null);
           setIdentityConfidence(false);
           invalidateSession();
           setCurrentMe(null);
@@ -263,6 +310,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await clearOfflineData(revokedAccountId);
             if (stale()) return { kind: "inconclusive" };
             clearLastAccountIf(revokedAccountId);
+            pendingOutgoingAccount.current = null;
           }
           setSessionError("");
           finishVerification();
@@ -270,6 +318,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         if (err instanceof ApiError && err.status === 0) {
           if (readLocalLogout()) {
+            suppressPersistedCleanup.current = true;
+            pendingOutgoingAccount.current = null;
             advanceIdentityGeneration();
             handleLocalLogout();
             return { kind: "revoked" };
@@ -285,11 +335,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // about remote revocation until it reconnects.
           const last = readLastAccount();
           if (last) {
-            if (meRef.current && meRef.current.id !== last.id) {
+            const outgoingAccountId =
+              meRef.current?.id ?? pendingOutgoingAccount.current;
+            if (outgoingAccountId && outgoingAccountId !== last.id) {
               setIdentityConfidence(false);
               invalidateSession();
               setCurrentMe(null);
               setOffline(false);
+              sendLogout(outgoingAccountId);
+              await clearOfflineData(outgoingAccountId);
+              if (stale()) return { kind: "inconclusive" };
+              pendingOutgoingAccount.current = null;
             }
             setIdentityConfidence(false);
             setCurrentMe(last);
@@ -326,6 +382,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         loadMeFlight.current = null;
         verificationPending.current = false;
         setVerifyingIdentity(false);
+        setPreservePageDuringVerification(false);
       }
     };
     void request.then(finishFlight, finishFlight);
@@ -341,9 +398,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const revalidateLostSession = useCallback(() => {
     if (endingSession.current || identityUnresolved.current) return;
-    advanceIdentityGeneration();
-    // An operation's 401 does not identify which account /api/me will report.
-    // Pause dispatch synchronously without discarding in-memory recovery data.
+    // Supersede the verification flight, not the learning workspace. A 401
+    // from an operation pauses dispatch; only /api/me can revoke this identity.
+    advanceIdentityGeneration(false);
+    setPreservePageDuringVerification(true);
     identityUnresolved.current = true;
     verificationPending.current = true;
     setVerifyingIdentity(true);
@@ -355,12 +413,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (event.key === LOCAL_LOGOUT_KEY) {
         const markerPresent = readLocalLogout();
         if (event.newValue === "1") {
+          suppressPersistedCleanup.current = true;
+          pendingOutgoingAccount.current = null;
           if (!markerPresent) return;
           advanceIdentityGeneration();
           handleLocalLogout();
           return;
         }
         if (event.newValue !== null || markerPresent) return;
+        suppressPersistedCleanup.current = true;
+        pendingOutgoingAccount.current = null;
         advanceIdentityGeneration();
         handleLocalLogout();
         identityUnresolved.current = true;
@@ -370,6 +432,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       if (event.key !== LAST_ACCOUNT_KEY || event.oldValue === event.newValue)
         return;
+      const currentAccountId = meRef.current?.id;
+      const nextAccountId = readLastAccount()?.id;
+      if (currentAccountId && currentAccountId === nextAccountId) return;
+      if (event.newValue !== null && currentAccountId)
+        pendingOutgoingAccount.current = currentAccountId;
       advanceIdentityGeneration();
       handleLocalLogout();
       if (readLocalLogout()) return;
@@ -447,6 +514,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (email: string, password: string) => {
       await authApi.signInEmail(email, password);
       advanceIdentityGeneration();
+      pendingOutgoingAccount.current = null;
+      suppressPersistedCleanup.current = true;
       // Voluntary sign-in lifts an explicit local logout.
       writeLocalLogout(false);
       const result = await verifySession();
@@ -460,6 +529,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     if (endingSession.current) return;
     const signingOutId = meRef.current?.id;
+    const ownsSharedSession =
+      signingOutId !== undefined && isCurrentSession(epochRef.current);
     endingSession.current = true;
     advanceIdentityGeneration();
     finishVerification();
@@ -470,7 +541,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let cleanupError: string | undefined;
     try {
       try {
-        await authApi.signOut();
+        if (ownsSharedSession) await authApi.signOut();
       } catch (err) {
         if (!(err instanceof ApiError && err.status === 0)) {
           refusedMessage =
@@ -481,6 +552,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
       if (!refusedMessage) {
+        suppressPersistedCleanup.current = true;
+        pendingOutgoingAccount.current = null;
+        if (ownsSharedSession && readLastAccount()?.id === signingOutId)
+          writeLocalLogout(true);
         if (signingOutId) {
           sendLogout(signingOutId);
           try {
@@ -494,7 +569,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         if (identityGeneration.current === signOutGeneration) {
           if (signingOutId) clearLastAccountIf(signingOutId);
-          writeLocalLogout(true);
           setCurrentMe(null);
           setOffline(false);
           navigate("/login");
@@ -516,6 +590,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [
     advanceIdentityGeneration,
     finishVerification,
+    isCurrentSession,
     setCurrentMe,
     verifySession,
   ]);
@@ -530,6 +605,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionEpoch,
       isCurrentSession,
       verifyingIdentity,
+      preservePageDuringVerification,
       identityConfirmed,
       canMutateSession,
       verifySession,
@@ -546,6 +622,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionEpoch,
       isCurrentSession,
       verifyingIdentity,
+      preservePageDuringVerification,
       identityConfirmed,
       canMutateSession,
       verifySession,

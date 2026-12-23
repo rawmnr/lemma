@@ -122,6 +122,47 @@ describe("session verification authority", () => {
     expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
   });
 
+  it("cleans a persisted outgoing account before exposing a confirmed replacement", async () => {
+    window.localStorage.setItem(
+      "lemma:last-account:v1",
+      JSON.stringify(makeMe("account-a")),
+    );
+    mocks.me.mockRejectedValueOnce(new ApiError(503, "Unavailable"));
+    await mount();
+    expect(latest.me).toBeNull();
+
+    const oldEpoch = latest.sessionEpoch;
+    writeMemorySWR(oldEpoch, "library:published", ["account-a"]);
+    const cleanup = deferred<void>();
+    const cleanupStarted = deferred<string>();
+    mocks.clearOffline.mockImplementationOnce((accountId: string) => {
+      cleanupStarted.resolve(accountId);
+      return cleanup.promise;
+    });
+    mocks.me.mockResolvedValueOnce(makeMe("account-b"));
+
+    let verification!: Promise<unknown>;
+    await act(async () => {
+      verification = latest.verifySession();
+      await cleanupStarted.promise;
+    });
+
+    expect(mocks.sendLogout).toHaveBeenCalledWith("account-a");
+    expect(latest.me).toBeNull();
+    expect(latest.sessionEpoch).not.toBe(oldEpoch);
+    expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
+    expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
+
+    await act(async () => {
+      cleanup.resolve();
+      await verification;
+    });
+
+    expect(latest.me?.id).toBe("account-b");
+    expect(latest.identityConfirmed).toBe(true);
+    expect(mocks.clearOffline).toHaveBeenCalledWith("account-a");
+  });
+
   it("observes a cross-tab logout before accepting a successful /api/me response", async () => {
     await mount();
     const oldEpoch = latest.sessionEpoch;
@@ -199,6 +240,7 @@ describe("session verification authority", () => {
     });
 
     window.localStorage.setItem("lemma:local-logout:v1", "1");
+    expect(latest.canMutateSession(oldEpoch)).toBe(false);
     await act(async () => {
       window.dispatchEvent(
         new StorageEvent("storage", {
@@ -292,6 +334,7 @@ describe("session verification authority", () => {
       "lemma:last-account:v1",
       JSON.stringify(makeMe("account-b")),
     );
+    expect(latest.canMutateSession(oldEpoch)).toBe(false);
     await act(async () => {
       window.dispatchEvent(
         new StorageEvent("storage", {
@@ -373,6 +416,8 @@ describe("session verification authority", () => {
     expect(latest.me?.id).toBe("account-b");
     expect(latest.offline).toBe(true);
     expect(latest.identityConfirmed).toBe(false);
+    expect(mocks.clearOffline).toHaveBeenCalledWith("account-a");
+    expect(mocks.sendLogout).toHaveBeenCalledWith("account-a");
     expect(latest.sessionEpoch).not.toBe(oldEpoch);
     expect(readMemorySWR(oldEpoch, "library:published")).toBeUndefined();
     expect(writeMemorySWR(oldEpoch, "library:published", ["late"])).toBe(false);
@@ -387,6 +432,7 @@ describe("session verification authority", () => {
       .mockReturnValueOnce(fresh.promise);
     await mount();
     expect(latest.me?.id).toBe("account-a");
+    const epoch = latest.sessionEpoch;
 
     let verification!: Promise<unknown>;
     await act(async () => {
@@ -397,6 +443,8 @@ describe("session verification authority", () => {
       await Promise.resolve();
     });
     expect(mocks.me).toHaveBeenCalledTimes(3);
+    expect(latest.sessionEpoch).toBe(epoch);
+    expect(latest.canMutateSession(epoch)).toBe(false);
 
     await act(async () => {
       stale.reject(new ApiError(401, "Unauthorized"));
@@ -602,6 +650,8 @@ describe("session verification authority", () => {
       await latest.signOut();
     });
 
+    expect(mocks.signOut).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem("lemma:local-logout:v1")).toBeNull();
     expect(mocks.clearOffline).toHaveBeenCalledWith("account-a");
     expect(mocks.sendLogout).toHaveBeenCalledWith("account-a");
     expect(window.localStorage.getItem("lemma:last-account:v1")).toBe(
