@@ -30,6 +30,9 @@ if (
 ) {
   (globalThis as Record<string, unknown>)["crypto"] = webcrypto;
 }
+if (typeof Element.prototype.scrollIntoView !== "function") {
+  Element.prototype.scrollIntoView = () => {};
+}
 
 const { submitCalls } = vi.hoisted(() => ({
   submitCalls: [] as Record<string, unknown>[],
@@ -111,7 +114,7 @@ vi.mock("./snapshotSign", () => ({
 
 // Only AnswerRenderer is used from the reader view; keep the test independent of
 // katex/ink-bridge module side effects.
-vi.mock("./DocumentView", () => ({
+vi.mock("./rendering/answerRendering", () => ({
   AnswerRenderer: ({ text }: { text: string }) => <span>{text}</span>,
 }));
 

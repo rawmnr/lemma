@@ -15,8 +15,6 @@
  * original vector strokes on top. What is submitted and stored is the PNG.
  */
 
-import html2canvas from "html2canvas";
-
 import type { SelectionSnapshotMsg } from "./inkBridge";
 
 /** Fixed rendering environment: every crop uses these exact settings. */
@@ -180,6 +178,8 @@ export async function renderSelectionCrop(input: {
   try {
     // Manual element rendering (no SVG foreignObject: Chromium taints canvases
     // drawn from it, making PNG export impossible). Same-origin content only.
+    // Load only when a crop is actually rendered, not with reader startup.
+    const { default: html2canvas } = await import("html2canvas");
     const pageCanvas = await html2canvas(root, {
       scale: CROP_SCALE,
       backgroundColor: "#ffffff",

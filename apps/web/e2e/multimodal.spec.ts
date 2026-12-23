@@ -541,3 +541,56 @@ test("a delayed snapshot-bearing selection from a stale page leaves the live sel
   expect(ink.snapshot.blocks).toEqual([blockB]);
   expect(ink.snapshot.strokes.map((s) => s.id)).toEqual(["stroke-B"]);
 });
+test("first offline ink crop loads its renderer from the shell precache", async ({
+  page,
+  context,
+}) => {
+  meRoute(context);
+  documentRoute(context);
+  interactionsRoute(context);
+  conversationsRoute(context);
+  sttStatusRoute(context);
+  await installFakeInkPort(page);
+
+  await page.goto(`/#/documents/${documentId}`);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.getByRole("button", { name: "Download for offline" }).click();
+  await expect(
+    page.getByRole("button", { name: "Downloaded for offline" }),
+  ).toBeVisible();
+
+  const rendererPrecached = await page.evaluate(async () => {
+    const shell = await caches.open("lemma-shell-v2");
+    return (await shell.keys()).some(({ url }) =>
+      /^\/assets\/html2canvas-[A-Za-z0-9_-]+\.js$/i.test(new URL(url).pathname),
+    );
+  });
+  expect(rendererPrecached).toBe(true);
+
+  await context.setOffline(true);
+  await context.unroute("**/api/me");
+  await context.unroute(`**/api/documents/${documentId}`);
+  await page.reload();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Offline" }).first(),
+  ).toBeVisible();
+  const reader = page.locator(".reader-page");
+  await expect(reader).toHaveAttribute("data-layout-id", /scientific-v1/);
+  const block = reader.locator(`.reader-page-block[data-block-id="${blockA}"]`);
+  await expect(block).toBeVisible();
+
+  const snapshot = makeSnapshot(await currentPageKey(page));
+  await emitSelection(page, {
+    v: 1,
+    type: "selection",
+    blocks: [blockA],
+    strokes: 1,
+    snapshot,
+  });
+  const panel = page.getByTestId("ask-panel");
+  const preview = panel.getByTestId("ask-crop-preview");
+  await expect(preview).toBeVisible();
+  expect(await preview.getAttribute("src")).toMatch(
+    /^data:image\/png;base64,iVBOR/,
+  );
+});

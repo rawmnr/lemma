@@ -46,6 +46,7 @@ function Roots() {
       return { items: domains, nextAfter };
     },
     (domain) => domain.id,
+    "atlas:domains:roots",
   );
   return (
     <section
@@ -111,19 +112,23 @@ function SearchResults({
 }) {
   const title = SEARCH_GROUPS[kind];
   const label = title.toLowerCase();
-  const page = useAtlasPage(async (after) => {
-    const { candidates, nextAfter } = await graphApi.search(kind, query, {
-      after,
-      limit: ATLAS_PAGE_SIZE,
-    });
-    if (
-      candidates.length > ATLAS_PAGE_SIZE ||
-      candidates.some((item) => item.kind !== kind)
-    ) {
-      throw new Error("Unexpected search page");
-    }
-    return { items: candidates, nextAfter };
-  }, candidateId);
+  const page = useAtlasPage(
+    async (after) => {
+      const { candidates, nextAfter } = await graphApi.search(kind, query, {
+        after,
+        limit: ATLAS_PAGE_SIZE,
+      });
+      if (
+        candidates.length > ATLAS_PAGE_SIZE ||
+        candidates.some((item) => item.kind !== kind)
+      ) {
+        throw new Error("Unexpected search page");
+      }
+      return { items: candidates, nextAfter };
+    },
+    candidateId,
+    `atlas:search:${kind}:${query}`,
+  );
   return (
     <section
       className="editorial-section atlas-search-results"
@@ -272,6 +277,7 @@ function AtlasVisit({
   const revalidating = useRef(false);
   const [refreshQueued, setRefreshQueued] = useState(false);
   const [preservePages, setPreservePages] = useState(false);
+  const [quietRefresh, setQuietRefresh] = useState<boolean | undefined>();
   const committedRefresh = useRef(false);
   const lastReflection = useRef(reflection);
 
@@ -298,7 +304,7 @@ function AtlasVisit({
   const pending = primed || active > 0;
 
   const refresh = useCallback(
-    (keepPages = false) => {
+    (keepPages = false, quiet?: boolean) => {
       if (
         !isCurrentSession(sessionEpoch) ||
         !canMutateSession(sessionEpoch) ||
@@ -307,6 +313,7 @@ function AtlasVisit({
         return;
       if (flights.current.size > 0) {
         setPreservePages((prior) => prior || keepPages);
+        setQuietRefresh(quiet);
         setRefreshQueued(true);
         return;
       }
@@ -315,6 +322,7 @@ function AtlasVisit({
       primedRef.current = true;
       setRefreshQueued(false);
       setPreservePages(keepPages);
+      setQuietRefresh(quiet);
       setPrimed(true);
       setGeneration((value) => value + 1);
     },
@@ -329,9 +337,10 @@ function AtlasVisit({
       if (pending) {
         committedRefresh.current = false;
         setPreservePages(true);
+        setQuietRefresh(true);
         setRefreshQueued(true);
       } else {
-        refresh(true);
+        refresh(true, true);
       }
     }
   }, [pending, reflection, refresh]);
@@ -339,65 +348,71 @@ function AtlasVisit({
   useEffect(() => {
     if (refreshQueued && !pending && !primedRef.current) {
       setRefreshQueued(false);
-      refresh(preservePages);
+      refresh(preservePages, quietRefresh);
     }
-  }, [pending, preservePages, refresh, refreshQueued]);
+  }, [pending, preservePages, quietRefresh, refresh, refreshQueued]);
 
-  const revalidate = useCallback(async () => {
-    if (
-      document.visibilityState === "hidden" ||
-      !mounted.current ||
-      revalidating.current
-    )
-      return;
-    revalidating.current = true;
-    const visit = getRouteVisit();
-    try {
-      const verification = await verifySession();
+  const revalidate = useCallback(
+    async (quiet: boolean) => {
       if (
-        verification.kind !== "confirmed" ||
+        document.visibilityState === "hidden" ||
         !mounted.current ||
-        getRouteVisit() !== visit ||
-        !isCurrentSession(sessionEpoch) ||
-        !canMutateSession(sessionEpoch)
+        revalidating.current ||
+        (quiet && (primedRef.current || flights.current.size > 0))
       )
         return;
-      refresh(true);
-      checkReflection();
-    } finally {
-      revalidating.current = false;
-    }
-  }, [
-    canMutateSession,
-    checkReflection,
-    isCurrentSession,
-    refresh,
-    sessionEpoch,
-    verifySession,
-  ]);
+      revalidating.current = true;
+      const visit = getRouteVisit();
+      try {
+        const verification = await verifySession();
+        if (
+          verification.kind !== "confirmed" ||
+          !mounted.current ||
+          getRouteVisit() !== visit ||
+          !isCurrentSession(sessionEpoch) ||
+          !canMutateSession(sessionEpoch)
+        )
+          return;
+        refresh(true, quiet);
+        checkReflection();
+      } finally {
+        revalidating.current = false;
+      }
+    },
+    [
+      canMutateSession,
+      checkReflection,
+      isCurrentSession,
+      refresh,
+      sessionEpoch,
+      verifySession,
+    ],
+  );
 
   const manualRefresh = useCallback(() => {
-    void revalidate();
+    void revalidate(false);
+  }, [revalidate]);
+  const automaticRefresh = useCallback(() => {
+    void revalidate(true);
   }, [revalidate]);
 
   useEffect(() => {
     mounted.current = true;
-    window.addEventListener("focus", revalidate);
-    window.addEventListener("online", revalidate);
-    window.addEventListener("pageshow", revalidate);
-    document.addEventListener("visibilitychange", revalidate);
+    window.addEventListener("focus", automaticRefresh);
+    window.addEventListener("online", automaticRefresh);
+    window.addEventListener("pageshow", automaticRefresh);
+    document.addEventListener("visibilitychange", automaticRefresh);
     return () => {
       mounted.current = false;
-      window.removeEventListener("focus", revalidate);
-      window.removeEventListener("online", revalidate);
-      window.removeEventListener("pageshow", revalidate);
-      document.removeEventListener("visibilitychange", revalidate);
+      window.removeEventListener("focus", automaticRefresh);
+      window.removeEventListener("online", automaticRefresh);
+      window.removeEventListener("pageshow", automaticRefresh);
+      document.removeEventListener("visibilitychange", automaticRefresh);
     };
-  }, [revalidate]);
+  }, [automaticRefresh]);
 
   function rememberSection(event: MouseEvent<HTMLDivElement>) {
     if (
-      !canonical ||
       event.button !== 0 ||
       event.metaKey ||
       event.ctrlKey ||
@@ -425,6 +440,7 @@ function AtlasVisit({
         generation,
         pending,
         preservePages,
+        quiet: quietRefresh,
         refresh: manualRefresh,
         track,
       }}

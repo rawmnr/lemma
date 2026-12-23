@@ -8,6 +8,7 @@ import {
   lessonStorageKey,
   listDownloads,
   OFFLINE_CACHE,
+  offlineCacheName,
   readCachedLesson,
   readLastOpenedLesson,
   saveLastOpenedLesson,
@@ -29,6 +30,11 @@ class FakeCache {
       typeof request === "string" ? request : request.url,
     );
     return stored?.clone();
+  }
+  async delete(request: Request | string): Promise<boolean> {
+    return this.store.delete(
+      typeof request === "string" ? request : request.url,
+    );
   }
   async keys(): Promise<Request[]> {
     return [...this.store.keys()].map((url) => new Request(url));
@@ -192,6 +198,82 @@ describe("offline lesson download and cache", () => {
     });
   });
 
+  it("delayed cleanup for account A preserves B downloads and saved position", async () => {
+    const { cacheStorage } = installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
+    await downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    await downloadLesson(
+      "user-b",
+      docB.id,
+      docB.ast.title,
+      docB.revisionId,
+      [],
+    );
+    saveLastOpenedLesson({
+      userId: "user-a",
+      docId: docA.id,
+      title: docA.ast.title,
+      revisionId: docA.revisionId,
+      openedAt: "2026-12-09T18:00:00.000Z",
+    });
+
+    const ownerCacheName = offlineCacheName("user-a", 0);
+    const deleteCache = cacheStorage.delete.bind(cacheStorage);
+    let release!: () => void;
+    let deletionStarted!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      deletionStarted = resolve;
+    });
+    vi.spyOn(cacheStorage, "delete").mockImplementation(async (name) => {
+      if (name === ownerCacheName) {
+        deletionStarted();
+        await gate;
+      }
+      return deleteCache(name);
+    });
+
+    const clearing = clearOfflineData("user-a");
+    await started;
+    await downloadLesson(
+      "user-b",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    saveLastOpenedLesson({
+      userId: "user-b",
+      docId: docB.id,
+      title: docB.ast.title,
+      revisionId: docB.revisionId,
+      openedAt: "2026-12-10T18:00:00.000Z",
+    });
+    release();
+    await clearing;
+
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
+    expect(await readCachedLesson("user-b", docA.id)).toMatchObject({
+      revisionId: docA.revisionId,
+    });
+    expect(await readCachedLesson("user-b", docB.id)).toMatchObject({
+      revisionId: docB.revisionId,
+    });
+    expect(
+      (await listDownloads("user-b")).map(({ docId }) => docId).sort(),
+    ).toEqual([docA.id, docB.id].sort());
+    expect(readLastOpenedLesson("user-a")).toBeNull();
+    expect(readLastOpenedLesson("user-b")?.docId).toBe(docB.id);
+  });
+
   it("keeps other accounts' manifest entries and isolates their content", async () => {
     installGlobals();
     vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
@@ -226,8 +308,32 @@ describe("offline lesson download and cache", () => {
     await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
       asset,
     ]);
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
     expect(await cache.match(asset)).toBeTruthy();
+  });
+
+  it("reads downloads from the legacy shared cache after an upgrade", async () => {
+    const { cacheStorage } = installGlobals();
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    const asset = `${ORIGIN}/assets/KaTeX_Main-Regular.woff2`;
+    await downloadLesson("user-a", docA.id, docA.ast.title, docA.revisionId, [
+      asset,
+    ]);
+
+    const owner = await cacheStorage.open(offlineCacheName("user-a", 0));
+    const legacy = await cacheStorage.open(OFFLINE_CACHE);
+    for (const request of await owner.keys()) {
+      const response = await owner.match(request);
+      if (response) await legacy.put(request, response);
+    }
+    await cacheStorage.delete(offlineCacheName("user-a", 0));
+
+    expect(await readCachedLesson("user-a", docA.id)).toMatchObject({
+      revisionId: docA.revisionId,
+    });
+    expect(await verifyDownloaded("user-a", docA.id)).toBe(true);
+    await clearOfflineData("user-a");
+    expect(await readCachedLesson("user-a", docA.id)).toBeNull();
   });
 
   it("fails the whole download when a required asset is missing", async () => {
@@ -302,16 +408,58 @@ describe("offline lesson download and cache", () => {
       docA.revisionId,
       [],
     );
-    await clearOfflineData(); // logout during the in-flight download
+    await clearOfflineData("user-a"); // logout during the in-flight download
     release();
     await expect(pending).rejects.toThrow("cleared during the download");
-    expect(await cacheStorage.keys()).not.toContain(OFFLINE_CACHE);
+    expect(await cacheStorage.keys()).not.toContain(
+      offlineCacheName("user-a", 0),
+    );
+    expect(await listDownloads("user-a")).toEqual([]);
+  });
+
+  it("removes a late private write after logout has advanced the owner generation", async () => {
+    const { cacheStorage } = installGlobals();
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
+    const putEntry = cache.put.bind(cache);
+    let release!: () => void;
+    let writeStarted!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+    vi.spyOn(cache, "put").mockImplementation(async (request, response) => {
+      const url = typeof request === "string" ? request : request.url;
+      if (url.includes(docA.id)) {
+        writeStarted();
+        await gate;
+      }
+      await putEntry(request, response);
+    });
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+
+    const pending = downloadLesson(
+      "user-a",
+      docA.id,
+      docA.ast.title,
+      docA.revisionId,
+      [],
+    );
+    await started;
+    await clearOfflineData("user-a");
+    release();
+
+    await expect(pending).rejects.toThrow("cleared during the download");
+    expect(
+      await cache.match(lessonStorageKey(ORIGIN, "user-a", docA.id)),
+    ).toBeUndefined();
     expect(await listDownloads("user-a")).toEqual([]);
   });
 
   it("rejects invalid cached payloads on read", async () => {
     const { cacheStorage } = installGlobals();
-    const cache = await cacheStorage.open(OFFLINE_CACHE);
+    const cache = await cacheStorage.open(offlineCacheName("user-a", 0));
     await cache.put(
       lessonStorageKey(ORIGIN, "user-a", docA.id),
       new Response(JSON.stringify({ bogus: true }), { status: 200 }),
@@ -320,14 +468,23 @@ describe("offline lesson download and cache", () => {
     expect(await verifyDownloaded("user-a", docA.id)).toBe(false);
   });
 
-  it("clearOfflineData removes the cache and the manifest", async () => {
+  it("clearOfflineData removes only the named account's data", async () => {
     const { cacheStorage, local } = installGlobals();
-    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA }));
+    const shell = await cacheStorage.open("lemma-shell-v2");
+    await shell.put("/", new Response("public shell"));
+    vi.stubGlobal("fetch", stubFetch({ [docA.id]: docA, [docB.id]: docB }));
     await downloadLesson(
       "user-a",
       docA.id,
       docA.ast.title,
       docA.revisionId,
+      [],
+    );
+    await downloadLesson(
+      "user-b",
+      docB.id,
+      docB.ast.title,
+      docB.revisionId,
       [],
     );
     saveLastOpenedLesson({
@@ -338,12 +495,22 @@ describe("offline lesson download and cache", () => {
       openedAt: "2026-12-09T18:00:00.000Z",
     });
     expect(readLastOpenedLesson("user-a")?.docId).toBe(docA.id);
-    expect(readLastOpenedLesson("user-b")).toBeNull();
     expect(local.size).toBeGreaterThan(0);
-    await clearOfflineData();
-    expect(await cacheStorage.keys()).not.toContain(OFFLINE_CACHE);
+    await clearOfflineData("user-a");
+    expect(await cacheStorage.keys()).not.toContain(
+      offlineCacheName("user-a", 0),
+    );
+    expect(await cacheStorage.keys()).toContain(offlineCacheName("user-b", 0));
+    expect(await cacheStorage.keys()).toContain("lemma-shell-v2");
     expect(await readCachedLesson("user-a", docA.id)).toBeNull();
-    expect(local.get("lemma-offline:manifest:v1")).toBeUndefined();
+    expect(await readCachedLesson("user-b", docB.id)).toMatchObject({
+      revisionId: docB.revisionId,
+    });
+    expect(await listDownloads("user-a")).toEqual([]);
+    expect((await listDownloads("user-b")).map(({ docId }) => docId)).toEqual([
+      docB.id,
+    ]);
+    expect(local.get("lemma-offline:manifest:v1")).toContain(docB.id);
     expect(readLastOpenedLesson("user-a")).toBeNull();
   });
 });
@@ -374,6 +541,7 @@ describe("collectRendererAssetUrls", () => {
 describe("explicit offline error propagation", () => {
   it("rethrows CacheStorage failures in readCachedLesson instead of returning null", async () => {
     const { cacheStorage } = installGlobals();
+    await cacheStorage.open(offlineCacheName("user-a", 0));
     cacheStorage.failOpen = true;
     await expect(readCachedLesson("user-a", docA.id)).rejects.toThrow(
       "disk full",
@@ -404,7 +572,9 @@ describe("explicit offline error propagation", () => {
     vi.spyOn(cacheStorage, "delete").mockRejectedValueOnce(
       new Error("cache delete blocked"),
     );
-    await expect(clearOfflineData()).rejects.toThrow("cache delete blocked");
+    await expect(clearOfflineData("user-a")).rejects.toThrow(
+      "cache delete blocked",
+    );
     expect(local.get("lemma-offline:manifest:v1")).toBeUndefined();
   });
 });

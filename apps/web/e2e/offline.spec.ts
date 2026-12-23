@@ -69,7 +69,7 @@ test("downloaded lesson reopens offline and private cache clears on sign-out", a
   ).toBeVisible();
 
   const cached = await page.evaluate(async (id) => {
-    const cache = await caches.open("lemma-offline-v1");
+    const cache = await caches.open("lemma-offline-v1:offline-user:0");
     const keys = await cache.keys();
     return keys.some(
       (key) =>
@@ -137,6 +137,24 @@ test("cold offline launch at / with Android UA reaches downloaded lessons", asyn
   await expect(
     page.getByRole("link", { name: "Library", exact: true }),
   ).toBeVisible();
+
+  // The installed worker must have the route and its fonts before the
+  // first Reader visit, not just after network-first runtime caching.
+  const paths = await page.evaluate(async () =>
+    (await (await caches.open("lemma-shell-v2")).keys()).map(
+      ({ url }) => new URL(url).pathname,
+    ),
+  );
+  expect(paths).toEqual(
+    expect.arrayContaining([
+      expect.stringMatching(/^\/assets\/index-.+\.js$/),
+      expect.stringMatching(/^\/assets\/KaTeX_Main-Regular-.+\.woff2$/),
+    ]),
+  );
+  expect(
+    paths.some((path) => /^\/assets\/DocumentPage-.+\.js$/.test(path)),
+  ).toBe(false);
+
   await page.goto(`/#/documents/${documentId}`);
   await page.getByRole("button", { name: "Download for offline" }).click();
   await expect(
@@ -212,6 +230,7 @@ test("public shell upgrade keeps the private download and saved reading position
     expect.arrayContaining([
       "/",
       expect.stringMatching(/^\/assets\/.+\.js$/),
+      expect.stringMatching(/^\/assets\/html2canvas-.+\.js$/),
       expect.stringMatching(/^\/assets\/.+\.css$/),
     ]),
   );
@@ -291,7 +310,7 @@ test("revalidated account switch removes the previous account's downloads and re
       { once: true },
     );
     caches.delete = async (cacheName) => {
-      if (cacheName === "lemma-offline-v1") {
+      if (cacheName.startsWith("lemma-offline-v1:offline-user:")) {
         document.documentElement.dataset.offlineDeletePending = "true";
         if (!released) await deleteGate.promise;
         delete document.documentElement.dataset.offlineDeletePending;
@@ -343,7 +362,9 @@ test("revalidated account switch removes the previous account's downloads and re
     await expect(
       page.getByText("Another learner", { exact: true }),
     ).toHaveCount(0);
-    expect((await storageState(page)).caches).toContain("lemma-offline-v1");
+    expect((await storageState(page)).caches).toContain(
+      "lemma-offline-v1:offline-user:0",
+    );
   } finally {
     await page.evaluate(() =>
       dispatchEvent(new Event("lemma-test-release-cache-delete")),

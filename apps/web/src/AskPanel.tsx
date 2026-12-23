@@ -37,7 +37,7 @@ import {
   type PrepState,
 } from "./attachmentPrep";
 
-import { AnswerRenderer } from "./DocumentView";
+import { AnswerRenderer } from "./rendering/answerRendering";
 
 import { ErrorBox, Spinner } from "./ui";
 

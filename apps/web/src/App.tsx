@@ -1,22 +1,36 @@
-import { useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
 import "./editorial.css";
 import { useAuth } from "./auth";
 import { LearningSessionProvider } from "./learningSession";
 import { LoginPage } from "./pages/LoginPage";
 import { HomePage } from "./pages/HomePage";
-import { DiagnosticPage } from "./pages/DiagnosticPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { LibraryPage } from "./pages/LibraryPage";
-import { DraftPage } from "./pages/DraftPage";
-import { DocumentPage } from "./pages/DocumentPage";
-import { AdminPanel } from "./pages/AdminPanel";
-import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasPage } from "./pages/AtlasPage";
+import { DocumentPage } from "./pages/DocumentPage";
+import { DraftPage } from "./pages/DraftPage";
+import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
-import { MemoryPage } from "./pages/MemoryPage";
 import { SettingsPage } from "./pages/SettingsPage";
-import { replaceRoute, useRoute } from "./router";
-import { Breadcrumb, Card, ErrorBox } from "./ui";
+import { getRouteVisit, replaceRoute, useRoute } from "./router";
+import { Breadcrumb, Card, ErrorBox, Spinner } from "./ui";
+import { RouteErrorBoundary } from "./RouteErrorBoundary";
+
+const AdminPanel = lazy(() =>
+  import("./pages/AdminPanel").then(({ AdminPanel }) => ({
+    default: AdminPanel,
+  })),
+);
+const DiagnosticPage = lazy(() =>
+  import("./pages/DiagnosticPage").then(({ DiagnosticPage }) => ({
+    default: DiagnosticPage,
+  })),
+);
+const MemoryPage = lazy(() =>
+  import("./pages/MemoryPage").then(({ MemoryPage }) => ({
+    default: MemoryPage,
+  })),
+);
 
 /** Routable first segments; anything else is a nonsemantic redirect to Home. */
 const KNOWN_ROUTES: Record<string, true> = {
@@ -47,15 +61,21 @@ const OFFLINE_PRIVATE_PAGES: Record<string, true> = {
 function Shell({ children }: { children: ReactNode }) {
   const {
     me,
+    offline: sessionOffline,
     workspaceOffline: offline,
     sessionError,
+    identityConfirmed,
     verifyingIdentity,
+    preservePageDuringVerification,
     verifySession,
     signOut,
   } = useAuth();
+  const browserOnline = typeof navigator === "undefined" || navigator.onLine;
   const { segments } = useRoute();
   if (!me) return null;
   const first = segments[0];
+  // App selects the local page or its explicit offline notice.
+  const showOfflinePage = sessionOffline && !browserOnline;
   const current = (target: string) =>
     (first ?? "") === target ? "page" : undefined;
   return (
@@ -99,7 +119,11 @@ function Shell({ children }: { children: ReactNode }) {
             <a className="mast-link" href="#/settings">
               Settings
             </a>
-            <button className="secondary" onClick={() => void signOut()}>
+            <button
+              className="secondary"
+              disabled={!identityConfirmed && !sessionOffline}
+              onClick={() => void signOut()}
+            >
               Sign out
             </button>
           </div>
@@ -107,15 +131,28 @@ function Shell({ children }: { children: ReactNode }) {
       </header>
       <div className="content">
         <ErrorBox message={sessionError} />
-        {verifyingIdentity &&
-          (sessionError ? (
-            <button type="button" className="secondary" onClick={verifySession}>
-              Retry session check
-            </button>
-          ) : (
-            <p role="status">Checking your session…</p>
-          ))}
-        {children}
+        {!identityConfirmed && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={verifyingIdentity || !browserOnline}
+            onClick={verifySession}
+          >
+            Retry session check
+          </button>
+        )}
+        {verifyingIdentity && !sessionError && (
+          <p role="status">Checking your session…</p>
+        )}
+        {identityConfirmed ||
+        (preservePageDuringVerification && verifyingIdentity) ||
+        showOfflinePage ? (
+          children
+        ) : (
+          <p role="status">
+            Private pages are unavailable until your session is confirmed.
+          </p>
+        )}
       </div>
     </main>
   );
@@ -269,7 +306,7 @@ export function App() {
     page = offline ? (
       <UnavailableNotice title="Run details" />
     ) : (
-      <RunDetailPage runId={segments[1]} />
+      <RunDetailPage key={segments[1]} runId={segments[1]} />
     );
   } else if (first === "settings") {
     page = <SettingsPage />;
@@ -285,7 +322,12 @@ export function App() {
         <LibraryPage />
       );
     } else if (segments[1]) {
-      page = <DocumentPage id={segments[1]} />;
+      page =
+        segments.length === 2 ? (
+          <DocumentPage id={segments[1]} />
+        ) : (
+          <NotFound />
+        );
     } else {
       page = <LibraryPage />;
     }
@@ -299,7 +341,13 @@ export function App() {
       sessionEpoch={sessionEpoch}
     >
       <AtlasCorrectionSession>
-        <Shell>{page}</Shell>
+        <Shell>
+          <RouteErrorBoundary resetKey={getRouteVisit()}>
+            <Suspense fallback={<Spinner label="Loading page…" />}>
+              {page}
+            </Suspense>
+          </RouteErrorBoundary>
+        </Shell>
       </AtlasCorrectionSession>
     </LearningSessionProvider>
   );

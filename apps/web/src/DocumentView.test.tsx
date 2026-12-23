@@ -13,7 +13,7 @@ import { flushSync } from "react-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
-import { AnswerRenderer, TextWithMath } from "./DocumentView";
+import { AnswerRenderer, TextWithMath } from "./rendering/answerRendering";
 
 // Drive React synchronously by hand (flushSync) instead of via act().
 // SVG diagram tests use act() separately because the Blob URL is created

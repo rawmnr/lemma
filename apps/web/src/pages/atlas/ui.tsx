@@ -208,12 +208,13 @@ export function ReadStatus({
     value?: unknown;
     pending: boolean;
     error?: unknown;
+    quiet?: boolean | undefined;
     refresh: () => void;
     retry?: () => void;
   };
   label: string;
 }) {
-  if (read.pending)
+  if (read.pending && !read.quiet)
     return (
       <p className="atlas-status" role="status">
         {read.value === undefined ? "Loading" : "Refreshing"} {label}…
@@ -275,11 +276,11 @@ export function CollectionTitle({
       <h2 id={id} tabIndex={-1}>
         {title}
       </h2>
-      {page.pending && (
+      {page.pending && (page.continuing || !page.items || page.refreshing) && (
         <p className="atlas-status" role="status">
           {page.continuing
             ? "Loading more"
-            : page.items
+            : page.refreshing
               ? "Refreshing"
               : "Loading"}{" "}
           {label}…

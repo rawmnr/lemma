@@ -278,16 +278,12 @@ export function sendSelectionMode(active: boolean): void {
 }
 
 /**
- * Explicit sign-out: stops native synchronization and hides the scoped ink.
- * P1.2-D1 v2: the shell RETAINS the durable native annotation data in its
- * origin/account scope; nothing is wiped.
+ * Notifies native ink storage about sign-out of one known outgoing account.
+ * The native adapter must never infer an owner from an ambiguous logout.
  */
-export function sendLogout(accountId?: string | null): void {
-  post(
-    accountId === undefined
-      ? { v: VERSION, type: "logout" }
-      : { v: VERSION, type: "logout", accountId },
-  );
+export function sendLogout(accountId: string): void {
+  if (!accountId.trim()) return;
+  post({ v: VERSION, type: "logout", accountId });
 }
 
 /**

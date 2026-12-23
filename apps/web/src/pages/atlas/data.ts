@@ -14,14 +14,22 @@ import type {
 } from "@lemma/contracts";
 import { ApiError, askApi, graphApi } from "../../api";
 import { useAuth } from "../../auth";
+import {
+  deleteMemorySWR,
+  readMemorySWR,
+  writeMemorySWR,
+} from "../../cache/queryCache";
 import { getRouteVisit } from "../../router";
 
 export const ATLAS_PAGE_SIZE = 20;
+// Cap cached search results; live pagination remains unrestricted.
+const MAX_CACHED_ATLAS_PAGES = 5;
 
 export const AtlasRefresh = createContext<{
   generation: number;
   pending: boolean;
   preservePages: boolean;
+  quiet?: boolean | undefined;
   refresh: (preservePages?: boolean) => void;
   track?: () => () => void;
 } | null>(null);
@@ -119,12 +127,15 @@ function denied(error: unknown) {
 function usePageRead(
   read: (preservePages: boolean) => void,
   coordinated = true,
+  key?: string,
 ) {
   const run = useEffectEvent(read);
   const { verifyingIdentity, identityConfirmed } = useAuth();
   const refresh = useContext(AtlasRefresh);
   const generation = coordinated ? (refresh?.generation ?? 0) : 0;
-  const last = useRef<number | undefined>(undefined);
+  const last = useRef<
+    { generation: number; key: string | undefined } | undefined
+  >(undefined);
   const recovering = useRef(false);
   useEffect(() => {
     if (!identityConfirmed || verifyingIdentity) {
@@ -132,13 +143,13 @@ function usePageRead(
       recovering.current = true;
       return;
     }
-    if (last.current !== generation) {
-      last.current = generation;
+    if (last.current?.generation !== generation || last.current?.key !== key) {
+      last.current = { generation, key };
       const preservePages = recovering.current;
       recovering.current = false;
       run(preservePages);
     }
-  }, [generation, identityConfirmed, verifyingIdentity]);
+  }, [generation, identityConfirmed, verifyingIdentity, key]);
   useEffect(
     () => () => {
       last.current = undefined;
@@ -147,44 +158,112 @@ function usePageRead(
   );
 }
 
-export function useAtlasRead<T>(load: () => Promise<T>, coordinated = true) {
+export function useAtlasRead<T>(
+  load: () => Promise<T>,
+  coordinated = true,
+  cacheKey?: string,
+) {
+  const { sessionEpoch, workspaceOffline } = useAuth();
+  const cacheEnabled = !workspaceOffline;
+  const scopedKey = `${sessionEpoch}:${cacheKey ?? ""}:${cacheEnabled}`;
+  const cached =
+    cacheEnabled && cacheKey
+      ? readMemorySWR<T>(sessionEpoch, cacheKey)
+      : undefined;
   const [state, setState] = useState<{
     value: T | undefined;
     pending: boolean;
     error?: unknown;
-  }>({ value: undefined, pending: true });
+    quiet?: boolean;
+  }>(() => ({
+    value: cached,
+    pending: true,
+    quiet: cached !== undefined,
+  }));
+  const [stateKey, setStateKey] = useState(scopedKey);
   const run = useRequest();
   const refreshCtx = useContext(AtlasRefresh);
   const track = coordinated ? refreshCtx?.track : undefined;
-  const start = (replace: boolean, trackFlight?: () => () => void) =>
+  const start = (
+    replace: boolean,
+    trackFlight?: () => () => void,
+    quiet?: boolean,
+  ) =>
     void run(
       load,
-      () => setState((old) => ({ value: old.value, pending: true })),
-      (value) => setState({ value, pending: false }),
-      (error) =>
-        setState((old) => ({
-          value: denied(error) ? undefined : old.value,
-          error,
-          pending: false,
-        })),
+      () => {
+        const current =
+          stateKey === scopedKey
+            ? state.value
+            : cacheEnabled && cacheKey
+              ? readMemorySWR<T>(sessionEpoch, cacheKey)
+              : undefined;
+        setState({
+          value: current,
+          pending: true,
+          quiet: quiet ?? current !== undefined,
+        });
+        setStateKey(scopedKey);
+      },
+      (value) => {
+        if (cacheKey) writeMemorySWR(sessionEpoch, cacheKey, value);
+        setState({ value, pending: false, quiet: false });
+        setStateKey(scopedKey);
+      },
+      (error) => {
+        if (denied(error) && cacheKey) deleteMemorySWR(sessionEpoch, cacheKey);
+        const value = denied(error)
+          ? undefined
+          : stateKey === scopedKey
+            ? state.value
+            : cacheEnabled && cacheKey
+              ? readMemorySWR<T>(sessionEpoch, cacheKey)
+              : undefined;
+        setState({ value, error, pending: false, quiet: false });
+        setStateKey(scopedKey);
+      },
       replace,
       trackFlight,
     );
-  usePageRead(() => start(true, track), coordinated);
+  usePageRead(
+    () => start(true, track, refreshCtx?.quiet),
+    coordinated,
+    scopedKey,
+  );
+  const value = !cacheEnabled
+    ? undefined
+    : stateKey === scopedKey
+      ? state.value
+      : cacheKey
+        ? readMemorySWR<T>(sessionEpoch, cacheKey)
+        : undefined;
   return {
     ...state,
-    refresh: () => start(true),
-    retry: () => start(false),
+    value,
+    error: stateKey === scopedKey ? state.error : undefined,
+    pending: stateKey === scopedKey ? state.pending : true,
+    quiet: stateKey === scopedKey ? state.quiet : value !== undefined,
+    refresh: () => start(true, undefined, false),
+    retry: () => start(false, undefined, false),
   };
 }
 
 type Slice<T> = { items: T[]; nextAfter: string | null };
+
+type CachedAtlasPage<T> = {
+  items: T[];
+  firstPage?: T[];
+  nextAfter: string | null;
+  pagesLoaded: number;
+  generation: number;
+};
 
 export type PagedCollection<T> = {
   items: T[] | undefined;
   nextAfter: string | null;
   pending: boolean;
   continuing: boolean;
+  refreshing?: boolean;
   error?: unknown;
   failedContinuation: boolean;
   generation: number;
@@ -196,36 +275,60 @@ export type PagedCollection<T> = {
 export function useAtlasPage<T>(
   load: (after: string | null) => Promise<Slice<T>>,
   keyOf: (item: T) => string,
+  cacheKey?: string,
 ): PagedCollection<T> {
+  const { sessionEpoch, workspaceOffline } = useAuth();
+  const cacheEnabled = !workspaceOffline;
+  const scopedKey = `${sessionEpoch}:${cacheKey ?? ""}:${cacheEnabled}`;
+  const cached =
+    cacheEnabled && cacheKey
+      ? readMemorySWR<CachedAtlasPage<T>>(sessionEpoch, cacheKey)
+      : undefined;
   const [state, setState] = useState<
     Omit<PagedCollection<T>, "more" | "retry" | "refresh">
-  >({
-    items: undefined,
-    nextAfter: null,
+  >(() => ({
+    items: cached?.items,
+    nextAfter: cached?.nextAfter ?? null,
     pending: true,
     continuing: false,
+    refreshing: false,
     failedContinuation: false,
-    generation: 0,
-  });
+    generation: cached?.generation ?? 0,
+  }));
+  const [stateKey, setStateKey] = useState(scopedKey);
   const run = useRequest();
   const refreshCtx = useContext(AtlasRefresh);
   // Pages actually applied to the collection. Preservation may replay at
   // most this many pages, so a shrunken or duplicate-heavy source can never
   // drive an unbounded fetch on refresh.
-  const pagesLoaded = useRef(0);
+  const pagesLoaded = useRef(cached?.pagesLoaded ?? 0);
+  const firstPageItems = useRef(cached?.firstPage ?? []);
   function read(
     after: string | null,
     replace: boolean,
     trackFlight?: () => () => void,
     preserveBudget = 0,
     preserveItems = 0,
+    quiet = false,
   ) {
     let replays = 0;
+    const currentCache =
+      cacheEnabled && cacheKey
+        ? readMemorySWR<CachedAtlasPage<T>>(sessionEpoch, cacheKey)
+        : undefined;
+    if (stateKey !== scopedKey) {
+      pagesLoaded.current = currentCache?.pagesLoaded ?? 0;
+      firstPageItems.current =
+        currentCache?.firstPage ??
+        currentCache?.items.slice(0, ATLAS_PAGE_SIZE) ??
+        [];
+    }
     void run(
       async (isCurrent) => {
         let page = await load(after);
         if (after !== null && after === page.nextAfter)
           throw new Error("Continuation did not advance");
+        const firstPage = after === null ? page.items : undefined;
         if (after === null && preserveBudget > 0) {
           const loaded = new Set(page.items.map(keyOf));
           // One traversal's cursors; a cursor seen twice means the server
@@ -257,68 +360,165 @@ export function useAtlasPage<T>(
             };
           }
         }
-        return page;
+        return { ...page, firstPage };
       },
-      () =>
-        setState((old) => ({
-          ...old,
+      () => {
+        const previous =
+          stateKey === scopedKey
+            ? state
+            : {
+                items: currentCache?.items,
+                nextAfter: currentCache?.nextAfter ?? null,
+                pending: true,
+                continuing: false,
+                failedContinuation: false,
+                generation: currentCache?.generation ?? 0,
+              };
+        setState({
+          ...previous,
           pending: true,
           continuing: after !== null,
+          refreshing:
+            after === null &&
+            Boolean(previous.items) &&
+            !previous.pending &&
+            !quiet,
           error: undefined,
-        })),
-      ({ items, nextAfter }) => {
-        pagesLoaded.current =
-          after === null ? 1 + replays : pagesLoaded.current + 1;
-        setState((old) => {
-          const combined = after !== null ? (old.items?.slice() ?? []) : [];
-          const seen = new Set(combined.map(keyOf));
-          for (const item of items) {
-            const key = keyOf(item);
-            if (!seen.has(key)) {
-              seen.add(key);
-              combined.push(item);
-            }
-          }
-          return {
-            items: combined,
-            nextAfter,
-            pending: false,
-            continuing: false,
-            failedContinuation: false,
-            generation: old.generation + (after === null ? 1 : 0),
-          };
         });
+        setStateKey(scopedKey);
       },
-      (error) =>
+      ({ items, nextAfter, firstPage }) => {
+        const priorPagesLoaded = pagesLoaded.current;
+        const oldItems =
+          stateKey === scopedKey ? state.items : currentCache?.items;
+        const previousFirstPage =
+          stateKey === scopedKey
+            ? firstPageItems.current
+            : (currentCache?.firstPage ??
+              currentCache?.items.slice(0, ATLAS_PAGE_SIZE) ??
+              []);
+        pagesLoaded.current =
+          after === null ? 1 + replays : priorPagesLoaded + 1;
+        const combined = after !== null ? (oldItems?.slice() ?? []) : [];
+        const seen = new Set(combined.map(keyOf));
+        for (const item of items) {
+          const key = keyOf(item);
+          if (!seen.has(key)) {
+            seen.add(key);
+            combined.push(item);
+          }
+        }
+        const priorGeneration =
+          stateKey === scopedKey
+            ? state.generation
+            : (currentCache?.generation ?? 0);
+        const generation = priorGeneration + (after === null ? 1 : 0);
+        const nextFirstPage =
+          after === null ? (firstPage ?? items) : previousFirstPage;
+        firstPageItems.current = nextFirstPage;
+        if (cacheKey && pagesLoaded.current <= MAX_CACHED_ATLAS_PAGES) {
+          writeMemorySWR(sessionEpoch, cacheKey, {
+            items: combined,
+            firstPage: nextFirstPage,
+            nextAfter,
+            pagesLoaded: pagesLoaded.current,
+            generation,
+          });
+        }
+        setState({
+          items: combined,
+          nextAfter,
+          pending: false,
+          continuing: false,
+          refreshing: false,
+          failedContinuation: false,
+          generation,
+        });
+        setStateKey(scopedKey);
+      },
+      (error) => {
+        if (denied(error) && cacheKey) deleteMemorySWR(sessionEpoch, cacheKey);
         setState((old) => ({
           ...old,
           ...(denied(error) ? { items: undefined, nextAfter: null } : {}),
           pending: false,
           continuing: false,
+          refreshing: false,
           error,
           failedContinuation: after !== null && !denied(error),
-        })),
+        }));
+      },
       replace,
       trackFlight,
     );
   }
-  usePageRead((recovering) => {
-    const preservePages = recovering || Boolean(refreshCtx?.preservePages);
-    read(
-      null,
-      true,
-      refreshCtx?.track,
-      // Preserve by *page count*: replay at most the pages already loaded.
-      preservePages ? pagesLoaded.current : 0,
-      preservePages ? (state.items?.length ?? 0) : 0,
-    );
-  });
-  return {
-    ...state,
-    more: () => {
-      if (state.nextAfter !== null) read(state.nextAfter, false);
+  usePageRead(
+    (recovering) => {
+      const preservePages = recovering || Boolean(refreshCtx?.preservePages);
+      const restored =
+        stateKey === scopedKey
+          ? state
+          : cacheKey
+            ? {
+                items: cached?.items,
+                nextAfter: cached?.nextAfter ?? null,
+                pending: true,
+                continuing: false,
+                failedContinuation: false,
+                generation: cached?.generation ?? 0,
+              }
+            : state;
+      const pageCount =
+        stateKey === scopedKey
+          ? pagesLoaded.current
+          : (cached?.pagesLoaded ?? 0);
+      pagesLoaded.current = pageCount;
+      read(
+        null,
+        true,
+        refreshCtx?.track,
+        preservePages ? pageCount : 0,
+        preservePages ? (restored.items?.length ?? 0) : 0,
+        refreshCtx?.quiet ?? Boolean(restored.items),
+      );
     },
-    retry: () => read(state.failedContinuation ? state.nextAfter : null, false),
+    true,
+    scopedKey,
+  );
+  const visibleState = !cacheEnabled
+    ? {
+        ...state,
+        items: undefined,
+        nextAfter: null,
+        pending: true,
+        continuing: false,
+        failedContinuation: false,
+        error: undefined,
+      }
+    : stateKey === scopedKey
+      ? state
+      : cacheKey
+        ? {
+            ...state,
+            items: cached?.items,
+            nextAfter: cached?.nextAfter ?? null,
+            pending: true,
+            continuing: false,
+            failedContinuation: false,
+            generation: cached?.generation ?? 0,
+            error: undefined,
+          }
+        : state;
+  return {
+    ...visibleState,
+    more: () => {
+      if (visibleState.nextAfter !== null) read(visibleState.nextAfter, false);
+    },
+    retry: () =>
+      read(
+        visibleState.failedContinuation ? visibleState.nextAfter : null,
+        false,
+      ),
     refresh: () => read(null, true),
   };
 }
@@ -333,19 +533,23 @@ export function useNeighbors<K extends GraphNeighborKind>(
   kind: K,
   keyOf: (item: AtlasNeighbor<K>) => string,
 ) {
-  return useAtlasPage<AtlasNeighbor<K>>(async (after) => {
-    const page = await graphApi.neighbors(kind, id, {
-      after,
-      limit: ATLAS_PAGE_SIZE,
-    });
-    if (page.kind !== kind || page.items.length > ATLAS_PAGE_SIZE) {
-      throw new Error("Unexpected relationship page");
-    }
-    return {
-      items: page.items as AtlasNeighbor<K>[],
-      nextAfter: page.nextAfter,
-    };
-  }, keyOf);
+  return useAtlasPage<AtlasNeighbor<K>>(
+    async (after) => {
+      const page = await graphApi.neighbors(kind, id, {
+        after,
+        limit: ATLAS_PAGE_SIZE,
+      });
+      if (page.kind !== kind || page.items.length > ATLAS_PAGE_SIZE) {
+        throw new Error("Unexpected relationship page");
+      }
+      return {
+        items: page.items as AtlasNeighbor<K>[],
+        nextAfter: page.nextAfter,
+      };
+    },
+    keyOf,
+    `atlas:neighbors:${kind}:${id}`,
+  );
 }
 export type EntityConversationSubjectKind = "domain" | "concept" | "skill";
 
@@ -373,5 +577,6 @@ export function useEntityConversations(
       return { items: page.conversations, nextAfter: page.nextBefore };
     },
     (conv) => conv.id,
+    `atlas:conversations:${kind}:${id}`,
   );
 }

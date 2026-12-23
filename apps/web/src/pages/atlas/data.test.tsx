@@ -8,11 +8,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api";
 import {
+  readMemorySWR,
+  purgeMemorySWR,
+  writeMemorySWR,
+} from "../../cache/queryCache";
+import {
+  ATLAS_PAGE_SIZE,
   AtlasRefresh,
   useAtlasPage,
   useAtlasRead,
   type PagedCollection,
 } from "./data";
+import { CollectionTitle } from "./ui";
 
 (globalThis as Record<string, unknown>)["IS_REACT_ACT_ENVIRONMENT"] = true;
 
@@ -89,6 +96,28 @@ function Probe() {
   const page = useAtlasPage(load, (item: Item) => item.id);
   pageRef.current = page;
   return <output>{page.items?.length ?? 0}</output>;
+}
+
+function CachedProbe({
+  cacheKey = "test:cached-atlas",
+}: {
+  cacheKey?: string;
+} = {}) {
+  const page = useAtlasPage(load, (item: Item) => item.id, cacheKey);
+  pageRef.current = page;
+  return (
+    <>
+      <CollectionTitle
+        id="cached-section"
+        title="Cached"
+        label="items"
+        page={page}
+      />
+      <output>
+        {page.items?.map((item) => item.id).join(",") ?? "loading"}
+      </output>
+    </>
+  );
 }
 
 function Harness({
@@ -176,6 +205,7 @@ async function primeTwoPages() {
 }
 
 beforeEach(() => {
+  purgeMemorySWR(0);
   authState.epoch = 0;
   authState.verifyingIdentity = false;
   authState.identityConfirmed = true;
@@ -204,6 +234,128 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+});
+
+describe("Atlas stale cache", () => {
+  it("renders cached pages while revalidating and drops them when denied", async () => {
+    writeMemorySWR(0, "test:cached-atlas", {
+      items: [{ id: "cached" }],
+      nextAfter: null,
+      pagesLoaded: 1,
+      generation: 1,
+    });
+
+    await render(0, false, <CachedProbe />);
+
+    expect(container.textContent).toContain("cached");
+    expect(container.textContent).not.toContain("Refreshing");
+    expect(afterCalls).toEqual([null]);
+
+    await act(async () => {
+      deferreds[0]!.reject(new ApiError(404, "Not found"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageRef.current?.items).toBeUndefined();
+    expect(readMemorySWR(0, "test:cached-atlas")).toBeUndefined();
+  });
+
+  it("keeps cached pages visible on remount without replaying their cursors", async () => {
+    await render(0, false, <CachedProbe />);
+    expect(afterCalls).toEqual([null]);
+
+    await resolveCall(0, page(["cached-1", "cached-2"], "C1"));
+    await loadMore();
+    await resolveCall(1, page(["cached-3", "cached-4"], "C2"));
+    expect(pageRef.current?.items).toHaveLength(4);
+
+    await act(async () => {
+      root.render(
+        <Harness generation={0} preserve={false}>
+          <span>away</span>
+        </Harness>,
+      );
+    });
+    await render(0, false, <CachedProbe />);
+
+    expect(afterCalls).toEqual([null, "C1", null]);
+    expect(container.textContent).toContain(
+      "cached-1,cached-2,cached-3,cached-4",
+    );
+    expect(container.textContent).not.toContain("Refreshing");
+
+    await resolveCall(2, page(["fresh"], null));
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual(["fresh"]);
+    expect(pageRef.current?.nextAfter).toBeNull();
+  });
+
+  it("replaces a cached tail and continues from the fresh first-page cursor", async () => {
+    await render(0, false, <CachedProbe />);
+    await resolveCall(0, page(["cached-1", "cached-2"], "C1"));
+    await loadMore();
+    await resolveCall(1, page(["cached-3", "cached-4"], "C2"));
+
+    await act(async () => {
+      root.render(
+        <Harness generation={0} preserve={false}>
+          <span>away</span>
+        </Harness>,
+      );
+    });
+    await render(0, false, <CachedProbe />);
+    expect(container.textContent).toContain(
+      "cached-1,cached-2,cached-3,cached-4",
+    );
+
+    await resolveCall(2, page(["fresh-1", "fresh-2"], "N1"));
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual([
+      "fresh-1",
+      "fresh-2",
+    ]);
+    expect(pageRef.current?.nextAfter).toBe("N1");
+
+    await loadMore();
+    expect(afterCalls).toEqual([null, "C1", null, "N1"]);
+    await resolveCall(3, page(["fresh-3"], null));
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual([
+      "fresh-1",
+      "fresh-2",
+      "fresh-3",
+    ]);
+  });
+
+  it("bounds cached search pages while live pagination keeps loading", async () => {
+    const cacheKey = "atlas:search:skill:arbitrary-term";
+    const pageItems = (pageNumber: number) =>
+      Array.from(
+        { length: ATLAS_PAGE_SIZE },
+        (_, itemNumber) => `page-${pageNumber}-${itemNumber}`,
+      );
+
+    await render(0, false, <CachedProbe cacheKey={cacheKey} />);
+    await resolveCall(0, page(pageItems(1), "cursor-1"));
+
+    for (let pageNumber = 2; pageNumber <= 6; pageNumber += 1) {
+      await loadMore();
+      expect(afterCalls.at(-1)).toBe(`cursor-${pageNumber - 1}`);
+      await resolveCall(
+        pageNumber - 1,
+        page(pageItems(pageNumber), `cursor-${pageNumber}`),
+      );
+    }
+
+    const cached = readMemorySWR<{
+      items: Item[];
+      nextAfter: string | null;
+      pagesLoaded: number;
+    }>(0, cacheKey);
+    expect(cached?.items).toHaveLength(ATLAS_PAGE_SIZE * 5);
+    expect(cached?.nextAfter).toBe("cursor-5");
+    expect(cached?.pagesLoaded).toBe(5);
+    expect(pageRef.current?.items).toHaveLength(ATLAS_PAGE_SIZE * 6);
+    expect(pageRef.current?.nextAfter).toBe("cursor-6");
+  });
 });
 
 describe("Atlas identity recovery (R6)", () => {
