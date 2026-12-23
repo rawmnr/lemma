@@ -632,9 +632,7 @@ describe("AskPanel synchronous attachment validity", () => {
         byTestId(h.container, "ask-new-conversation").hasAttribute("disabled"),
       ).toBe(true);
       const conversation = byTestId(h.container, "ask-conversation-item");
-      expect(conversation.hasAttribute("disabled")).toBe(true);
-      flushSync(() => click(conversation));
-      expect(byTestId(h.container, "ask-conversation-item")).toBe(conversation);
+      expect(conversation.hasAttribute("disabled")).toBe(false);
       const enter = new KeyboardEvent("keydown", {
         key: "Enter",
         bubbles: true,

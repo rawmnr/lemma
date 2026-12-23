@@ -1173,15 +1173,13 @@ export function AskPanel({
                 <button
                   className="secondary ask-history-item"
                   data-testid={`ask-conversation-${conversation.id === activeConversationId ? "open" : "item"}`}
-                  disabled={submitting || voiceState !== "idle"}
-                  onClick={() => {
-                    if (submitting || voiceState !== "idle") return;
+                  onClick={() =>
                     setActiveConversationId(
                       activeConversationId === conversation.id
                         ? null
                         : conversation.id,
-                    );
-                  }}
+                    )
+                  }
                 >
                   Conversation {shortId(conversation.id)} ·{" "}
                   {formatDate(conversation.createdAt)}
