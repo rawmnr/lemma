@@ -73,7 +73,7 @@ describe("inkBridge availability", () => {
       blocks: [],
     });
     sendLeave();
-    sendLogout();
+    sendLogout("u1");
   });
 
   it("posts typed envelopes through the injected port", () => {
@@ -84,7 +84,7 @@ describe("inkBridge availability", () => {
     sendHello("u1", "d1", "r1", true);
     sendLeave();
     sendClear();
-    sendLogout();
+    sendLogout("");
     sendLogout("u1");
     sendSyncResponse("req-1", true, '{"acks":[]}');
     sendSyncResponse("req-2", false);
@@ -110,7 +110,6 @@ describe("inkBridge availability", () => {
       },
       { v: 1, type: "leave" },
       { v: 1, type: "clear" },
-      { v: 1, type: "logout" },
       { v: 1, type: "logout", accountId: "u1" },
       {
         v: 1,

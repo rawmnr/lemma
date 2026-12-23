@@ -8,8 +8,8 @@ import {
  * storage only (Cache API + localStorage manifest; no second persistence
  * stack). Storage is partitioned by server origin (browser storage is
  * origin-scoped) and by account: every lesson cache key and manifest entry
- * embeds the account id, and clearOfflineData() runs on logout, account
- * switch and revoked sessions.
+ * embeds the account id, and clearOfflineData(accountId) only removes the
+ * explicitly identified outgoing account.
  *
  * Reads are owner-scoped: readCachedLesson() only ever matches the exact
  * origin+account key. A generation counter makes downloads that race a
@@ -66,16 +66,22 @@ export function lessonStorageKey(
   origin: string,
   userId: string,
   docId: string,
+  generation = 0,
 ): string {
-  return `${origin}${OFFLINE_PREFIX}${encodeURIComponent(userId)}/api/documents/${encodeURIComponent(docId)}`;
+  const version = generation === 0 ? "" : `${generation}/`;
+  return `${origin}${OFFLINE_PREFIX}${encodeURIComponent(userId)}/${version}api/documents/${encodeURIComponent(docId)}`;
 }
 
 function hasCacheApi(): boolean {
   return typeof caches !== "undefined";
 }
 
-function currentGeneration(): number {
-  const raw = window.localStorage.getItem(GENERATION_KEY);
+function generationStorageKey(userId: string): string {
+  return `${GENERATION_KEY}:${encodeURIComponent(userId)}`;
+}
+
+function currentGeneration(userId: string): number {
+  const raw = window.localStorage.getItem(generationStorageKey(userId));
   if (raw === null) return 0;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 0) {
@@ -181,7 +187,7 @@ export async function downloadLesson(
   if (!hasCacheApi()) {
     throw new Error("Offline storage is unavailable in this browser");
   }
-  const generation = currentGeneration();
+  const generation = currentGeneration(userId);
   const response = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
     credentials: "include",
   });
@@ -218,7 +224,7 @@ export async function downloadLesson(
     throw new Error(`Required renderer assets failed: ${failures.join(", ")}`);
   }
 
-  if (currentGeneration() !== generation) {
+  if (currentGeneration(userId) !== generation) {
     throw new Error("Offline storage was cleared during the download");
   }
   let cache: Cache;
@@ -232,7 +238,7 @@ export async function downloadLesson(
   }
   try {
     await cache.put(
-      lessonStorageKey(window.location.origin, userId, docId),
+      lessonStorageKey(window.location.origin, userId, docId, generation),
       response,
     );
     for (const { url, response: assetResponse } of stored) {
@@ -244,7 +250,10 @@ export async function downloadLesson(
       { cause: err },
     );
   }
-  if (currentGeneration() !== generation) {
+  if (currentGeneration(userId) !== generation) {
+    await cache.delete(
+      lessonStorageKey(window.location.origin, userId, docId, generation),
+    );
     throw new Error("Offline storage was cleared during the download");
   }
   upsertManifestEntry({
@@ -268,7 +277,12 @@ export async function readCachedLesson(
   if (!hasCacheApi() || !userId) return null;
   const cache = await caches.open(OFFLINE_CACHE);
   const response = await cache.match(
-    lessonStorageKey(window.location.origin, userId, docId),
+    lessonStorageKey(
+      window.location.origin,
+      userId,
+      docId,
+      currentGeneration(userId),
+    ),
   );
   if (!response) return null;
   const parsed = publishedDocumentSchema.safeParse(await response.json());
@@ -296,27 +310,45 @@ export async function verifyDownloaded(
 }
 
 /**
- * Deletes all private offline content (downloaded lessons, assets, manifest)
- * and bumps the generation counter so in-flight downloads fail closed.
+ * Deletes private offline content for a known outgoing account. The owner
+ * generation fences in-flight downloads without invalidating other accounts.
  */
-export async function clearOfflineData(): Promise<void> {
+export async function clearOfflineData(accountId: string): Promise<void> {
+  if (!accountId.trim()) {
+    throw new Error("Cannot clear offline data without a known account.");
+  }
+
   const errors: unknown[] = [];
   try {
-    let nextGen = 1;
-    try {
-      nextGen = currentGeneration() + 1;
-    } catch {
-      nextGen = Date.now();
-    }
-    window.localStorage.setItem(GENERATION_KEY, String(nextGen));
-    window.localStorage.removeItem(MANIFEST_KEY);
-    window.localStorage.removeItem(LAST_LESSON_KEY);
+    window.localStorage.setItem(
+      generationStorageKey(accountId),
+      String(currentGeneration(accountId) + 1),
+    );
+  } catch (err) {
+    errors.push(err);
+  }
+  try {
+    const remaining = readManifest().filter(
+      (entry) => entry.userId !== accountId,
+    );
+    if (remaining.length === 0) window.localStorage.removeItem(MANIFEST_KEY);
+    else writeManifest(remaining);
+  } catch (err) {
+    errors.push(err);
+  }
+  try {
+    if (readLastOpenedLesson(accountId))
+      window.localStorage.removeItem(LAST_LESSON_KEY);
   } catch (err) {
     errors.push(err);
   }
   if (hasCacheApi()) {
     try {
-      await caches.delete(OFFLINE_CACHE);
+      const cache = await caches.open(OFFLINE_CACHE);
+      const ownerPrefix = `${window.location.origin}${OFFLINE_PREFIX}${encodeURIComponent(accountId)}/`;
+      for (const request of await cache.keys()) {
+        if (request.url.startsWith(ownerPrefix)) await cache.delete(request);
+      }
     } catch (err) {
       errors.push(err);
     }

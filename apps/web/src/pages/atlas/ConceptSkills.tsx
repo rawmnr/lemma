@@ -187,10 +187,12 @@ function VisibleSkills({
       return;
     }
     if (pagePending) {
-      const cached = skills
-        .filter(({ id }) => typeof estimates.get(id) === "object")
-        .map(({ id }) => id);
-      if (cached.length) load(cached, !initialTracked.current);
+      if (!initialTracked.current) {
+        const cached = skills
+          .filter(({ id }) => typeof estimates.get(id) === "object")
+          .map(({ id }) => id);
+        if (cached.length) load(cached, true);
+      }
       return;
     }
     load(

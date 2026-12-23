@@ -397,35 +397,11 @@ export function useAtlasPage<T>(
             : (currentCache?.firstPage ??
               currentCache?.items.slice(0, ATLAS_PAGE_SIZE) ??
               []);
-        let preservedTail: T[] = [];
-        if (
-          after === null &&
-          preserveBudget === 0 &&
-          priorPagesLoaded > 1 &&
-          oldItems
-        ) {
-          const firstPageKeys = new Set(previousFirstPage.map(keyOf));
-          preservedTail = oldItems.filter(
-            (item) => !firstPageKeys.has(keyOf(item)),
-          );
-        }
         pagesLoaded.current =
-          after === null
-            ? Math.max(
-                1 + replays,
-                preservedTail.length > 0 ? priorPagesLoaded : 1,
-              )
-            : priorPagesLoaded + 1;
+          after === null ? 1 + replays : priorPagesLoaded + 1;
         const combined = after !== null ? (oldItems?.slice() ?? []) : [];
         const seen = new Set(combined.map(keyOf));
         for (const item of items) {
-          const key = keyOf(item);
-          if (!seen.has(key)) {
-            seen.add(key);
-            combined.push(item);
-          }
-        }
-        for (const item of preservedTail) {
           const key = keyOf(item);
           if (!seen.has(key)) {
             seen.add(key);

@@ -45,11 +45,12 @@ function offlineReader(): Plugin {
         }
         for (const chunk of html2canvasChunks) visit(chunk.fileName);
         const reader = chunks.find((chunk) =>
-          chunk.facadeModuleId?.endsWith("/pages/DocumentPage.tsx"),
+          chunk.moduleIds.some((id) => /\/pages\/DocumentPage\.tsx$/.test(id)),
         );
-        if (!reader || seen.has(reader.fileName))
-          this.error("Expected a separate offline Reader route chunk");
-        visit(reader.fileName);
+        if (!reader || !seen.has(reader.fileName))
+          this.error(
+            "DocumentPage must be part of the offline shell entry graph",
+          );
 
         // Put the hashes in the worker itself so new assets trigger installation.
         const worker = readFileSync(

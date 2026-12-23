@@ -2,17 +2,31 @@ import { Component, type ReactNode } from "react";
 
 interface Props {
   children: ReactNode;
+  resetKey: string | number;
 }
 
 interface State {
   failed: boolean;
+  resetKey: string | number;
 }
 
 /** Keeps failed lazy route chunks from taking down the shared app shell. */
 export class RouteErrorBoundary extends Component<Props, State> {
-  override state: State = { failed: false };
+  constructor(props: Props) {
+    super(props);
+    this.state = { failed: false, resetKey: props.resetKey };
+  }
 
-  static getDerivedStateFromError(): State {
+  static getDerivedStateFromProps(
+    props: Props,
+    state: State,
+  ): Partial<State> | null {
+    return props.resetKey === state.resetKey
+      ? null
+      : { failed: false, resetKey: props.resetKey };
+  }
+
+  static getDerivedStateFromError(): Partial<State> {
     return { failed: true };
   }
 

@@ -30,6 +30,9 @@ if (
 ) {
   (globalThis as Record<string, unknown>)["crypto"] = webcrypto;
 }
+if (typeof Element.prototype.scrollIntoView !== "function") {
+  Element.prototype.scrollIntoView = () => {};
+}
 
 const { submitCalls } = vi.hoisted(() => ({
   submitCalls: [] as Record<string, unknown>[],

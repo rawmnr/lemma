@@ -227,6 +227,7 @@ test("public shell upgrade keeps the private download and saved reading position
     expect.arrayContaining([
       "/",
       expect.stringMatching(/^\/assets\/.+\.js$/),
+      expect.stringMatching(/^\/assets\/html2canvas-.+\.js$/),
       expect.stringMatching(/^\/assets\/.+\.css$/),
     ]),
   );

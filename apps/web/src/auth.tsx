@@ -51,6 +51,22 @@ function writeLastAccount(account: Me | null): void {
   if (account === null) window.localStorage.removeItem(LAST_ACCOUNT_KEY);
   else window.localStorage.setItem(LAST_ACCOUNT_KEY, JSON.stringify(account));
 }
+function clearLastAccountIf(accountId: string): void {
+  const raw = window.localStorage.getItem(LAST_ACCOUNT_KEY);
+  if (!raw) return;
+  let stored: unknown;
+  try {
+    stored = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (
+    typeof stored === "object" &&
+    stored !== null &&
+    (stored as Me).id === accountId
+  )
+    window.localStorage.removeItem(LAST_ACCOUNT_KEY);
+}
 
 function readLocalLogout(): boolean {
   return window.localStorage.getItem(LOCAL_LOGOUT_KEY) === "1";
@@ -94,6 +110,11 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
+  const meRef = useRef<Me | null>(null);
+  const setCurrentMe = useCallback((account: Me | null) => {
+    meRef.current = account;
+    setMe(account);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [offline, setOffline] = useState(false);
   const [disconnected, setDisconnected] = useState(() => !navigator.onLine);
@@ -116,6 +137,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
   const identityUnresolved = useRef(false);
   const verificationPending = useRef(false);
+  const verifyAfterSignOut = useRef(false);
   const finishVerification = useCallback(() => {
     identityUnresolved.current = false;
     verificationPending.current = false;
@@ -139,7 +161,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       navigator.onLine,
     [isCurrentSession],
   );
-  const meRef = useRef<Me | null>(null);
   const loadSeq = useRef(0);
   const identityGeneration = useRef(0);
   const verificationGeneration = useRef(0);
@@ -156,30 +177,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     verificationPending.current = false;
     setVerifyingIdentity(false);
     setIdentityConfidence(false);
-  }, [setIdentityConfidence]);
-  const handleLocalLogout = useCallback(() => {
-    const accountId = meRef.current?.id ?? readLastAccount()?.id ?? null;
-    setIdentityConfidence(false);
     invalidateSession();
-    meRef.current = null;
-    setMe(null);
+  }, [invalidateSession, setIdentityConfidence]);
+  const handleLocalLogout = useCallback(() => {
+    setIdentityConfidence(false);
+    setCurrentMe(null);
     setOffline(false);
-    writeLastAccount(null);
     setSessionError("");
     finishVerification();
-    void clearOfflineData()
-      .then(() => sendLogout(accountId))
-      .catch((err: unknown) => {
-        setSessionError(
-          err instanceof Error
-            ? `Failed to clear local session data: ${err.message}`
-            : "Failed to clear local session data.",
-        );
-      });
-  }, [finishVerification, invalidateSession, setIdentityConfidence]);
-  useEffect(() => {
-    meRef.current = me;
-  }, [me]);
+  }, [finishVerification, setCurrentMe, setIdentityConfidence]);
 
   const loadMe = useCallback((): Promise<SessionVerification> => {
     if (endingSession.current) return Promise.resolve({ kind: "inconclusive" });
@@ -207,24 +213,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { kind: "inconclusive" };
         }
         if (readLocalLogout()) {
-          // Explicit local logout persists until a voluntary sign-in, even if
-          // the server cookie is still valid.
+          // The initiating tab owns persistent cleanup; this marker only
+          // invalidates this tab's in-memory identity.
+          advanceIdentityGeneration();
           handleLocalLogout();
           return { kind: "revoked" };
         }
-        // Compare the persisted identity before replacing it: switching
-        // accounts must drop the previous account's private cache first.
         const persisted = readLastAccount();
-        const previousAccountId = meRef.current?.id ?? persisted?.id;
-        if (previousAccountId && previousAccountId !== profile.id) {
+        const previousAccountId = meRef.current?.id;
+        if (
+          previousAccountId
+            ? previousAccountId !== profile.id
+            : persisted !== null && persisted.id !== profile.id
+        ) {
           setIdentityConfidence(false);
           invalidateSession();
-          setMe(null);
-          await clearOfflineData();
-          sendLogout(previousAccountId); // account switch hides the previous account's local ink (P1.2-D1 v2 retains it durably in its scope)
-          if (stale()) return { kind: "inconclusive" };
+          if (previousAccountId) {
+            setCurrentMe(null);
+            setOffline(false);
+            await clearOfflineData(previousAccountId);
+            if (stale()) return { kind: "inconclusive" };
+            sendLogout(previousAccountId);
+          }
         }
-        setMe(profile);
+        setCurrentMe(profile);
         setIdentityConfidence(true);
         setOffline(false);
         setSessionError("");
@@ -241,28 +253,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return { kind: "inconclusive" };
         }
         if (err instanceof ApiError && err.status === 401) {
-          // Revoked session: revalidation failed, drop private cached content
-          // and the persisted identity so it cannot be restored offline.
-          const revokedAccountId =
-            readLastAccount()?.id ?? meRef.current?.id ?? null;
+          const revokedAccountId = meRef.current?.id;
           setIdentityConfidence(false);
           invalidateSession();
-          setMe(null);
-          await clearOfflineData();
-          sendLogout(revokedAccountId);
-          if (stale()) return { kind: "inconclusive" };
-          writeLastAccount(null);
-          setMe(null);
+          setCurrentMe(null);
+          setOffline(false);
+          if (revokedAccountId) {
+            sendLogout(revokedAccountId);
+            await clearOfflineData(revokedAccountId);
+            if (stale()) return { kind: "inconclusive" };
+            clearLastAccountIf(revokedAccountId);
+          }
           setSessionError("");
           finishVerification();
           return { kind: "revoked" };
         }
         if (err instanceof ApiError && err.status === 0) {
           if (readLocalLogout()) {
+            advanceIdentityGeneration();
             handleLocalLogout();
             return { kind: "revoked" };
           }
           if (identityUnresolved.current) {
+            setIdentityConfidence(false);
             setSessionError("Could not verify your session.");
             return { kind: "inconclusive" };
           }
@@ -272,12 +285,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // about remote revocation until it reconnects.
           const last = readLastAccount();
           if (last) {
-            setMe(last);
+            if (meRef.current && meRef.current.id !== last.id) {
+              setIdentityConfidence(false);
+              invalidateSession();
+              setCurrentMe(null);
+              setOffline(false);
+            }
+            setIdentityConfidence(false);
+            setCurrentMe(last);
             setOffline(true);
             setSessionError("");
             return { kind: "inconclusive" };
           }
-          setMe(null);
+          setCurrentMe(null);
+          setIdentityConfidence(false);
+          setOffline(false);
           setSessionError("");
           return { kind: "inconclusive" };
         }
@@ -309,9 +331,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void request.then(finishFlight, finishFlight);
     return request;
   }, [
+    advanceIdentityGeneration,
     finishVerification,
     handleLocalLogout,
     invalidateSession,
+    setCurrentMe,
     setIdentityConfidence,
   ]);
 
@@ -328,20 +352,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== LOCAL_LOGOUT_KEY) return;
-      if (event.newValue === "1") {
+      if (event.key === LOCAL_LOGOUT_KEY) {
+        const markerPresent = readLocalLogout();
+        if (event.newValue === "1") {
+          if (!markerPresent) return;
+          advanceIdentityGeneration();
+          handleLocalLogout();
+          return;
+        }
+        if (event.newValue !== null || markerPresent) return;
         advanceIdentityGeneration();
         handleLocalLogout();
+        identityUnresolved.current = true;
+        if (endingSession.current) verifyAfterSignOut.current = true;
+        else if (navigator.onLine) void loadMe();
         return;
       }
-      if (event.newValue !== null) return;
-
+      if (event.key !== LAST_ACCOUNT_KEY || event.oldValue === event.newValue)
+        return;
       advanceIdentityGeneration();
       handleLocalLogout();
-      // Removing the marker means another tab is signing in. Keep this tab
-      // unauthenticated until a fresh /api/me confirms the new identity.
+      if (readLocalLogout()) return;
       identityUnresolved.current = true;
-      if (navigator.onLine) void loadMe();
+      if (endingSession.current) verifyAfterSignOut.current = true;
+      else if (navigator.onLine) void loadMe();
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -375,6 +409,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loadMeFlight.current?.verificationGeneration ??
       verificationGeneration.current;
     return request.then((result): SessionVerification => {
+      if (result.kind === "revoked") return result;
       if (generation !== verificationGeneration.current)
         return { kind: "inconclusive" };
       if (result.kind === "inconclusive") setIdentityConfidence(false);
@@ -424,48 +459,66 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     if (endingSession.current) return;
+    const signingOutId = meRef.current?.id;
     endingSession.current = true;
     advanceIdentityGeneration();
-    invalidateSession();
     finishVerification();
     setLoading(true);
     setSessionError("");
+    const signOutGeneration = identityGeneration.current;
+    let refusedMessage: string | undefined;
+    let cleanupError: string | undefined;
     try {
       try {
         await authApi.signOut();
       } catch (err) {
         if (!(err instanceof ApiError && err.status === 0)) {
-          setSessionError(
+          refusedMessage =
             err instanceof Error
               ? `Sign-out failed: ${err.message}`
-              : "Sign-out failed.",
-          );
-          return;
+              : "Sign-out failed.";
+          setSessionError(refusedMessage);
         }
-        // A failed-network logout still clears the local identity.
       }
-      const signingOutId = meRef.current?.id ?? readLastAccount()?.id ?? null;
-      try {
-        await clearOfflineData();
-        sendLogout(signingOutId);
-        writeLastAccount(null);
-        writeLocalLogout(true);
-      } catch (err) {
-        setSessionError(
-          err instanceof Error
-            ? `Failed to clear local session data: ${err.message}`
-            : "Failed to clear local session data.",
-        );
-        return;
+      if (!refusedMessage) {
+        if (signingOutId) {
+          sendLogout(signingOutId);
+          try {
+            await clearOfflineData(signingOutId);
+          } catch (err) {
+            cleanupError =
+              err instanceof Error
+                ? `Failed to clear local session data: ${err.message}`
+                : "Failed to clear local session data.";
+          }
+        }
+        if (identityGeneration.current === signOutGeneration) {
+          if (signingOutId) clearLastAccountIf(signingOutId);
+          writeLocalLogout(true);
+          setCurrentMe(null);
+          setOffline(false);
+          navigate("/login");
+        }
+        if (cleanupError) setSessionError(cleanupError);
       }
-      setMe(null);
-      setOffline(false);
-      navigate("/login");
     } finally {
       endingSession.current = false;
       setLoading(false);
     }
-  }, [advanceIdentityGeneration, finishVerification, invalidateSession]);
+    const needsVerification =
+      refusedMessage !== undefined || verifyAfterSignOut.current;
+    verifyAfterSignOut.current = false;
+    if (needsVerification) {
+      const result = await verifySession();
+      if (refusedMessage && result.kind === "confirmed")
+        setSessionError(refusedMessage);
+    }
+  }, [
+    advanceIdentityGeneration,
+    finishVerification,
+    setCurrentMe,
+    verifySession,
+  ]);
 
   const value = useMemo(
     () => ({

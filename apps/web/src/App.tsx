@@ -6,6 +6,9 @@ import { LoginPage } from "./pages/LoginPage";
 import { HomePage } from "./pages/HomePage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { LibraryPage } from "./pages/LibraryPage";
+import { AtlasPage } from "./pages/AtlasPage";
+import { DocumentPage } from "./pages/DocumentPage";
+import { DraftPage } from "./pages/DraftPage";
 import { AgentRoutePage } from "./pages/AgentPage";
 import { AtlasCorrectionSession } from "./pages/atlas/correctionSession";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -18,22 +21,10 @@ const AdminPanel = lazy(() =>
     default: AdminPanel,
   })),
 );
-const AtlasPage = lazy(() =>
-  import("./pages/AtlasPage").then(({ AtlasPage }) => ({ default: AtlasPage })),
-);
 const DiagnosticPage = lazy(() =>
   import("./pages/DiagnosticPage").then(({ DiagnosticPage }) => ({
     default: DiagnosticPage,
   })),
-);
-const DocumentPage = lazy(() =>
-  import("./pages/DocumentPage").then(({ DocumentPage }) => ({
-    default: DocumentPage,
-  })),
-);
-// Draft previews share DocumentView; a static import would pull it into the shell.
-const DraftPage = lazy(() =>
-  import("./pages/DraftPage").then(({ DraftPage }) => ({ default: DraftPage })),
 );
 const MemoryPage = lazy(() =>
   import("./pages/MemoryPage").then(({ MemoryPage }) => ({
@@ -70,15 +61,25 @@ const OFFLINE_PRIVATE_PAGES: Record<string, true> = {
 function Shell({ children }: { children: ReactNode }) {
   const {
     me,
+    offline: sessionOffline,
     workspaceOffline: offline,
     sessionError,
+    identityConfirmed,
     verifyingIdentity,
     verifySession,
     signOut,
   } = useAuth();
+  const browserOnline = typeof navigator === "undefined" || navigator.onLine;
   const { segments } = useRoute();
   if (!me) return null;
   const first = segments[0];
+  const offlineReaderAvailable =
+    sessionOffline &&
+    !browserOnline &&
+    first === "documents" &&
+    Boolean(segments[1]) &&
+    segments.length === 2 &&
+    segments[1] !== "drafts";
   const current = (target: string) =>
     (first ?? "") === target ? "page" : undefined;
   return (
@@ -122,7 +123,11 @@ function Shell({ children }: { children: ReactNode }) {
             <a className="mast-link" href="#/settings">
               Settings
             </a>
-            <button className="secondary" onClick={() => void signOut()}>
+            <button
+              className="secondary"
+              disabled={!identityConfirmed && !sessionOffline}
+              onClick={() => void signOut()}
+            >
               Sign out
             </button>
           </div>
@@ -130,15 +135,26 @@ function Shell({ children }: { children: ReactNode }) {
       </header>
       <div className="content">
         <ErrorBox message={sessionError} />
-        {verifyingIdentity &&
-          (sessionError ? (
-            <button type="button" className="secondary" onClick={verifySession}>
-              Retry session check
-            </button>
-          ) : (
-            <p role="status">Checking your session…</p>
-          ))}
-        {children}
+        {!identityConfirmed && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={verifyingIdentity || !browserOnline}
+            onClick={verifySession}
+          >
+            Retry session check
+          </button>
+        )}
+        {verifyingIdentity && !sessionError && (
+          <p role="status">Checking your session…</p>
+        )}
+        {identityConfirmed || offlineReaderAvailable ? (
+          children
+        ) : (
+          <p role="status">
+            Private pages are unavailable until your session is confirmed.
+          </p>
+        )}
       </div>
     </main>
   );
@@ -292,7 +308,7 @@ export function App() {
     page = offline ? (
       <UnavailableNotice title="Run details" />
     ) : (
-      <RunDetailPage runId={segments[1]} />
+      <RunDetailPage key={segments[1]} runId={segments[1]} />
     );
   } else if (first === "settings") {
     page = <SettingsPage />;
@@ -323,7 +339,7 @@ export function App() {
     >
       <AtlasCorrectionSession>
         <Shell>
-          <RouteErrorBoundary key={getRouteVisit()}>
+          <RouteErrorBoundary resetKey={getRouteVisit()}>
             <Suspense fallback={<Spinner label="Loading page…" />}>
               {page}
             </Suspense>

@@ -677,7 +677,7 @@ test("going back to the Atlas shows cached domains while fresh domains load", as
   await expect(lookup(page, /^Physics/)).toHaveCount(0);
 });
 
-test("Atlas Back after two pages keeps cached rows and reads only the root cursor", async ({
+test("Atlas Back shows cached rows while loading, then replaces the stale tail", async ({
   page,
   context,
 }) => {
@@ -741,7 +741,7 @@ test("Atlas Back after two pages keeps cached rows and reads only the root curso
 
   await expect(lookup(page, /^Updated physics/)).toBeVisible();
   await expect(lookup(page, /^Physics/)).toHaveCount(0);
-  await expect(lookup(page, /^Mapped context 020/)).toBeVisible();
+  await expect(lookup(page, /^Mapped context 020/)).toHaveCount(0);
   await expect
     .poll(() => page.evaluate(() => document.activeElement?.tagName ?? ""))
     .toBe("H2");
@@ -906,22 +906,24 @@ test("automatic cached detail revalidation stays quiet and keeps named retry", a
   await expect(heading(page, "Physics")).toBeVisible();
 });
 
-test("cached immutable Atlas chunk wins over an HTML SPA fallback", async ({
+test("cached immutable lazy chunk wins over an HTML SPA fallback", async ({
   page,
   context,
 }) => {
   await installAtlasApi(context);
-  await page.goto(root);
-  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await page.goto("/#/diagnose");
+  await expect(heading(page, "New diagnostic")).toBeVisible();
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload();
-  await expect(lookup(page, /^Physics/)).toBeVisible();
+  await expect(heading(page, "New diagnostic")).toBeVisible();
   await expect
     .poll(() =>
       page.evaluate(async () => {
         const shell = await caches.open("lemma-shell-v2");
         return (await shell.keys()).some((request) =>
-          /\/assets\/AtlasPage-.+\.js$/.test(new URL(request.url).pathname),
+          /\/assets\/DiagnosticPage-.+\.js$/.test(
+            new URL(request.url).pathname,
+          ),
         );
       }),
     )
@@ -934,7 +936,7 @@ test("cached immutable Atlas chunk wins over an HTML SPA fallback", async ({
     .toBe(true);
 
   let fallbackRequests = 0;
-  await context.route("**/assets/AtlasPage-*.js", async (route) => {
+  await context.route("**/assets/DiagnosticPage-*.js", async (route) => {
     fallbackRequests += 1;
     await route.fulfill({
       status: 200,
@@ -952,8 +954,8 @@ test("cached immutable Atlas chunk wins over an HTML SPA fallback", async ({
     )
     .toBe(true);
 
-  await oldTab.goto(root);
-  await expect(lookup(oldTab, /^Physics/)).toBeVisible();
+  await oldTab.goto("/#/diagnose");
+  await expect(heading(oldTab, "New diagnostic")).toBeVisible();
   expect(fallbackRequests).toBe(0);
   await oldTab.close();
 });
@@ -972,7 +974,7 @@ test("failed lazy route chunk offers a reload path and loads after the asset ret
     let failedRequests = 0;
     let recoveredRequests = 0;
     let assetAvailable = false;
-    await context.route("**/assets/AtlasPage-*.js", async (route) => {
+    await context.route("**/assets/DiagnosticPage-*.js", async (route) => {
       if (!assetAvailable) {
         failedRequests += 1;
         await route.fulfill({
@@ -986,12 +988,12 @@ test("failed lazy route chunk offers a reload path and loads after the asset ret
       await route.continue();
     });
 
-    await page.goto(root);
+    await page.goto("/#/diagnose");
     await expect(button(page, "Reload app")).toBeVisible();
-    expect(failedRequests).toBe(2);
+    expect(failedRequests).toBe(1);
     assetAvailable = true;
     await button(page, "Reload app").click();
-    await expect(lookup(page, /^Physics/)).toBeVisible();
+    await expect(heading(page, "New diagnostic")).toBeVisible();
     expect(recoveredRequests).toBe(1);
   } finally {
     await context.close();

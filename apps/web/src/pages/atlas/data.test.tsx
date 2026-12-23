@@ -286,10 +286,42 @@ describe("Atlas stale cache", () => {
     expect(container.textContent).not.toContain("Refreshing");
 
     await resolveCall(2, page(["fresh"], null));
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual(["fresh"]);
+    expect(pageRef.current?.nextAfter).toBeNull();
+  });
+
+  it("replaces a cached tail and continues from the fresh first-page cursor", async () => {
+    await render(0, false, <CachedProbe />);
+    await resolveCall(0, page(["cached-1", "cached-2"], "C1"));
+    await loadMore();
+    await resolveCall(1, page(["cached-3", "cached-4"], "C2"));
+
+    await act(async () => {
+      root.render(
+        <Harness generation={0} preserve={false}>
+          <span>away</span>
+        </Harness>,
+      );
+    });
+    await render(0, false, <CachedProbe />);
+    expect(container.textContent).toContain(
+      "cached-1,cached-2,cached-3,cached-4",
+    );
+
+    await resolveCall(2, page(["fresh-1", "fresh-2"], "N1"));
     expect(pageRef.current?.items?.map((item) => item.id)).toEqual([
-      "fresh",
-      "cached-3",
-      "cached-4",
+      "fresh-1",
+      "fresh-2",
+    ]);
+    expect(pageRef.current?.nextAfter).toBe("N1");
+
+    await loadMore();
+    expect(afterCalls).toEqual([null, "C1", null, "N1"]);
+    await resolveCall(3, page(["fresh-3"], null));
+    expect(pageRef.current?.items?.map((item) => item.id)).toEqual([
+      "fresh-1",
+      "fresh-2",
+      "fresh-3",
     ]);
   });
 
