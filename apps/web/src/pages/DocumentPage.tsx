@@ -74,7 +74,9 @@ export function DocumentPage({ id }: { id: string }) {
     setDownloading(false);
     setDownloadError("");
     const userId = me?.id;
-    const isCurrentlyOffline = !online && Boolean(userId);
+    // Connectivity events disable actions on the existing Reader. Only a
+    // new lesson or session should replace it with the cache-loading view.
+    const isCurrentlyOffline = !navigator.onLine && Boolean(userId);
     const loadFromCache = async () => {
       if (!userId) return false;
       const cached = await readCachedLesson(userId, id);
@@ -199,7 +201,6 @@ export function DocumentPage({ id }: { id: string }) {
     identityConfirmed,
     isCurrentSession,
     me?.id,
-    online,
     sessionEpoch,
   ]);
 
