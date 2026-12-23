@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import type { Pool } from "pg";
-import type { Boss } from "./worker/boss.js";
+import { getRunQueues, type Boss } from "./worker/boss.js";
 import type { Auth } from "./auth/auth.js";
 import { adminApi } from "./admin/index.js";
 import type { AppConfig } from "./config.js";
@@ -57,8 +57,8 @@ export function createApp(ctx: AppContext): Hono<AppEnv> {
   app.get("/api/health/ready", async (c) => {
     try {
       await ctx.pool.query("SELECT 1");
-      const queue = await ctx.boss?.getQueue("diagnostic");
-      if (!queue) return c.json({ status: "not_ready" }, 503);
+      if (!ctx.boss) return c.json({ status: "not_ready" }, 503);
+      await getRunQueues(ctx.boss, ctx.db);
       return c.json({ status: "ok" });
     } catch {
       return c.json({ status: "not_ready" }, 503);

@@ -26,11 +26,11 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE, BACKGROUND_QUEUE } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
@@ -285,6 +285,7 @@ describe.skipIf(!superUrl)(
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
       "0021_conversation_metadata.sql",
+      "0022_tutor_conversation_retention.sql",
     ];
 
     let superClient: Client;
@@ -359,34 +360,38 @@ describe.skipIf(!superUrl)(
     const principalOf = (id: string) => ({ id, role: "learner" as const });
 
     interface FetchedJob {
+      name?: string;
       id: string;
       retryCount: number;
       data: { runId?: unknown };
     }
     const pseudoJob = (job: FetchedJob): Job<{ runId?: unknown }> => ({
       id: job.id,
-      name: DIAGNOSTIC_QUEUE,
+      name: job.name ?? INTERACTIVE_QUEUE,
       retryCount: job.retryCount,
       data: job.data,
       expireInSeconds: MAX_RUN_SECONDS,
       heartbeatSeconds: null,
       signal: new AbortController().signal,
     });
-    const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    const fetchOwnJob = async (
+      runId: string,
+      queue: string = INTERACTIVE_QUEUE,
+    ): Promise<FetchedJob | null> => {
       for (let attempt = 0; attempt < 8; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(queue, {
           batchSize: 1,
           includeMetadata: true,
         });
         const job = jobs[0] as FetchedJob | undefined;
         if (!job) return null;
         if (String(job.data?.runId) === runId) return job;
-        await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        await bossRuntime.boss.cancel(queue, job.id);
       }
       return null;
     };
-    const handleOwn = async (runId: string): Promise<void> => {
-      const job = await fetchOwnJob(runId);
+    const handleOwn = async (runId: string, queue?: string): Promise<void> => {
+      const job = await fetchOwnJob(runId, queue);
       expect(job).not.toBeNull();
       await handleDiagnosticJob(
         workerCtx,
@@ -423,7 +428,7 @@ describe.skipIf(!superUrl)(
         [owner, conversationId, runId, text],
       );
       const job = await fetchOwnJob(runId);
-      if (job) await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+      if (job) await bossRuntime.boss.cancel(INTERACTIVE_QUEUE, job.id);
     };
     const readRun = async (id: string, owner: string) => {
       const rows = await asOwner(
@@ -568,7 +573,7 @@ describe.skipIf(!superUrl)(
 
       bossRuntime = await createRuntimeBoss(appPool);
       repo.boss = bossRuntime.boss;
-      await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(bossRuntime.boss);
 
       envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
       fake = await startScriptedProvider();
@@ -693,6 +698,55 @@ describe.skipIf(!superUrl)(
       } finally {
         await superClient.end().catch(() => undefined);
       }
+    });
+
+    it("resumes archived onboarding in a fresh conversation and keeps the old transcript", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const start = await http("POST", "/api/onboarding/start");
+      const archived = (start.body["conversation"] as { id: string }).id;
+      const send = (conversationId: string, question: string) =>
+        http("POST", "/api/ask", {
+          conversationId,
+          intent: "onboarding",
+          idempotencyKey: randomUUID(),
+          question,
+        });
+      const first = await send(archived, "What should I learn first?");
+      await handleOwn(first.body["id"] as string);
+      await asOwner(
+        owner,
+        "UPDATE app.tutor_conversations SET archived_at = now() WHERE id = $1",
+        [archived],
+      );
+      expect(await send(archived, "Can I still send?")).toMatchObject({
+        status: 409,
+      });
+
+      const resumed = await http("POST", "/api/onboarding/start");
+      expect(resumed.status).toBe(200);
+      const fresh = (resumed.body["conversation"] as { id: string }).id;
+      expect(fresh).not.toBe(archived);
+      expect(resumed.body["state"]).toMatchObject({
+        status: "active",
+        conversationId: fresh,
+      });
+      const next = await send(fresh, "A fresh start");
+      await handleOwn(next.body["id"] as string);
+      expect(await readRun(next.body["id"] as string, owner)).toMatchObject({
+        status: "succeeded",
+      });
+
+      const history = await http("GET", `/api/ask/conversations/${archived}`);
+      expect(history).toMatchObject({
+        status: 200,
+        body: {
+          turns: [
+            { question: "What should I learn first?", status: "succeeded" },
+          ],
+        },
+      });
     });
 
     it("tracks the explicit onboarding lifecycle and resumes without duplicates", async () => {
@@ -1460,6 +1514,71 @@ describe.skipIf(!superUrl)(
       expect((await readRun(runId, owner)).status).toBe("succeeded");
     }, 60_000);
 
+    it("publishes a follow-up while the first turn's title provider is blocked", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      asLearnerHttp(owner);
+      const created = await http("POST", "/api/ask/conversations", {
+        intent: "learning",
+      });
+      const conversationId = created.body["id"] as string;
+      const send = (question: string) =>
+        http("POST", "/api/ask", {
+          conversationId,
+          intent: "learning",
+          idempotencyKey: randomUUID(),
+          question,
+        });
+      const first = await send("A first question about light");
+      let reachedTitle = () => {};
+      let releaseTitle = () => {};
+      const titleBlocked = new Promise<void>((resolve) => {
+        reachedTitle = resolve;
+      });
+      const titleReleased = new Promise<void>((resolve) => {
+        releaseTitle = resolve;
+      });
+      fake.onRequest(async (_count, body) => {
+        if (!isTitleGenerationBody(body)) return;
+        reachedTitle();
+        await titleReleased;
+      });
+      const processing = handleOwn(first.body["id"] as string);
+      let followUp: Promise<void> | undefined;
+      try {
+        await Promise.race([
+          titleBlocked,
+          processing.then(() => {
+            throw new Error("First turn did not reach the title provider");
+          }),
+        ]);
+        const second = await send("A follow-up about light");
+        expect(second.status).toBe(201);
+        followUp = handleOwn(second.body["id"] as string);
+        await expect
+          .poll(
+            async () =>
+              (await readRun(second.body["id"] as string, owner)).status,
+            { timeout: 2_000 },
+          )
+          .toBe("succeeded");
+        const detail = await getConversationDetail(
+          askRepo,
+          principalOf(owner),
+          conversationId,
+        );
+        expect(detail?.turns.map((turn) => turn.status)).toEqual([
+          "succeeded",
+          "succeeded",
+        ]);
+        expect(detail?.conversation.title).toBeNull();
+      } finally {
+        fake.onRequest(() => undefined);
+        releaseTitle();
+        await Promise.all([processing, followUp]);
+      }
+    });
+
     it("P2.0-F (#58): a delayed first-answer finalization claims after a later answer committed; later turns cannot claim", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -1626,7 +1745,7 @@ describe.skipIf(!superUrl)(
            WHERE id = '${runId1}'`,
       );
       const job1 = await fetchOwnJob(runId1);
-      if (job1) await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job1.id);
+      if (job1) await bossRuntime.boss.cancel(INTERACTIVE_QUEUE, job1.id);
 
       const turn2 = await http("POST", "/api/ask", {
         idempotencyKey: randomUUID(),
@@ -3373,7 +3492,7 @@ describe.skipIf(!superUrl)(
       fake.script(`reflect:${runIds[0]}`, [
         { text: "Nothing durable to change." },
       ]);
-      await handleOwn(reflectionRunId);
+      await handleOwn(reflectionRunId, BACKGROUND_QUEUE);
       const run = await readRun(reflectionRunId, owner);
       expect(run.status).toBe("succeeded");
       const sources = await asOwner(
@@ -3394,13 +3513,14 @@ describe.skipIf(!superUrl)(
       // Exactly-once: redelivering the SAME job (stale retryCount) changes nothing.
       const jobIdRow = await appClient.query<{ id: string }>(
         `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, reflectionRunId],
+        [BACKGROUND_QUEUE, reflectionRunId],
       );
       const jobId = jobIdRow.rows[0]!.id;
       await handleDiagnosticJob(
         workerCtx,
         pseudoJob({
           id: jobId,
+          name: BACKGROUND_QUEUE,
           retryCount: 0,
           data: { runId: reflectionRunId },
         }),
@@ -3439,21 +3559,21 @@ describe.skipIf(!superUrl)(
     ) => {
       const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+      import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
       import { createEnvelope } from "./src/crypto/envelope.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "p2e-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       let job = null;
       for (let i = 0; i < 32 && !job; i++) {
-        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const jobs = await runtime.boss.fetch(INTERACTIVE_QUEUE, { batchSize: 1, includeMetadata: true });
         const fetched = jobs[0];
         if (!fetched) break;
         if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        else await runtime.boss.cancel(INTERACTIVE_QUEUE, fetched.id);
       }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
@@ -3468,7 +3588,7 @@ describe.skipIf(!superUrl)(
           piDurableDir: process.env.LEMMA_PI_DIR,
           ...(process.env.LEMMA_P2E_ABORT_AFTER_SETTLE === "1" ? { onProposalSettled: () => process.abort() } : {}),
         },
-        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        { id: job.id, name: INTERACTIVE_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
       );
       process.exit(0);
@@ -3503,7 +3623,7 @@ describe.skipIf(!superUrl)(
     const jobIdForRun = async (runId: string): Promise<string> => {
       const result = await appClient.query<{ id: string }>(
         `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, runId],
+        [INTERACTIVE_QUEUE, runId],
       );
       if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
       return result.rows[0].id;
@@ -3511,17 +3631,17 @@ describe.skipIf(!superUrl)(
 
     const requeueJob = async (runId: string) => {
       const jobId = await jobIdForRun(runId);
-      await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
         id: jobId,
         retryCount: 0,
       });
-      await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, jobId);
+      await bossRuntime.boss.retry(INTERACTIVE_QUEUE, jobId);
     };
 
     // Like handleOwn, but polls until the requeued job becomes fetchable.
     const handleOwnPolling = async (runId: string): Promise<void> => {
       for (let attempt = 0; attempt < 100; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(INTERACTIVE_QUEUE, {
           batchSize: 1,
           includeMetadata: true,
         });
@@ -3535,7 +3655,7 @@ describe.skipIf(!superUrl)(
             );
             return;
           }
-          await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+          await bossRuntime.boss.cancel(INTERACTIVE_QUEUE, job.id);
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }

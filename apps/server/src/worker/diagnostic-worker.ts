@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { access, opendir } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { Job } from "pg-boss";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, UserEntry } from "@earendil-works/pi-durable";
@@ -77,7 +77,7 @@ import {
   finalizeRun,
   lockUserBanned,
   readRun,
-  settleDiagnosticJob,
+  settleRunJob,
   type FinalizeOptions,
   type LifecycleContext,
 } from "./lifecycle.js";
@@ -141,7 +141,9 @@ export interface WorkerContext extends LifecycleContext {
    * process at the exact "native completion committed, publication not yet"
    * boundary.
    */
-  onNativeSubmissionDone?: () => void;
+  onNativeSubmissionDone?: () => void | Promise<void>;
+  /** Test-only notification that a delivery is waiting for its native SQLite session. */
+  onSqliteWait?: (runId: string) => void;
 }
 
 const UUID_RE =
@@ -253,8 +255,14 @@ async function isCancellationRequested(
   runId: string,
 ): Promise<boolean> {
   return withPrincipal(ctx.db, { id: ownerId, role: "learner" }, async (tx) => {
-    const run = await readRun(tx, runId);
-    return run?.status === "cancellation_requested";
+    const [run] = await tx
+      .select({ status: agentRuns.status })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .limit(1);
+    return (
+      run?.status === "cancellation_requested" || run?.status === "cancelled"
+    );
   });
 }
 
@@ -309,6 +317,39 @@ async function finalizePostClaim(
   });
 }
 
+// Admission's conversation lock ends at commit. A cancelled turn can still
+// be unwinding native execution when its successor is fetched.
+const sqliteUsers = new Map<string, Promise<void>>();
+
+export function isRunSqliteInUse(directory: string, id: string): boolean {
+  return sqliteUsers.has(resolve(directory, `${id.toLowerCase()}.sqlite`));
+}
+
+// A historical request may have written the same UUID with different casing.
+// Match the physical filename (including on case-insensitive filesystems);
+// two physical databases cannot be combined into a verified session.
+async function historicalConversationPath(
+  directory: string,
+  conversationId: string,
+  canonicalPath: string,
+): Promise<string | null> {
+  let dir;
+  try {
+    dir = await opendir(directory);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    return canonicalPath;
+  }
+  let existing: string | undefined;
+  const filename = `${conversationId}.sqlite`;
+  for await (const entry of dir) {
+    if (entry.name.toLowerCase() !== filename) continue;
+    if (existing !== undefined) return null;
+    existing = entry.name;
+  }
+  return existing === undefined ? canonicalPath : join(directory, existing);
+}
+
 export async function handleDiagnosticJob(
   ctx: WorkerContext,
   job: Job<{ runId?: unknown }>,
@@ -317,7 +358,7 @@ export async function handleDiagnosticJob(
   const payload: { runId?: unknown } = job.data ?? {};
   const runId =
     typeof payload.runId === "string" && UUID_RE.test(payload.runId)
-      ? payload.runId
+      ? payload.runId.toLowerCase()
       : null;
   if (!runId)
     throw new Error("invalid job payload: runId missing or malformed");
@@ -333,11 +374,6 @@ export async function handleDiagnosticJob(
   }
   const owner: Principal = { id: ownerId, role: "learner" };
 
-  const claimOutcome = await withPrincipal(ctx.db, owner, async (tx) =>
-    claimRun(ctx, tx, job, runId, ownerId),
-  );
-  if (claimOutcome !== "claimed") return;
-
   const execution = await withPrincipal(ctx.db, owner, async (tx) => {
     const rows = await tx
       .select({ runType: agentRuns.runType, request: agentRuns.request })
@@ -346,9 +382,146 @@ export async function handleDiagnosticJob(
       .limit(1);
     return rows[0] ?? null;
   });
-  if (!execution) {
-    throw new Error(`Claimed run ${runId} is missing its agent_runs row.`);
+  if (!execution)
+    throw new Error(`Run ${runId} is missing its agent_runs row.`);
+  const storedConversationId =
+    execution.runType === "contextual_ask" &&
+    "conversationId" in execution.request
+      ? execution.request.conversationId
+      : undefined;
+  const conversationId =
+    typeof storedConversationId === "string" &&
+    UUID_RE.test(storedConversationId)
+      ? storedConversationId.toLowerCase()
+      : undefined;
+  const key = resolve(ctx.piDurableDir, `${conversationId ?? runId}.sqlite`);
+  const claim = () =>
+    withPrincipal(ctx.db, owner, (tx) =>
+      claimRun(ctx, tx, job, runId, ownerId),
+    );
+  const controller = new AbortController();
+  const onShutdown = () => controller.abort();
+  shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+  let polling = false;
+  const cancelPoll = setInterval(() => {
+    if (polling) return;
+    polling = true;
+    isCancellationRequested(ctx, ownerId, runId)
+      .then((cancelled) => {
+        if (cancelled) controller.abort();
+      })
+      .catch((err: unknown) => {
+        ctx.log(
+          `cancel poll failed for ${runId} (${(err as Error).name ?? "Error"})`,
+        );
+      })
+      .finally(() => {
+        polling = false;
+      });
+  }, 2_000);
+  let releaseSqlite: (() => void) | undefined;
+  try {
+    let previous: Promise<void> | undefined;
+    while (!controller.signal.aborted && (previous = sqliteUsers.get(key))) {
+      shutdownSignal.throwIfAborted();
+      ctx.onSqliteWait?.(runId);
+      let abort = () => {};
+      const aborted = new Promise<void>((resolve) => {
+        abort = resolve;
+        controller.signal.addEventListener("abort", abort, { once: true });
+      });
+      try {
+        await Promise.race([previous, aborted]);
+      } finally {
+        controller.signal.removeEventListener("abort", abort);
+      }
+    }
+    shutdownSignal.throwIfAborted();
+    if (controller.signal.aborted) {
+      // Finish cancelling this delivery without changing the holder's lock.
+      await claim();
+      return;
+    }
+    let unlock = () => {};
+    const lock = new Promise<void>((resolve) => {
+      unlock = resolve;
+    });
+    sqliteUsers.set(key, lock);
+    releaseSqlite = () => {
+      if (sqliteUsers.get(key) === lock) sqliteUsers.delete(key);
+      unlock();
+    };
+    if ((await claim()) !== "claimed") return;
+    if (storedConversationId !== undefined && conversationId === undefined) {
+      await finalizePostClaim(ctx, job, owner, runId, "INVALID_REQUEST");
+      return;
+    }
+    let databasePath = key;
+    if (conversationId !== undefined) {
+      const historical = await withPrincipal(ctx.db, owner, (tx) =>
+        tx.execute(sql`
+            SELECT 1 FROM app.tutor_messages m
+            JOIN app.agent_runs r ON r.id = m.run_id AND r.owner_id = m.owner_id
+            WHERE m.conversation_id = ${conversationId} AND m.role = 'question'
+              AND r.request->>'conversationId' <> ${conversationId}
+              AND lower(r.request->>'conversationId') = ${conversationId}
+            LIMIT 1
+          `),
+      );
+      if (
+        historical.rows.length > 0 ||
+        storedConversationId !== conversationId
+      ) {
+        const historicalPath = await historicalConversationPath(
+          ctx.piDurableDir,
+          conversationId,
+          key,
+        );
+        if (historicalPath === null) {
+          await finalizePostClaim(
+            ctx,
+            job,
+            owner,
+            runId,
+            "SESSION_INCONSISTENT",
+          );
+          return;
+        }
+        databasePath = historicalPath;
+      }
+    }
+    await executeClaimedRun(
+      ctx,
+      job,
+      shutdownSignal,
+      runId,
+      owner,
+      execution,
+      conversationId ?? null,
+      databasePath,
+      controller,
+      releaseSqlite,
+    );
+  } finally {
+    releaseSqlite?.();
+    clearInterval(cancelPoll);
+    shutdownSignal.removeEventListener("abort", onShutdown);
   }
+}
+
+async function executeClaimedRun(
+  ctx: WorkerContext,
+  job: Job<{ runId?: unknown }>,
+  shutdownSignal: AbortSignal,
+  runId: string,
+  owner: Principal,
+  execution: Pick<typeof agentRuns.$inferSelect, "runType" | "request">,
+  conversationId: string | null,
+  databasePath: string,
+  controller: AbortController,
+  releaseSqlite: () => void,
+): Promise<void> {
+  const ownerId = owner.id;
   const documentRun = execution.runType === "document_generation";
   const askRun = execution.runType === "contextual_ask";
   const reflectionRun = execution.runType === "reflection";
@@ -422,10 +595,7 @@ export async function handleDiagnosticJob(
   let admittedNativeInput: string | null = null;
   if (reflectionRun) {
     try {
-      const admitted = await readAdmittedNativeInput(
-        join(ctx.piDurableDir, `${runId}.sqlite`),
-        runId,
-      );
+      const admitted = await readAdmittedNativeInput(databasePath, runId);
       if (admitted.kind === "input") admittedNativeInput = admitted.text;
     } catch {
       await finalizePostClaim(ctx, job, owner, runId, "NATIVE_INPUT_INVALID");
@@ -490,7 +660,6 @@ export async function handleDiagnosticJob(
     // document anchor, text-only (admission rejected attachments and verified
     // the intent against the conversation row). Only the committed answers of
     // the conversation are loaded, exactly as for block conversations.
-    const conversationId = askRequest.conversationId ?? null;
     const committedAnswers = await withPrincipal(ctx.db, owner, async (tx) => {
       if (!conversationId)
         return {
@@ -549,7 +718,6 @@ export async function handleDiagnosticJob(
       if (block.kind !== "ok") return block;
       let committedAnswers: { runId: string; text: string }[] = [];
       let withdrawnRunIds: string[] = [];
-      const conversationId = askRequest.conversationId ?? null;
       if (conversationId) {
         const answers = await tx.execute<{ run_id: string; text: string }>(sql`
           SELECT run_id, text
@@ -789,12 +957,7 @@ export async function handleDiagnosticJob(
     apiKey = ctx.envelope.open(secret.payload, SECRET_CONTEXT(provider.id));
   }
 
-  const controller = new AbortController();
   if (personal !== null) {
-    const databasePath = join(
-      ctx.piDurableDir,
-      `${askContext?.conversationId ?? runId}.sqlite`,
-    );
     let completedSubmission = false;
     let ledgerExists = true;
     try {
@@ -964,33 +1127,6 @@ export async function handleDiagnosticJob(
         }),
   };
 
-  const onShutdown = () => controller.abort();
-  shutdownSignal.addEventListener("abort", onShutdown, { once: true });
-  if (shutdownSignal.aborted) onShutdown();
-  const cancelPoll = setInterval(() => {
-    isCancellationRequested(ctx, ownerId, runId)
-      .then((requested) => {
-        if (requested) controller.abort();
-      })
-      .catch((err: unknown) => {
-        ctx.log(
-          `cancel poll failed for ${runId} (${(err as Error)?.name ?? "Error"})`,
-        );
-      });
-  }, 2_000);
-  const cleanup = () => {
-    clearInterval(cancelPoll);
-    shutdownSignal.removeEventListener("abort", onShutdown);
-  };
-
-  // P2.0-D3: the durable session of this run (conversation turns keep the
-  // conversation database; standalone runs use the run database). The
-  // staged mutation proposal's native lineage is verified against it.
-  const databasePath = join(
-    ctx.piDurableDir,
-    `${askContext?.conversationId ?? runId}.sqlite`,
-  );
-
   try {
     let outcome: DiagnosticOutcome;
     let documentAst: DocumentAst | null = null;
@@ -1094,7 +1230,7 @@ export async function handleDiagnosticJob(
     }
     // P2.0-D4 review (R9) test-only seam: the native submission is done
     // (durable), no PostgreSQL publication write has happened yet.
-    ctx.onNativeSubmissionDone?.();
+    await ctx.onNativeSubmissionDone?.();
     await withPrincipal(ctx.db, owner, async (tx) => {
       const banned = await lockUserBanned(tx, ownerId);
       // P2.0-D4 review (R1): finalization shares the admission advisory lock,
@@ -1109,7 +1245,7 @@ export async function handleDiagnosticJob(
         run.status === "failed" ||
         run.status === "succeeded"
       ) {
-        await settleDiagnosticJob(
+        await settleRunJob(
           ctx,
           tx,
           job.id,
@@ -1175,7 +1311,7 @@ export async function handleDiagnosticJob(
         costUsd: outcome.costUsd,
       });
       // Preserve the job-before-run lock order shared with cancellation.
-      const settled = await settleDiagnosticJob(
+      const settled = await settleRunJob(
         ctx,
         tx,
         job.id,
@@ -1330,6 +1466,7 @@ export async function handleDiagnosticJob(
     // calls the provider again) and the persistence is gated on `title IS
     // NULL` so the title is set once, never overwritten.
     if (askContext?.conversationId && askContext.intent !== undefined) {
+      releaseSqlite();
       await generateConversationTitleIfFirstAnswer(
         { db: ctx.db },
         owner,
@@ -1382,7 +1519,5 @@ export async function handleDiagnosticJob(
         ? failedGenerationUsage(err.outcome, provider, model)
         : undefined,
     );
-  } finally {
-    cleanup();
   }
 }

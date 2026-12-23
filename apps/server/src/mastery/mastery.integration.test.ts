@@ -48,6 +48,7 @@ const ALL_MIGRATIONS = [
   "0014_evidence_mastery.sql",
   "0020_onboarding.sql",
   "0021_conversation_metadata.sql",
+  "0022_tutor_conversation_retention.sql",
 ];
 
 function connString(

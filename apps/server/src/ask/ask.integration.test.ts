@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,15 +14,17 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE, BACKGROUND_QUEUE } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
+import { startRunWorkers } from "../worker.js";
+import { reconcileRuns } from "../worker/reconcile.js";
 import { publishDocument } from "../documents/documents.js";
 import {
   createDocumentGenerationRun,
@@ -66,6 +68,16 @@ function connString(
   return u.toString();
 }
 
+interface FakeProvider {
+  url: string;
+  bodies: () => unknown[];
+  holdNext: (kind: "document" | "ask") => {
+    reached(): boolean;
+    release(): void;
+  };
+  close: () => Promise<void>;
+}
+
 /**
  * Fake OpenAI-compatible provider. Captures every request body and answers:
  * - document-author requests (system prompt marker) with a valid lesson JSON;
@@ -73,12 +85,11 @@ function connString(
  *   echoing the question, so tests can prove which context reached the wire;
  * - everything else with a probe sentence.
  */
-function startFakeProvider(): Promise<{
-  url: string;
-  bodies: () => unknown[];
-  close: () => Promise<void>;
-}> {
+function startFakeProvider(): Promise<FakeProvider> {
   const bodies: unknown[] = [];
+  let nextGate:
+    | { kind: "document" | "ask"; reached(): void; released: Promise<void> }
+    | undefined;
   let resolveClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
@@ -129,8 +140,16 @@ function startFakeProvider(): Promise<{
               .map((part) => String((part as { text?: string }).text ?? ""))
               .join("\n")
           : "";
+    const document = systemText.includes("Write a focused scientific lesson");
+    const ask = systemText.includes("margin tutor");
+    if (nextGate && (nextGate.kind === "document" ? document : ask)) {
+      const gate = nextGate;
+      nextGate = undefined;
+      gate.reached();
+      await gate.released;
+    }
     let text = "Probe is ready.";
-    if (systemText.includes("Write a focused scientific lesson")) {
+    if (document) {
       text = JSON.stringify({
         version: 1,
         title: "Energy conservation",
@@ -149,7 +168,7 @@ function startFakeProvider(): Promise<{
           },
         ],
       });
-    } else if (systemText.includes("margin tutor")) {
+    } else if (ask) {
       const user = (
         payload.messages as { role: string; content?: unknown }[]
       ).find((message) => message.role === "user");
@@ -180,6 +199,27 @@ function startFakeProvider(): Promise<{
       resolve({
         url: `http://127.0.0.1:${address.port}`,
         bodies: () => bodies,
+        holdNext: (kind) => {
+          let reached = false;
+          let release = () => {};
+          const released = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          nextGate = {
+            kind,
+            reached: () => {
+              reached = true;
+            },
+            released,
+          };
+          return {
+            reached: () => reached,
+            release: () => {
+              nextGate = undefined;
+              release();
+            },
+          };
+        },
         close: () => {
           server.close();
           return closed;
@@ -211,11 +251,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
   let envelope: Envelope;
   let repo: RunRepo;
   let workerCtx: WorkerContext;
-  let fake: {
-    url: string;
-    bodies: () => unknown[];
-    close: () => Promise<void>;
-  };
+  let fake: FakeProvider;
   let fastModelId: string;
   let visionModelId: string;
   let deadModelId: string;
@@ -252,37 +288,42 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
   const principalOf = (id: string) => ({ id, role: "learner" as const });
 
   interface FetchedJob {
+    name?: string;
     id: string;
     retryCount: number;
     data: { runId?: unknown };
   }
   const pseudoJob = (job: FetchedJob): Job<{ runId?: unknown }> => ({
     id: job.id,
-    name: DIAGNOSTIC_QUEUE,
+    name: job.name ?? INTERACTIVE_QUEUE,
     retryCount: job.retryCount,
     data: job.data,
     expireInSeconds: MAX_RUN_SECONDS,
     heartbeatSeconds: null,
     signal: new AbortController().signal,
   });
-  const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+  const fetchOwnJob = async (
+    runId: string,
+    queue: string = INTERACTIVE_QUEUE,
+  ): Promise<FetchedJob | null> => {
     for (let attempt = 0; attempt < 8; attempt++) {
-      const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+      const jobs = await bossRuntime.boss.fetch(queue, {
         batchSize: 1,
         includeMetadata: true,
       });
       const job = jobs[0] as FetchedJob | undefined;
       if (!job) return null;
       if (String(job.data?.runId) === runId) return job;
-      await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+      await bossRuntime.boss.cancel(queue, job.id);
     }
     return null;
   };
   const handleOwn = async (
     runId: string,
     retryCount?: number,
+    queue?: string,
   ): Promise<void> => {
-    const job = await fetchOwnJob(runId);
+    const job = await fetchOwnJob(runId, queue);
     expect(job).not.toBeNull();
     await handleDiagnosticJob(
       workerCtx,
@@ -319,7 +360,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       MAX_RUN_SECONDS,
       5,
     );
-    await handleOwn(run.id);
+    await handleOwn(run.id, undefined, BACKGROUND_QUEUE);
     const published = await publishDocument(repo, principalOf(owner), run.id);
     expect(published.kind).toBe("published");
     if (published.kind !== "published") throw new Error("unpublished");
@@ -401,6 +442,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
       "0021_conversation_metadata.sql",
+      "0022_tutor_conversation_retention.sql",
     ]) {
       await apply(file);
     }
@@ -447,7 +489,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
 
     bossRuntime = await createRuntimeBoss(appPool);
     repo.boss = bossRuntime.boss;
-    await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+    await ensureRunQueues(bossRuntime.boss);
 
     envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
     fake = await startFakeProvider();
@@ -544,6 +586,267 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
       await superClient.end().catch(() => undefined);
     }
   });
+
+  it("completes a contextual ask while document generation is blocked at the provider", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find(
+      (item) => item.type === "paragraph",
+    )!;
+    const controller = new AbortController();
+    const gate = fake.holdNext("document");
+    await startRunWorkers(
+      { ...workerCtx, boss: bossRuntime.boss },
+      { interactive: 3, background: 1 },
+      controller.signal,
+    );
+    try {
+      const { run: background } = await createDocumentGenerationRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        "Explain angular momentum",
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await expect
+        .poll(gate.reached, { timeout: 4_000, interval: 25 })
+        .toBe(true);
+      const { run: ask } = await createContextualAsk(
+        repo,
+        principalOf(owner),
+        {
+          idempotencyKey: randomUUID(),
+          documentId: document.id,
+          revisionId: document.revisionId,
+          blockId: block.id,
+          question: "Does this apply to an isolated system?",
+        },
+        MAX_RUN_SECONDS,
+        5,
+      );
+      await expect
+        .poll(() => readRun(ask.id, owner), { timeout: 4_000 })
+        .toMatchObject({
+          status: "succeeded",
+          output: { text: expect.stringContaining("Margin answer.") },
+        });
+      expect((await readRun(background.id, owner)).status).toBe("running");
+      gate.release();
+      await expect
+        .poll(() => readRun(background.id, owner), { timeout: 4_000 })
+        .toMatchObject({
+          status: "succeeded",
+        });
+    } finally {
+      gate.release();
+      controller.abort();
+      await Promise.all([
+        bossRuntime.boss.offWork(INTERACTIVE_QUEUE, { wait: true }),
+        bossRuntime.boss.offWork(BACKGROUND_QUEUE, { wait: true }),
+      ]);
+    }
+  }, 15_000);
+
+  it("runs two independent asks concurrently on the interactive queue", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const block = document.ast.blocks.find(
+      (item) => item.type === "paragraph",
+    )!;
+    const send = async (question: string) =>
+      (
+        await createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            idempotencyKey: randomUUID(),
+            documentId: document.id,
+            revisionId: document.revisionId,
+            blockId: block.id,
+            question,
+          },
+          MAX_RUN_SECONDS,
+          5,
+        )
+      ).run;
+    const controller = new AbortController();
+    const gate = fake.holdNext("ask");
+    try {
+      await startRunWorkers(
+        { ...workerCtx, boss: bossRuntime.boss },
+        { interactive: 2, background: 1 },
+        controller.signal,
+      );
+      const first = await send("Hold this Ask");
+      await expect.poll(gate.reached, { timeout: 4_000 }).toBe(true);
+      const second = await send("An independent Ask");
+      await expect
+        .poll(() => readRun(second.id, owner), { timeout: 4_000 })
+        .toMatchObject({
+          status: "succeeded",
+          output: { text: expect.stringContaining("An independent Ask") },
+        });
+      expect((await readRun(first.id, owner)).status).toBe("running");
+      gate.release();
+      await expect
+        .poll(() => readRun(first.id, owner), { timeout: 4_000 })
+        .toMatchObject({
+          status: "succeeded",
+          output: { text: expect.stringContaining("Hold this Ask") },
+        });
+    } finally {
+      gate.release();
+      controller.abort();
+      await Promise.all([
+        bossRuntime.boss.offWork(INTERACTIVE_QUEUE, { wait: true }),
+        bossRuntime.boss.offWork(BACKGROUND_QUEUE, { wait: true }),
+      ]);
+    }
+  }, 15_000);
+
+  it("purges real expired one-shot SQLite state but preserves a resumable conversation", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const document = await generateAndPublish(owner);
+    const anchor = {
+      documentId: document.id,
+      revisionId: document.revisionId,
+      blockId: document.ast.blocks.find((item) => item.type === "paragraph")!
+        .id,
+    };
+    const conversation = await startConversation(
+      repo,
+      principalOf(owner),
+      anchor,
+    );
+    const admit = async (
+      conversationId?: string,
+      question = "What persists after cleanup?",
+    ) =>
+      (
+        await createContextualAsk(
+          repo,
+          principalOf(owner),
+          {
+            ...anchor,
+            idempotencyKey: randomUUID(),
+            question,
+            ...(conversationId ? { conversationId } : {}),
+          },
+          MAX_RUN_SECONDS,
+          5,
+        )
+      ).run.id;
+    const directory = await mkdtemp(join(tmpdir(), "lemma-sqlite-retention-"));
+    const retention = {
+      ...workerCtx,
+      piDurableDir: directory,
+      sqliteRetention: { directory, hours: 24 },
+    };
+    const execute = async (id: string) => {
+      const job = await fetchOwnJob(id);
+      expect(job).not.toBeNull();
+      await handleDiagnosticJob(
+        retention,
+        pseudoJob(job!),
+        new AbortController().signal,
+      );
+      expect(await readRun(id, owner)).toMatchObject({ status: "succeeded" });
+      return job!.id;
+    };
+    const file = (id: string) => `${id}.sqlite`;
+    const kept = [file(conversation.id)];
+    try {
+      const old = await admit();
+      const oldJob = await execute(old);
+      const turn = await admit(conversation.id);
+      await execute(turn);
+      await asApp(
+        `UPDATE app.agent_runs SET finished_at = now() - interval '25 hours'
+         WHERE id = ANY($1::uuid[])`,
+        { "app.principal_id": owner },
+        [[old, turn]],
+      );
+      expect(await readdir(directory)).toEqual(
+        expect.arrayContaining([file(old), ...kept]),
+      );
+      for (const suffix of ["-wal", "-shm"]) {
+        await writeFile(join(directory, `${file(old)}${suffix}`), "");
+      }
+      // A terminal run row is not enough while its queue delivery can retry.
+      await appClient.query(
+        "UPDATE pgboss.job SET state = 'retry' WHERE id = $1",
+        [oldJob],
+      );
+      expect((await reconcileRuns(retention)).sqlitePurged).toBe(0);
+      expect(await readdir(directory)).toEqual(
+        expect.arrayContaining([
+          file(old),
+          `${file(old)}-wal`,
+          `${file(old)}-shm`,
+        ]),
+      );
+      await appClient.query(
+        "UPDATE pgboss.job SET state = 'completed' WHERE id = $1",
+        [oldJob],
+      );
+      expect((await reconcileRuns(retention)).sqlitePurged).toBe(1);
+      expect((await readdir(directory)).sort()).toEqual([...kept].sort());
+      expect(await readRun(old, owner)).toMatchObject({
+        status: "succeeded",
+        output: { text: expect.stringContaining("Margin answer.") },
+      });
+
+      // A stranded sidecar still gets removed when the main file is absent.
+      await writeFile(join(directory, `${file(old)}-shm`), "");
+      expect((await reconcileRuns(retention)).sqlitePurged).toBe(1);
+      expect((await readdir(directory)).sort()).toEqual([...kept].sort());
+
+      const followUp = await admit(conversation.id, "Continue after purge");
+      await execute(followUp);
+      expect(JSON.stringify(fake.bodies().at(-1))).toContain(
+        "What persists after cleanup?",
+      );
+
+      const admin = new Client({
+        connectionString: connString(new URL(superUrl!), dbName),
+      });
+      await admin.connect();
+      try {
+        await admin.query(
+          `UPDATE app.tutor_conversations SET archived_at = now() - interval '25 hours' WHERE id = $1`,
+          [conversation.id],
+        );
+        await expect(
+          admin.query(
+            `UPDATE app.tutor_conversations SET archived_at = NULL WHERE id = $1`,
+            [conversation.id],
+          ),
+        ).rejects.toMatchObject({ code: "23514" });
+      } finally {
+        await admin.end();
+      }
+      await expect(admit(conversation.id)).rejects.toMatchObject({
+        code: "CONVERSATION_ARCHIVED",
+      });
+      expect((await reconcileRuns(retention)).sqlitePurged).toBe(1);
+      expect(await readdir(directory)).toEqual([]);
+      const detail = await getConversationDetail(
+        repo,
+        principalOf(owner),
+        conversation.id,
+      );
+      expect(detail?.turns.map((item) => item.status)).toEqual([
+        "succeeded",
+        "succeeded",
+      ]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it("asks about a selected block, persists the interaction, and reopens it", async () => {
     const owner = ownerId();
@@ -1422,7 +1725,7 @@ describe.skipIf(!superUrl)("P1.2-A contextual ask on PostgreSQL", () => {
     const jobStateOf = async (runId: string) => {
       const result = await appClient.query(
         `SELECT state::text AS state FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, runId],
+        [INTERACTIVE_QUEUE, runId],
       );
       return result.rows[0]?.["state"] as string | undefined;
     };

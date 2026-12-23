@@ -1,6 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -27,17 +34,24 @@ import { withPrincipal } from "../db/principal.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import {
+  BACKGROUND_QUEUE,
+  LEGACY_RUN_QUEUE,
+  LEGACY_RUN_QUEUE_DLQ,
+  RUN_JOB_QUEUE_NAMES,
+  RUN_QUEUES,
+} from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   readAdmittedNativeInput,
   type WorkerContext,
 } from "../worker/diagnostic-worker.js";
 import { reconcileRuns, type ReconcileContext } from "../worker/reconcile.js";
+import { startRunWorkers } from "../worker.js";
 import { createContextualAsk, startConversation } from "../ask/ask-service.js";
 import {
   createDocumentGenerationRun,
@@ -288,6 +302,7 @@ describe.skipIf(!superUrl)(
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
       "0021_conversation_metadata.sql",
+      "0022_tutor_conversation_retention.sql",
     ];
 
     const POLICY: ReflectionPolicyConfig = { ...DEFAULT_REFLECTION_POLICY };
@@ -405,6 +420,7 @@ describe.skipIf(!superUrl)(
     };
 
     interface FetchedJob {
+      name?: string;
       id: string;
       retryCount: number;
       data: { runId?: unknown };
@@ -414,7 +430,7 @@ describe.skipIf(!superUrl)(
       retryCount?: number,
     ): Job<{ runId?: unknown }> => ({
       id: job.id,
-      name: DIAGNOSTIC_QUEUE,
+      name: job.name ?? BACKGROUND_QUEUE,
       retryCount: retryCount ?? job.retryCount,
       data: job.data,
       expireInSeconds: MAX_RUN_SECONDS,
@@ -422,22 +438,28 @@ describe.skipIf(!superUrl)(
       signal: new AbortController().signal,
     });
     const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+      const result = await appClient.query<{ name: string }>(
+        `SELECT name FROM pgboss.job WHERE name = ANY($1) AND data->>'runId' = $2`,
+        [RUN_QUEUES, runId],
+      );
+      const queue = result.rows[0]?.name;
+      if (!queue) return null;
       for (let attempt = 0; attempt < 200; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(queue, {
           batchSize: 1,
           includeMetadata: true,
         });
         const job = jobs[0] as FetchedJob | undefined;
         if (!job) return null;
         if (String(job.data?.runId) === runId) return job;
-        await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        await bossRuntime.boss.cancel(queue, job.id);
       }
       return null;
     };
     const jobIdForRun = async (runId: string): Promise<string> => {
       const result = await appClient.query<{ id: string }>(
         `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, runId],
+        [BACKGROUND_QUEUE, runId],
       );
       if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
       return result.rows[0].id;
@@ -676,20 +698,20 @@ describe.skipIf(!superUrl)(
     ) => {
       const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+      import { BACKGROUND_QUEUE } from "./src/worker/queue.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "d4-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       let job = null;
       for (let i = 0; i < 16 && !job; i++) {
-        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const jobs = await runtime.boss.fetch(BACKGROUND_QUEUE, { batchSize: 1, includeMetadata: true });
         const fetched = jobs[0];
         if (!fetched) break;
         if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        else await runtime.boss.cancel(BACKGROUND_QUEUE, fetched.id);
       }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
@@ -707,7 +729,7 @@ describe.skipIf(!superUrl)(
           ...(process.env.LEMMA_D4_ABORT_AFTER_MUTATION ? { onPublicationMutation: (step) => { if (step === process.env.LEMMA_D4_ABORT_AFTER_MUTATION) process.abort(); } } : {}),
           ...(process.env.LEMMA_D4_ABORT_AFTER_NATIVE === "1" ? { onNativeSubmissionDone: () => process.abort() } : {}),
         },
-        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        { id: job.id, name: BACKGROUND_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
       );
       process.exit(0);
@@ -743,14 +765,13 @@ describe.skipIf(!superUrl)(
     const spawnAdmissionChild = (owner: string) => {
       const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
       import { admitAutomaticReflection } from "./src/reflection/reflection-service.ts";
       import { DEFAULT_REFLECTION_POLICY } from "./src/reflection/reflection-policy.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "d4-admit-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       const result = await admitAutomaticReflection(
         { db, boss: runtime.boss },
         { id: process.env.LEMMA_OWNER, role: "learner" },
@@ -946,7 +967,7 @@ describe.skipIf(!superUrl)(
 
       bossRuntime = await createRuntimeBoss(appPool);
       repo.boss = bossRuntime.boss;
-      await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(bossRuntime.boss);
 
       envelope = createEnvelope(Buffer.alloc(32).fill(7), "d4-test");
       fake = await startScriptedProvider();
@@ -1207,12 +1228,12 @@ describe.skipIf(!superUrl)(
       expect(new Set(reservations.map((r) => r.rr))).toHaveLength(1);
     });
 
-    it("admits reflection through the bounded reconciler sweep (HR1: sources committed before discovery)", async () => {
+    it("cleans up despite global queue pressure and admits deferred reflection on the next pass (HR1)", async () => {
       const owner = ownerId();
       await createUser(owner);
       const document = await generateAndPublish(owner);
       const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
-      await commitAsks(owner, document, block.id, 3);
+      const [oldRun] = await commitAsks(owner, document, block.id, 3);
       const reconcileCtx: ReconcileContext = {
         db: createDb(appPool),
         boss: bossRuntime.boss,
@@ -1220,6 +1241,28 @@ describe.skipIf(!superUrl)(
         log: () => {},
         reflection: { policy: POLICY, budgets: BUDGETS },
       };
+      const directory = await mkdtemp(join(tmpdir(), "lemma-hr1-retention-"));
+      try {
+        await asOwner(
+          owner,
+          "UPDATE app.agent_runs SET finished_at = now() - interval '2 hours' WHERE id = $1",
+          [oldRun],
+        );
+        await writeFile(join(directory, `${oldRun}.sqlite`), "");
+        await expect(
+          reconcileRuns({
+            ...reconcileCtx,
+            reflection: {
+              policy: POLICY,
+              budgets: { ...BUDGETS, maxGlobalQueuedRuns: 0 },
+            },
+            sqliteRetention: { directory, hours: 1 },
+          }),
+        ).rejects.toMatchObject({ code: "GLOBAL_QUEUE_FULL" });
+        expect(await readdir(directory)).toEqual([]);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
       const result = await reconcileRuns(reconcileCtx);
       expect(result.reflection).toBe(1);
       const rows = await asOwner(
@@ -1901,8 +1944,8 @@ describe.skipIf(!superUrl)(
         expect(Number((runs[0] as { n: number }).n)).toBe(0);
         expect((await reflectionRowsOf(owner)).length).toBe(0);
         const jobs = await appClient.query(
-          `SELECT count(*)::int AS n FROM pgboss.job WHERE name = $1 AND state IN ('created','retry','active') AND data->>'runId' NOT IN (SELECT id::text FROM app.agent_runs WHERE run_type <> 'reflection')`,
-          [DIAGNOSTIC_QUEUE],
+          `SELECT count(*)::int AS n FROM pgboss.job j WHERE j.name = ANY($1::text[]) AND j.state IN ('created','retry','active') AND NOT EXISTS (SELECT 1 FROM app.agent_runs r WHERE r.id::text = j.data->>'runId' AND r.run_type <> 'reflection')`,
+          [RUN_JOB_QUEUE_NAMES],
         );
         expect(Number((jobs.rows[0] as { n: number }).n)).toBe(0);
 
@@ -3348,27 +3391,22 @@ describe.skipIf(!superUrl)(
       },
     );
 
-    it("R11: reflection runs require a valid v4 binding before inference (missing/invalid/older rejected)", async () => {
-      const sha = "a".repeat(64);
-      const cases: {
-        name: string;
-        personalContext: unknown;
-        strip?: boolean;
-      }[] = [
-        { name: "missing", strip: true, personalContext: null },
-        { name: "invalid", personalContext: { version: 99 } },
-        {
-          name: "older v3",
-          personalContext: {
-            version: 3,
-            instructionsSha256: sha,
-            user: { revision: 0, defaultSha256: sha },
-            soul: { revision: 0, defaultSha256: sha },
-            workspaceReadSha256: sha,
-          },
+    it.each([
+      { name: "missing", personalContext: null },
+      { name: "invalid", personalContext: { version: 99 } },
+      {
+        name: "older v3",
+        personalContext: {
+          version: 3,
+          instructionsSha256: "a".repeat(64),
+          user: { revision: 0, defaultSha256: "a".repeat(64) },
+          soul: { revision: 0, defaultSha256: "a".repeat(64) },
+          workspaceReadSha256: "a".repeat(64),
         },
-      ];
-      for (const c of cases) {
+      },
+    ])(
+      "R11: reflection requires a valid v4 binding before inference ($name rejected)",
+      async ({ personalContext }) => {
         const owner = ownerId();
         await createUser(owner);
         const document = await generateAndPublish(owner);
@@ -3378,13 +3416,13 @@ describe.skipIf(!superUrl)(
         expect(admitted.status).toBe("admitted");
         if (admitted.status !== "admitted") throw new Error("unadmitted");
         const runId = admitted.run.id;
-        if (c.strip) {
+        if (personalContext === null) {
           await asSuper(
             `UPDATE app.agent_runs SET request = request - 'personalContext' WHERE id = '${runId}'`,
           );
         } else {
           await asSuper(
-            `UPDATE app.agent_runs SET request = jsonb_set(request, '{personalContext}', '${JSON.stringify(c.personalContext)}'::jsonb) WHERE id = '${runId}'`,
+            `UPDATE app.agent_runs SET request = jsonb_set(request, '{personalContext}', '${JSON.stringify(personalContext)}'::jsonb) WHERE id = '${runId}'`,
           );
         }
         const before = fake.bodies().length;
@@ -3402,8 +3440,8 @@ describe.skipIf(!superUrl)(
           ),
         ).toBe(true);
         expect(sources.length).toBe(3);
-      }
-    });
+      },
+    );
 
     it("R11: missing committed question/answer records fail closed; a legitimately empty question is kept", async () => {
       const owner = ownerId();
@@ -4053,5 +4091,124 @@ describe.skipIf(!superUrl)(
       const foreignDetail = await http("GET", `/api/runs/${reflectionRunId}`);
       expect(foreignDetail.status).toBe(404);
     }, 60_000);
+
+    it(
+      "drains a persisted pg-boss retry on the historical queue after worker startup",
+      { timeout: 90_000 },
+      async () => {
+        const owner = ownerId();
+        await createUser(owner);
+        const graph = await seedGraph(owner);
+        const document = await generateAndPublish(owner);
+        const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+        const sources = await commitAsks(owner, document, block.id, 3);
+        const admitted = await admit(owner);
+        expect(admitted.status).toBe("admitted");
+        if (admitted.status !== "admitted") throw new Error("unadmitted");
+
+        fake.script(`reflect:${sources[0]}`, [{ text: "" }]);
+        await handleOwn(admitted.run.id);
+        expect((await readRun(admitted.run.id, owner)).status).toBe("failed");
+
+        const retry = await retryReflectionRun(
+          repo,
+          principalOf(owner),
+          admitted.run.id,
+          randomUUID(),
+          POLICY,
+          BUDGETS,
+        );
+        expect(retry.created).toBe(true);
+        // Recreate the existing queue and put this delivery in the state left
+        // by an older worker that lost its first attempt.
+        await bossRuntime.boss.createQueue(LEGACY_RUN_QUEUE_DLQ);
+        await bossRuntime.boss.createQueue(LEGACY_RUN_QUEUE, {
+          deadLetter: LEGACY_RUN_QUEUE_DLQ,
+        });
+        const jobId = await jobIdForRun(retry.run.id);
+        await appClient.query(
+          `UPDATE pgboss.job SET name = $1, dead_letter = $2
+           WHERE name = $3 AND id = $4`,
+          [LEGACY_RUN_QUEUE, LEGACY_RUN_QUEUE_DLQ, BACKGROUND_QUEUE, jobId],
+        );
+        const [legacy] = await bossRuntime.boss.fetch(LEGACY_RUN_QUEUE, {
+          batchSize: 1,
+          includeMetadata: true,
+        });
+        expect(legacy?.id).toBe(jobId);
+        await bossRuntime.boss.fail(LEGACY_RUN_QUEUE, {
+          id: legacy!.id,
+          retryCount: legacy!.retryCount,
+        });
+        const before = await appClient.query<{
+          expire_seconds: number;
+          retry_count: number;
+        }>(
+          `UPDATE pgboss.job SET start_after = now()
+           WHERE name = $1 AND id = $2 AND state = 'retry'
+           RETURNING expire_seconds, retry_count`,
+          [LEGACY_RUN_QUEUE, jobId],
+        );
+        expect(before.rows[0]).toMatchObject({ retry_count: 0 });
+
+        fake.script(`reflect:${sources[0]}`, [
+          {
+            toolCalls: [
+              proposeCall("historical-retry", {
+                observations: [
+                  {
+                    kind: "inferred",
+                    skillId: graph.skillId,
+                    estimate: "partial",
+                    rationale: "Recovered through the persisted retry queue.",
+                    expectedRevision: 0,
+                  },
+                ],
+              }),
+            ],
+          },
+          { text: "Recovered historical reflection." },
+        ]);
+
+        const drainRuntime = await createRuntimeBoss(appPool);
+        try {
+          await startRunWorkers(
+            { ...workerCtx, boss: drainRuntime.boss },
+            { interactive: 1, background: 1 },
+            new AbortController().signal,
+          );
+          let drained = false;
+          // The worker polls PostgreSQL on its own clock; fake timers cannot advance that scheduler.
+          for (let attempt = 0; attempt < 150; attempt++) {
+            if ((await readRun(retry.run.id, owner)).status === "succeeded") {
+              drained = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          expect(drained).toBe(true);
+          const after = await appClient.query(
+            `SELECT name, state, expire_seconds, retry_count
+             FROM pgboss.job WHERE id = $1`,
+            [jobId],
+          );
+          expect(after.rows).toEqual([
+            {
+              name: LEGACY_RUN_QUEUE,
+              state: "completed",
+              expire_seconds: before.rows[0]!.expire_seconds,
+              retry_count: 1,
+            },
+          ]);
+          expect(
+            (await reflectionRowsOf(owner, retry.run.id)).every(
+              (row) => row.state === "processed",
+            ),
+          ).toBe(true);
+        } finally {
+          await drainRuntime.stop();
+        }
+      },
+    );
   },
 );

@@ -24,7 +24,11 @@ import {
   type Principal,
 } from "../db/principal.js";
 import { ApiError } from "../http/errors.js";
-import { DIAGNOSTIC_QUEUE, diagnosticSendOptions } from "../worker/queue.js";
+import {
+  queueForRunType,
+  RUN_JOB_QUEUES_SQL,
+  runSendOptions,
+} from "../worker/queue.js";
 import { workspaceReadCapabilitySha256 } from "../agent-read/workspace-read.js";
 import { workspaceMutationCapabilitySha256 } from "../agent-read/workspace-mutation.js";
 
@@ -134,6 +138,7 @@ function assertMatchingIdempotencyRequest(
   // P2.0-E: global conversation turns have no documentId; the ask payload is
   // identified by its (always present) question field.
   const askStored = "question" in stored ? stored : null;
+  const storedConversation = askStored?.conversationId;
   const reflectionStored = "reflection" in stored ? stored : null;
   const matches =
     run.runType === request.runType &&
@@ -146,8 +151,10 @@ function assertMatchingIdempotencyRequest(
         (askStored.revisionId ?? null) === (request.revisionId ?? null) &&
         (askStored.blockId ?? null) === (request.blockId ?? null) &&
         askStored.question === request.question &&
-        (askStored.conversationId ?? null) ===
-          (request.conversationId ?? null) &&
+        (typeof storedConversation === "string"
+          ? storedConversation.toLowerCase()
+          : (storedConversation ?? null)) ===
+          (request.conversationId?.toLowerCase() ?? null) &&
         (askStored.intent ?? null) === (request.intent ?? null) &&
         // P1.2-D2: a reused key with changed attachment content (different
         // sha256/size) is rejected, never silently replayed.
@@ -306,7 +313,7 @@ async function assertGlobalQueueBudget(
   const counted = await tx.execute(sql`
     SELECT count(*)::int AS n
     FROM pgboss.job
-    WHERE name = ${DIAGNOSTIC_QUEUE}
+    WHERE name IN (${RUN_JOB_QUEUES_SQL})
       AND state IN ('created', 'retry', 'active')
   `);
   if (Number(counted.rows[0]?.["n"] ?? 0) >= maxGlobalQueuedRuns) {
@@ -479,10 +486,11 @@ export async function createRunTx(
     // source reservation) can reference it; still inside the admission
     // transaction, so a throw rolls back both.
     if (admit) await admit(tx, id);
+    const queue = queueForRunType(normalizedRequest.runType);
     const jobId = await boss.send(
-      DIAGNOSTIC_QUEUE,
+      queue,
       { runId: id },
-      { db: fromDrizzle(tx, sql), ...diagnosticSendOptions(maxRunSeconds) },
+      { db: fromDrizzle(tx, sql), ...runSendOptions(queue, maxRunSeconds) },
     );
     await tx.execute(
       sql`UPDATE app.agent_runs SET
@@ -717,14 +725,37 @@ export async function requestCancelRun(
       );
     }
     let cancelled = false;
-    if (repo.boss && run.jobId) {
-      // v12 API: cancel(queue, id, { db }) -> CommandResponse{affected}.
-      // Already-settled jobs return affected=0 without throwing; any thrown
-      // error is a database/queue failure that must abort the transaction.
-      const response = await repo.boss.cancel(DIAGNOSTIC_QUEUE, run.jobId, {
-        db: fromDrizzle(tx, sql),
-      });
-      cancelled = response.affected > 0;
+    if (repo.boss) {
+      const matchesRun = sql`(id = ${run.jobId} OR data->>'runId' = ${run.id})`;
+      // A run can have stale duplicate jobs after queue migrations. Lock and
+      // cancel every live matching job across current and legacy queues before
+      // taking the run-row lock, preserving job-before-run lock order.
+      const jobs = await tx.execute<{ id: string; name: string }>(sql`
+        SELECT id::text AS id, name
+        FROM pgboss.job
+        WHERE name IN (${RUN_JOB_QUEUES_SQL})
+          AND ${matchesRun}
+          AND state IN ('created', 'retry', 'active')
+        ORDER BY id
+        FOR UPDATE
+      `);
+      let cancelledAny = false;
+      for (const job of jobs.rows) {
+        const response = await repo.boss.cancel(job.name, job.id, {
+          db: fromDrizzle(tx, sql),
+        });
+        cancelledAny ||= response.affected > 0;
+      }
+      if (cancelledAny) {
+        const remaining = await tx.execute(sql`
+          SELECT 1 FROM pgboss.job
+          WHERE name IN (${RUN_JOB_QUEUES_SQL})
+            AND ${matchesRun}
+            AND state IN ('created', 'retry', 'active')
+          LIMIT 1
+        `);
+        cancelled = remaining.rows.length === 0;
+      }
     }
     if (cancelled) {
       const finalized = await tx
@@ -742,7 +773,26 @@ export async function requestCancelRun(
           ),
         )
         .returning();
-      if (finalized[0]) return finalized[0] as RunRow;
+      if (finalized[0]) {
+        await tx.execute(sql`
+          UPDATE app.run_ownership
+          SET reconciliation_pending = false
+          WHERE run_id = ${run.id} AND owner_id = ${principal.id}
+        `);
+        await tx.execute(sql`
+          UPDATE app.workspace_mutation_proposals
+          SET status = 'rejected',
+              outcome = ${JSON.stringify({
+                published: false,
+                reason: "RUN_ABANDONED",
+              })}::jsonb,
+              updated_at = now()
+          WHERE run_id = ${run.id}
+            AND owner_id = ${principal.id}
+            AND status = 'staged'
+        `);
+        return finalized[0] as RunRow;
+      }
     }
     const flagged = await tx
       .update(agentRuns)

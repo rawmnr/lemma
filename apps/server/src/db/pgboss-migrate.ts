@@ -2,10 +2,9 @@ import { readConfigValue } from "../config.js";
 import { createPool } from "./pool.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
 
 export async function initializeJobBackend(
   appUrl: string,
@@ -17,7 +16,7 @@ export async function initializeJobBackend(
     await ensurePgbossInstall(ownerPool);
     const runtime = await createRuntimeBoss(appPool);
     try {
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
     } finally {
       await runtime.stop();
     }
@@ -33,7 +32,7 @@ async function main(): Promise<void> {
     throw new Error("DATABASE_URL and DATABASE_PGBOSS_URL are required.");
   }
   await initializeJobBackend(appUrl, ownerUrl);
-  console.log("Durable job schema and diagnostic queues are ready.");
+  console.log("Durable job schema and run queues are ready.");
 }
 
 if (

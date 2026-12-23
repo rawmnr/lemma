@@ -28,7 +28,12 @@ export function adminApi(ctx: AppContext): Hono<AppEnv> {
   );
   app.route(
     "/health",
-    adminHealthApi({ pool: ctx.pool, boss: ctx.boss, envelope: ctx.envelope }),
+    adminHealthApi({
+      pool: ctx.pool,
+      db: ctx.db,
+      boss: ctx.boss,
+      envelope: ctx.envelope,
+    }),
   );
   app.route(
     "/",

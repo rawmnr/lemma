@@ -1,11 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,11 +17,16 @@ import { withPrincipal } from "../db/principal.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import {
+  BACKGROUND_QUEUE,
+  INTERACTIVE_QUEUE,
+  LEGACY_RUN_QUEUE,
+  RUN_QUEUES,
+} from "../worker/queue.js";
 import { finalizeRun } from "../worker/lifecycle.js";
 import { reconcileRuns } from "../worker/reconcile.js";
 import {
@@ -355,13 +360,104 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     const result = await appClient.query<{ id: string }>(
       `SELECT id::text AS id FROM pgboss.job
        WHERE name = $1 AND data->>'runId' = $2`,
-      [DIAGNOSTIC_QUEUE, runId],
+      [INTERACTIVE_QUEUE, runId],
     );
     if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
     return result.rows[0].id;
   };
+  const insertStagedProposal = async (
+    owner: string,
+    runId: string,
+    taskId = `task-${randomUUID()}`,
+  ) => {
+    const proposalId = `proposal-${randomUUID()}`;
+    const hash = "a".repeat(64);
+    await asApp(
+      `INSERT INTO app.workspace_mutation_proposals
+       (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
+       VALUES ($1, $2, $3, $4, $5, 'staged', '{}'::jsonb, $6::jsonb)`,
+      { "app.principal_id": owner },
+      [
+        owner,
+        runId,
+        taskId,
+        proposalId,
+        hash,
+        JSON.stringify({
+          status: "staged",
+          proposalId,
+          contentSha256: hash,
+        }),
+      ],
+    );
+    return taskId;
+  };
+
+  const createPersistedSqlite = (path: string) => {
+    const database = new DatabaseSync(path);
+    database.exec("CREATE TABLE probe (id integer)");
+    database.close();
+  };
+
+  const createConversation = async (
+    owner: string,
+    conversationId = randomUUID(),
+  ) => {
+    const turnRunId = randomUUID();
+    await asApp(
+      `INSERT INTO app.agent_runs
+       (id, owner_id, run_type, status, idempotency_key, request, finished_at)
+       VALUES ($1, $2, 'contextual_ask', 'succeeded', $3, $4::jsonb, now())`,
+      { "app.principal_id": owner },
+      [turnRunId, owner, randomUUID(), JSON.stringify({ conversationId })],
+    );
+    await asApp(
+      `INSERT INTO app.run_ownership (run_id, owner_id) VALUES ($1, $2)`,
+      { "app.principal_id": owner },
+      [turnRunId, owner],
+    );
+    await asApp(
+      `INSERT INTO app.tutor_conversations
+       (id, owner_id, kind, intent) VALUES ($1, $2, 'global', 'learning')`,
+      { "app.principal_id": owner },
+      [conversationId, owner],
+    );
+    await asApp(
+      `INSERT INTO app.tutor_messages
+       (conversation_id, owner_id, run_id, role, text)
+       VALUES ($1, $2, $3, 'question', 'A persisted question')`,
+      { "app.principal_id": owner },
+      [conversationId, owner, turnRunId],
+    );
+    return conversationId;
+  };
+
+  const seedRetentionRuns = async (
+    owner: string,
+    rows: {
+      id: string;
+      status: "running" | "failed" | "succeeded";
+      recent?: boolean;
+    }[],
+  ) => {
+    const input = JSON.stringify(rows);
+    await asApp(
+      `WITH seeded AS (
+         INSERT INTO app.agent_runs (id, owner_id, run_type, status, idempotency_key, request, finished_at)
+         SELECT id, $1, 'diagnostic', status, gen_random_uuid(), '{}'::jsonb,
+                CASE WHEN recent THEN now() ELSE now() - interval '2 hours' END
+         FROM jsonb_to_recordset($2::jsonb) AS fixture(id uuid, status text, recent boolean)
+         RETURNING id, owner_id, status
+       )
+       INSERT INTO app.run_ownership (run_id, owner_id, reconciliation_pending, last_proposal_cleanup_scan)
+       SELECT id, owner_id, false, CASE WHEN status <> 'failed' THEN now() END FROM seeded`,
+      { "app.principal_id": owner },
+      [owner, input],
+    );
+  };
 
   interface FetchedJob {
+    name: string;
     id: string;
     retryCount: number;
     data: { runId?: unknown };
@@ -373,7 +469,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     retryCount?: number,
   ): Job<{ runId?: unknown }> => ({
     id: job.id,
-    name: DIAGNOSTIC_QUEUE,
+    name: job.name,
     retryCount: retryCount ?? job.retryCount,
     data: job.data,
     expireInSeconds: MAX_RUN_SECONDS,
@@ -387,15 +483,21 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
    * job it created.
    */
   const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    const result = await appClient.query<{ name: string }>(
+      `SELECT name FROM pgboss.job WHERE name = ANY($1) AND data->>'runId' = $2`,
+      [RUN_QUEUES, runId],
+    );
+    const queue = result.rows[0]?.name;
+    if (!queue) return null;
     for (let attempt = 0; attempt < 8; attempt++) {
-      const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+      const jobs = await bossRuntime.boss.fetch(queue, {
         batchSize: 1,
         includeMetadata: true,
       });
       const job: FetchedJob | undefined = jobs[0] as FetchedJob | undefined;
       if (!job) return null;
       if (String(job.data?.runId) === runId) return job;
-      await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+      await bossRuntime.boss.cancel(queue, job.id);
     }
     return null;
   };
@@ -520,14 +622,21 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       "0018_reflection.sql",
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
+      "0022_tutor_conversation_retention.sql",
     ];
     for (const file of applyList) {
       await apply(file);
+      // Check idempotency before later migrations extend these constraints.
+      if (
+        [
+          "0004_lifecycle.sql",
+          "0006_reconcile_pending.sql",
+          "0007_documents.sql",
+        ].includes(file)
+      ) {
+        await apply(file);
+      }
     }
-    // Idempotency: a plain re-run of the additive lifecycle migrations must not fail.
-    await apply("0004_lifecycle.sql");
-    await apply("0006_reconcile_pending.sql");
-    await apply("0007_documents.sql");
 
     appClient = new Client({ connectionString: appUrl });
     await appClient.connect();
@@ -570,7 +679,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
 
     bossRuntime = await createRuntimeBoss(appPool);
     repo.boss = bossRuntime.boss;
-    await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+    await ensureRunQueues(bossRuntime.boss);
 
     envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
 
@@ -1177,8 +1286,8 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     await Promise.all(globalOwners.map(createUser));
     const queued = await appClient.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM pgboss.job
-       WHERE name = $1 AND state IN ('created', 'retry', 'active')`,
-      [DIAGNOSTIC_QUEUE],
+       WHERE name = ANY($1) AND state IN ('created', 'retry', 'active')`,
+      [RUN_QUEUES],
     );
     const oneMoreThanBaseline = queued.rows[0]!.n + 1;
     const globalRequests = globalOwners.map((owner) => ({
@@ -1398,10 +1507,48 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       MAX_RUN_SECONDS,
       2,
     );
+    const taskId = await insertStagedProposal(owner, run.id);
+    await bossRuntime.boss.createQueue("diagnostic-dlq");
+    await bossRuntime.boss.createQueue(LEGACY_RUN_QUEUE, {
+      retryLimit: 2,
+      retryBackoff: true,
+      retryDelay: 5,
+      deadLetter: "diagnostic-dlq",
+    });
+    await bossRuntime.boss.send(BACKGROUND_QUEUE, { runId: run.id });
+    await bossRuntime.boss.send(LEGACY_RUN_QUEUE, { runId: run.id });
+    const officialJob = await jobIdForRun(run.id);
+    await appClient.query(
+      `UPDATE pgboss.job SET data = '{}'::jsonb WHERE id = $1`,
+      [officialJob],
+    );
+
     const cancelled = await requestCancelRun(repo, principalOf(owner), run.id);
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.jobId).toBeTruthy();
-    expect(await jobState(cancelled.jobId!)).toBe("cancelled");
+    const jobs = await appClient.query<{ name: string; state: string }>(
+      `SELECT name, state::text AS state FROM pgboss.job
+       WHERE name = ANY($1) AND (data->>'runId' = $2 OR id = $3)`,
+      [
+        [INTERACTIVE_QUEUE, BACKGROUND_QUEUE, LEGACY_RUN_QUEUE],
+        run.id,
+        officialJob,
+      ],
+    );
+    expect(jobs.rows).toHaveLength(3);
+    expect(jobs.rows.every((job) => job.state === "cancelled")).toBe(true);
+    const proposal = await asApp(
+      `SELECT status, outcome FROM app.workspace_mutation_proposals
+       WHERE run_id = $1 AND task_id = $2`,
+      { "app.principal_id": owner },
+      [run.id, taskId],
+    );
+    expect(proposal).toEqual([
+      {
+        status: "rejected",
+        outcome: { published: false, reason: "RUN_ABANDONED" },
+      },
+    ]);
   });
 
   it("lets a mid-flight admin disable win over success", async () => {
@@ -1570,11 +1717,11 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
       durable.close();
     }
     onDelayedRequest = () => {};
-    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+    await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
       id: job!.id,
       retryCount: job!.retryCount,
     });
-    await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, job!.id);
+    await bossRuntime.boss.retry(INTERACTIVE_QUEUE, job!.id);
     let resumedJob: FetchedJob | null = null;
     for (let attempt = 0; attempt < 100 && !resumedJob; attempt++) {
       resumedJob = await fetchOwnJob(run.id);
@@ -1746,6 +1893,80 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     expect(await jobState(String(after.jobId))).toBe("cancelled");
   });
 
+  it("ignores expired and terminal legacy duplicates while the official job publishes", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const { run } = await createDiagnosticRun(
+      repo,
+      principalOf(owner),
+      randomUUID(),
+      MAX_RUN_SECONDS,
+      2,
+    );
+    const official = await fetchOwnJob(run.id);
+    expect(official).not.toBeNull();
+    await bossRuntime.boss.createQueue(LEGACY_RUN_QUEUE);
+    const duplicateId = await bossRuntime.boss.send(LEGACY_RUN_QUEUE, {
+      runId: run.id,
+    });
+    const [duplicate] = await bossRuntime.boss.fetch(LEGACY_RUN_QUEUE, {
+      includeMetadata: true,
+    });
+    expect(duplicate?.id).toBe(duplicateId);
+
+    let reachedPublication = () => {};
+    let releasePublication = () => {};
+    const publishing = new Promise<void>((resolve) => {
+      reachedPublication = resolve;
+    });
+    const finish = new Promise<void>((resolve) => {
+      releasePublication = resolve;
+    });
+    const processing = handleDiagnosticJob(
+      {
+        ...workerCtx,
+        onNativeSubmissionDone: () => {
+          reachedPublication();
+          return finish;
+        },
+      },
+      pseudoJob(official!),
+      new AbortController().signal,
+    );
+    try {
+      await Promise.race([
+        publishing,
+        processing.then(() => {
+          throw new Error("Official job did not reach publication");
+        }),
+      ]);
+      await appClient.query(
+        `UPDATE pgboss.job SET started_on = now() - interval '2 hours' WHERE id = $1`,
+        [duplicateId],
+      );
+      await reconcileRuns(workerCtx);
+      expect(await readRun(run.id, owner)).toMatchObject({
+        status: "running",
+        errorCode: null,
+      });
+
+      await bossRuntime.boss.complete(LEGACY_RUN_QUEUE, duplicateId!, null);
+      await reconcileRuns(workerCtx);
+      expect(await readRun(run.id, owner)).toMatchObject({
+        status: "running",
+        errorCode: null,
+      });
+    } finally {
+      releasePublication();
+      await processing;
+    }
+    expect(await readRun(run.id, owner)).toMatchObject({
+      status: "succeeded",
+      output: { text: expect.any(String) },
+    });
+    expect(await jobState(official!.id)).toBe("completed");
+  });
+
   it("reconciles expired active jobs to RUN_TIMEOUT", async () => {
     const owner = ownerId();
     await createUser(owner);
@@ -1783,7 +2004,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     );
     const jobA = await fetchOwnJob(first.run.id);
     expect(jobA).not.toBeNull();
-    await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, jobA!.id);
+    await bossRuntime.boss.cancel(INTERACTIVE_QUEUE, jobA!.id);
     // Completed job with an unsettled run.
     const second = await createDiagnosticRun(
       repo,
@@ -1794,7 +2015,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     );
     const jobB = await fetchOwnJob(second.run.id);
     expect(jobB).not.toBeNull();
-    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, jobB!.id, null);
+    await bossRuntime.boss.complete(INTERACTIVE_QUEUE, jobB!.id, null);
     const result = await reconcileRuns(workerCtx);
     expect(result.terminal).toBeGreaterThanOrEqual(2);
     const afterA = await readRun(first.run.id, owner);
@@ -1850,7 +2071,7 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     );
     const unresolvedJob = await fetchOwnJob(run.id);
     expect(unresolvedJob).not.toBeNull();
-    await bossRuntime.boss.complete(DIAGNOSTIC_QUEUE, unresolvedJob!.id, null);
+    await bossRuntime.boss.complete(INTERACTIVE_QUEUE, unresolvedJob!.id, null);
 
     const first = await reconcileRuns(workerCtx);
     expect(first.terminal).toBe(25);
@@ -1923,5 +2144,273 @@ describe.skipIf(!superUrl)("S3/S4 durable run lifecycle on PostgreSQL", () => {
     const after = await readRun(run.id, owner);
     expect(after.status).toBe("cancelled");
     expect(await jobState(String(after.jobId))).toBe("cancelled");
+  });
+
+  it("settles abandoned staged receipts in bounded batches but preserves pending ones", async () => {
+    const owner = ownerId();
+    await createUser(owner);
+    const history = Array.from({ length: 26 }, () => randomUUID());
+    const pending = randomUUID();
+    const succeeded = randomUUID();
+    await appClient.query(
+      `UPDATE app.run_ownership SET last_proposal_cleanup_scan = now()`,
+    );
+    await seedRetentionRuns(owner, [
+      ...history.map((id) => ({ id, status: "failed" as const })),
+      { id: pending, status: "running" },
+      { id: succeeded, status: "succeeded" },
+    ]);
+    const gucs = { "app.principal_id": owner };
+    await asApp(
+      `INSERT INTO app.workspace_mutation_proposals
+        (owner_id, run_id, task_id, proposal_id, content_sha256, status, plan, receipt)
+       SELECT $1, id, id::text, id::text, repeat('a', 64), 'staged', '{}', '{}'
+       FROM unnest($2::uuid[]) AS fixture(id)`,
+      gucs,
+      [owner, [...history, pending, succeeded]],
+    );
+
+    expect((await reconcileRuns(workerCtx)).abandonedProposalsSettled).toBe(25);
+    expect((await reconcileRuns(workerCtx)).abandonedProposalsSettled).toBe(1);
+    const receipts = await asApp(
+      `SELECT run_id, status, outcome FROM app.workspace_mutation_proposals`,
+      gucs,
+    );
+    expect(receipts).toHaveLength(28);
+    expect(receipts).toEqual(
+      expect.arrayContaining([
+        ...history.map((run_id) => ({
+          run_id,
+          status: "rejected",
+          outcome: { published: false, reason: "RUN_ABANDONED" },
+        })),
+        { run_id: pending, status: "staged", outcome: null },
+        { run_id: succeeded, status: "staged", outcome: null },
+      ]),
+    );
+  });
+
+  it("advances SQLite cleanup past bad candidates and over 25 files", async () => {
+    const directory = join(tmpdir(), `lemma-retention-${randomUUID()}`);
+    await mkdir(directory, { recursive: true });
+    try {
+      const owner = ownerId();
+      await createUser(owner);
+      const eligible = Array.from({ length: 26 }, () => randomUUID());
+      const running = randomUUID();
+      const recent = randomUUID();
+      await seedRetentionRuns(owner, [
+        ...eligible.map((id) => ({ id, status: "succeeded" as const })),
+        { id: running, status: "running" },
+        { id: recent, status: "succeeded", recent: true },
+      ]);
+      for (const id of [...eligible, running, recent]) {
+        createPersistedSqlite(join(directory, `${id}.sqlite`));
+      }
+
+      const scan: NonNullable<Parameters<typeof reconcileRuns>[1]> = {};
+      const retention = {
+        ...workerCtx,
+        sqliteRetention: { directory, hours: 1 },
+      };
+      let removed = 0;
+      for (let pass = 0; pass < 6 && removed < eligible.length; pass++) {
+        const result = await reconcileRuns(retention, scan);
+        expect(result.sqlitePurged).toBeLessThanOrEqual(25);
+        removed += result.sqlitePurged;
+        expect(result.sqliteFailed).toBe(0);
+      }
+      expect(removed).toBe(26);
+      expect((await readdir(directory)).sort()).toEqual(
+        [`${recent}.sqlite`, `${running}.sqlite`].sort(),
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+
+    const errorDirectory = join(
+      tmpdir(),
+      `lemma-retention-error-${randomUUID()}`,
+    );
+    await mkdir(errorDirectory, { recursive: true });
+    try {
+      const makeOldRun = async (owner: string) => {
+        await createUser(owner);
+        const { run } = await createDiagnosticRun(
+          repo,
+          principalOf(owner),
+          randomUUID(),
+          MAX_RUN_SECONDS,
+          2,
+        );
+        const jobId = await jobIdForRun(run.id);
+        await asApp(
+          `UPDATE app.agent_runs
+           SET status = 'succeeded', finished_at = now() - interval '2 hours'
+           WHERE id = $1`,
+          { "app.principal_id": owner },
+          [run.id],
+        );
+        await asApp(
+          `UPDATE app.run_ownership SET reconciliation_pending = false
+           WHERE run_id = $1`,
+          { "app.principal_id": owner },
+          [run.id],
+        );
+        await appClient.query(
+          `UPDATE pgboss.job SET state = 'completed', completed_on = now()
+           WHERE id = $1`,
+          [jobId],
+        );
+        return run.id;
+      };
+      const badId = await makeOldRun(ownerId());
+      const goodId = await makeOldRun(ownerId());
+      const badPath = join(errorDirectory, `${badId}.sqlite`);
+      await mkdir(badPath);
+      await writeFile(join(badPath, "keep"), "x");
+      const goodPath = join(errorDirectory, `${goodId}.sqlite`);
+      createPersistedSqlite(goodPath);
+
+      const logs: string[] = [];
+      const result = await reconcileRuns(
+        {
+          ...workerCtx,
+          sqliteRetention: { directory: errorDirectory, hours: 1 },
+          log: (message) => logs.push(message),
+        },
+        {},
+      );
+      expect(result.sqliteFailed).toBe(1);
+      expect(result.sqlitePurged).toBe(1);
+      expect(
+        logs.some((line) =>
+          line.startsWith("reconcile sqlite cleanup failed ("),
+        ),
+      ).toBe(true);
+      expect(existsSync(badPath)).toBe(true);
+      expect(existsSync(goodPath)).toBe(false);
+    } finally {
+      await rm(errorDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("purges archived conversation files only after associated work settles", async () => {
+    const directory = join(
+      tmpdir(),
+      `lemma-conversation-retention-${randomUUID()}`,
+    );
+    await mkdir(directory, { recursive: true });
+    try {
+      const owner = ownerId();
+      await createUser(owner);
+      const conversationId = await createConversation(owner);
+      await asApp(
+        `UPDATE app.tutor_conversations
+         SET archived_at = now() - interval '2 hours' WHERE id = $1`,
+        { "app.principal_id": owner },
+        [conversationId],
+      );
+      const path = join(directory, `${conversationId.toUpperCase()}.sqlite`);
+      createPersistedSqlite(path);
+      await writeFile(`${path}-wal`, "wal");
+      await writeFile(`${path}-shm`, "shm");
+
+      const live = await createDiagnosticRun(
+        repo,
+        principalOf(owner),
+        randomUUID(),
+        MAX_RUN_SECONDS,
+        2,
+      );
+      await asApp(
+        `UPDATE app.agent_runs SET request = $2::jsonb,
+           status = 'failed', finished_at = now() - interval '2 hours'
+         WHERE id = $1`,
+        { "app.principal_id": owner },
+        [
+          live.run.id,
+          JSON.stringify({ conversationId: conversationId.toUpperCase() }),
+        ],
+      );
+      const jobId = await jobIdForRun(live.run.id);
+      await appClient.query(
+        `UPDATE pgboss.job SET state = 'retry' WHERE id = $1`,
+        [jobId],
+      );
+      const scan: NonNullable<Parameters<typeof reconcileRuns>[1]> = {};
+      const retention = {
+        ...workerCtx,
+        sqliteRetention: { directory, hours: 1 },
+      };
+      const whileRetrying = await reconcileRuns(retention, scan);
+      expect(whileRetrying.sqlitePurged).toBe(0);
+      expect(existsSync(path)).toBe(true);
+
+      await appClient.query(
+        `UPDATE pgboss.job SET state = 'cancelled', completed_on = now()
+         WHERE id = $1`,
+        [jobId],
+      );
+      const afterSettle = await reconcileRuns(retention, scan);
+      expect(afterSettle.sqlitePurged).toBe(1);
+      expect(existsSync(path)).toBe(false);
+      expect(existsSync(`${path}-wal`)).toBe(false);
+      expect(existsSync(`${path}-shm`)).toBe(false);
+      const transcript = await asApp(
+        `SELECT m.text FROM app.tutor_messages m
+         WHERE m.conversation_id = $1 AND m.owner_id = $2`,
+        { "app.principal_id": owner },
+        [conversationId, owner],
+      );
+      expect(transcript).toEqual([{ text: "A persisted question" }]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves SQLite files when a conversation UUID collides with another owner's run", async () => {
+    const directory = join(
+      tmpdir(),
+      `lemma-collision-retention-${randomUUID()}`,
+    );
+    await mkdir(directory, { recursive: true });
+    try {
+      const conversationOwner = ownerId();
+      const runOwner = ownerId();
+      await createUser(conversationOwner);
+      await createUser(runOwner);
+      const conversationId = randomUUID();
+      await createConversation(conversationOwner, conversationId);
+      await asApp(
+        `UPDATE app.tutor_conversations
+         SET archived_at = now() - interval '2 hours' WHERE id = $1`,
+        { "app.principal_id": conversationOwner },
+        [conversationId],
+      );
+      await asApp(
+        `INSERT INTO app.agent_runs
+         (id, owner_id, run_type, status, idempotency_key, request, finished_at)
+         VALUES ($1, $2, 'diagnostic', 'succeeded', $3, '{}'::jsonb,
+                 now() - interval '2 hours')`,
+        { "app.principal_id": runOwner },
+        [conversationId, runOwner, randomUUID()],
+      );
+      await asApp(
+        `INSERT INTO app.run_ownership (run_id, owner_id) VALUES ($1, $2)`,
+        { "app.principal_id": runOwner },
+        [conversationId, runOwner],
+      );
+      const path = join(directory, `${conversationId}.sqlite`);
+      createPersistedSqlite(path);
+      const result = await reconcileRuns(
+        { ...workerCtx, sqliteRetention: { directory, hours: 1 } },
+        {},
+      );
+      expect(result.sqlitePurged).toBe(0);
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

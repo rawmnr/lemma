@@ -1,11 +1,14 @@
 import { Hono } from "hono";
 import type { Pool } from "pg";
-import type { Boss } from "../worker/boss.js";
+import { getRunQueues, type Boss } from "../worker/boss.js";
 import type { Envelope } from "../crypto/envelope.js";
 import type { AppEnv } from "../http/env.js";
+import type { AppDb } from "../db/pool.js";
+import { getRunJobBacklog } from "../worker/queue.js";
 
 export function adminHealthApi(deps: {
   pool: Pool;
+  db: Pick<AppDb, "execute">;
   boss: Boss | null;
   envelope: Envelope | null;
 }): Hono<AppEnv> {
@@ -23,8 +26,8 @@ export function adminHealthApi(deps: {
     let queueBacklog: number | null = null;
     if (deps.boss) {
       try {
-        const queue = await deps.boss.getQueue("diagnostic");
-        queueBacklog = queue ? queue.queuedCount + queue.activeCount : 0;
+        queueBacklog = await getRunJobBacklog(deps.db);
+        await getRunQueues(deps.boss, deps.db);
         jobs = "ok";
       } catch {
         jobs = "degraded";

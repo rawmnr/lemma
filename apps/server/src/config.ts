@@ -24,6 +24,24 @@ const envSchema = z.object({
   LEMMA_SECRET_KEY_FILE: z.string().optional(),
   LEMMA_SECRET_KEY_ID: z.string().default("primary"),
   LEMMA_PI_DURABLE_DIR: z.string().min(1).default("./data/agent-runs"),
+  LEMMA_PI_SQLITE_RETENTION_HOURS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(720)
+    .default(24),
+  LEMMA_WORKER_INTERACTIVE_CONCURRENCY: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(8)
+    .default(3),
+  LEMMA_WORKER_BACKGROUND_CONCURRENCY: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(8)
+    .default(1),
   LEMMA_MAX_RUN_SECONDS: z.coerce.number().int().positive().default(900),
   /** Per-owner admission budget: active runs (queued/running/cancellation_requested). */
   LEMMA_MAX_ACTIVE_RUNS_PER_OWNER: z.coerce
@@ -32,7 +50,7 @@ const envSchema = z.object({
     .min(1)
     .max(50)
     .default(2),
-  /** Maximum instance-wide diagnostic jobs: queued, active, or scheduled for retry. */
+  /** Maximum instance-wide run jobs: queued, active, or scheduled for retry. */
   LEMMA_MAX_GLOBAL_QUEUED_RUNS: z.coerce
     .number()
     .int()
@@ -167,6 +185,9 @@ export interface AppConfig {
   diagnosticTimeoutMs: number;
   diagnosticMaxOutputTokens: number;
   piDurableDir: string;
+  piSqliteRetentionHours: number;
+  workerInteractiveConcurrency: number;
+  workerBackgroundConcurrency: number;
   sttMaxAudioBytes: number;
   sttMaxDurationSeconds: number;
   /** P2.0-D4 deterministic reflection policy (server-side defaults). */
@@ -218,6 +239,15 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     );
   }
   const e = parsed.data;
+  if (
+    e.LEMMA_WORKER_INTERACTIVE_CONCURRENCY +
+      e.LEMMA_WORKER_BACKGROUND_CONCURRENCY >
+    8
+  ) {
+    throw new ConfigError(
+      "LEMMA_WORKER_INTERACTIVE_CONCURRENCY and LEMMA_WORKER_BACKGROUND_CONCURRENCY must total at most 8.",
+    );
+  }
   if (
     e.LEMMA_SECRET_KEY !== undefined &&
     e.LEMMA_SECRET_KEY_FILE !== undefined
@@ -286,6 +316,9 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
     diagnosticTimeoutMs: e.LEMMA_DIAGNOSTIC_TIMEOUT_MS,
     diagnosticMaxOutputTokens: e.LEMMA_DIAGNOSTIC_MAX_OUTPUT_TOKENS,
     piDurableDir: e.LEMMA_PI_DURABLE_DIR,
+    piSqliteRetentionHours: e.LEMMA_PI_SQLITE_RETENTION_HOURS,
+    workerInteractiveConcurrency: e.LEMMA_WORKER_INTERACTIVE_CONCURRENCY,
+    workerBackgroundConcurrency: e.LEMMA_WORKER_BACKGROUND_CONCURRENCY,
     sttMaxAudioBytes: e.LEMMA_STT_MAX_AUDIO_BYTES,
     sttMaxDurationSeconds: e.LEMMA_STT_MAX_DURATION_SECONDS,
     reflection: {

@@ -741,6 +741,9 @@ export async function createContextualAsk(
   // Validate the full contract again at the service boundary (the route has
   // already parsed it; this keeps direct service callers honest too).
   const input = contextualAskRequestSchema.parse(rawInput);
+  if (input.conversationId !== undefined) {
+    input.conversationId = input.conversationId.toLowerCase();
+  }
   // P2.0-E: the anchor triple is all-or-nothing (contract-enforced); a request
   // without anchors is a turn of a global conversation.
   const anchored = input.documentId !== undefined;
@@ -847,7 +850,7 @@ export async function createContextualAsk(
       let convRow: Record<string, unknown> | undefined;
       if (input.conversationId !== undefined) {
         const conv = await tx.execute(sql`
-          SELECT id, kind, intent, document_id, revision_id, block_id,
+          SELECT id, kind, intent, document_id, revision_id, block_id, archived_at,
                  ${INCONSISTENT_EXISTS} AS inconsistent
           FROM app.tutor_conversations
           WHERE id = ${input.conversationId}
@@ -859,6 +862,13 @@ export async function createContextualAsk(
             404,
             "CONVERSATION_NOT_FOUND",
             "Conversation not found.",
+          );
+        }
+        if (convRow["archived_at"] !== null) {
+          throw new ApiError(
+            409,
+            "CONVERSATION_ARCHIVED",
+            "This conversation is archived.",
           );
         }
         const convKind = String(convRow["kind"] ?? "block");
@@ -953,7 +963,7 @@ export async function createContextualAsk(
           WHERE owner_id = ${principal.id}
             AND id <> ${runId}
             AND status IN (${ACTIVE_TURN_STATUSES})
-            AND request->>'conversationId' = ${input.conversationId}
+            AND lower(request->>'conversationId') = ${input.conversationId}
         `);
         if (Number(active.rows[0]?.["n"] ?? 0) > 0) {
           throw new ApiError(

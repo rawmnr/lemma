@@ -175,7 +175,9 @@ export function createAuthorizedRunScope(
             sql`${agentRuns.deadlineAt} > now()`,
           ),
         )
-        .limit(1);
+        // Terminalization takes the conflicting lock before settling proposals.
+        .limit(1)
+        .for("share");
       if (!run) {
         loseAuthorization();
         return null;

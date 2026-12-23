@@ -4,14 +4,51 @@ import { join, resolve } from "node:path";
 import { loadConfig } from "./config.js";
 import { createEnvelope, loadEnvelopeKey } from "./crypto/envelope.js";
 import { createDb, createPool } from "./db/pool.js";
-import { handleDiagnosticJob } from "./worker/diagnostic-worker.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./worker/queue.js";
+import {
+  handleDiagnosticJob,
+  type WorkerContext,
+} from "./worker/diagnostic-worker.js";
+import {
+  BACKGROUND_QUEUE,
+  discoverLiveRunQueues,
+  INTERACTIVE_QUEUE,
+  LEGACY_RUN_QUEUE,
+} from "./worker/queue.js";
 import { startRunReconciler } from "./worker/reconcile.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
 } from "./worker/boss.js";
+
+export async function startRunWorkers(
+  ctx: WorkerContext & { boss: NonNullable<WorkerContext["boss"]> },
+  concurrency: { interactive: number; background: number },
+  signal: AbortSignal,
+): Promise<void> {
+  await ensureRunQueues(ctx.boss);
+  const queues = [
+    [INTERACTIVE_QUEUE, concurrency.interactive],
+    [BACKGROUND_QUEUE, concurrency.background],
+  ] as const;
+  const work = (name: string, localConcurrency: number) =>
+    ctx.boss.work<{ runId: string }>(
+      name,
+      { includeMetadata: true, batchSize: 1, localConcurrency },
+      async ([job]) => {
+        if (job) await handleDiagnosticJob(ctx, job, signal);
+      },
+    );
+  for (const [name, count] of queues) {
+    await work(name, count);
+    ctx.log(`worker listening (queue=${name}, concurrency=${count})`);
+  }
+  // Drain pre-upgrade jobs without moving or resetting any of their attempts.
+  const liveQueues = await discoverLiveRunQueues(ctx.db);
+  if (liveQueues.includes(LEGACY_RUN_QUEUE)) {
+    await work(LEGACY_RUN_QUEUE, 1);
+  }
+}
 
 export async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -54,6 +91,10 @@ export async function main(): Promise<void> {
     diagnosticMaxOutputTokens: cfg.diagnosticMaxOutputTokens,
     log: (message: string) => console.log(`[worker] ${message}`),
     piDurableDir,
+    sqliteRetention: {
+      directory: piDurableDir,
+      hours: cfg.piSqliteRetentionHours,
+    },
     // P2.0-D4: the bounded reconciler also admits deferred reflection runs.
     // The injected source-context budget is PINNED into each reflection run
     // request at admission (R10); the worker never reads it from live config.
@@ -67,32 +108,24 @@ export async function main(): Promise<void> {
       },
     },
   };
-  const reconcileStop = startRunReconciler(
-    ctx,
-    cfg.runReconcileIntervalSeconds,
-  );
-
   const shutdownController = new AbortController();
   const shutdown = () => shutdownController.abort();
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 
-  // Declare the queue before any worker poll (v12 requires the queue row to
-  // exist; the publish side also applies DIAGNOSTIC_QUEUE_POLICY per job).
-  await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
-  ctx.log(`queue ${DIAGNOSTIC_QUEUE} declared`);
-  await bossRuntime.boss.work<{ runId: string }>(
-    DIAGNOSTIC_QUEUE,
-    { includeMetadata: true, batchSize: 1 },
-    async (jobs) => {
-      const list = Array.isArray(jobs) ? jobs : [jobs];
-      for (const job of list) {
-        await handleDiagnosticJob(ctx, job, shutdownController.signal);
-      }
+  await startRunWorkers(
+    ctx,
+    {
+      interactive: cfg.workerInteractiveConcurrency,
+      background: cfg.workerBackgroundConcurrency,
     },
+    shutdownController.signal,
+  );
+  const reconcileStop = startRunReconciler(
+    ctx,
+    cfg.runReconcileIntervalSeconds,
   );
   await writeFile(readyFile, "ready\n", { mode: 0o600 });
-  ctx.log(`diagnostic worker listening (queue=${DIAGNOSTIC_QUEUE})`);
 
   let resolveShutdown = () => {};
   const shutdownComplete = new Promise<void>((resolve) => {
@@ -104,9 +137,11 @@ export async function main(): Promise<void> {
   if (shutdownController.signal.aborted) resolveShutdown();
   await shutdownComplete;
   ctx.log("shutting down");
-  reconcileStop.stop();
   try {
-    await bossRuntime.boss.stop({ graceful: true, timeout: 20_000 });
+    await Promise.all([
+      reconcileStop.stop(),
+      bossRuntime.boss.stop({ graceful: true, timeout: 20_000 }),
+    ]);
   } finally {
     await Promise.all([rm(readyFile, { force: true }), appPool.end()]);
   }

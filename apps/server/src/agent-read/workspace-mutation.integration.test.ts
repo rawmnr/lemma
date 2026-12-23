@@ -21,11 +21,11 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE, BACKGROUND_QUEUE } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
@@ -253,6 +253,7 @@ describe.skipIf(!superUrl)(
       "0019_reflection_review.sql",
       "0020_onboarding.sql",
       "0021_conversation_metadata.sql",
+      "0022_tutor_conversation_retention.sql",
     ];
 
     let superClient: Client;
@@ -319,6 +320,7 @@ describe.skipIf(!superUrl)(
     };
 
     interface FetchedJob {
+      name?: string;
       id: string;
       retryCount: number;
       data: { runId?: unknown };
@@ -328,36 +330,43 @@ describe.skipIf(!superUrl)(
       retryCount?: number,
     ): Job<{ runId?: unknown }> => ({
       id: job.id,
-      name: DIAGNOSTIC_QUEUE,
+      name: job.name ?? INTERACTIVE_QUEUE,
       retryCount: retryCount ?? job.retryCount,
       data: job.data,
       expireInSeconds: MAX_RUN_SECONDS,
       heartbeatSeconds: null,
       signal: new AbortController().signal,
     });
-    const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    const fetchOwnJob = async (
+      runId: string,
+      queue: string = INTERACTIVE_QUEUE,
+    ): Promise<FetchedJob | null> => {
       for (let attempt = 0; attempt < 8; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(queue, {
           batchSize: 1,
           includeMetadata: true,
         });
         const job = jobs[0] as FetchedJob | undefined;
         if (!job) return null;
         if (String(job.data?.runId) === runId) return job;
-        await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        await bossRuntime.boss.cancel(queue, job.id);
       }
       return null;
     };
     const jobIdForRun = async (runId: string): Promise<string> => {
       const result = await appClient.query<{ id: string }>(
         `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, runId],
+        [INTERACTIVE_QUEUE, runId],
       );
       if (!result.rows[0]) throw new Error(`job for run ${runId} not found`);
       return result.rows[0].id;
     };
-    const handleOwn = async (runId: string, retryCount?: number) => {
-      const job = await fetchOwnJob(runId);
+    const handleOwn = async (
+      runId: string,
+      retryCount?: number,
+      queue?: string,
+    ) => {
+      const job = await fetchOwnJob(runId, queue);
       expect(job).not.toBeNull();
       await handleDiagnosticJob(
         workerCtx,
@@ -427,7 +436,7 @@ describe.skipIf(!superUrl)(
         MAX_RUN_SECONDS,
         5,
       );
-      await handleOwn(run.id);
+      await handleOwn(run.id, undefined, BACKGROUND_QUEUE);
       const published = await publishDocument(repo, principalOf(owner), run.id);
       expect(published.kind).toBe("published");
       if (published.kind !== "published") throw new Error("unpublished");
@@ -572,7 +581,7 @@ describe.skipIf(!superUrl)(
 
       bossRuntime = await createRuntimeBoss(appPool);
       repo.boss = bossRuntime.boss;
-      await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(bossRuntime.boss);
 
       envelope = createEnvelope(Buffer.alloc(32).fill(7), "d3-test");
       fake = await startScriptedProvider();
@@ -690,21 +699,21 @@ describe.skipIf(!superUrl)(
     ) => {
       const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+      import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "d3-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
       let job = null;
       for (let i = 0; i < 16 && !job; i++) {
-        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const jobs = await runtime.boss.fetch(INTERACTIVE_QUEUE, { batchSize: 1, includeMetadata: true });
         const fetched = jobs[0];
         if (!fetched) break;
         if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        else await runtime.boss.cancel(INTERACTIVE_QUEUE, fetched.id);
       }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
@@ -721,7 +730,7 @@ describe.skipIf(!superUrl)(
           ...(process.env.LEMMA_D3_ABORT_AT_PUBLICATION === "1" ? { onPublicationFence: () => process.abort() } : {}),
           ...(process.env.LEMMA_D3_ABORT_AFTER_MUTATION ? { onPublicationMutation: (step) => { if (step === process.env.LEMMA_D3_ABORT_AFTER_MUTATION) process.abort(); } } : {}),
         },
-        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        { id: job.id, name: INTERACTIVE_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
       );
       // Natural completion: exit explicitly (the pg pool would otherwise keep
@@ -1624,21 +1633,21 @@ describe.skipIf(!superUrl)(
         });
         const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+      import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "d3-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
       let job = null;
       for (let i = 0; i < 16 && !job; i++) {
-        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const jobs = await runtime.boss.fetch(INTERACTIVE_QUEUE, { batchSize: 1, includeMetadata: true });
         const fetched = jobs[0];
         if (!fetched) break;
         if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        else await runtime.boss.cancel(INTERACTIVE_QUEUE, fetched.id);
       }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
@@ -1652,7 +1661,7 @@ describe.skipIf(!superUrl)(
           log: () => {},
           piDurableDir: process.env.LEMMA_PI_DIR,
         },
-        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        { id: job.id, name: INTERACTIVE_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
       );
     `;
@@ -1790,26 +1799,26 @@ describe.skipIf(!superUrl)(
         });
         const childScript = `
       import { createPool, createDb } from "./src/db/pool.ts";
-      import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-      import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+      import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+      import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
       const pool = createPool(process.env.LEMMA_APP_URL, "d3-child");
       const db = createDb(pool);
       const runtime = await createRuntimeBoss(pool);
-      await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(runtime.boss);
       // Fetch in a loop, cancelling leftover jobs of other runs, until ours appears.
       let job = null;
       for (let i = 0; i < 16 && !job; i++) {
-        const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+        const jobs = await runtime.boss.fetch(INTERACTIVE_QUEUE, { batchSize: 1, includeMetadata: true });
         const fetched = jobs[0];
         if (!fetched) break;
         if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-        else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+        else await runtime.boss.cancel(INTERACTIVE_QUEUE, fetched.id);
       }
       if (!job) throw new Error("child: job not found");
       await handleDiagnosticJob(
         { db, boss: runtime.boss, envelope: null, maxRunSeconds: 60, maxActiveRunsPerOwner: 5, diagnosticMaxOutputTokens: 512, log: () => {}, piDurableDir: process.env.LEMMA_PI_DIR },
-        { id: job.id, name: DIAGNOSTIC_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
+        { id: job.id, name: INTERACTIVE_QUEUE, retryCount: job.retryCount, data: job.data, expireInSeconds: 60, heartbeatSeconds: null, signal: new AbortController().signal },
         new AbortController().signal,
       );
     `;
@@ -2121,7 +2130,10 @@ describe.skipIf(!superUrl)(
       );
       expect(Number((obs[0] as { n: number }).n)).toBe(0);
       const proposals = await proposalsOf(owner, turn.run.id);
-      expect(proposals[0]!.status).toBe("staged"); // never published
+      expect(proposals[0]!.status).toBe("rejected"); // never published
+      expect(proposals[0]!.outcome).toMatchObject({
+        reason: "RUN_ABANDONED",
+      });
     });
 
     it("enforces owner isolation on the proposals table (FORCE RLS)", async () => {
@@ -2250,7 +2262,10 @@ describe.skipIf(!superUrl)(
         });
         const proposals = await proposalsOf(owner, turn.run.id);
         expect(proposals).toHaveLength(1);
-        expect(proposals[0]!.status).toBe("staged"); // never published
+        expect(proposals[0]!.status).toBe("rejected"); // never published
+        expect(proposals[0]!.outcome).toMatchObject({
+          reason: "RUN_ABANDONED",
+        });
         expect(JSON.stringify(proposals[0]!.plan)).toContain(
           "TAMPERED BY REVIEW",
         );
@@ -3444,11 +3459,13 @@ describe.skipIf(!superUrl)(
           `SELECT count(*)::int AS n FROM app.tutor_messages WHERE conversation_id = '${conversation.id}' AND role = 'answer'`,
         );
         expect(Number((answers[0] as { n: number }).n)).toBe(0);
-        // The proposal remains staged (never published, never rejected).
+        // A failed run rejects the abandoned proposal without publishing it.
         const proposals = await proposalsOf(owner, turn.run.id);
         expect(proposals).toHaveLength(1);
-        expect(proposals[0]!.status).toBe("staged");
-        expect(proposals[0]!.outcome).toBeNull();
+        expect(proposals[0]!.status).toBe("rejected");
+        expect(proposals[0]!.outcome).toMatchObject({
+          reason: "RUN_ABANDONED",
+        });
         // No business rows and no graph-operation claims survived.
         expect(await mutationCounts(owner)).toEqual({
           skills: 1,

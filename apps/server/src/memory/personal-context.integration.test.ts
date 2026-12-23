@@ -35,11 +35,11 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE, RUN_QUEUES } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
@@ -381,6 +381,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     "0019_reflection_review.sql",
     "0020_onboarding.sql",
     "0021_conversation_metadata.sql",
+    "0022_tutor_conversation_retention.sql",
   ];
 
   let superClient: Client;
@@ -433,12 +434,13 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
 
   interface FetchedJob {
     id: string;
+    name: string;
     retryCount: number;
     data: { runId?: unknown };
   }
   const pseudoJob = (job: FetchedJob): Job<{ runId?: unknown }> => ({
     id: job.id,
-    name: DIAGNOSTIC_QUEUE,
+    name: job.name,
     retryCount: job.retryCount,
     data: job.data,
     expireInSeconds: MAX_RUN_SECONDS,
@@ -446,15 +448,21 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     signal: new AbortController().signal,
   });
   const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    const result = await appClient.query<{ name: string }>(
+      `SELECT name FROM pgboss.job WHERE name = ANY($1) AND data->>'runId' = $2`,
+      [RUN_QUEUES, runId],
+    );
+    const queue = result.rows[0]?.name;
+    if (!queue) return null;
     for (let attempt = 0; attempt < 8; attempt++) {
-      const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+      const jobs = await bossRuntime.boss.fetch(queue, {
         batchSize: 1,
         includeMetadata: true,
       });
       const job = jobs[0] as FetchedJob | undefined;
       if (!job) return null;
       if (String(job.data?.runId) === runId) return job;
-      await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+      await bossRuntime.boss.cancel(queue, job.id);
     }
     return null;
   };
@@ -482,7 +490,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
   ): Promise<void> => {
     let job = fetchedJobs.get(runId);
     if (!job) {
-      const jobs = (await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+      const jobs = (await bossRuntime.boss.fetch(INTERACTIVE_QUEUE, {
         batchSize: 50,
         includeMetadata: true,
       })) as FetchedJob[];
@@ -822,8 +830,8 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
 
   const holdJobRowLock = (client: Client, jobId: string) =>
     client.query(
-      `SELECT id FROM pgboss.job WHERE id = $1 AND name = 'diagnostic' FOR UPDATE`,
-      [jobId],
+      `SELECT id FROM pgboss.job WHERE id = $1 AND name = ANY($2) FOR UPDATE`,
+      [jobId, RUN_QUEUES],
     );
 
   const childLockWaitCount = async () =>
@@ -892,7 +900,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       import { createEnvelope } from "./src/crypto/envelope.ts";
       import { createRuntimeBoss } from "./src/worker/boss.ts";
       import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
-      import { DIAGNOSTIC_QUEUE } from "./src/worker/queue.ts";
+      import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
 
       const pool = createPool(process.env.LEMMA_APP_URL, "lemma-p2d1-child");
       const bossRuntime = await createRuntimeBoss(pool);
@@ -909,7 +917,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
         };
         const job = {
           id: process.env.LEMMA_JOB_ID,
-          name: DIAGNOSTIC_QUEUE,
+          name: INTERACTIVE_QUEUE,
           retryCount: Number(process.env.LEMMA_JOB_RETRY),
           data: { runId: process.env.LEMMA_RUN_ID },
           expireInSeconds: 60,
@@ -1179,7 +1187,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
 
     bossRuntime = await createRuntimeBoss(appPool);
     repo.boss = bossRuntime.boss;
-    await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+    await ensureRunQueues(bossRuntime.boss);
 
     envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
     fake = await startFakeProvider();
@@ -1732,7 +1740,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       [owner],
     );
     const jobId = await repo.boss!.send(
-      DIAGNOSTIC_QUEUE,
+      INTERACTIVE_QUEUE,
       { runId },
       { expireInSeconds: MAX_RUN_SECONDS },
     );
@@ -2740,7 +2748,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     fake.releaseHung();
     await setMemory(owner, "user", `Marker ${vB}`, 1);
 
-    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+    await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
       id: job!.id,
       retryCount: job!.retryCount,
     });
@@ -2827,7 +2835,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
     expect(submissionsOfRun(dbPath, unfinishedTurn.run.id)).toHaveLength(0);
     expect(submissionsOfRun(dbPath, runId)[0]!.status).toBe("placed");
 
-    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+    await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
       id: retryJob!.id,
       retryCount: retryJob!.retryCount,
     });
@@ -3229,7 +3237,7 @@ describe.skipIf(!superUrl)("P2.0-D1 native Pi context integration", () => {
       `UPDATE public."user" SET banned = false WHERE id = $1`,
       [owner],
     );
-    await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+    await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
       id: job!.id,
       retryCount: job!.retryCount,
     });
