@@ -138,13 +138,19 @@ async function finalizeUnderOwner(
 
 /** A. Disabled owners (banned or deleted) with still-active runs. */
 async function reconcileDisabled(ctx: ReconcileContext): Promise<number> {
+  // Preserve oldest-first ordering without letting duplicate jobs consume
+  // multiple batch slots. Job identity still comes from the locked run.
   const result = await ctx.db.execute(sql`
     SELECT o.run_id::text AS run_id, o.owner_id
     FROM app.run_ownership o
     LEFT JOIN public."user" u ON u.id = o.owner_id
+    LEFT JOIN pgboss.job j
+      ON j.name IN (${RUN_JOB_QUEUES_SQL})
+     AND j.data->>'runId' = o.run_id::text
     WHERE o.reconciliation_pending
       AND (u.banned = true OR u.id IS NULL)
-    ORDER BY o.run_id
+    GROUP BY o.run_id, o.owner_id
+    ORDER BY min(j.created_on) ASC NULLS LAST, o.run_id
     LIMIT ${RECONCILE_BATCH}
   `);
   for (const row of result.rows) {
