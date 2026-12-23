@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { rm } from "node:fs/promises";
+import { readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -18,11 +18,11 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE, BACKGROUND_QUEUE } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
@@ -250,37 +250,42 @@ describe.skipIf(!superUrl)(
     const principalOf = (id: string) => ({ id, role: "learner" as const });
 
     interface FetchedJob {
+      name?: string;
       id: string;
       retryCount: number;
       data: { runId?: unknown };
     }
     const pseudoJob = (job: FetchedJob): Job<{ runId?: unknown }> => ({
       id: job.id,
-      name: DIAGNOSTIC_QUEUE,
+      name: job.name ?? INTERACTIVE_QUEUE,
       retryCount: job.retryCount,
       data: job.data,
       expireInSeconds: MAX_RUN_SECONDS,
       heartbeatSeconds: null,
       signal: new AbortController().signal,
     });
-    const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
+    const fetchOwnJob = async (
+      runId: string,
+      queue: string = INTERACTIVE_QUEUE,
+    ): Promise<FetchedJob | null> => {
       for (let attempt = 0; attempt < 8; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(queue, {
           batchSize: 1,
           includeMetadata: true,
         });
         const job = jobs[0] as FetchedJob | undefined;
         if (!job) return null;
         if (String(job.data?.runId) === runId) return job;
-        await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        await bossRuntime.boss.cancel(queue, job.id);
       }
       return null;
     };
     const handleOwn = async (
       runId: string,
       retryCount?: number,
+      queue?: string,
     ): Promise<void> => {
-      const job = await fetchOwnJob(runId);
+      const job = await fetchOwnJob(runId, queue);
       expect(job).not.toBeNull();
       await handleDiagnosticJob(
         workerCtx,
@@ -292,15 +297,15 @@ describe.skipIf(!superUrl)(
     const requeueJob = async (runId: string) => {
       const row = await appClient.query<{ id: string }>(
         `SELECT id::text AS id FROM pgboss.job WHERE name = $1 AND data->>'runId' = $2`,
-        [DIAGNOSTIC_QUEUE, runId],
+        [INTERACTIVE_QUEUE, runId],
       );
       const jobId = row.rows[0]?.id;
       if (!jobId) throw new Error("pg-boss job not found");
-      await bossRuntime.boss.fail(DIAGNOSTIC_QUEUE, {
+      await bossRuntime.boss.fail(INTERACTIVE_QUEUE, {
         id: jobId,
         retryCount: 0,
       });
-      await bossRuntime.boss.retry(DIAGNOSTIC_QUEUE, jobId);
+      await bossRuntime.boss.retry(INTERACTIVE_QUEUE, jobId);
     };
 
     const handleOwnPolling = async (runId: string): Promise<void> => {
@@ -325,21 +330,21 @@ describe.skipIf(!superUrl)(
     ): Promise<number> => {
       const childScript = `
         import { createPool, createDb } from "./src/db/pool.ts";
-        import { createRuntimeBoss, ensureDiagnosticQueue } from "./src/worker/boss.ts";
-        import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "./src/worker/queue.ts";
+        import { createRuntimeBoss, ensureRunQueues } from "./src/worker/boss.ts";
+        import { INTERACTIVE_QUEUE } from "./src/worker/queue.ts";
         import { handleDiagnosticJob } from "./src/worker/diagnostic-worker.ts";
         import { createEnvelope } from "./src/crypto/envelope.ts";
         const pool = createPool(process.env.LEMMA_APP_URL, "tutor-q1-child");
         const db = createDb(pool);
         const runtime = await createRuntimeBoss(pool);
-        await ensureDiagnosticQueue(runtime.boss, DIAGNOSTIC_QUEUE_POLICY);
+        await ensureRunQueues(runtime.boss);
         let job;
         for (let i = 0; i < 32 && !job; i++) {
-          const jobs = await runtime.boss.fetch(DIAGNOSTIC_QUEUE, { batchSize: 1, includeMetadata: true });
+          const jobs = await runtime.boss.fetch(INTERACTIVE_QUEUE, { batchSize: 1, includeMetadata: true });
           const fetched = jobs[0];
           if (!fetched) break;
           if (fetched.data?.runId === process.env.LEMMA_RUN_ID) job = fetched;
-          else await runtime.boss.cancel(DIAGNOSTIC_QUEUE, fetched.id);
+          else await runtime.boss.cancel(INTERACTIVE_QUEUE, fetched.id);
         }
         if (!job) throw new Error("child: tutor job not found");
         await handleDiagnosticJob({
@@ -412,7 +417,7 @@ describe.skipIf(!superUrl)(
         MAX_RUN_SECONDS,
         5,
       );
-      await handleOwn(run.id);
+      await handleOwn(run.id, undefined, BACKGROUND_QUEUE);
       const published = await publishDocument(repo, principalOf(owner), run.id);
       expect(published.kind).toBe("published");
       if (published.kind !== "published") throw new Error("unpublished");
@@ -425,12 +430,13 @@ describe.skipIf(!superUrl)(
       blockId: string,
       question: string,
       conversationId?: string,
+      idempotencyKey = randomUUID(),
     ) =>
       createContextualAsk(
         repo,
         principalOf(owner),
         {
-          idempotencyKey: randomUUID(),
+          idempotencyKey,
           documentId: document.id,
           revisionId: document.revisionId,
           blockId,
@@ -516,6 +522,7 @@ describe.skipIf(!superUrl)(
         "0019_reflection_review.sql",
         "0020_onboarding.sql",
         "0021_conversation_metadata.sql",
+        "0022_tutor_conversation_retention.sql",
       ]) {
         await apply(file);
       }
@@ -560,7 +567,7 @@ describe.skipIf(!superUrl)(
 
       bossRuntime = await createRuntimeBoss(appPool);
       repo.boss = bossRuntime.boss;
-      await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(bossRuntime.boss);
 
       envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
       fake = await startFakeProvider();
@@ -896,6 +903,161 @@ describe.skipIf(!superUrl)(
       ]);
     });
 
+    it("releases a cancelled waiter without letting its successor overtake the SQLite holder", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const principal = principalOf(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const conversation = await startConversation(repo, principal, {
+        documentId: document.id,
+        revisionId: document.revisionId,
+        blockId: block.id,
+      });
+      const first = await askTurn(
+        owner,
+        document,
+        block.id,
+        "Held",
+        conversation.id,
+      );
+      let release = () => {};
+      let reached = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const nativeDone = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const job = await fetchOwnJob(first.run.id);
+      expect(job).not.toBeNull();
+      const processing = handleDiagnosticJob(
+        {
+          ...workerCtx,
+          onNativeSubmissionDone: async () => {
+            reached();
+            await held;
+          },
+        },
+        pseudoJob(job!),
+        new AbortController().signal,
+      );
+      let successor: Promise<void> | undefined;
+      let waiting: Promise<void> | undefined;
+      try {
+        await Promise.race([
+          nativeDone,
+          processing.then(() => {
+            throw new Error("Holder did not reach native completion");
+          }),
+        ]);
+        expect(
+          (await requestCancelRun(repo, principal, first.run.id)).status,
+        ).toBe("cancelled");
+
+        const queued = await askTurn(
+          owner,
+          document,
+          block.id,
+          "Wait and cancel",
+          conversation.id.toUpperCase(),
+        );
+        const waitingJob = await fetchOwnJob(queued.run.id);
+        expect(waitingJob).not.toBeNull();
+        let waiterDone = false;
+        let enterWait = () => {};
+        const waiterBlocked = new Promise<void>((resolve) => {
+          enterWait = resolve;
+        });
+        waiting = handleDiagnosticJob(
+          { ...workerCtx, onSqliteWait: enterWait },
+          pseudoJob(waitingJob!),
+          new AbortController().signal,
+        ).then(() => {
+          waiterDone = true;
+        });
+        await Promise.race([
+          waiterBlocked,
+          waiting.then(() => {
+            throw new Error("Successor did not wait for the SQLite holder");
+          }),
+        ]);
+        expect(
+          (await requestCancelRun(repo, principal, queued.run.id)).status,
+        ).toBe("cancelled");
+        await expect.poll(() => waiterDone, { timeout: 4_000 }).toBe(true);
+
+        const next = await askTurn(
+          owner,
+          document,
+          block.id,
+          "Next",
+          conversation.id,
+        );
+        const successorJob = await fetchOwnJob(next.run.id);
+        expect(successorJob).not.toBeNull();
+        let enterNextWait = () => {};
+        const nextWaiting = new Promise<void>((resolve) => {
+          enterNextWait = resolve;
+        });
+        successor = handleDiagnosticJob(
+          { ...workerCtx, onSqliteWait: enterNextWait },
+          pseudoJob(successorJob!),
+          new AbortController().signal,
+        );
+        await Promise.race([
+          nextWaiting,
+          successor.then(() => {
+            throw new Error("Successor overtook the SQLite holder");
+          }),
+        ]);
+        const independent = await askTurn(
+          owner,
+          document,
+          block.id,
+          "Independent",
+        );
+        await handleOwn(independent.run.id);
+        expect(await readRun(independent.run.id, owner)).toMatchObject({
+          status: "succeeded",
+        });
+        expect(await readRun(next.run.id, owner)).toMatchObject({
+          status: "queued",
+        });
+        release();
+        await successor;
+        expect(await readRun(next.run.id, owner)).toMatchObject({
+          status: "succeeded",
+        });
+      } finally {
+        release();
+        await Promise.all([processing, successor, waiting]);
+      }
+    }, 12_000);
+
+    it("aborts a blocked provider after nominal cancellation", async () => {
+      const owner = ownerId();
+      await createUser(owner);
+      const document = await generateAndPublish(owner);
+      const block = document.ast.blocks.find((b) => b.type === "paragraph")!;
+      const turn = await askTurn(owner, document, block.id, "Blocked provider");
+      const streaming = fake.holdNextStream();
+      const processing = handleOwn(turn.run.id);
+      await Promise.race([
+        streaming,
+        processing.then(() => {
+          throw new Error("Provider did not start streaming");
+        }),
+      ]);
+      expect(
+        (await requestCancelRun(repo, principalOf(owner), turn.run.id)).status,
+      ).toBe("cancelled");
+      await processing;
+      expect(await readRun(turn.run.id, owner)).toMatchObject({
+        status: "cancelled",
+      });
+    }, 8_000);
+
     it("keeps two conversations on the same block independent", async () => {
       const owner = ownerId();
       await createUser(owner);
@@ -962,14 +1124,36 @@ describe.skipIf(!superUrl)(
         blockId: block.id,
       });
 
+      const key = randomUUID();
       const turn1 = await askTurn(
         owner,
         document,
         block.id,
         "First turn?",
         conversation.id,
+        key,
       );
-      // A second active turn for the same conversation is refused.
+      // Simulate a turn admitted before UUID spellings were canonicalized.
+      await asApp(
+        `UPDATE app.agent_runs
+         SET request = jsonb_set(request, '{conversationId}', to_jsonb($1::text))
+         WHERE id = $2`,
+        { "app.principal_id": owner },
+        [conversation.id.toUpperCase(), turn1.run.id],
+      );
+      const replay = await askTurn(
+        owner,
+        document,
+        block.id,
+        "First turn?",
+        conversation.id,
+        key,
+      );
+      expect(replay).toMatchObject({
+        created: false,
+        run: { id: turn1.run.id },
+      });
+      // A second active turn is refused even against a noncanonical stored UUID.
       await expect(
         askTurn(
           owner,
@@ -990,16 +1174,35 @@ describe.skipIf(!superUrl)(
         ),
       ).rejects.toMatchObject({ code: "CONVERSATION_ANCHOR_MISMATCH" });
 
-      // After the first turn settles, a new turn is admitted.
+      // Exercise an actual historical database written under the uppercase name.
       await handleOwn(turn1.run.id);
+      const primary = `${conversation.id}.sqlite`;
+      for (const file of await readdir(workerCtx.piDurableDir)) {
+        if (file !== primary && !file.startsWith(`${primary}-`)) continue;
+        const temp = join(workerCtx.piDurableDir, `${file}.rename`);
+        await rename(join(workerCtx.piDurableDir, file), temp);
+        await rename(
+          temp,
+          join(
+            workerCtx.piDurableDir,
+            `${conversation.id.toUpperCase()}${file.slice(conversation.id.length)}`,
+          ),
+        );
+      }
       const turn2 = await askTurn(
         owner,
         document,
         block.id,
         "Second after settle?",
-        conversation.id,
+        conversation.id.toUpperCase(),
       );
       await handleOwn(turn2.run.id);
+      expect(await readRun(turn2.run.id, owner)).toMatchObject({
+        status: "succeeded",
+      });
+      expect(JSON.stringify(fake.bodies().at(-1))).toContain(
+        "Margin answer. Question: First turn?",
+      );
       const detail = await getConversationDetail(
         repo,
         principalOf(owner),

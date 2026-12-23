@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { fromDrizzle } from "pg-boss";
 import type { Boss } from "./boss.js";
-import { DIAGNOSTIC_QUEUE } from "./queue.js";
+import { findRunJobQueue } from "./queue.js";
 import type { DbExecutor } from "../db/principal.js";
 import { usageEvents } from "../db/domain-schema.js";
 import { lockRunAdmissionTx } from "../runs/runs-service.js";
@@ -97,14 +97,14 @@ export async function lockUserBanned(
 export type JobSettleAction = "complete" | "cancel";
 
 /**
- * Settles a pg-boss diagnostic job inside the caller's transaction. With a
+ * Settles a pg-boss run job inside the caller's transaction. With a
  * numeric attempt the manager fences the settle to `state='active' AND
  * (id || ':' || retry_count)` (plans.attemptFence), so only the attempt that
  * was fetched can settle; with `null` the settle is by id alone and applies
  * to any state below completed (reconciler / operator paths).
  * Returns false when that exact job attempt was not settled.
  */
-export async function settleDiagnosticJob(
+export async function settleRunJob(
   ctx: LifecycleContext,
   tx: DbExecutor,
   jobId: string,
@@ -112,12 +112,14 @@ export async function settleDiagnosticJob(
   action: JobSettleAction,
 ): Promise<boolean> {
   if (!ctx.boss) return false;
+  const queue = await findRunJobQueue(tx, jobId);
+  if (!queue) return false;
   const id = retryCount === null ? jobId : { id: jobId, retryCount };
   const options = { db: fromDrizzle(tx, sql) };
   const response =
     action === "cancel"
-      ? await ctx.boss.cancel(DIAGNOSTIC_QUEUE, id, options)
-      : await ctx.boss.complete(DIAGNOSTIC_QUEUE, id, null, options);
+      ? await ctx.boss.cancel(queue, id, options)
+      : await ctx.boss.complete(queue, id, null, options);
   return response.affected > 0;
 }
 
@@ -166,7 +168,7 @@ export async function finalizeRun(
   if (options.requireClaim && run.attempt !== options.jobRetryCount) {
     return false; // a newer attempt owns the run now
   }
-  await settleDiagnosticJob(
+  await settleRunJob(
     ctx,
     tx,
     run.jobId,
@@ -186,6 +188,20 @@ export async function finalizeRun(
     RETURNING id
   `);
   if (updated.rows.length === 0) return false;
+  if (status !== "succeeded" && run.ownerId !== null) {
+    await tx.execute(sql`
+      UPDATE app.workspace_mutation_proposals
+      SET status = 'rejected',
+          outcome = ${JSON.stringify({
+            published: false,
+            reason: "RUN_ABANDONED",
+          })}::jsonb,
+          updated_at = now()
+      WHERE run_id = ${runId}
+        AND owner_id = ${run.ownerId}
+        AND status = 'staged'
+    `);
+  }
   await tx.execute(sql`
     UPDATE app.run_ownership
     SET reconciliation_pending = false
@@ -296,7 +312,7 @@ export async function claimRun(
   ) {
     // Terminal run with a live job (legacy/racing): settle the job so it
     // does not linger; the run write below is refused by its own fence.
-    await settleDiagnosticJob(
+    await settleRunJob(
       ctx,
       tx,
       job.id,

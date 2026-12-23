@@ -53,6 +53,7 @@ const MIGRATIONS = [
   "0013_learning_graph.sql",
   "0014_evidence_mastery.sql",
   "0020_onboarding.sql",
+  "0022_tutor_conversation_retention.sql",
 ];
 
 /** Fanout sizes, all above the MAX_GRAPH_NEIGHBORHOOD_SIZE (200) cap. */

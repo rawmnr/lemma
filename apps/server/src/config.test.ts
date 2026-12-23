@@ -71,6 +71,39 @@ describe("loadConfig run lifecycle settings", () => {
       loadConfig({ ...base, LEMMA_RUN_RECONCILE_INTERVAL_SECONDS: "99999" }),
     ).toThrow(/LEMMA_RUN_RECONCILE_INTERVAL_SECONDS/);
   });
+
+  it("bounds worker concurrency and SQLite retention", () => {
+    const defaults = loadConfig(base);
+    expect(defaults.workerInteractiveConcurrency).toBe(3);
+    expect(defaults.workerBackgroundConcurrency).toBe(1);
+    expect(defaults.piSqliteRetentionHours).toBe(24);
+
+    const maximum = loadConfig({
+      ...base,
+      LEMMA_WORKER_INTERACTIVE_CONCURRENCY: "7",
+      LEMMA_WORKER_BACKGROUND_CONCURRENCY: "1",
+      LEMMA_PI_SQLITE_RETENTION_HOURS: "720",
+    });
+    expect(maximum.workerInteractiveConcurrency).toBe(7);
+    expect(maximum.piSqliteRetentionHours).toBe(720);
+
+    expect(() =>
+      loadConfig({
+        ...base,
+        LEMMA_WORKER_INTERACTIVE_CONCURRENCY: "8",
+        LEMMA_WORKER_BACKGROUND_CONCURRENCY: "1",
+      }),
+    ).toThrow(/must total at most 8/);
+    expect(() =>
+      loadConfig({
+        ...base,
+        LEMMA_WORKER_INTERACTIVE_CONCURRENCY: "0",
+      }),
+    ).toThrow(/LEMMA_WORKER_INTERACTIVE_CONCURRENCY/);
+    expect(() =>
+      loadConfig({ ...base, LEMMA_PI_SQLITE_RETENTION_HOURS: "721" }),
+    ).toThrow(/LEMMA_PI_SQLITE_RETENTION_HOURS/);
+  });
 });
 
 describe("trusted proxy configuration", () => {

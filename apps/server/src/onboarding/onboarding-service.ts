@@ -127,7 +127,8 @@ export async function startOnboarding(
           AND owner_id = ${principal.id}
           AND kind = 'global'
           AND intent = 'onboarding'
-        LIMIT 1
+          AND archived_at IS NULL
+        FOR SHARE
       `);
       const convRow = conv.rows[0];
       if (convRow) {
@@ -137,8 +138,7 @@ export async function startOnboarding(
           conversation,
         });
       }
-      // The pointer dangled (conversation removed): fall through and create a
-      // fresh conversation below.
+      // An archived or missing conversation cannot be resumed.
     }
     const id = randomUUID();
     const inserted = await tx.execute(sql`

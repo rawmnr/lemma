@@ -19,11 +19,11 @@ import { createDb, createPool } from "../db/pool.js";
 import { createEnvelope, type Envelope } from "../crypto/envelope.js";
 import {
   createRuntimeBoss,
-  ensureDiagnosticQueue,
+  ensureRunQueues,
   ensurePgbossInstall,
   type BossRuntime,
 } from "../worker/boss.js";
-import { DIAGNOSTIC_QUEUE, DIAGNOSTIC_QUEUE_POLICY } from "../worker/queue.js";
+import { INTERACTIVE_QUEUE } from "../worker/queue.js";
 import {
   handleDiagnosticJob,
   type WorkerContext,
@@ -260,7 +260,7 @@ describe.skipIf(!superUrl)(
     }
     const pseudoJob = (job: FetchedJob): Job<{ runId?: unknown }> => ({
       id: job.id,
-      name: DIAGNOSTIC_QUEUE,
+      name: INTERACTIVE_QUEUE,
       retryCount: job.retryCount,
       data: job.data,
       expireInSeconds: MAX_RUN_SECONDS,
@@ -269,14 +269,14 @@ describe.skipIf(!superUrl)(
     });
     const fetchOwnJob = async (runId: string): Promise<FetchedJob | null> => {
       for (let attempt = 0; attempt < 8; attempt++) {
-        const jobs = await bossRuntime.boss.fetch(DIAGNOSTIC_QUEUE, {
+        const jobs = await bossRuntime.boss.fetch(INTERACTIVE_QUEUE, {
           batchSize: 1,
           includeMetadata: true,
         });
         const job = jobs[0] as FetchedJob | undefined;
         if (!job) return null;
         if (String(job.data?.runId) === runId) return job;
-        await bossRuntime.boss.cancel(DIAGNOSTIC_QUEUE, job.id);
+        await bossRuntime.boss.cancel(INTERACTIVE_QUEUE, job.id);
       }
       return null;
     };
@@ -407,6 +407,7 @@ describe.skipIf(!superUrl)(
         "0019_reflection_review.sql",
         "0020_onboarding.sql",
         "0021_conversation_metadata.sql",
+        "0022_tutor_conversation_retention.sql",
       ]) {
         await apply(file);
       }
@@ -448,7 +449,7 @@ describe.skipIf(!superUrl)(
 
       bossRuntime = await createRuntimeBoss(appPool);
       repo.boss = bossRuntime.boss;
-      await ensureDiagnosticQueue(bossRuntime.boss, DIAGNOSTIC_QUEUE_POLICY);
+      await ensureRunQueues(bossRuntime.boss);
 
       envelope = createEnvelope(Buffer.alloc(32).fill(7), "test-key");
       fake = await startFakeProvider();

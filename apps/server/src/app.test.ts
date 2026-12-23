@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createApp, type AppContext } from "./app.js";
+import { adminHealthApi } from "./admin/health.js";
 import { loadConfig } from "./config.js";
 import type { Auth } from "./auth/auth.js";
 
@@ -16,7 +17,7 @@ function stubContext(overrides: Partial<AppContext> = {}): AppContext {
   } as unknown as Auth;
   return {
     config,
-    db: undefined as never,
+    db: { execute: async () => ({ rows: [] }) } as never,
     pool: { query: async () => ({ rows: [] }) } as never,
     auth,
     boss: null,
@@ -39,13 +40,80 @@ describe("server surface", () => {
     expect(await response.json()).toEqual({ status: "not_ready" });
   });
 
-  it("reports readiness when database and diagnostic queue are available", async () => {
-    const boss = { getQueue: async () => ({ queuedCount: 0, activeCount: 0 }) };
+  it.each([
+    [null, 200],
+    ["interactive", 503],
+    ["background", 503],
+    ["interactive-dlq", 503],
+    ["background-dlq", 503],
+  ])("checks readiness with unavailable queue %s", async (missing, status) => {
+    const boss = {
+      getQueue: async (name: string) =>
+        name === missing
+          ? null
+          : { deadLetter: name.endsWith("-dlq") ? null : `${name}-dlq` },
+    };
     const response = await createApp(
       stubContext({ boss: boss as never }),
     ).request("/api/health/ready");
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: "ok" });
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({
+      status: status === 200 ? "ok" : "not_ready",
+    });
+  });
+
+  it.each(["diagnostic", "diagnostic-dlq"])(
+    "does not require inactive legacy queue %s",
+    async (missing) => {
+      const boss = {
+        getQueue: async (name: string) =>
+          name === missing
+            ? null
+            : { deadLetter: name.endsWith("-dlq") ? null : `${name}-dlq` },
+      };
+      const response = await createApp(
+        stubContext({ boss: boss as never }),
+      ).request("/api/health/ready");
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it.each(["diagnostic", "diagnostic-dlq"])(
+    "requires legacy queue %s while legacy jobs are live",
+    async (missing) => {
+      const boss = {
+        getQueue: async (name: string) =>
+          name === missing
+            ? null
+            : { deadLetter: name.endsWith("-dlq") ? null : `${name}-dlq` },
+      };
+      const ctx = stubContext({ boss: boss as never });
+      ctx.db = { execute: async () => ({ rows: [{ id: 1 }] }) } as never;
+      const response = await createApp(ctx).request("/api/health/ready");
+      expect(response.status).toBe(503);
+    },
+  );
+
+  it("reports the SQL job backlog instead of cached queue statistics", async () => {
+    let query = 0;
+    const app = adminHealthApi({
+      pool: { query: async () => ({ rows: [] }) } as never,
+      db: {
+        execute: async () => ({
+          rows: query++ === 0 ? [{ count: 4 }] : [{ id: 1 }],
+        }),
+      } as never,
+      boss: {
+        getQueue: async (name: string) => ({
+          deadLetter: name.endsWith("-dlq") ? null : `${name}-dlq`,
+          queuedCount: 0,
+          activeCount: 0,
+        }),
+      } as never,
+      envelope: null,
+    });
+    const response = await app.request("/");
+    expect((await response.json()).queueBacklog).toBe(4);
   });
 
   it("rejects unauthenticated tenant endpoints", async () => {
